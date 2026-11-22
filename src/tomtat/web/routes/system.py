@@ -1,15 +1,21 @@
-"""Blueprint: system — cập nhật hệ thống, xóa file."""
+"""Blueprint: system — cập nhật hệ thống, xóa file, quản lý bộ nhớ tự học & quy tắc."""
 from __future__ import annotations
 
 from flask import Blueprint, current_app, jsonify, request
 
+from ...llm import LLMError, get_rpd_status
 from ...services.file_service import FileService
+from ..batch import make_client
 
 bp = Blueprint("system", __name__)
 
 
 def _cfg():
     return current_app.config["TOMTAT_CFG"]
+
+
+def _mock():
+    return current_app.config.get("TOMTAT_MOCK", False)
 
 
 def _service() -> FileService:
@@ -125,3 +131,82 @@ def api_self_update():
         "restarting": restarting,
         "restart_required": restart_required,
     })
+
+
+@bp.get("/api/memory")
+def api_memory_info():
+    """Trả về thông tin chi tiết kho bộ nhớ tự học, sổ tay quy tắc và thống kê file nghi hủy."""
+    cfg = _cfg()
+    cfg.reload()
+    svc = _service()
+    g = cfg.get("gemini") or {}
+    mbs = g.get("model_by_step") or {}
+    fbs = g.get("fallback_models_by_step") or {}
+    distill_primary = mbs.get("distill_rules") or "gemini-3.5-flash-lite"
+    distill_fallbacks = list(fbs.get("distill_rules") or ["gemini-3.1-flash-lite"])
+    info = svc.get_memory_info()
+    info["distill_model_chain"] = [distill_primary, *[m for m in distill_fallbacks if m != distill_primary]]
+    return jsonify(info)
+
+
+@bp.post("/api/memory/backfill")
+def api_memory_backfill():
+    """Quét các thư mục `work/<stem>/` hiện có để nạp lịch sử bài duyệt & file nghi hủy vào kho học."""
+    svc = _service()
+    res = svc.backfill_memory()
+    return jsonify(res)
+
+
+@bp.post("/api/memory/rules")
+def api_memory_save_rules():
+    """Lưu chỉnh sửa thủ công hoặc bật/tắt Sổ tay quy tắc tự học."""
+    svc = _service()
+    payload = request.get_json(silent=True) or {}
+    res = svc.save_distilled_rules(payload)
+    return jsonify(res)
+
+
+@bp.post("/api/memory/distill")
+def api_memory_distill():
+    """Đúc kết Sổ tay quy tắc bằng model riêng `distill_rules` (Flash-Lite, 0 RPD model chính)."""
+    cfg = _cfg()
+    cfg.reload()
+    svc = _service()
+    payload = request.get_json(silent=True) or {}
+    use_mock = bool(payload.get("mock", _mock()))
+    try:
+        client = make_client(cfg, force_mock=use_mock)
+        res = svc.distill_rules_with_ai(client)
+        res["rpd_status"] = get_rpd_status(cfg)
+        return jsonify(res)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except (RuntimeError, LLMError) as exc:
+        return jsonify({"error": str(exc)}), 502
+
+
+@bp.post("/api/memory/suspicious/delete")
+def api_memory_suspicious_delete():
+    """Xóa một mẫu file nghi hủy khỏi lịch sử tự học (khi người dùng bấm nhầm)."""
+    svc = _service()
+    payload = request.get_json(silent=True) or {}
+    stem = str(payload.get("stem") or "").strip()
+    if not stem:
+        return jsonify({"error": "Thiếu stem cần xóa khỏi lịch sử tự học."}), 400
+    return jsonify(svc.delete_suspicious_learned_item(stem))
+
+
+@bp.post("/api/memory/suspicious/reset-calibration")
+def api_memory_suspicious_reset_calibration():
+    """Đặt lại thống kê hiệu chỉnh để bật lại toàn bộ luật mềm nghi hủy."""
+    svc = _service()
+    return jsonify(svc.reset_suspicious_learning_calibration())
+
+
+@bp.post("/api/memory/suspicious/calibration")
+def api_memory_suspicious_toggle_calibration():
+    """Bật/tắt chế độ tự động hạ luật mềm nghi hủy báo nhầm nhiều."""
+    svc = _service()
+    payload = request.get_json(silent=True) or {}
+    enabled = bool(payload.get("enabled", True))
+    return jsonify(svc.set_suspicious_learning_calibration_enabled(enabled))

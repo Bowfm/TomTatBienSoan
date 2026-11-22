@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 import threading
+import time
 
 from . import STYLES
 from .checks import (
@@ -260,7 +261,7 @@ def step_inspect(ws: FileWorkspace, cfg: dict, st: FileState) -> UnitsData:
         )
     for note in units_data["layout"].get("notes") or []:
         _add_flag(st, note)
-    sync_suspicious_state(st, units_data)
+    sync_suspicious_state(st, units_data, work_dir=ws.dir.parent)
     ws.save_state(st)
     return units_data
 
@@ -269,11 +270,16 @@ def step_inspect(ws: FileWorkspace, cfg: dict, st: FileState) -> UnitsData:
 
 def step_label(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                renderer: PromptRenderer, cfg: dict, st: FileState) -> None:
+    src_for_label = source_text_for_label(units_data)
     prompt = renderer.render(
         "label.md",
         docs=units_data["docs"],
-        source_text=source_text_for_label(units_data),
-        learned_label_memory=format_label_memory(ws.dir.parent),
+        source_text=src_for_label,
+        learned_label_memory=format_label_memory(
+            ws.dir.parent,
+            query_text=src_for_label,
+            exclude_stem=ws.stem,
+        ),
     )
     res = client.generate_json(
         "label",
@@ -582,7 +588,13 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
             previous_abstract=cur_prev,
             compress_only=cur_compress_only,
             compress_info=cur_compress_info,
-            learned_style_memory=format_style_memory(ws.dir.parent, style),
+            learned_style_memory=format_style_memory(
+                ws.dir.parent,
+                style,
+                query_text=extract_text,
+                exclude_stem=ws.stem,
+                n_docs=n_docs,
+            ),
             query=units_data.get("query", ""),
             ai_abstract=ai_abs_for_prompt,
             source_text=source_text(units_data),
@@ -610,6 +622,9 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
             abs_text,
             cfg,
             suspicious_decision=st.get("suspicious_decision"),
+            suspicious_note=st.get("suspicious_note"),
+            work_dir=ws.dir.parent,
+            exclude_stem=ws.stem,
         )
         key = quality_key(chk, target_mid)
         if key < best_key:
@@ -781,7 +796,8 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
 # ------------------------------------------------------------------ Điều phối
 
 def finalize_status(units_data: UnitsData, st: FileState, cfg: dict,
-                    ignore_mismatch: bool = False) -> FileState:
+                    ignore_mismatch: bool = False,
+                    work_dir: Path | None = None) -> FileState:
     """Chạy lại bộ kiểm tra và cập nhật trạng thái cuối của file."""
     chk = run_checks(
         units_data,
@@ -790,6 +806,9 @@ def finalize_status(units_data: UnitsData, st: FileState, cfg: dict,
         st.get("abstract", {}).get("text", ""),
         cfg,
         suspicious_decision=st.get("suspicious_decision"),
+        suspicious_note=st.get("suspicious_note"),
+        work_dir=work_dir,
+        exclude_stem=str(st.get("stem") or ""),
     )
     st["checks"] = chk.to_dict()
     mismatch_stop = (
@@ -930,6 +949,146 @@ def _clear_judge_state(st: dict) -> None:
     ]
 
 
+class _LinkedCancelEvent:
+    """Sự kiện hủy kết hợp: bật khi người dùng bấm Dừng (parent) hoặc luồng anh em thất bại (local)."""
+
+    def __init__(self, parent: threading.Event | None, local: threading.Event):
+        self._parent = parent
+        self._local = local
+
+    def is_set(self) -> bool:
+        return self._local.is_set() or (self._parent is not None and self._parent.is_set())
+
+    def set(self) -> None:
+        self._local.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if self._parent is None:
+            return self._local.wait(timeout=timeout)
+        deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+        while True:
+            if self.is_set():
+                return True
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return self.is_set()
+                step = min(0.05, rem)
+            else:
+                step = 0.05
+            if self._local.wait(timeout=step):
+                return True
+            if self._parent.is_set():
+                return True
+
+
+class _NoSaveWorkspaceProxy:
+    """Proxy trỏ tới FileWorkspace thật nhưng trì hoãn save_state khi chạy song song label + extract."""
+
+    def __init__(self, ws: FileWorkspace):
+        self._ws = ws
+
+    def save_state(self, state: dict) -> None:
+        return None
+
+    def __getattr__(self, name: str):
+        return getattr(self._ws, name)
+
+
+def _run_label_and_extract_parallel(
+    ws: FileWorkspace,
+    units_data: UnitsData,
+    client: BaseClient,
+    renderer: PromptRenderer,
+    cfg: dict,
+    st: FileState,
+    eff_cancel: threading.Event | None,
+) -> None:
+    """Chạy song song bước Gán nhãn (label) và Trích chọn (extract) vì 2 bước hoàn toàn độc lập.
+
+    - Dùng 2 bản sao state độc lập + proxy không ghi đè state.json giữa chừng.
+    - Nếu một bước lỗi hoặc người dùng bấm Dừng -> phát hủy ngay cho bước anh em.
+    - Nếu 1 bước kịp xong và bước kia lỗi (không phải người dùng hủy) -> vẫn lưu lại bước đã xong
+      để lần chạy nối tiếp không phải gọi lại tốn RPD.
+    """
+    st_lb = copy.deepcopy(st)
+    st_ex = copy.deepcopy(st)
+    proxy_ws = _NoSaveWorkspaceProxy(ws)
+    pair_cancel = threading.Event()
+    linked_ev = _LinkedCancelEvent(eff_cancel, pair_cancel)
+    errs: dict[str, BaseException | None] = {"label": None, "extract": None}
+
+    def _run_label_worker() -> None:
+        try:
+            with bind_cancel_event(linked_ev):
+                step_label(proxy_ws, dict(units_data), client, renderer, cfg, st_lb)
+        except BaseException as exc:  # noqa: BLE001
+            errs["label"] = exc
+            pair_cancel.set()
+
+    def _run_extract_worker() -> None:
+        try:
+            with bind_cancel_event(linked_ev):
+                step_extract(proxy_ws, units_data, client, renderer, cfg, st_ex)
+        except BaseException as exc:  # noqa: BLE001
+            errs["extract"] = exc
+            pair_cancel.set()
+
+    t_lb = threading.Thread(target=_run_label_worker, name=f"tomtat_par_label_{ws.stem}", daemon=True)
+    t_ex = threading.Thread(target=_run_extract_worker, name=f"tomtat_par_extract_{ws.stem}", daemon=True)
+    t_lb.start()
+    t_ex.start()
+    t_lb.join()
+    t_ex.join()
+
+    # Hợp nhất trước bất kỳ bước anh em nào đã kịp hoàn tất sạch (kể cả khi người dùng bấm Dừng hoặc bước kia lỗi)
+    # để không làm mất lượt RPD đã trả về kết quả hợp lệ.
+    any_completed = False
+    if errs["label"] is None:
+        st["label"] = st_lb["label"]
+        _remove_flag(st, LABEL_REVIEW_FLAG)
+        if LABEL_REVIEW_FLAG in (st_lb.get("flags") or []):
+            _add_flag(st, LABEL_REVIEW_FLAG)
+        _clear_stale(st, "label")
+        any_completed = True
+    if errs["extract"] is None:
+        st["extract"] = st_ex["extract"]
+        _clear_stale(st, "extract")
+        any_completed = True
+
+    merged_model = (
+        ((st.get("extract") or {}).get("model_used") if errs["extract"] is None else "")
+        or ((st.get("label") or {}).get("model_used") if errs["label"] is None else "")
+    )
+    if merged_model:
+        st["model_used"] = merged_model
+
+    if eff_cancel is not None and eff_cancel.is_set():
+        if any_completed:
+            ws.save_state(st)
+        raise LLMCancelledError("Đã dừng chạy AI theo yêu cầu của người dùng.")
+
+    if errs["label"] is not None or errs["extract"] is not None:
+        if any_completed:
+            ws.save_state(st)
+        # Ưu tiên ném lại lỗi gốc (không phải LLMCancelledError phát sinh do hủy luồng anh em)
+        primary_err = None
+        for key_name in ("label", "extract"):
+            e = errs[key_name]
+            if e is not None and not isinstance(e, LLMCancelledError):
+                primary_err = e
+                break
+        if primary_err is None:
+            primary_err = errs["label"] or errs["extract"]
+        raise primary_err
+
+    if st.get("status") not in DONE_STATUSES:
+        st["status"] = STATUS_PENDING
+    ws.save_state(st)
+
+
 def _run_judge_if_eligible(
     ws: FileWorkspace,
     units_data: UnitsData,
@@ -956,7 +1115,7 @@ def _run_judge_if_eligible(
     _clear_judge_skip_flags(st)
     chk_cur = st.get("checks")
     if chk_cur is None or force_check:
-        chk_cur = finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch).get("checks")
+        chk_cur = finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent).get("checks")
     checks_passed = bool((chk_cur or {}).get("ok"))
     if j_cfg.get("only_if_checks_ok", True) and not checks_passed:
         n_err = int((chk_cur or {}).get("n_errors") or 0)
@@ -1084,7 +1243,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     ws.save_state(st)
                     units_data = step_inspect(ws, cfg, st)
                 if only_step != "inspect":
-                    susp_info = sync_suspicious_state(st, units_data)
+                    susp_info = sync_suspicious_state(st, units_data, work_dir=ws.dir.parent)
                     if skip_suspicious and susp_info["blocked_auto"] and not allow_suspicious:
                         return _blocked_suspicious_result(ws, st, susp_info)
                     check_not_cancelled(eff_cancel)
@@ -1221,7 +1380,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 else:
                     _mark_stale_after(st, only_step)
                 if (st.get("extract") or {}).get("text") and (st.get("abstract") or {}).get("text"):
-                    finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch)
+                    finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
                 st["current_step"] = None
                 if only_step != "inspect":
                     ws.save_draft_version(st, source=f"ai:{only_step}")
@@ -1241,10 +1400,10 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             if skip_suspicious and not allow_suspicious and restart and ws.docx_path.exists():
                 check_not_cancelled(eff_cancel)
                 peek_units = inspect_docx(ws.docx_path, cfg)
-                peek_susp = resolve_suspicious_status(st, peek_units)
+                peek_susp = resolve_suspicious_status(st, peek_units, work_dir=ws.dir.parent)
                 if peek_susp["blocked_auto"]:
                     ws.save_units(peek_units)
-                    sync_suspicious_state(st, peek_units)
+                    sync_suspicious_state(st, peek_units, work_dir=ws.dir.parent)
                     return _blocked_suspicious_result(ws, st, peek_susp)
 
             # Chạy toàn bộ pipeline: tự động kế thừa thông minh những bước đã làm xong đạt chuẩn,
@@ -1273,7 +1432,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 ws.save_state(st)
                 units_data = step_inspect(ws, cfg, st)
 
-            susp_info = sync_suspicious_state(st, units_data)
+            susp_info = sync_suspicious_state(st, units_data, work_dir=ws.dir.parent)
             if skip_suspicious and susp_info["blocked_auto"] and not allow_suspicious:
                 return _blocked_suspicious_result(ws, st, susp_info)
 
@@ -1289,55 +1448,88 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
 
             ran_ai = False
 
-            # Bước 1: Gán nhãn phong cách chức năng (label)
+            # Kiểm tra trạng thái hiện có của Bước 1 (label) và Bước 2 (extract)
             has_valid_label = bool(
                 (st.get("label") or {}).get("value") in STYLES
                 and (st.get("label") or {}).get("confidence")
             )
-            if restart or not has_valid_label:
+            prev_ext_text = (st.get("extract") or {}).get("text", "")
+            prev_ext_sels = (st.get("extract") or {}).get("selections") or {}
+            prev_ext_words = (st.get("extract") or {}).get("words", 0)
+            has_valid_extract = False
+            if prev_ext_text and prev_ext_sels and prev_ext_words > 0:
+                chk_prev = run_checks(
+                    units_data,
+                    (st.get("label") or {}).get("value") or STYLES[0],
+                    prev_ext_text,
+                    "ok.",
+                    cfg,
+                    suspicious_decision=st.get("suspicious_decision"),
+                    suspicious_note=st.get("suspicious_note"),
+                    work_dir=ws.dir.parent,
+                    exclude_stem=ws.stem,
+                )
+                has_valid_extract = len(chk_prev.of(level="error", target="extract")) == 0
+
+            need_label = restart or not has_valid_label
+            need_extract = restart or not has_valid_extract
+
+            from .llm import GeminiClient
+            can_parallel_le = bool(
+                cfg.get("parallel_label_extract", True)
+                and (isinstance(client, GeminiClient) or getattr(client, "supports_parallel_steps", False))
+            )
+
+            if need_label and need_extract and can_parallel_le:
+                # Bước 1 & 2 độc lập nhau -> chạy song song để rút ngắn gần một nửa thời gian chờ
                 check_not_cancelled(eff_cancel)
-                _backup_before_ai("label")
-                st["label"] = {}  # Nếu bước trước làm dở/chưa xong 100%, hủy bỏ và làm lại từ đầu bước này
+                _backup_before_ai("label_extract")
+                st["label"] = {}
+                st["extract"] = {}
                 mutated_by_ai = True
-                st["current_step"] = "label"
+                st["current_step"] = "label_extract"
                 ws.save_state(st)
-                step_label(ws, units_data, client, renderer, cfg, st)
+                _run_label_and_extract_parallel(ws, units_data, client, renderer, cfg, st, eff_cancel)
                 ran_ai = True
                 has_valid_label = bool(
                     (st.get("label") or {}).get("value") in STYLES
                     and (st.get("label") or {}).get("confidence")
                 )
-
-            # Bước 2: Trích chọn câu (extract)
-            # 100% hoàn thành nghĩa là: có text, selections hợp lệ, words > 0, và không có lỗi error
-            prev_ext_text = (st.get("extract") or {}).get("text", "")
-            prev_ext_sels = (st.get("extract") or {}).get("selections") or {}
-            prev_ext_words = (st.get("extract") or {}).get("words", 0)
-            has_valid_extract = False
-            if prev_ext_text and prev_ext_sels and prev_ext_words > 0 and has_valid_label:
-                chk_prev = run_checks(
-                    units_data,
-                    st["label"]["value"],
-                    prev_ext_text,
-                    "ok.",
-                    cfg,
-                    suspicious_decision=st.get("suspicious_decision"),
-                )
-                has_valid_extract = len(chk_prev.of(level="error", target="extract")) == 0
-
-            if restart or not has_valid_extract:
-                check_not_cancelled(eff_cancel)
-                _backup_before_ai("extract")
-                st["extract"] = {}  # Nếu bước trước làm dở/chưa xong 100%, hủy bỏ và làm lại từ đầu bước này
-                mutated_by_ai = True
-                st["current_step"] = "extract"
-                ws.save_state(st)
-                step_extract(ws, units_data, client, renderer, cfg, st)
-                ran_ai = True
                 prev_ext_text = (st.get("extract") or {}).get("text", "")
                 prev_ext_sels = (st.get("extract") or {}).get("selections") or {}
                 prev_ext_words = (st.get("extract") or {}).get("words", 0)
                 has_valid_extract = bool(prev_ext_text and prev_ext_sels and prev_ext_words > 0)
+            else:
+                # Bước 1: Gán nhãn phong cách chức năng (label)
+                if need_label:
+                    check_not_cancelled(eff_cancel)
+                    _backup_before_ai("label")
+                    st["label"] = {}  # Nếu bước trước làm dở/chưa xong 100%, hủy bỏ và làm lại từ đầu bước này
+                    mutated_by_ai = True
+                    st["current_step"] = "label"
+                    ws.save_state(st)
+                    step_label(ws, units_data, client, renderer, cfg, st)
+                    ran_ai = True
+                    has_valid_label = bool(
+                        (st.get("label") or {}).get("value") in STYLES
+                        and (st.get("label") or {}).get("confidence")
+                    )
+
+                # Bước 2: Trích chọn câu (extract)
+                # 100% hoàn thành nghĩa là: có text, selections hợp lệ, words > 0, và không có lỗi error
+                if need_extract:
+                    check_not_cancelled(eff_cancel)
+                    _backup_before_ai("extract")
+                    st["extract"] = {}  # Nếu bước trước làm dở/chưa xong 100%, hủy bỏ và làm lại từ đầu bước này
+                    mutated_by_ai = True
+                    st["current_step"] = "extract"
+                    ws.save_state(st)
+                    step_extract(ws, units_data, client, renderer, cfg, st)
+                    ran_ai = True
+                    prev_ext_text = (st.get("extract") or {}).get("text", "")
+                    prev_ext_sels = (st.get("extract") or {}).get("selections") or {}
+                    prev_ext_words = (st.get("extract") or {}).get("words", 0)
+                    has_valid_extract = bool(prev_ext_text and prev_ext_sels and prev_ext_words > 0)
 
             # Bước 3: Biên soạn tóm tắt (abstract)
             # 100% hoàn thành nghĩa là: có text, words > 0, và chk_abs.ok
@@ -1353,6 +1545,9 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     prev_abs_text,
                     cfg,
                     suspicious_decision=st.get("suspicious_decision"),
+                    suspicious_note=st.get("suspicious_note"),
+                    work_dir=ws.dir.parent,
+                    exclude_stem=ws.stem,
                 )
                 has_valid_abstract = chk_abs.ok
                 if not has_valid_abstract:
@@ -1404,7 +1599,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     mutated_by_ai = True
                     ran_ai = True
 
-            finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch)
+            finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
             st["current_step"] = None
             if ran_ai or ws.differs_from_latest_version(st):
                 ws.save_draft_version(st, source="ai:pipeline")
@@ -1421,7 +1616,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         elif (st.get("extract") or {}).get("text") and (st.get("abstract") or {}).get("text"):
             u_cur = ws.load_units()
             if u_cur:
-                finalize_status(u_cur, st, cfg, ignore_mismatch=ignore_mismatch)
+                finalize_status(u_cur, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
             else:
                 st["status"] = STATUS_PENDING
         else:

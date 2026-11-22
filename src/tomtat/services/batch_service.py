@@ -22,9 +22,42 @@ from ..llm import (
     lock_quota_on_disk,
     unlock_quota_on_disk,
 )
+from ..docx_io import DocxError
 from ..llm.base import _safe_key_id
 from ..pipeline import process_file
-from ..state import FileWorkspace, discover_docx_files
+from ..state import DONE_STATUSES, STATUS_ERROR, STATUS_PENDING, FileWorkspace, discover_docx_files
+
+
+def _is_unrecoverable_batch_error(err_msg: str) -> bool:
+    """Trả True nếu thông báo lỗi cho thấy mọi key/model đều đã cạn RPD ngày, bị khóa thủ công hoặc lỗi cấu hình cố định."""
+    low = (err_msg or "").lower()
+    if not low:
+        return False
+    if any(k in low for k in ("tất cả", "toàn bộ", "mọi key")) and any(
+        q in low for q in ("đều đã hết rpd", "hết hạn mức rpd", "đều đang bị khóa thủ công")
+    ):
+        return True
+    if "mọi key đều đã hết rpd trên mọi model" in low:
+        return True
+    if "hết số dư tiền nạp trước" in low:
+        return True
+    if "không tồn tại hoặc tài khoản chưa được dùng" in low:
+        return True
+    if "chưa đặt gemini_api_key" in low:
+        return True
+    return False
+
+
+def _client_has_available_quota(client: object) -> bool:
+    """Kiểm tra client còn ít nhất 1 cặp (key, model) chưa bị đánh dấu cạn quota trong chu kỳ hiện tại."""
+    if hasattr(client, "_all_configured_models") and hasattr(client, "_has_available_key"):
+        try:
+            models = client._all_configured_models()
+            if models:
+                return any(client._has_available_key(m) for m in models)
+        except Exception:
+            return True
+    return True
 
 
 def resolve_files(cfg: Config) -> dict[str, Path]:
@@ -249,6 +282,12 @@ class BatchManager:
         self.cancelled_stems: list[str] = []
         self.skipped_suspicious_stems: list[str] = []
         self.errors: dict[str, str] = {}
+        self.retry_round: int = 0
+        self.retrying_stems: list[str] = []
+        self._retry_counts: dict[str, int] = {}
+        self._pending_retry_stems: list[str] = []
+        self._last_transient_errors: dict[str, str] = {}
+        self._batch_started_epoch: float = 0.0
         self.executor: ThreadPoolExecutor | None = None
 
     def _is_stem_suspicious_blocked(
@@ -262,7 +301,7 @@ class BatchManager:
         if units_data is None and not has_state:
             return False, []
         st = ws.load_state() if has_state else {}
-        info = resolve_suspicious_status(st, units_data)
+        info = resolve_suspicious_status(st, units_data, work_dir=self.cfg.work_dir)
         return info["blocked_auto"], info["suspicious_reasons"]
 
     def _allowed_workers_unlocked(self, requested_concurrency: int | None = None) -> int:
@@ -355,9 +394,160 @@ class BatchManager:
                     return idx
             return 0
 
+    def enqueue_batch_stem(self, stem: str) -> dict:
+        """Đưa một file (ví dụ file nghi hủy vừa được người dùng xác nhận hợp lệ) vào hàng đợi batch đang chạy."""
+        with self._slot_cv:
+            if stem in self.skipped_suspicious_stems:
+                self.skipped_suspicious_stems = [s for s in self.skipped_suspicious_stems if s != stem]
+            if not self.is_active or self.stop_requested:
+                return {"ok": True, "enqueued_in_batch": False, "batch_active": False}
+            if (
+                stem in self.running_stems
+                or stem in self._batch_pending
+                or stem in self.completed_stems
+            ):
+                return {
+                    "ok": True,
+                    "enqueued_in_batch": True,
+                    "batch_active": True,
+                    "already_in_batch": True,
+                }
+            self._batch_cancelled_by_user.discard(stem)
+            if stem in self.cancelled_stems:
+                self.cancelled_stems = [s for s in self.cancelled_stems if s != stem]
+            if stem in self._pending_retry_stems:
+                self._pending_retry_stems = [s for s in self._pending_retry_stems if s != stem]
+            if stem in self.retrying_stems:
+                self.retrying_stems = [s for s in self.retrying_stems if s != stem]
+            if stem in self.errors:
+                self.errors.pop(stem, None)
+                self.err_count = len(self.errors)
+            self._batch_pending.append(stem)
+            if stem not in self.stems:
+                self.stems.append(stem)
+            self.total = len(self.stems)
+            self._slot_cv.notify_all()
+            return {"ok": True, "enqueued_in_batch": True, "batch_active": True}
+
+    def _sweep_newly_validated_suspicious_unlocked(self, files_map: dict[str, Path]) -> list[str]:
+        """Quét các file nghi hủy đã được xác nhận 'valid' trong lúc batch đang chạy để tự động đưa vào hàng đợi."""
+        candidates: list[str] = list(self.skipped_suspicious_stems)
+        seen = set(candidates)
+        for s, docx_path in files_map.items():
+            if s in seen or s in self.stems or s in self.completed_stems or s in self.running_stems:
+                continue
+            try:
+                ws = FileWorkspace(self.cfg.work_dir, docx_path)
+                if not ws.state_path.exists():
+                    continue
+                st = ws.load_state()
+                if (
+                    bool(st.get("is_suspicious"))
+                    and str(st.get("suspicious_decision") or "").strip().lower() == "valid"
+                    and str(st.get("status") or "") not in DONE_STATUSES
+                ):
+                    decided_at = float(st.get("suspicious_decided_at") or 0.0)
+                    if self._batch_started_epoch > 0 and decided_at >= self._batch_started_epoch - 1.0:
+                        candidates.append(s)
+                        seen.add(s)
+            except Exception:
+                continue
+
+        newly_queued: list[str] = []
+        for s in candidates:
+            if s in self._batch_cancelled_by_user:
+                continue
+            blocked, _ = self._is_stem_suspicious_blocked(s, files_map)
+            if blocked:
+                continue
+            if s in self.skipped_suspicious_stems:
+                self.skipped_suspicious_stems = [x for x in self.skipped_suspicious_stems if x != s]
+            if (
+                s not in self.running_stems
+                and s not in self._batch_pending
+                and s not in self.completed_stems
+                and s not in self._pending_retry_stems
+            ):
+                try:
+                    docx_path = files_map.get(s) or (self.cfg.input_dir / f"{s}.docx")
+                    ws = FileWorkspace(self.cfg.work_dir, docx_path)
+                    if ws.state_path.exists():
+                        st = ws.load_state()
+                        if str(st.get("status") or "") in DONE_STATUSES:
+                            continue
+                except Exception:
+                    pass
+                self._batch_pending.append(s)
+                if s not in self.stems:
+                    self.stems.append(s)
+                self.total = len(self.stems)
+                newly_queued.append(s)
+        return newly_queued
+
     def start(self, stems: list[str], concurrency: int | None = None, use_mock: bool = False) -> dict:
         with self._slot_cv:
             if self.is_active:
+                if self.stop_requested:
+                    return {"ok": False, "message": "Tiến trình batch đang dừng, vui lòng đợi hoàn tất."}
+                if not stems:
+                    return {"ok": False, "message": "Danh sách file rỗng."}
+                files_map = self._files_resolver(self.cfg)
+                added_now: list[str] = []
+                skipped_susp: list[str] = []
+                for s in stems:
+                    blocked, _ = self._is_stem_suspicious_blocked(s, files_map)
+                    if blocked:
+                        skipped_susp.append(s)
+                        if (
+                            s not in self.skipped_suspicious_stems
+                            and s not in self.running_stems
+                            and s not in self._batch_pending
+                            and s not in self.completed_stems
+                        ):
+                            self.skipped_suspicious_stems.append(s)
+                        continue
+                    if s in self.skipped_suspicious_stems:
+                        self.skipped_suspicious_stems = [x for x in self.skipped_suspicious_stems if x != s]
+                    if (
+                        s not in self.running_stems
+                        and s not in self._batch_pending
+                        and s not in self.completed_stems
+                    ):
+                        self._batch_cancelled_by_user.discard(s)
+                        if s in self.cancelled_stems:
+                            self.cancelled_stems = [x for x in self.cancelled_stems if x != s]
+                        if s in self._pending_retry_stems:
+                            self._pending_retry_stems = [x for x in self._pending_retry_stems if x != s]
+                        if s in self.retrying_stems:
+                            self.retrying_stems = [x for x in self.retrying_stems if x != s]
+                        if s in self.errors:
+                            self.errors.pop(s, None)
+                            self.err_count = len(self.errors)
+                        self._batch_pending.append(s)
+                        if s not in self.stems:
+                            self.stems.append(s)
+                        self.total = len(self.stems)
+                        added_now.append(s)
+                if not added_now and skipped_susp:
+                    return {
+                        "ok": False,
+                        "all_suspicious_blocked": True,
+                        "skipped_suspicious": skipped_susp,
+                        "message": (
+                            f"Tất cả {len(skipped_susp)} file đều đang ở trạng thái Nghi hủy "
+                            "và chưa được xác nhận hợp lệ nên không chạy AI tự động. "
+                            "Hãy xem từng file và chọn Hợp lệ trước khi chạy."
+                        ),
+                    }
+                self._slot_cv.notify_all()
+                if added_now:
+                    return {
+                        "ok": True,
+                        "merged_into_active_batch": True,
+                        "enqueued": added_now,
+                        "skipped_suspicious": skipped_susp,
+                        "message": f"Đã thêm {len(added_now)} file vào hàng đợi batch đang chạy.",
+                    }
                 return {"ok": False, "message": "Tiến trình batch đang chạy dở."}
             if not stems:
                 return {"ok": False, "message": "Danh sách file rỗng."}
@@ -397,13 +587,22 @@ class BatchManager:
             self.cancelled_stems = []
             self.skipped_suspicious_stems = list(skipped_susp)
             self.errors = {}
+            self.retry_round = 0
+            self.retrying_stems = []
+            self._retry_counts = {}
+            self._pending_retry_stems = []
+            self._last_transient_errors = {}
+            self._batch_started_epoch = time.time()
             scaling = get_pool_scaling(self.cfg)
             # Luôn kẹp theo trần cứng max_workers (chặn cả khi gọi API trực tiếp với concurrency lớn)
             requested_conc = clamp_workers(concurrency, self.cfg)
             self._batch_requested_concurrency = requested_conc
             eff_concurrency = max(1, min(requested_conc, len(runnable_stems)))
-            BaseClient.ensure_concurrency_limit(max(requested_conc, scaling["max_concurrent_calls"]))
-            self.executor = ThreadPoolExecutor(max_workers=eff_concurrency, thread_name_prefix="tomtat_batch")
+            from ..llm.base import _effective_semaphore_limit
+            BaseClient.ensure_concurrency_limit(
+                _effective_semaphore_limit(self.cfg, scaling, requested_workers=requested_conc)
+            )
+            self.executor = ThreadPoolExecutor(max_workers=max(1, requested_conc), thread_name_prefix="tomtat_batch")
             self._slot_cv.notify_all()
 
         threading.Thread(target=self._run_all, args=(runnable_stems, use_mock), daemon=True).start()
@@ -421,14 +620,118 @@ class BatchManager:
             ),
         }
 
+    def _handle_process_one_result_unlocked(
+        self,
+        stem: str,
+        res: dict | None,
+        exc_caught: Exception | None,
+        client: object,
+        max_auto_retries: int,
+    ) -> None:
+        if stem in self.retrying_stems:
+            self.retrying_stems = [s for s in self.retrying_stems if s != stem]
+
+        if isinstance(res, dict) and res.get("cancelled"):
+            if stem not in self.cancelled_stems:
+                self.cancelled_stems.append(stem)
+            return
+
+        if isinstance(res, dict) and res.get("suspicious_blocked"):
+            if stem not in self.skipped_suspicious_stems:
+                self.skipped_suspicious_stems.append(stem)
+            if stem in self.stems:
+                self.stems = [s for s in self.stems if s != stem]
+                self.total = len(self.stems)
+            return
+
+        err_msg = ""
+        st: dict = {}
+        if exc_caught is not None:
+            err_msg = str(exc_caught)
+        elif isinstance(res, dict):
+            st = res.get("state") or {}
+            if res.get("error"):
+                err_msg = str(res.get("error") or "")
+
+        if err_msg:
+            is_docx_or_validation = isinstance(exc_caught, DocxError) or bool(
+                isinstance(res, dict)
+                and (
+                    res.get("validation_error")
+                    or (st and str(st.get("status") or "") not in ("", STATUS_ERROR))
+                )
+            )
+            retries_so_far = self._retry_counts.get(stem, 0)
+            can_retry = (
+                not self.stop_requested
+                and stem not in self._batch_cancelled_by_user
+                and not is_docx_or_validation
+                and retries_so_far < max_auto_retries
+                and not _is_unrecoverable_batch_error(err_msg)
+                and _client_has_available_quota(client)
+            )
+            if can_retry:
+                self._retry_counts[stem] = retries_so_far + 1
+                self._last_transient_errors[stem] = err_msg
+                if stem not in self._pending_retry_stems:
+                    self._pending_retry_stems.append(stem)
+                return
+
+            self.errors[stem] = err_msg
+            self.err_count = len(self.errors)
+            return
+
+        # Trường hợp không văng lỗi API nhưng bài vẫn dừng ở trạng thái 'chưa xử lý' do còn lỗi cơ học
+        # sau các vòng tự sửa trong 1 lượt chạy -> cho phép thử lại tối đa 1 vòng hồi phục cuối batch.
+        st_status = str(st.get("status") or "")
+        n_mech_errors = int(((st.get("checks") or {}).get("n_errors")) or 0)
+        has_abstract = bool(str(((st.get("abstract") or {}).get("text")) or "").strip())
+        retries_so_far = self._retry_counts.get(stem, 0)
+        if (
+            st_status == STATUS_PENDING
+            and has_abstract
+            and n_mech_errors > 0
+            and retries_so_far < min(1, max_auto_retries)
+            and not self.stop_requested
+            and stem not in self._batch_cancelled_by_user
+            and _client_has_available_quota(client)
+        ):
+            self._retry_counts[stem] = retries_so_far + 1
+            self._last_transient_errors[stem] = f"Còn {n_mech_errors} lỗi kiểm tra cơ học, tự động chạy lại vòng bổ sung."
+            if stem not in self._pending_retry_stems:
+                self._pending_retry_stems.append(stem)
+            return
+
+        if stem in self.errors:
+            self.errors.pop(stem, None)
+            self.err_count = len(self.errors)
+        self._last_transient_errors.pop(stem, None)
+        if stem not in self.completed_stems:
+            self.completed_stems.append(stem)
+            self.done_count += 1
+
     def _run_all(self, stems: list[str], use_mock: bool):
         files_map = self._files_resolver(self.cfg)
         client = self._client_factory(self.cfg, force_mock=use_mock)
+        raw_retries = self.cfg.get("batch_auto_retries", 3)
+        try:
+            max_auto_retries = max(0, int(raw_retries))
+        except (TypeError, ValueError):
+            max_auto_retries = 3
+        raw_cooldown = self.cfg.get("batch_retry_cooldown_s", 3.0)
+        try:
+            retry_cooldown_s = max(0.0, float(raw_cooldown))
+        except (TypeError, ValueError):
+            retry_cooldown_s = 3.0
 
         def _process_one(stem: str, cancel_ev: threading.Event):
+            res: dict | None = None
+            exc_caught: Exception | None = None
             try:
                 if cancel_ev.is_set() or self.stop_requested:
                     with self._slot_cv:
+                        if stem in self.retrying_stems:
+                            self.retrying_stems = [s for s in self.retrying_stems if s != stem]
                         if stem not in self.cancelled_stems:
                             self.cancelled_stems.append(stem)
                     return
@@ -442,22 +745,21 @@ class BatchManager:
                         ignore_mismatch=False,
                         skip_suspicious=True,
                     )
-                with self._slot_cv:
-                    if isinstance(res, dict) and res.get("cancelled"):
-                        if stem not in self.cancelled_stems:
-                            self.cancelled_stems.append(stem)
-                    elif isinstance(res, dict) and res.get("suspicious_blocked"):
-                        if stem not in self.skipped_suspicious_stems:
-                            self.skipped_suspicious_stems.append(stem)
-                    else:
-                        self.done_count += 1
-                        self.completed_stems.append(stem)
             except Exception as e:
-                with self._slot_cv:
-                    self.err_count += 1
-                    self.errors[stem] = str(e)
+                exc_caught = e
             finally:
                 with self._slot_cv:
+                    if not (cancel_ev.is_set() or self.stop_requested):
+                        self._handle_process_one_result_unlocked(
+                            stem,
+                            res,
+                            exc_caught,
+                            client,
+                            max_auto_retries,
+                        )
+                    elif isinstance(res, dict) and res.get("cancelled"):
+                        if stem not in self.cancelled_stems:
+                            self.cancelled_stems.append(stem)
                     self.running_stems.discard(stem)
                     self._cancel_events.pop(stem, None)
                     self._stopping_stems.discard(stem)
@@ -479,14 +781,57 @@ class BatchManager:
             with self._slot_cv:
                 if self.stop_requested:
                     self._batch_pending.clear()
+                    self._pending_retry_stems.clear()
+                    self.retrying_stems.clear()
                     if not in_flight:
                         break
                 else:
-                    if self._batch_cancelled_by_user and self._batch_pending:
-                        self._batch_pending = deque(
-                            s for s in self._batch_pending
-                            if s not in self._batch_cancelled_by_user
-                        )
+                    if self._batch_cancelled_by_user:
+                        if self._batch_pending:
+                            self._batch_pending = deque(
+                                s for s in self._batch_pending
+                                if s not in self._batch_cancelled_by_user
+                            )
+                        if self._pending_retry_stems:
+                            self._pending_retry_stems = [
+                                s for s in self._pending_retry_stems
+                                if s not in self._batch_cancelled_by_user
+                            ]
+                    if not self._batch_pending and not in_flight:
+                        files_map = self._files_resolver(self.cfg)
+                        self._sweep_newly_validated_suspicious_unlocked(files_map)
+                    if not self._batch_pending and not in_flight and self._pending_retry_stems:
+                        if not _client_has_available_quota(client):
+                            for s in list(self._pending_retry_stems):
+                                self.errors[s] = self._last_transient_errors.get(
+                                    s, "Toàn bộ API key đã hết hạn mức RPD trong ngày."
+                                )
+                            self._pending_retry_stems.clear()
+                            self.retrying_stems.clear()
+                            self.err_count = len(self.errors)
+                        else:
+                            retry_batch = [
+                                s for s in self._pending_retry_stems
+                                if s not in self._batch_cancelled_by_user
+                                and s not in self.completed_stems
+                            ]
+                            self._pending_retry_stems.clear()
+                            if retry_batch:
+                                self.retry_round += 1
+                                self.retrying_stems = list(retry_batch)
+                                client_backoff = float(getattr(client, "backoff_max", 0.0) or 0.0)
+                                eff_cooldown = retry_cooldown_s if client_backoff > 0.5 else 0.0
+                                if eff_cooldown > 0 and not self.stop_requested:
+                                    self._slot_cv.wait(timeout=eff_cooldown)
+                                if not self.stop_requested:
+                                    for s in retry_batch:
+                                        if (
+                                            s not in self._batch_cancelled_by_user
+                                            and s not in self._batch_pending
+                                            and s not in self.running_stems
+                                            and s not in self.completed_stems
+                                        ):
+                                            self._batch_pending.append(s)
                     if not self._batch_pending and not in_flight:
                         break
                     allowed = self._allowed_workers_unlocked()
@@ -498,6 +843,9 @@ class BatchManager:
                         and self._active_slots_unlocked() < allowed
                         and len(self.running_stems) < exec_cap
                     ):
+                        # Nếu đang có file ở vòng retry >= 2 đang chạy thì giữ 1 luồng để tránh va chạm 429 QPS
+                        if any(self._retry_counts.get(r_s, 0) >= 2 for r_s in self.running_stems):
+                            break
                         chosen = None
                         for cand in self._batch_pending:
                             if (
@@ -505,6 +853,8 @@ class BatchManager:
                                 and cand not in self.rerun_stems
                                 and not self._is_stem_queued_unlocked(cand)
                             ):
+                                if self._retry_counts.get(cand, 0) >= 2 and len(self.running_stems) >= 1:
+                                    continue
                                 chosen = cand
                                 break
                         if chosen is None:
@@ -528,6 +878,8 @@ class BatchManager:
             self.is_active = False
             self._batch_requested_concurrency = None
             self._batch_pending.clear()
+            self._pending_retry_stems.clear()
+            self.retrying_stems.clear()
             self._batch_cancelled_by_user.clear()
             self.running_stems.clear()
             if self.executor:
@@ -725,8 +1077,12 @@ class BatchManager:
             if queued_job is not None:
                 queued_job["cancelled"] = True
                 queued_job["cancel_ev"].set()
-                if stem in self._batch_pending:
+                if stem in self._batch_pending or stem in self._pending_retry_stems:
                     self._batch_cancelled_by_user.add(stem)
+                    if stem in self._pending_retry_stems:
+                        self._pending_retry_stems = [s for s in self._pending_retry_stems if s != stem]
+                    if stem in self.retrying_stems:
+                        self.retrying_stems = [s for s in self.retrying_stems if s != stem]
                     if stem not in self.cancelled_stems:
                         self.cancelled_stems.append(stem)
                 self._cancel_events.pop(stem, None)
@@ -739,6 +1095,21 @@ class BatchManager:
                     "was_queued": True,
                     "message": f"Đã hủy chờ lượt chạy AI cho {stem}.docx.",
                 }
+            if stem in self._pending_retry_stems:
+                self._batch_cancelled_by_user.add(stem)
+                self._pending_retry_stems = [s for s in self._pending_retry_stems if s != stem]
+                if stem in self.retrying_stems:
+                    self.retrying_stems = [s for s in self.retrying_stems if s != stem]
+                if stem not in self.cancelled_stems:
+                    self.cancelled_stems.append(stem)
+                self._slot_cv.notify_all()
+                return {
+                    "ok": True,
+                    "stem": stem,
+                    "stopped": True,
+                    "was_queued": True,
+                    "message": f"Đã hủy lượt tự chạy lại AI cho {stem}.docx.",
+                }
             ev = self._cancel_events.get(stem)
             is_running = (stem in self.running_stems) or (stem in self.rerun_stems)
             if ev is not None or is_running:
@@ -747,6 +1118,7 @@ class BatchManager:
                     self._cancel_events[stem] = ev
                 ev.set()
                 self._stopping_stems.add(stem)
+                self._batch_cancelled_by_user.add(stem)
                 self._slot_cv.notify_all()
                 return {
                     "ok": True,
@@ -766,6 +1138,8 @@ class BatchManager:
             if self.is_active:
                 self.stop_requested = True
             self._batch_pending.clear()
+            self._pending_retry_stems.clear()
+            self.retrying_stems.clear()
             active_stems = sorted(set(self.running_stems) | set(self.rerun_stems))
             queued_stems: list[str] = []
             while self._queued_reruns:
@@ -806,6 +1180,9 @@ class BatchManager:
             done_count = self.done_count
             err_count = self.err_count
             stopped = self.stop_requested
+            retry_round = self.retry_round
+            retrying_list = list(self.retrying_stems)
+            pending_retry_list = list(self._pending_retry_stems)
             allowed_workers = self._allowed_workers_unlocked()
             queued_reruns = [
                 {
@@ -855,6 +1232,10 @@ class BatchManager:
             "total": total,
             "done_count": done_count,
             "err_count": err_count,
+            "retry_round": retry_round,
+            "retrying_stems": retrying_list,
+            "pending_retry_stems": pending_retry_list,
+            "pending_retry_count": len(pending_retry_list),
             "stems": stems_list,
             "running": running_list,
             "running_steps": running_steps,

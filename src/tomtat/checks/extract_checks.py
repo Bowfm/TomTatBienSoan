@@ -1,9 +1,27 @@
 """Kiểm tra cơ học bản trích chọn: nén, nguyên văn, đúng thứ tự, ROUGE-2."""
 from __future__ import annotations
 
-from ..textutil import count_words, lines_of, norm, split_sentences
+import re
+
+from ..textutil import _no_split_after_dot, count_words, lines_of, norm, split_sentences
 from .core import ERROR, WARNING, CheckResult
 from .scoring import estimate_rouge2
+
+_SENT_END_RE = re.compile(r'[.!?…]+["”’\')\]]*$')
+
+
+def _is_valid_sentence_end_in_source(source: str, end: int, s: str) -> bool:
+    """Cho phép dừng tại dấu kết câu hợp lệ bên trong một đơn vị bị gộp nhiều câu."""
+    m = _SENT_END_RE.search(s)
+    if not m:
+        return False
+    if end < len(source) and source[end].isalnum():
+        if not (source[end].isupper() and end + 1 < len(source) and source[end + 1].islower()):
+            return False
+    punct = m.group(0).rstrip('"”’\')]')
+    if punct == "." and _no_split_after_dot(s, 0, m.start()):
+        return False
+    return True
 
 
 def _source_index(data: dict):
@@ -80,7 +98,7 @@ def check_extract(data: dict, extract: str, cfg: dict, res: CheckResult) -> None
                 for (a, b, dn, uid) in spans:
                     if a < end and b > idx:
                         matched.add((dn, uid))
-                if end not in ends:
+                if end not in ends and not _is_valid_sentence_end_in_source(source, end, s):
                     status = "cut"
                     mid_cut.append(s)
                 elif idx not in starts:

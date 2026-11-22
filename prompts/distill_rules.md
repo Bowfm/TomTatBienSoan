@@ -1,0 +1,52 @@
+## DỮ LIỆU KINH NGHIỆM THỰC TẾ TỪ NGƯỜI DUYỆT
+
+{% if label_corrections %}
+### 1. CÁC CA NGƯỜI DUYỆT ĐÃ SỬA HOẶC CHỐT NHÃN PHONG CÁCH ({{ label_corrections | length }} ca)
+{% for c in label_corrections %}
+- Bài `{{ c.stem }}`: AI đoán `{{ c.ai_guessed }}` -> Người duyệt chốt **`{{ c.human_approved }}`** | Trích đoạn: “{{ c.snippet }}”
+{% endfor %}
+{% else %}
+### 1. CHƯA CÓ CA SỬA NHÃN PHONG CÁCH NÀO
+{% endif %}
+
+{% if edited_abstracts %}
+### 2. CÁC BÀI ĐÃ DUYỆT / CHỈNH SỬA BẢN BIÊN SOẠN ({{ edited_abstracts | length }} bài)
+{% for ex in edited_abstracts %}
+- Bài `{{ ex.stem }}` (Phong cách: `{{ ex.human_approved }}`, {{ "Đa văn bản" if (ex.n_docs or 1) > 1 else "Đơn văn bản" }}, Compress={{ "%.0f" | format((ex.compress or 0.3) * 100) }}%, B/T={{ "%.0f" | format((ex.ratio_bt or 0.6) * 100) }}%){% if ex.edits_note %} — {{ ex.edits_note }}{% endif %}:
+  Trích chọn: “{{ ex.extract_sample }}”
+  Biên soạn chuẩn: “{{ ex.abstract_sample }}”
+{% endfor %}
+{% endif %}
+
+{% if existing_rules and (existing_rules.label_rules or existing_rules.abstract_rules) %}
+### 3. SỔ TAY QUY TẮC HIỆN CÓ (hãy giữ lại ý đúng, gộp bỏ ý trùng lặp và bổ sung quy tắc mới từ dữ liệu trên)
+{% if existing_rules.label_rules %}
+- Quy tắc nhãn cũ:
+{% for r in existing_rules.label_rules %}
+  * {{ r }}
+{% endfor %}
+{% endif %}
+{% if existing_rules.abstract_rules %}
+- Quy tắc biên soạn cũ:
+{% for r in existing_rules.abstract_rules %}
+  * {{ r }}
+{% endfor %}
+{% endif %}
+{% endif %}
+
+---
+
+# NHIỆM VỤ: ĐÚC KẾT SỔ TAY QUY TẮC NGHIỆP VỤ RIÊNG
+
+Dựa trên các ca thực tế mà người duyệt đã sửa nhãn và chốt bản biên soạn ở trên, hãy đúc kết thành **Sổ tay quy tắc ngắn gọn, sắc nét, dễ áp dụng** để chèn vào prompt ở các lần chạy sau.
+
+## YÊU CẦU BẮT BUỘC
+1. **Quy tắc phân loại nhãn (`label_rules`)** — tối đa **10** quy tắc (mỗi quy tắc 1 câu ngắn, cụ thể):
+   - Tập trung vào các ranh giới thực sự hay bị nhầm giữa 5 phong cách (`sinh hoạt hằng ngày`, `hành chính - công vụ`, `khoa học`, `báo chí - công luận`, `chính luận`).
+   - Nêu rõ dấu hiệu nhận biết -> chốt phong cách nào (ví dụ: *"Bài chia sẻ mẹo/kinh nghiệm cá nhân không mang tính tường thuật sự kiện mới -> gán `sinh hoạt hằng ngày`, không gán `báo chí - công luận`"*).
+   - Không bịa quy tắc nếu dữ liệu chưa đủ căn cứ.
+2. **Quy tắc biên soạn chung (`abstract_rules`)** — tối đa **8** quy tắc:
+   - Rút ra từ xu hướng người duyệt thường sửa (cách cô đọng câu chữ, cách gom nhóm chi tiết liệt kê, giữ thuật ngữ/số liệu gốc, cách giữ văn phong tự nhiên không khô cứng).
+   - Tuyệt đối KHÔNG viết quy tắc mâu thuẫn với chuẩn cứng của hệ thống (`B/T <= 70%`, không dùng Markdown, giữ nguyên dấu phẩy thập phân và số liệu gốc).
+3. **Quy tắc bổ sung theo từng phong cách (`style_rules`)** — tối đa **3** quy tắc/phong cách (để mảng rỗng `[]` cho phong cách chưa đủ mẫu).
+4. **Tóm tắt (`summary`)** — 1–2 câu ngắn nêu các điểm cải thiện cốt lõi vừa rút ra.

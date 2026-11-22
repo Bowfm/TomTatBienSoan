@@ -26,6 +26,7 @@ let _selectFileReqSeq = 0;
 export const STEP_NAMES_VI = {
   inspect: "Đọc cấu trúc",
   label: "Gán nhãn",
+  label_extract: "Gán nhãn & Trích chọn",
   extract: "Trích chọn",
   extract_abstract: "Trích chọn & Biên soạn",
   from_extract: "Từ Trích chọn → hết",
@@ -305,25 +306,128 @@ function bindStalePromptActions(container) {
 }
 
 function isCurrentSuspiciousBlocked(st = store.CURRENT_STATE) {
-  return Boolean(st && st.is_suspicious && st.suspicious_decision !== "valid");
+  return Boolean(st && ((st.is_suspicious && st.suspicious_decision !== "valid") || st.suspicious_decision === "invalid"));
+}
+
+const MANUAL_DISCARD_REASONS = [
+  "Không có nội dung chính",
+  "Quảng cáo / Spam / Biên lai",
+  "Danh sách / Bảng số liệu / Đường link",
+  "Rác / Lỗi OCR / Ký tự lạ",
+  "Lặp câu / Cắt đoạn vụn",
+  "Quá ngắn / Thiếu thông tin",
+];
+
+export function openManualDiscardModal() {
+  if (!store.CURRENT_STEM || !store.CURRENT_STATE) return;
+  const stem = store.CURRENT_STEM;
+  if (isStemBusy(stem)) {
+    showToast(`File ${stem}.docx đang chạy AI, vui lòng đợi hoàn tất.`, true);
+    return;
+  }
+  const old = $("manual-discard-modal");
+  if (old) old.remove();
+
+  const st = store.CURRENT_STATE;
+  const alreadyApproved = isApprovedStatus(st.status);
+  const modal = document.createElement("div");
+  modal.id = "manual-discard-modal";
+  modal.className = "modal";
+  modal.innerHTML = `
+    <div class="modal-backdrop" id="discard-modal-bg"></div>
+    <div class="modal-box discard-modal-box">
+      <div class="modal-header">
+        <h3>⛔ Đánh dấu hủy bài — ${escapeHtml(st.file || `${stem}.docx`)}</h3>
+        <button type="button" id="btn-close-discard-modal" class="btn btn-sm">Đóng</button>
+      </div>
+      <div class="modal-body">
+        ${alreadyApproved ? `<div class="discard-warn-approved">⚠️ File này đang ở cột <strong>Đã duyệt</strong>. Xác nhận hủy sẽ chuyển file về cột Chờ duyệt (trạng thái Đã hủy) và chặn xuất lại.</div>` : ""}
+        <div class="muted" style="font-size:12.5px">
+          Chọn nhanh nhóm lý do hủy hoặc nhập ghi chú (tùy chọn). Hệ thống sẽ chặn chạy AI / chặn duyệt xuất và <strong>lưu vào lịch sử tự học</strong> để tự cảnh báo nếu các lần sau gặp bài tương tự:
+        </div>
+        <div id="discard-reason-chips" class="discard-chips">
+          ${MANUAL_DISCARD_REASONS.map((r) => `<button type="button" class="discard-chip" data-reason="${escapeHtml(r)}">${escapeHtml(r)}</button>`).join("")}
+        </div>
+        <input id="manual-discard-note" type="text" class="discard-note-input" maxlength="240"
+          placeholder="Nhập lý do hủy cụ thể (tùy chọn — có thể để trống)..." value="${escapeHtml(st.suspicious_note || "")}">
+        <div class="split-modal-footer">
+          <button type="button" id="btn-cancel-discard" class="btn btn-sm">Quay lại</button>
+          <button type="button" id="btn-confirm-discard" class="btn btn-sm btn-susp-invalid">⛔ Xác nhận hủy bài &amp; Lưu học</button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(modal);
+
+  const closeModal = () => modal.remove();
+  $("discard-modal-bg").addEventListener("click", closeModal);
+  $("btn-close-discard-modal").addEventListener("click", closeModal);
+  $("btn-cancel-discard").addEventListener("click", closeModal);
+
+  const noteInput = $("manual-discard-note");
+  const chipsBox = $("discard-reason-chips");
+  const syncChips = () => {
+    const val = (noteInput.value || "").trim().toLowerCase();
+    chipsBox.querySelectorAll(".discard-chip").forEach((c) => {
+      c.classList.toggle("active", val === (c.dataset.reason || "").toLowerCase());
+    });
+  };
+  chipsBox.querySelectorAll(".discard-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const r = chip.dataset.reason || "";
+      noteInput.value = noteInput.value.trim() === r ? "" : r;
+      syncChips();
+      noteInput.focus();
+    });
+  });
+  noteInput.addEventListener("input", syncChips);
+
+  const doConfirm = async () => {
+    const confirmBtn = $("btn-confirm-discard");
+    if (confirmBtn) confirmBtn.disabled = true;
+    const note = (noteInput.value || "").trim();
+    closeModal();
+    await submitSuspiciousDecision("invalid", { note });
+  };
+  $("btn-confirm-discard").addEventListener("click", doConfirm);
+  noteInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      doConfirm();
+    }
+  });
+  syncChips();
+  setTimeout(() => noteInput.focus(), 0);
 }
 
 export function renderSuspiciousBanner() {
   const banner = $("suspicious-review-banner");
-  if (!banner) return;
+  const manualBtn = $("btn-manual-discard");
   const st = store.CURRENT_STATE;
-  if (!st || !st.is_suspicious) {
+  const isBusy = isStemBusy(store.CURRENT_STEM);
+  const decision = (st && st.suspicious_decision) || "";
+  const isSusp = Boolean(st && st.is_suspicious);
+
+  if (manualBtn) {
+    const showManualBtn = Boolean(st && decision !== "invalid" && !(isSusp && !decision));
+    manualBtn.classList.toggle("hidden", !showManualBtn);
+    manualBtn.disabled = isBusy;
+  }
+
+  if (!banner) return;
+  if (!st || (!isSusp && decision !== "invalid")) {
     banner.className = "suspicious-review-banner hidden";
     banner.innerHTML = "";
     return;
   }
-  const isBusy = isStemBusy(store.CURRENT_STEM);
   const disAttr = isBusy ? "disabled" : "";
-  const decision = st.suspicious_decision || "";
   const reasons = Array.isArray(st.suspicious_reasons) ? st.suspicious_reasons : [];
+  const suspNote = String(st.suspicious_note || "").trim();
   const reasonsHtml = reasons.length
     ? reasons.map((r) => `<div>• ${escapeHtml(r)}</div>`).join("")
-    : `<div>• File có dấu hiệu lỗi bất thường cần người duyệt xem xét.</div>`;
+    : suspNote
+      ? `<div>• Lý do hủy thủ công: <strong>${escapeHtml(suspNote)}</strong></div>`
+      : `<div>• Người duyệt đã đánh dấu hủy bài thủ công (đã lưu vào lịch sử tự học để tự cảnh báo file tương tự lần sau).</div>`;
 
   if (decision === "valid") {
     banner.className = "suspicious-review-banner is-valid";
@@ -334,11 +438,22 @@ export function renderSuspiciousBanner() {
         <button type="button" class="btn btn-sm" data-susp-act="reset" ${disAttr}>↩ Đặt lại trạng thái chờ xem xét</button>
       </div>
     `;
+  } else if (decision === "invalid" && !isSusp) {
+    banner.className = "suspicious-review-banner is-invalid";
+    banner.innerHTML = `
+      <div class="suspicious-review-title">⛔ ĐÃ ĐÁNH DẤU HỦY BÀI (THỦ CÔNG) — Chặn chạy AI &amp; Chặn duyệt xuất</div>
+      <div class="suspicious-review-reasons">${reasonsHtml}</div>
+      <div class="suspicious-review-actions">
+        <button type="button" class="btn btn-sm btn-susp-valid" data-susp-act="reset" ${disAttr}>↩ Bỏ đánh dấu hủy (khôi phục bình thường)</button>
+        <button type="button" class="btn btn-sm btn-danger-outline" data-susp-act="delete" ${disAttr}>🗑 Xóa file</button>
+      </div>
+    `;
   } else if (decision === "invalid") {
+    const noteLine = suspNote ? `<div>• Ghi chú người duyệt: <strong>${escapeHtml(suspNote)}</strong></div>` : "";
     banner.className = "suspicious-review-banner is-invalid";
     banner.innerHTML = `
       <div class="suspicious-review-title">⛔ ĐÃ ĐÁNH DẤU KHÔNG HỢP LỆ (HỦY BÀI) — Chặn chạy AI</div>
-      <div class="suspicious-review-reasons">${reasonsHtml}</div>
+      <div class="suspicious-review-reasons">${reasonsHtml}${noteLine}</div>
       <div class="suspicious-review-actions">
         <button type="button" class="btn btn-sm btn-susp-valid" data-susp-act="valid" ${disAttr}>✅ Đổi ý: Hợp lệ (cho chạy AI)</button>
         <button type="button" class="btn btn-sm" data-susp-act="reset" ${disAttr}>↩ Xem xét lại</button>
@@ -374,7 +489,7 @@ export function renderSuspiciousBanner() {
       } else if (act === "reset") {
         submitSuspiciousDecision("");
       } else if (act === "delete") {
-        deleteFiles("selected", [stem], `Bạn có chắc muốn xóa file nghi hủy '${stem}.docx'?`);
+        deleteFiles("selected", [stem], `Bạn có chắc muốn xóa file '${stem}.docx'?`);
       }
     });
   });
@@ -388,9 +503,13 @@ export async function submitSuspiciousDecision(decision, opts = {}) {
     return;
   }
   try {
+    const bodyPayload = { decision };
+    if (opts && opts.note) {
+      bodyPayload.note = String(opts.note).trim();
+    }
     const data = await api(`/api/file/${encodeURIComponent(stem)}/suspicious-decision`, {
       method: "POST",
-      body: JSON.stringify({ decision }),
+      body: JSON.stringify(bodyPayload),
     });
     if (store.CURRENT_STEM === stem && data.state) {
       store.CURRENT_STATE = data.state;
@@ -400,16 +519,26 @@ export async function submitSuspiciousDecision(decision, opts = {}) {
     }
     await loadFileList(true);
     if (decision === "valid") {
-      if (opts.runAfter) {
+      const stAfter = data.state || store.CURRENT_STATE || {};
+      const stStatus = String(stAfter.status || "");
+      const needsAiRun = stStatus !== "da_co_nhap" && !isApprovedStatus(stStatus);
+      if (data.enqueued_in_batch) {
+        showToast(
+          `✓ Đã xác nhận ${stem}.docx hợp lệ — đã tự động xếp vào hàng đợi chạy AI hàng loạt!`
+        );
+        if (_ensureTrackingHandler) {
+          _ensureTrackingHandler();
+        }
+      } else if (opts.runAfter || (opts.runAfter !== false && needsAiRun)) {
         showToast(`✓ Đã xác nhận ${stem}.docx hợp lệ — đang bắt đầu chạy AI...`);
-        await rerunStep("all");
+        await rerunStep("all", stem);
       } else {
         showToast(`✓ Đã xác nhận ${stem}.docx hợp lệ — file này giờ có thể chạy AI.`);
       }
     } else if (decision === "invalid") {
-      showToast(`⛔ Đã đánh dấu ${stem}.docx không hợp lệ (hủy bài) — sẽ không chạy AI.`, "warn");
+      showToast(`⛔ Đã đánh dấu ${stem}.docx là HỦY BÀI và lưu vào lịch sử tự học — chặn chạy AI & duyệt xuất.`, "warn");
     } else {
-      showToast(`Đã đặt lại ${stem}.docx về trạng thái chờ xem xét nghi hủy.`);
+      showToast(`Đã bỏ đánh dấu / đặt lại trạng thái cho ${stem}.docx (và gỡ khỏi lịch sử học nghi hủy).`);
     }
   } catch (err) {
     showToast(err.message, true);
@@ -627,18 +756,35 @@ export function renderDocsUnits(opts = {}) {
         block.appendChild(head);
 
         for (const unit of d.units) {
-          const row = document.createElement("label");
+          const row = document.createElement("div");
           const checked = selSet.has(unit.id);
           row.className = "unit-item" + (checked ? " selected" : "");
           row.dataset.doc = d.n;
           row.dataset.uid = unit.id;
+          const canSplit = String(unit.text || "").trim().length >= 6;
           row.innerHTML = `
-            <input type="checkbox" ${checked ? "checked" : ""}>
-            <span class="unit-id">[${unit.id}] (${unit.words}w)</span>
-            <span class="unit-text">${escapeHtml(unit.text)}</span>
+            <label class="unit-main">
+              <input type="checkbox" ${checked ? "checked" : ""}>
+              <span class="unit-id">[${unit.id}] (${unit.words}w)</span>
+              <span class="unit-text">${escapeHtml(unit.text)}</span>
+            </label>
+            ${
+              canSplit
+                ? `<button type="button" class="btn-unit-split" title="Tách câu [${unit.id}] thành 2 câu">✂</button>`
+                : ""
+            }
           `;
           const cb = row.querySelector("input");
           cb.addEventListener("change", () => onToggleUnit(d.n, unit.id, cb.checked));
+          const splitBtn = row.querySelector(".btn-unit-split");
+          if (splitBtn) {
+            splitBtn.disabled = isStemBusy(store.CURRENT_STEM);
+            splitBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              openSplitUnitModal(d.n, unit);
+            });
+          }
           block.appendChild(row);
         }
         box.appendChild(block);
@@ -663,6 +809,233 @@ export async function onToggleUnit(docN, unitId, isChecked) {
   if (isChecked) store.SELECTIONS[docN].add(unitId);
   else store.SELECTIONS[docN].delete(unitId);
   await assembleFromSelections();
+}
+
+function countWordsRough(text) {
+  return String(text || "")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => /[\p{L}\p{N}_]/u.test(t)).length;
+}
+
+function detectSplitCandidates(text) {
+  const s = String(text || "");
+  const found = [];
+  const seen = new Set();
+  const addPos = (pos) => {
+    if (pos <= 2 || pos >= s.length - 2) return;
+    const left = s.slice(0, pos).trim();
+    const right = s.slice(pos).trim();
+    if (!left || !right) return;
+    if (seen.has(pos)) return;
+    seen.add(pos);
+    found.push({
+      pos,
+      leftTail: left.length > 26 ? `…${left.slice(-26)}` : left,
+      rightHead: right.length > 28 ? `${right.slice(0, 28)}…` : right,
+    });
+  };
+  const patterns = [
+    /[.!?…]["”’')\]]*\s+/g,
+    /[.!?…]["”’')\]]*(?=\p{Lu})/gu,
+    /;\s+/g,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      addPos(m.index + m[0].length);
+    }
+  }
+  found.sort((a, b) => a.pos - b.pos);
+  return found.slice(0, 12);
+}
+
+export function openSplitUnitModal(docN, unit) {
+  if (!store.CURRENT_STEM) return;
+  if (isStemBusy(store.CURRENT_STEM)) {
+    showToast(`File ${store.CURRENT_STEM}.docx đang chạy AI, vui lòng đợi hoàn tất.`, true);
+    return;
+  }
+  const text = String(unit.text || "");
+  if (text.length < 4) return;
+
+  const old = $("split-unit-modal");
+  if (old) old.remove();
+
+  const candidates = detectSplitCandidates(text);
+  let selectedPos = candidates.length ? candidates[0].pos : Math.floor(text.length / 2);
+
+  const modal = document.createElement("div");
+  modal.id = "split-unit-modal";
+  modal.className = "modal";
+  modal.innerHTML = `
+    <div class="modal-backdrop" id="split-modal-bg"></div>
+    <div class="modal-box split-modal-box">
+      <div class="modal-header">
+        <h3>✂ Tách câu [${unit.id}] (Văn bản ${docN})</h3>
+        <button type="button" id="btn-close-split-modal" class="btn btn-sm">Đóng</button>
+      </div>
+      <div class="modal-body">
+        <div class="muted" style="font-size:12.5px">
+          Chọn nhanh mốc gợi ý bên dưới, hoặc click đặt con trỏ vào đúng vị trí muốn tách trong ô văn bản:
+        </div>
+        <div id="split-suggestions" class="split-suggestions"></div>
+        <textarea id="split-cursor-input" class="split-cursor-input" rows="4" readonly></textarea>
+        <div class="split-preview-grid">
+          <div class="split-preview-box">
+            <h4>Câu 1 mới — [${unit.id}] (<span id="split-w1">0</span>w)</h4>
+            <div id="split-p1"></div>
+          </div>
+          <div class="split-preview-box">
+            <h4>Câu 2 mới — [${unit.id + 1}] (<span id="split-w2">0</span>w)</h4>
+            <div id="split-p2"></div>
+          </div>
+        </div>
+        <div class="split-modal-footer">
+          <button type="button" id="btn-cancel-split" class="btn btn-sm">Hủy</button>
+          <button type="button" id="btn-confirm-split" class="btn btn-sm btn-primary">✂ Tách thành 2 câu</button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(modal);
+
+  const closeModal = () => modal.remove();
+  $("split-modal-bg").addEventListener("click", closeModal);
+  $("btn-close-split-modal").addEventListener("click", closeModal);
+  $("btn-cancel-split").addEventListener("click", closeModal);
+
+  const inp = $("split-cursor-input");
+  inp.value = text;
+  const sugBox = $("split-suggestions");
+  const confirmBtn = $("btn-confirm-split");
+
+  const updatePreview = (pos) => {
+    const clamped = Math.max(1, Math.min(text.length - 1, Number(pos) || 1));
+    selectedPos = clamped;
+    const left = text.slice(0, clamped).trim();
+    const right = text.slice(clamped).trim();
+    $("split-p1").textContent = left || "(trống)";
+    $("split-p2").textContent = right || "(trống)";
+    $("split-w1").textContent = String(countWordsRough(left));
+    $("split-w2").textContent = String(countWordsRough(right));
+    confirmBtn.disabled = !left || !right;
+    sugBox.querySelectorAll(".split-chip").forEach((chip) => {
+      chip.classList.toggle("active", Number(chip.dataset.pos) === clamped);
+    });
+  };
+
+  if (candidates.length) {
+    for (const c of candidates) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "split-chip";
+      chip.dataset.pos = String(c.pos);
+      chip.innerHTML = `${escapeHtml(c.leftTail)} <strong>|</strong> ${escapeHtml(c.rightHead)}`;
+      chip.title = "Bấm để chọn vị trí tách này (bấm đúp để tách ngay)";
+      chip.addEventListener("click", () => {
+        updatePreview(c.pos);
+        inp.focus();
+        inp.setSelectionRange(c.pos, c.pos);
+      });
+      chip.addEventListener("dblclick", () => {
+        updatePreview(c.pos);
+        confirmBtn.click();
+      });
+      sugBox.appendChild(chip);
+    }
+  } else {
+    sugBox.innerHTML = `<span class="muted" style="font-size:12px">Không tìm thấy dấu câu gợi ý — hãy click đặt con trỏ vào vị trí muốn tách trong ô bên dưới.</span>`;
+  }
+
+  const syncFromCursor = () => {
+    const pos = inp.selectionStart;
+    if (pos > 0 && pos < text.length) {
+      updatePreview(pos);
+    }
+  };
+  inp.addEventListener("click", syncFromCursor);
+  inp.addEventListener("keyup", syncFromCursor);
+
+  confirmBtn.addEventListener("click", async () => {
+    const stem = store.CURRENT_STEM;
+    if (!stem) return;
+    confirmBtn.disabled = true;
+    try {
+      const data = await api(`/api/file/${encodeURIComponent(stem)}/units/split`, {
+        method: "POST",
+        body: JSON.stringify({
+          doc: docN,
+          unit_id: unit.id,
+          split_pos: selectedPos,
+        }),
+      });
+      store.CURRENT_STATE = data.state;
+      store.CURRENT_UNITS = data.units;
+      initSelectionsFromState();
+      renderSummaryMeta(store.CURRENT_STATE, store.CURRENT_UNITS);
+      if (store.CURRENT_UNITS && store.CURRENT_UNITS.budget && $("budget-hint")) {
+        const b = store.CURRENT_UNITS.budget;
+        $("budget-hint").textContent =
+          `Ngân sách trích chọn: ${b.extract_min}–${b.extract_max} từ (nhắm ${b.extract_target_low}–${b.extract_target_high} từ, lý tưởng ~${b.extract_target_mid} từ)`;
+      }
+      renderDocsUnits({ preserveScroll: true });
+      renderChecks(data.checks);
+      syncVersionControls();
+      closeModal();
+      const pair = data.new_unit_ids || [unit.id, unit.id + 1];
+      showToast(`✓ Đã tách câu [${pair[0]}] thành [${pair[0]}] và [${pair[1]}].`);
+    } catch (err) {
+      confirmBtn.disabled = false;
+      showToast(err.message, true);
+    }
+  });
+
+  updatePreview(selectedPos);
+  setTimeout(() => {
+    inp.focus();
+    inp.setSelectionRange(selectedPos, selectedPos);
+  }, 0);
+}
+
+export async function resplitUnitsFromDocx() {
+  if (!store.CURRENT_STEM) return;
+  const stem = store.CURRENT_STEM;
+  if (isStemBusy(stem)) {
+    showToast(`File ${stem}.docx đang chạy AI, vui lòng đợi hoàn tất.`, true);
+    return;
+  }
+  const btn = $("btn-resplit-units");
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api(`/api/file/${encodeURIComponent(stem)}/units/resplit`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    store.CURRENT_STATE = data.state;
+    store.CURRENT_UNITS = data.units;
+    initSelectionsFromState();
+    renderSummaryMeta(store.CURRENT_STATE, store.CURRENT_UNITS);
+    if (store.CURRENT_UNITS && store.CURRENT_UNITS.budget && $("budget-hint")) {
+      const b = store.CURRENT_UNITS.budget;
+      $("budget-hint").textContent =
+        `Ngân sách trích chọn: ${b.extract_min}–${b.extract_max} từ (nhắm ${b.extract_target_low}–${b.extract_target_high} từ, lý tưởng ~${b.extract_target_mid} từ)`;
+    }
+    renderDocsUnits({ preserveScroll: true });
+    renderChecks(data.checks);
+    syncVersionControls();
+    const oldN = Number(data.old_unit_count || 0);
+    const newN = Number(data.new_unit_count || 0);
+    showToast(
+      oldN === newN
+        ? `✓ Đã kiểm tra tách lại câu (${newN} câu — không thay đổi số câu).`
+        : `✓ Đã tách lại câu từ file gốc: ${oldN} → ${newN} câu (giữ nguyên bản nháp).`
+    );
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    if (btn) btn.disabled = isStemBusy(store.CURRENT_STEM);
+  }
 }
 
 export function selectionsPayload() {
@@ -807,11 +1180,14 @@ export function renderChecks(chk) {
     Boolean(iss && (iss.code === "suspicious_file" || (iss.message && iss.message.includes("[CẢNH BÁO HỦY BÀI]"))));
   const rawIssues = chk.issues || [];
   const issues = isSuspConfirmedValid ? rawIssues.filter((iss) => !isSuspIssue(iss)) : rawIssues;
-  const showSuspBanner = Boolean(m.is_suspicious && !isSuspConfirmedValid);
+  const showSuspBanner = Boolean((m.is_suspicious && !isSuspConfirmedValid) || suspDec === "invalid");
 
   if (showSuspBanner) {
     const banner = document.createElement("div");
-    const reasonsStr = (m.suspicious_reasons || []).join(" · ") || "File có dấu hiệu lỗi bất thường";
+    const suspNote = (store.CURRENT_STATE && store.CURRENT_STATE.suspicious_note) || "";
+    const reasonsStr =
+      (m.suspicious_reasons || []).join(" · ") ||
+      (suspNote ? `Người duyệt đánh dấu hủy thủ công (${suspNote})` : "Người duyệt đã đánh dấu hủy bài thủ công");
     if (suspDec === "invalid") {
       banner.className = "alert-suspicious";
       banner.innerHTML = `⛔ <strong>ĐÃ ĐÁNH DẤU HỦY BÀI:</strong> ${escapeHtml(reasonsStr)}.`;
@@ -1148,6 +1524,21 @@ export function syncRerunButtonsState() {
   document.querySelectorAll("#suspicious-review-banner button[data-susp-act]").forEach((b) => {
     b.disabled = isBusy;
   });
+  const manualDiscardBtn = $("btn-manual-discard");
+  if (manualDiscardBtn) {
+    const stCur = store.CURRENT_STATE;
+    const isSuspCur = Boolean(stCur && stCur.is_suspicious);
+    const decCur = (stCur && stCur.suspicious_decision) || "";
+    manualDiscardBtn.classList.toggle("hidden", !stCur || decCur === "invalid" || (isSuspCur && !decCur));
+    manualDiscardBtn.disabled = isBusy;
+  }
+  const resplitBtn = $("btn-resplit-units");
+  if (resplitBtn) {
+    resplitBtn.disabled = isBusy;
+  }
+  document.querySelectorAll(".btn-unit-split").forEach((b) => {
+    b.disabled = isBusy;
+  });
   const stopFileBtn = $("btn-stop-file-ai");
   if (stopFileBtn) {
     stopFileBtn.classList.toggle("hidden", !isBusy);
@@ -1245,22 +1636,23 @@ export async function stopFileAI(targetStem = null) {
   }
 }
 
-export async function rerunStep(step) {
-  if (!store.CURRENT_STEM) return;
-  const stem = store.CURRENT_STEM;
+export async function rerunStep(step, targetStem = null) {
+  const stem = typeof targetStem === "string" && targetStem ? targetStem : store.CURRENT_STEM;
+  if (!stem) return;
+  const isCurrentFile = stem === store.CURRENT_STEM;
   if (isStemBusy(stem)) {
     showToast(`File ${stem}.docx đang chạy hoặc đang chờ lượt AI, vui lòng đợi hoàn tất.`, true);
     return;
   }
-  if (step !== "inspect" && isCurrentSuspiciousBlocked(store.CURRENT_STATE)) {
+  if (step !== "inspect" && isCurrentFile && isCurrentSuspiciousBlocked(store.CURRENT_STATE)) {
     showToast(
       `⚠️ File ${stem}.docx đang nghi hủy và chưa được xác nhận hợp lệ. Hãy xem nội dung và chọn 'Hợp lệ' ở khung cảnh báo phía trên trước khi chạy AI!`,
       "warn"
     );
     return;
   }
-  const curStyleVal = ($("sel-style") ? $("sel-style").value : "").trim();
-  const curExtractVal = ($("txt-extract") ? $("txt-extract").value : "").trim();
+  const curStyleVal = isCurrentFile && $("sel-style") ? $("sel-style").value.trim() : "";
+  const curExtractVal = isCurrentFile && $("txt-extract") ? $("txt-extract").value.trim() : "";
   if (step === "from_extract" && !curStyleVal) {
     showToast(
       "⚠️ Chưa có nhãn phong cách để chạy từ bước Trích chọn. Hãy chọn phong cách hoặc chạy AI Gán nhãn trước!",
@@ -1284,8 +1676,10 @@ export async function rerunStep(step) {
       return;
     }
   }
-  clearTimeout(checkTimer);
-  ++_autoSaveSeq;
+  if (isCurrentFile) {
+    clearTimeout(checkTimer);
+    ++_autoSaveSeq;
+  }
   const labelVi = STEP_NAMES_VI[step] || step;
 
   const chkMock = $("chk-mock");
@@ -1298,14 +1692,16 @@ export async function rerunStep(step) {
     async: true,
     concurrency: concurrencyVal,
     mock: chkMock ? chkMock.checked : false,
-    style: $("sel-style").value,
-    extract: $("txt-extract").value,
-    abstract: $("txt-abstract").value,
     ignore_mismatch: true,
   };
-  if (step === "abstract" || step === "from_abstract" || step === "judge") {
-    reqPayload.selections = selectionsPayload();
-    reqPayload.custom_edited = store.CUSTOM_EDITED;
+  if (isCurrentFile) {
+    if ($("sel-style")) reqPayload.style = $("sel-style").value;
+    if ($("txt-extract")) reqPayload.extract = $("txt-extract").value;
+    if ($("txt-abstract")) reqPayload.abstract = $("txt-abstract").value;
+    if (step === "abstract" || step === "from_abstract" || step === "judge") {
+      reqPayload.selections = selectionsPayload();
+      reqPayload.custom_edited = store.CUSTOM_EDITED;
+    }
   }
 
   const maxAllowed = Math.max(1, Number(store.ALLOWED_WORKERS || 3));

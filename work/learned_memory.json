@@ -1,7 +1,42 @@
 {
-  "total_approved_learned": 221,
-  "updated_at": "2026-11-22T06:56:37",
+  "total_approved_learned": 250,
+  "updated_at": "2026-11-23T00:58:07",
   "label_corrections": [
+    {
+      "stem": "S85235",
+      "ai_guessed": "báo chí - công luận",
+      "human_approved": "khoa học",
+      "snippet": "[VB1] SỨC KHỎE VÀ ĐỜI SỐNG Sau Nước cam có thực sự tốt 'như lời đồn'?",
+      "learned_at": "2026-11-23T00:58:07"
+    },
+    {
+      "stem": "S85015",
+      "ai_guessed": "khoa học",
+      "human_approved": "sinh hoạt hằng ngày",
+      "snippet": "[VB1] Chúng ta cùng xem Bác sĩ của các Bác sĩ chuyên nghành ung thư nói gì nhé. Kỷ Tiểu Long – Bác sĩ chủ nhiệm, Giáo sư, Tiến sĩ Y học, Ủy viên Hiệp hội Phòng chống Ung thư Trung Quốc Lymphoma, mỗi năm trong quá trình hội chẩn bệnh lý đã giải quyết hơn 1000 trường hợp chẩn đoán quan trọng và khó xử lý. BÁC SĨ CỦA BÁC SĨ: KỶ TIỂU LONG",
+      "learned_at": "2026-11-22T20:13:34"
+    },
+    {
+      "stem": "S85054",
+      "ai_guessed": "sinh hoạt hằng ngày",
+      "human_approved": "khoa học",
+      "snippet": "[VB1] 🙈🙈🙈 Táo bón, vấn đề gặp phải thường xuyên của trẻ làm các mẹ bối rối, vậy phải làm sao??? 🌻🌻🌻 Rất nhiều mẹ gặp phải trường hợp bé bị táo bón thường xuyên, gây k.hó khăn trong sinh hoạt và phát triển của trẻ. Cho nên ad đã sưu tầm và chọn lọc những phương pháp bằng thực phẩm tự nhiên để giúp các mẹ có thể xử lý kịp thời trước mắt và hỗ trợ dinh dưỡng cho hệ tiêu hoá để không bị táo bón lâu dài nhé. Hãy like và share trang để giúp nhiều mẹ biết nữa nhé",
+      "learned_at": "2026-11-22T20:13:25"
+    },
+    {
+      "stem": "S85083",
+      "ai_guessed": "khoa học",
+      "human_approved": "khoa học",
+      "snippet": "[VB1] 9 ĐIỀU TỐI KỴ KHI ĐI VÀO GIẤC NGỦ 1. Không nên nằm ngửa khi ngủ. Khi thức nên thư giãn, hoạt động để khí huyết lưu thông, khi ngủ nên thân cong, gập gối để sinh. lực không bị tản mất.",
+      "learned_at": "2026-11-22T18:57:37"
+    },
+    {
+      "stem": "S85122",
+      "ai_guessed": "khoa học",
+      "human_approved": "khoa học",
+      "snippet": "[VB1] Chúng ta đang thực sự trở thành THÙNG RÁC CỦA CÁC SẢN PHẨM HIỆN ĐẠI Sơ sơ 17 chất thôi đã thấy. rồi. Ai biết mỗi ngày ta vô tình hay cố ý đưa vào cơ thể bao n.hiêu độc tố?",
+      "learned_at": "2026-11-22T18:55:25"
+    },
     {
       "stem": "S87094",
       "ai_guessed": "sinh hoạt hằng ngày",
@@ -71,69 +106,45 @@
       "human_approved": "báo chí - công luận",
       "snippet": "[VB1] Cô gái 28 tuổi bị ung thư gan do một sai lầm của bạn trai khi giúp cô làm đẹp Bạn trai đã cho Tiểu Doanh uống \"canh táo đỏ tuyết nhĩ\" để chăm sóc sắc đẹp, tuy nhiên chỉ vì sai một bước trong quá trình chế biến món canh mà đã khiến cô gái 28 tuổi mắc ung thư. Tiểu Doanh, năm nay 28 tuổi, đang làm công việc hành chính trong một công ty trang trí.",
       "learned_at": "2026-11-22T04:00:47"
-    },
-    {
-      "stem": "S87453",
-      "ai_guessed": "khoa học",
-      "human_approved": "sinh hoạt hằng ngày",
-      "snippet": "[VB1] 🍹4 LOẠI NƯỚC DETOX DỄ LÀM GIÚP GIẢM VÒNG EO HIỆU QUẢ 💃 Bạn muốn mặc những chiếc đầm body bó sát, bạn muốn sở hữu vòng eo 56 như Ngọc Trinh. Bạn ngại việc đi spa giảm vòng eo vì không có thời gian, vì sợ không hiệu quả.",
-      "learned_at": "2026-11-22T01:25:24"
-    },
-    {
-      "stem": "S87458",
-      "ai_guessed": "báo chí - công luận",
-      "human_approved": "khoa học",
-      "snippet": "[VB1] Món ăn thường có trong bữa cơm hàng ngày chứa chất gây ung thư loại 1 được WHO công nhận Benzoapyrene - chất gây ung thư loại 1 có thể được tìm thấy trong than đá, khói thuốc lá và nhiều loại thực phẩm, đặc biệt là thịt nướng. Benzoapyrene, gọi tắt là BaP là một hydrocarbon thơm đa vòng và là sản phẩm của quá trình đốt cháy không hoàn toàn chất hữu cơ ở nhiệt độ 300°C-600°C.",
-      "learned_at": "2026-11-22T01:23:52"
-    },
-    {
-      "stem": "S87479",
-      "ai_guessed": "báo chí - công luận",
-      "human_approved": "khoa học",
-      "snippet": "[VB1] Nữ giám đốc điều hành 27 tuổi phát hiện bị ung thư gan, nằm trên giường bệnh cô hối hận vì đã phớt lờ một dấu hiệu trên khuôn mặt Tiểu Trương nằm trên giường bệnh mà nước mắt chảy dài. Cô không bao giờ tưởng tượng được rằng mình mới 27 tuổi lại mắc căn bệnh ung thư gan.",
-      "learned_at": "2026-11-22T01:20:22"
-    },
-    {
-      "stem": "S87501",
-      "ai_guessed": "báo chí - công luận",
-      "human_approved": "khoa học",
-      "snippet": "[VB1] Bác sĩ khuyến cáo: Hãy cẩn trọng khi sử dụng loại đũa có chất liệu này kẻo gây hại cho sức khỏe, thậm chí sản sinh chất gây ung thư cho cả gia đình Một số loại đũa dưới đây có thể ảnh hưởng cho sức khỏe nếu được sử dụng sai cách. 05:08 - 18/08/2020",
-      "learned_at": "2026-11-22T00:48:06"
-    },
-    {
-      "stem": "S87550",
-      "ai_guessed": "báo chí - công luận",
-      "human_approved": "khoa học",
-      "snippet": "[VB1] Các Đại Danh Y Trung Quốc thời xưa đều có công năng đặc dị, họ có khả năng nhìn vào bên trong cơ thể người và xem được nguyên nhân của bệnh tật. Trong lịch sử nền y học Trung Hoa truyền thống, có nhiều vị danh y nổi tiếng, đó là: Biển Thước, Hoa Đà, Tôn Tư Mạc, Lý Thời Trân, Trương Trọng Cảnh. Dưới đây là khả năng nhìn phi thường của các Đại Danh Y và là công năng của họ.",
-      "learned_at": "2026-11-22T00:47:36"
     }
   ],
   "style_examples": {
     "sinh hoạt hằng ngày": [
       {
-        "stem": "S87208",
+        "stem": "S85015",
         "style": "sinh hoạt hằng ngày",
         "n_docs": 1,
-        "compress": 0.294,
-        "ratio_bt": 0.677,
-        "extract_sample": "Nghẹn cổ, sái cổ, chuột rút, tê chân… thi thoảng những biến cố này đột nhiên xuất hiện, nhưng nếu xử trí không kịp thời cũng có thể gặp nguy hiểm.\n1. Phương thức xử lý khi bị nghẹn đồ vật – Chỉ cần “giơ tay lên”.\n2. Bị sái cổ Bạn thỉnh thoảng có bị cứng cổ khi thức dậy buổi sáng không? Kéo ngón chân cái ra, lấy tay xoay tròn từ từ theo chiều kim đồng hồ hoặc ngược chiều kim đồng hồ.\n3. Chuột rút ở chân Khi chân trái bị chuột rút thì giơ tay phải lên, ngược lại thì giơ tay trái trong khi chuột rút chân phải của mình, ngay lập tức nhẹ nhàng.\n4. Tê chân Nếu tê chân trái, dùng sức vung tay phải của bạn. Nếu chân phải bị tê thì dùng sức vung tay trái.\n5. Chiếc kim khâu gia dụng cũng có thể trở th",
-        "abstract_sample": "Nghẹn cổ, sái cổ, chuột rút hay tê chân là những biến cố đột nhiên xuất hiện, nếu xử trí không kịp thời có thể gặp nguy hiểm. Khi bị nghẹn đồ vật, chỉ cần giơ tay lên. Nếu bị sái cổ khi thức dậy, hãy kéo ngón chân cái ra, lấy tay xoay tròn từ từ theo chiều kim đồng hồ hoặc ngược lại. Khi chân trái bị chuột rút thì giơ tay phải lên và ngược lại. Nếu tê chân trái, dùng sức vung tay phải, chân phải bị tê thì vung tay trái. Chiếc kim khâu gia dụng cũng là dụng cụ hữu ích trong việc cứu người.",
+        "compress": 0.426,
+        "ratio_bt": 0.594,
+        "extract_sample": "Kỷ Tiểu Long – Bác sĩ chủ nhiệm, Giáo sư, Tiến sĩ Y học, Ủy viên Hiệp hội Phòng chống Ung thư Trung Quốc Lymphoma, mỗi năm trong quá trình hội chẩn bệnh lý đã giải quyết hơn 1000 trường hợp chẩn đoán quan trọng và khó xử lý.\nKHÔNG THỂ GIẾT CHẾT TẾ BÀO UNG THƯ!\nVào giai đoạn giữa và cuối, bạn đi trị liệu các tế bào ung thư, muốn giết chết nó, đây là một lối nghĩ sai lầm. Tế bào ung thư là không thể bị giết chết! Bạn đừng bao giờ hy vọng có thể thông qua các phương pháp y học, để giải quyết vấn đề ung thư của bạn.\nBất kỳ một bệnh ung thư nào, cũng giống như một hạt giống, thân thể của bạn là một mảnh đất. Hạt giống này có mọc mầm được không, có lớn lên được không, hoàn toàn quyết định từ đất đ",
+        "abstract_sample": "Bài viết chia sẻ quan điểm của bác sĩ Kỷ Tiểu Long, Ủy viên Hiệp hội Phòng chống Ung thư Trung Quốc Lymphoma, người mỗi năm hội chẩn hơn 1000 trường hợp bệnh lý khó xử lý. Theo ông, ở giai đoạn giữa và cuối, muốn trị liệu giết chết tế bào ung thư là lối nghĩ sai lầm vì chúng không thể bị giết chết bằng phương pháp y học. Ông ví ung thư như hạt giống, thân thể là mảnh đất; hạt giống có mọc mầm, lớn lên được không hoàn toàn quyết định từ đất đai, nếu đất đai không phù hợp thì dù tốt đến mấy cũng không mọc được. Ông nhấn mạnh ung thư thời kỳ đầu rất dễ trị khỏi nếu phát hiện sớm. Đa số ung thư gan trải qua viêm gan siêu vi B, viêm gan C, xơ gan rồi mới thành ung thư gan, tế bào biến thành ung thư cần 5 đến 10 năm. Nếu kiểm tra mỗi nửa năm một lần để trị sớm trước khi khối u lớn tới 2-3cm, ung thư gan có thể trị khỏi dễ dàng. Khi phát hiện muộn ở giai đoạn cuối, không cần trị liệu vì không c",
         "edits_note": "",
-        "learned_at": "2026-11-22T04:15:24"
+        "learned_at": "2026-11-22T20:13:34"
       },
       {
-        "stem": "S87218",
+        "stem": "S85174",
         "style": "sinh hoạt hằng ngày",
         "n_docs": 1,
-        "compress": 0.365,
-        "ratio_bt": 0.658,
-        "extract_sample": "Không tự dưng C1 được gọi là dấu hiệu của sự sống / gốc của xương sống : Vì đơn giản C1 là van cuối để máu lên đầu.\nĐông Tây y đều hiểu tầm quan trọng của đốt sống C1. Vậy tại sao lại đang có những tranh luận gay gắt : C1 LỆCH THÌ CÓ NẮN CHỈNH ĐƯỢC HAY KHÔNG ?\n***Và Thực Tế hầu như người bệnh đau khi đi nắn xương khớp ít ai chụp phim X Quang rồi mang đến để người nắn chỉnh xem và nắn chỉnh chính xác.\n**** Thực tế lý thuyết bộ môn Gonstead đưa ra vẫn đúng chỉ ở trong phòng thí nghiệm hay ở điều kiện lý tưởng chỉ lệch mỗi C1 các khớp khác hoàn hảo. Nhưng phũ phàng thay thường lệch thì từ chân lên đầu lệch vô số đốt chứ ko phải 1 đốt.\nHôm sau vẫn thấy lệch C1 và triệu chứng lệch C1 vẫn còn hay ",
-        "abstract_sample": "Bài viết chia sẻ kinh nghiệm nắn chỉnh đốt sống C1. C1 được gọi là dấu hiệu của sự sống, gốc của xương sống vì là van cuối để máu lên đầu. Đông Tây y đều hiểu tầm quan trọng của C1 nhưng vẫn tranh luận gay gắt việc C1 lệch có nắn chỉnh được hay không. Thực tế, chỉ phim X Quang mới chuẩn xác, song người bệnh đi nắn xương khớp ít ai chụp phim để nắn chỉnh chính xác. Lý thuyết Gonstead chỉ đúng ở điều kiện lý tưởng khi lệch mỗi C1, còn thực tế thường lệch vô số đốt từ chân lên đầu. Nhiều trường hợp nắn xong đỡ đau nhưng hôm sau vẫn lệch C1 và triệu chứng nặng hơn, do cơ kéo từ vùng xương cụt S1-S5 lên C1 khi chậu lệch, lưng cong và bệnh nhân không chỉnh sửa tư thế đúng. Đó là lý do có vụ nắn C1 gây chết người tại chỗ hoặc phải đi cấp cứu. Theo người viết, bà Xuân nhìn ra điểm chết nên biết cách xử lý, nắn chỉnh C1.",
+        "compress": 0.386,
+        "ratio_bt": 0.586,
+        "extract_sample": "✨✨✨REVIEW BẮN MẮT CẬN + LOẠN TẠI BV MẮT TP.HCM (góc đường Điện Biên Phủ giao Nguyễn Thông , Quận 3) Kể ra hành trình kiếm lại con mắt 10/10 của t cũng gian nan .lắm, đi mấy bv, khám mấy lần mới có đc quyết định mổ, nhưng thui bỏ qua đi hnay t chỉ kể về chuyện đi bắn mắt thành công thôi nhe 😝😝😝 chân thành cám ơn mạnh thường quân Nguyễn Hồng Trúc và bạn xém thân Helen Phan đã hỗ trợ rất nhiều cho hành trình này 💚💚💚 ✅Nói sơ về BẢNG GIÁ trước nha: - Phí khám: 500.000/11 bước khám - Phí phẫu thuật khúc xạ cho cả 2 mắt: ✨ LASIK (tạo vạt bằng dao cơ học): 21 triệu ✨ Femto-LASIK (tạo vạt bằng femtosecond laser): 40 triệu - cho mắt yếu, giác mạc mỏng, mắt nhỏ,. ✨ SMILE: 70 triệu - cái này mắc quá nên",
+        "abstract_sample": "Bài viết chia sẻ trải nghiệm bắn mắt cận và loạn tại Bệnh viện Mắt TP.HCM để lấy lại thị lực 10/10, đồng thời cảm ơn sự hỗ trợ từ Nguyễn Hồng Trúc và Helen Phan. Về bảng giá, phí khám là 500.000 đồng/11 bước khám, phí xét nghiệm máu mổ cận là 155.000 đồng. Phí phẫu thuật cho cả 2 mắt gồm: LASIK (tạo vạt bằng dao cơ học) 21 triệu; Femto-LASIK (tạo vạt bằng femtosecond laser) 40 triệu cho mắt yếu, giác mạc mỏng, mắt nhỏ; SMILE 70 triệu; và SmartSurf (laser bề mặt không chạm) 21 triệu nhưng lâu lành hơn nên bác sĩ không khuyến cáo. Sau mổ cần tái khám các mốc 1 ngày, 3 ngày (SmartSurf), 1 tuần, 1 tháng, 3 tháng với phí 100.000 đồng/lần. Người bệnh cần khám trước để chọn gói mổ phù hợp; ngày 14/9/2018, tác giả đóng tiền gói 21 triệu vì mắt phù hợp. Trước khi mổ cần đi cùng người thân, không trang điểm kể cả son môi, không đeo kính áp tròng trong 1 tuần, không mang điện thoại vào phòng mổ, ch",
         "edits_note": "",
-        "learned_at": "2026-11-22T04:08:40"
+        "learned_at": "2026-11-22T18:38:47"
       }
     ],
     "hành chính - công vụ": [
+      {
+        "stem": "S85042",
+        "style": "hành chính - công vụ",
+        "n_docs": 1,
+        "compress": 0.333,
+        "ratio_bt": 0.595,
+        "extract_sample": "TỔNG HỢP MỘT SỐ CÂU HỎI LIÊN QUAN CHỨNG CHỈ HÀNH NGHỀ DƯỢC\nCơ sở thực hành chuyên môn Dược gồm? Cơ sở kinh doanh dược, bộ phận dược của cơ sở khám bệnh, c.hữa bệnh, trường đào tạo chuyên ngành dược, cơ sở nghiên cứu dược, cơ sở kiểm nghiệm thuốc, nguyên liệu làm thuốc, cơ quan quản lý về dược hoặc văn phòng đại diện của thương nhân nước ngoài hoạt động trong lĩnh vực dược tại Việt Nam. 📷2.Ghi nội dung thực hành gì trên mẫu xác nhận? Thời gian thực hành bao lâu là đủ để làm chứng chỉ hành nghề Dược? - 02 năm thực hành chuyên môn đối với Người chịu trách nhiệm chuyên môn về dược của nhà thuốc. (Bằng Dược sỹ đại học) - 18 tháng thực hành chuyên môn đối với Người chịu trách nhiệm chuyên môn về d",
+        "abstract_sample": "Cơ sở thực hành chuyên môn dược gồm: cơ sở kinh doanh dược, bộ phận dược của cơ sở khám bệnh, chữa bệnh, trường đào tạo chuyên ngành dược, cơ sở nghiên cứu dược, cơ sở kiểm nghiệm thuốc, nguyên liệu làm thuốc, cơ quan quản lý về dược hoặc văn phòng đại diện của thương nhân nước ngoài hoạt động trong lĩnh vực dược tại Việt Nam.\nThời gian thực hành chuyên môn: 02 năm đối với người chịu trách nhiệm chuyên môn về dược của nhà thuốc, 18 tháng đối với quầy thuốc; tính bằng tổng thời gian thực hành tại các cơ sở dược riêng lẻ. Người đứng đầu cơ sở nơi thực hành chịu trách nhiệm ký giấy xác nhận thời gian thực hành cho người tập sự; không quy định phải xác minh thời gian đóng bảo hiểm.\nNgười đề nghị cấp, cấp lại, điều chỉnh nội dung Chứng chỉ hành nghề dược nộp hồ sơ trực tiếp hoặc qua bưu điện về Bộ Y tế (hình thức thi) hoặc Sở Y tế (hình thức xét hồ sơ). Chứng chỉ hành nghề dược không quy định",
+        "edits_note": "",
+        "learned_at": "2026-11-22T19:11:13"
+      },
       {
         "stem": "M51049",
         "style": "hành chính - công vụ",
@@ -144,65 +155,54 @@
         "abstract_sample": "Căn cứ Điểm c, Khoản 5, Điều 10 Thông tư 156/2013/TT-BTC, Chi cục Thuế Nam Từ Liêm hướng dẫn khai bổ sung tờ khai thuế GTGT khi phát hiện sai sót:\n\n- Quy tắc kê khai: Chỉ tiêu [22] kỳ này phải bằng chỉ tiêu [43] của tờ khai chính thức kỳ trước. Chênh lệch thuế khấu trừ chuyển kỳ sau do khai bổ sung kỳ trước phải điều chỉnh vào chỉ tiêu [37] hoặc [38] kỳ này. Khi đã có tờ khai bổ sung lần 1, phải nộp tờ khai bổ sung lần 2, không nộp lần 1 nhiều lần.\n\n- Các trường hợp khai bổ sung (c.4, c.5, c.6): Trường hợp chỉ làm tăng số thuế GTGT chưa khấu trừ hết, người nộp thuế khai số tiền điều chỉnh tăng vào chỉ tiêu “Điều chỉnh tăng số thuế GTGT còn được khấu trừ của các kỳ trước” trên tờ khai hiện tại. Trường hợp giảm số thuế chưa khấu trừ hết khi chưa dừng khấu trừ, chưa đề nghị hoàn thuế, khai vào chỉ tiêu “Điều chỉnh giảm số thuế GTGT còn được khấu trừ của các kỳ trước”. Trường hợp giảm số thu",
         "edits_note": "",
         "learned_at": "2026-11-19T10:24:53"
-      },
-      {
-        "stem": "M52765",
-        "style": "hành chính - công vụ",
-        "n_docs": 2,
-        "compress": 0.38,
-        "ratio_bt": 0.672,
-        "extract_sample": "Nói đi nói lại là luật đời vay phải trả , đồng tiền đi liền khúc ruột .\nChu.yện Tú Trọc bắn người. Lộ trình: (lời khai Tú trọc) - Trang vay Tú 20 Triệu sau lãi thành 50 triệu từ 2017 trốn không trả! - Trang thách thức: muốn làm gì thì làm, muốn làm gì thì chiều. - Tú đánh Trang gẫy tay ! - Trang nhập viện - Vợ Tú đưa 30 triệu tiền mặt bồi thường. - Trang tiếp tục làm đơn tố cáo lên Công an Thành Phố. - Trang đòi 210 triệu mới rút đơn tố cáo (Trong đó thì xóa nợ 50 triệu, đưa tiền mặt viện 30 triệu. Đòi đền thêm 130 triệu). - Tú gom góp được 120 triệu đưa Trang rồi, Trang vẫn không đồng ý. - Tú trọc cáu. bòm bòm bòm (hết trích) --- Rồi, xong, dù sao sai là sai, và sai thì pháp luật sẽ xử.\n1) ",
-        "abstract_sample": "Theo quy định pháp luật và thỏa thuận dân sự, người vay có nghĩa vụ hoàn trả nợ theo cam kết. Vụ việc phát sinh từ lời khai của Tú Trọc: Trang vay của Tú 20 triệu đồng từ năm 2017, tính cả lãi thành 50 triệu đồng nhưng trốn không trả và thách thức. Do đó, Tú đánh Trang gãy tay phải nhập viện. Vợ Tú đã bồi thường 30 triệu đồng tiền mặt, nhưng Trang tiếp tục làm đơn tố cáo lên Công an Thành phố. Trang đòi 210 triệu đồng mới rút đơn tố cáo (gồm xóa nợ 50 triệu đồng, tiền mặt viện phí 30 triệu đồng và đòi đền thêm 130 triệu đồng). Sau khi Tú gom được 120 triệu đồng đưa cho Trang nhưng Trang không đồng ý, Tú đã nổ súng bắn người. Mọi hành vi sai phạm sẽ do pháp luật xử lý. Điều luật cấm cho vay lãi cắt cổ không chỉ để phạt người cho vay mà còn nhắc nhở người đi vay phải cân nhắc trước khi vay, nếu không trả được thì không vay. Trường hợp người vay tự tìm đến vay và chấp thuận lãi suất nhưng c",
-        "edits_note": "",
-        "learned_at": "2026-11-19T10:17:16"
       }
     ],
     "khoa học": [
       {
-        "stem": "S87115",
+        "stem": "S85235",
         "style": "khoa học",
         "n_docs": 1,
-        "compress": 0.447,
-        "ratio_bt": 0.611,
-        "extract_sample": "TỶ LỆ QUÂN BÌNH TRONG MỘT NGÀY: Khoảng từ 70- 90% đồ ngũ cốc nguyên cám, từ 30-10% rau củ xào, kho và hấp\n- Ngũ cốc gồm : Lúa mì, gạo lứt, kê, bắp, bo bo, lúa mạch, đại mạch, hắc mạch, kiều mạch, v.v… - Các loại rau quả và gia vị nên dùng: + Cà rốt, củ cải, bí ngô, hành tỏi, kiệu tây, bắp su trắng, rau dền, rau xà-lách-son, rau má, rau bồ ngót, cải bẹ xanh v.v…\n+ Nước uống: Nước thiên nhiên, trà Bancha, trà gạo lứt, trà củ sen, trà bồ công anh, đậu đỏ rang + gạo lứt rang.\n+ Chất béo: Dầu mè, dầu phộng (mức tối đa là một muỗng canh dầu một người một ngày).\n+ Đường: Nếu sức khỏe ổn định thì có thể sử dụng đôi chút đường đen, đường thốt nốt, đường phèn, mạch nha.\nNHỮNG THỨC UỐNG, MÓN ĂN NÊN TRÁ",
-        "abstract_sample": "Nguyên lý dinh dưỡng và tỷ lệ khẩu phần quân bình\n\nTheo tài liệu dưỡng sinh Ohsawa do Đại đức Thích Tuệ Hải chùa Long Hương biên soạn, chế độ ăn uống hướng tới việc lập lại trật tự quân bình sinh học của cơ thể. Tỷ lệ khẩu phần thức ăn quân bình tiêu chuẩn trong một ngày bao gồm:\n- Ngũ cốc nguyên cám: Chiếm tỷ lệ từ 70% đến 90% tổng lượng thức ăn. Các loại ngũ cốc khuyên dùng gồm gạo lứt, lúa mì, kê, bắp, bo bo, lúa mạch, đại mạch, hắc mạch, kiều mạch.\n- Rau củ: Chiếm tỷ lệ từ 10% đến 30%, chế biến dưới dạng xào, kho hoặc hấp. Các loại rau củ và gia vị phù hợp gồm cà rốt, củ cải, bí ngô, hành tỏi, kiệu tây, bắp su trắng, rau dền, rau xà-lách-son, rau má, rau bồ ngót, cải bẹ xanh, ưu tiên nguồn mọc tự nhiên và canh tác sạch không phân bón hóa học hay thuốc trừ sâu.\n- Chất béo: Sử dụng dầu mè hoặc dầu phộng với liều lượng tối đa một muỗng canh dầu cho một người mỗi ngày.\n- Nước uống: Dùng ",
+        "compress": 0.325,
+        "ratio_bt": 0.583,
+        "extract_sample": "Nước cam là một trong những loại nước quả ép phổ biến khắp thế giới và thường được xếp vào nhóm thực phẩm lành mạnh. Tuy nhiên, theo Bác sĩ Scott Kahan, Giám đốc Trung tâm Quốc gia về Cân nặng và sức khoẻ (Mỹ), không nên xếp nước cam vào nhóm thực phẩm lành mạnh.\nNước cam có rất nhiều vitamin và dưỡng chất quan trọng nhưng cũng rất nhiều đường - vốn gây hại hơn là có lợi cho sức khoẻ.\nMột cốc nước cam sẽ chứa nhiều đường hơn 1 quả cam cỡ trung bình (thường chỉ có 62 calo và 12 gram đường trong mỗi quả cam cỡ vừa).\nNhững lợi ích sức khoẻ này không phải là đặc quyền của nước cam mà cả khi ăn quả cam và thực tế là quả cam lành mạnh hơn nước cam rất nhiều.\nTheo bác sĩ Kahan, nước cam nhiều đường",
+        "abstract_sample": "Theo bác sĩ Scott Kahan, Giám đốc Trung tâm Quốc gia về Cân nặng và sức khoẻ (Mỹ), không nên xếp nước cam vào nhóm thực phẩm lành mạnh. Dù có nhiều vitamin và dưỡng chất quan trọng, nước cam chứa rất nhiều đường, gây hại hơn là có lợi. Một cốc nước cam chứa nhiều đường hơn 1 quả cam cỡ trung bình (62 calo và 12 gram đường); thực tế quả cam lành mạnh hơn rất nhiều.\n\nNước cam nhiều đường và calo như soda, làm tăng đường huyết, dẫn tới bệnh tim, bệnh thận dù không mắc đái tháo đường; người tiểu đường cần đặc biệt tránh uống nhiều. Nghiên cứu của Chương trình Chăm sóc dinh dưỡng người lớn và trẻ em của Bộ Nông nghiệp Hoa Kỳ (CAFCP) cho thấy uống nước ép không có chất xơ tự nhiên liên quan với béo phì và tổn thương gan.\n\nCAFCP khuyến nghị nên ăn hoa quả thay vì uống nước ép. Các bác sĩ khuyên chỉ nên uống 1 cốc nhỏ (250ml) mỗi ngày, hoặc ăn 1 quả cam mỗi ngày để tăng cường vitamin C.",
         "edits_note": "",
-        "learned_at": "2026-11-22T06:56:37"
+        "learned_at": "2026-11-23T00:58:07"
       },
       {
-        "stem": "S87094",
+        "stem": "S85006",
         "style": "khoa học",
         "n_docs": 1,
-        "compress": 0.342,
-        "ratio_bt": 0.677,
-        "extract_sample": "📌Ngoài các bệnh do rượu gây ra, nếu trong quá trình nhậu mà hút thêm thuốc lá thì nguy cơ dễ mắc bệnh gấp 3 đến 4 lần.\n👉🏽Rượu sinh viêm gan, rồi xơ gan, rồi ung thư gan với tiến độ càng nhanh nếu độ cồn càng cao. Hiện không còn ai có thể chối cãi là cứ 100 người uống rượu bia mỗi ngày (khoảng bốn ly) thì có một mạng trở thành nạn nhân của ung thư gan trong vòng một năm sau khi uống rượu.\n👉🏽Theo các nhà nghiên cứu, thủ phạm là chất acetaldehyd, một sản phẩm trao đổi chất trong quá trình chuyển hóa trong chất cồn ở gan. Chính vì thế mà mọi biện pháp giải độc cho cơ thể sau bữa nhậu tới bến rất quan trọng vì mang ý nghĩa dự phòng, giúp tránh được phần nào hậu quả do acetaldehyd gây ra.\n📌Các nhà",
-        "abstract_sample": "Việc hút thuốc lá trong quá trình uống rượu bia khiến nguy cơ mắc bệnh tăng gấp 3 đến 4 lần. Rượu sinh viêm gan, xơ gan rồi ung thư gan với tiến độ càng nhanh nếu độ cồn càng cao. Cứ 100 người uống rượu bia mỗi ngày (khoảng bốn ly) thì có một người trở thành nạn nhân của ung thư gan trong vòng một năm. Thủ phạm chính là acetaldehyd, sản phẩm trao đổi chất trong quá trình chuyển hóa cồn ở gan; vì vậy, các biện pháp giải độc cho cơ thể sau bữa nhậu rất quan trọng nhằm dự phòng tác hại do acetaldehyd gây ra.\n\nCác nhà nghiên cứu ở Heidelberg quả quyết rằng xác suất sinh ung thư thực quản tăng gấp 18 lần nếu uống mỗi ngày hơn 80g rượu (khoảng ba ly bia), và tỉ lệ này nhảy vọt lên đến bốn lần nếu đi kèm với thuốc lá. Đối với phụ nữ, chỉ cần tiêu thụ mỗi ngày 10g rượu bia kèm theo thuốc lá cũng đủ để cơ thể hứng chịu bệnh tật.\n\nLời khuyên phòng tránh:\n- Người trẻ không nên hút thuốc lá và uống ",
+        "compress": 0.255,
+        "ratio_bt": 0.587,
+        "extract_sample": "Vảy nến thể khớp có thể nói là một trong những dạng vảy nến với các biến chứng cực kỳ nguy hiểm. Bệnh càng kéo dài sẽ càng khiến cho xương bị phá hủy, thậm chí là dẫn đến các thương tật suốt đời.\nVảy nến thể khớp hay viêm khớp vảy nến là bệnh viêm khớp xuất hiện ở trường hợp các bệnh nhân bị vảy nến. Dạng viêm khớp này thuộc loại mãn tính và thường chiếm khoảng 30% số bệnh nhân vảy nến.\nTuy nhiên y học đã chứng minh, bệnh vảy nến mà đặc biệt là vảy nến thể khớp có thể gây ra nhiều biến chứng khó lường, đe dọa sức khỏe tinh thần.\nTrường hợp viêm khớp biến dạng nặng (arthritis mutilans) sẽ làm cho các khớp đặc biệt là ở ngón tay bị biến dạng. Lúc này người bệnh sẽ không thể cầm nắm hay di chuy",
+        "abstract_sample": "Vảy nến thể khớp (viêm khớp vảy nến) là dạng viêm khớp mãn tính thường chiếm khoảng 30% số bệnh nhân vảy nến. Bệnh có biến chứng cực kỳ nguy hiểm, càng kéo dài càng khiến xương bị phá hủy, thậm chí dẫn đến thương tật suốt đời, đe dọa sức khỏe tinh thần và gây mất thẩm mỹ. Trường hợp viêm khớp biến dạng nặng (arthritis mutilans) sẽ làm các khớp, đặc biệt ở ngón tay bị biến dạng, khiến người bệnh không thể cầm nắm hay di chuyển bình thường.\n\nNguyên nhân:\nĐây là bệnh tự miễn mãn tính do hệ thống miễn dịch gặp trục trặc và tấn công chính các tế bào của cơ thể. Hiện các nghiên cứu vẫn chưa tìm được lý do hệ miễn dịch bị ảnh hưởng nên chưa xác định được nguyên nhân chính gây bệnh. Ngoài ra, có ý kiến cho rằng bệnh có thể di truyền; theo thống kê, có đến 40% số người bị bệnh viêm khớp vảy nến đều có người thân, nhất là cha mẹ, bị bệnh trước đó.\n\nTriệu chứng:\nBệnh biểu hiện rõ rệt với các dấu hi",
         "edits_note": "",
-        "learned_at": "2026-11-22T04:55:49"
+        "learned_at": "2026-11-22T20:15:32"
       }
     ],
     "báo chí - công luận": [
       {
-        "stem": "S87065",
+        "stem": "S85020",
         "style": "báo chí - công luận",
         "n_docs": 1,
-        "compress": 0.376,
-        "ratio_bt": 0.695,
-        "extract_sample": "Nguy cơ con trẻ hứng hóa chất độc hại từ đồ chơi giá rẻ\nChỉ từ vài nghìn đến vài chục nghìn đồng là các bậc cha mẹ đã có thể mua được một món đồ chơi bằng chất liệu nhựa đủ màu sắc cho trẻ nhỏ.\nHiện nay, nhiều bậc phụ huynh không ngần ngại chi tiền mua sắm đồ chơi đáp ứng sở thích của con trẻ, nhưng phần lớn là tiện đâu mua dấy hoặc đặt mua trên mạng chứ không có thời gian để kiểm chứng mặt hàng đó có an toàn hay không.\nTừ thông tin do một số phụ huynh cung cấp, PV đã tham gia một số hội nhóm buôn bán đồ chơi giá rẻ trên mạng Xã hội Facebook. Trong các nhóm kín \"Chợ buôn sỉ đồ chơi trẻ em\", \"Đồ chơi trẻ em giá rẻ\"..., chúng tôi nhận thấy có muôn hình vạn trạng các mặt hàng đồ chơi giá rẻ đượ",
-        "abstract_sample": "Nguy cơ con trẻ hứng hóa chất độc hại từ đồ chơi giá rẻ\n\nChỉ từ vài nghìn đến vài chục nghìn đồng, các bậc phụ huynh đã có thể mua được một món đồ chơi nhựa đủ màu sắc cho trẻ nhỏ. Hiện nay, nhiều bậc phụ huynh tiện đâu mua đấy hoặc đặt mua trên mạng chứ không có thời gian kiểm chứng mức độ an toàn. Khảo sát tại một số hội nhóm buôn bán trên mạng xã hội Facebook như \"Chợ buôn sỉ đồ chơi trẻ em\", \"Đồ chơi trẻ em giá rẻ\", ghi nhận muôn hình vạn trạng các mặt hàng đồ chơi giá rẻ dán nhãn mác chữ Trung Quốc.\n\nTrao đổi với PV, PGS.TS Trần Hồng Côn (khoa Hóa, trường đại học Khoa học Tự nhiên, đại học Quốc gia Hà Nội) cho biết thị trường đồ chơi hiện rất đa dạng nhưng việc kiểm tra, quản lý chưa thật sự chặt chẽ. Những mặt hàng trôi nổi, không rõ nguồn gốc xuất xứ có giá siêu rẻ, bắt mắt do người sản xuất có thể sử dụng nhựa tái sinh, hóa chất công nghiệp hoặc chất cấm, tiềm ẩn nhiều nguy cơ gâ",
+        "compress": 0.314,
+        "ratio_bt": 0.682,
+        "extract_sample": "Cần máu hay tiểu cầu, hãy gọi Quỳnh!\nNgay lập tức, Nguyễn Như Quỳnh - quê huyện Tuy Phước, hiện là Trưởng Ban Truyền thông CLB 25 ngồi bật dậy, trấn an người nhà ngắn gọn vài câu rồi nhanh chóng lục tìm danh sách người đăng ký hiến.\nDanh bạ điện thoại của chị lưu tên tuổi, nhóm máu từng người và ngày họ hiến máu hoặc tiểu cầu gần nhất.\nTheo bác sĩ Lê Ngọc Thường, Phó Chủ nhiệm phụ trách CLB 25 Bình Ðịnh - Hiến máu tình nguyện, Trưởng Ban Truyền thông Nguyễn Như Quỳnh có một số điểm đặc biệt như: Chưa từng hiến máu nhưng vận động thành công nhất, thường xuyên dẫn sinh viên, người hiến máu đi hiến vào đêm khuya - công việc rất thầm lặng. Ðặc biệt là tình cảm Quỳnh dành cho công tác hiến máu tì",
+        "abstract_sample": "Nữ thủ lĩnh thầm lặng của phong trào hiến máu tình nguyện\n\nNguyễn Như Quỳnh, quê ở huyện Tuy Phước, là Trưởng Ban Truyền thông CLB 25 Bình Định - Hiến máu tình nguyện. Dù cao 1,6 m nhưng chị chỉ nặng 40 kg, không đáp ứng quy định về cân nặng nên chưa từng hiến máu lần nào. Tuy vậy, danh bạ điện thoại của chị lưu chi tiết tên tuổi, nhóm máu và ngày hiến máu hoặc tiểu cầu gần nhất của từng người để kịp thời liên hệ hỗ trợ cấp cứu. Vốn là sinh viên khoa Công nghệ thông tin Trường ĐH Quy Nhơn, ra trường hai năm chị vẫn chưa đi tìm việc vì lỡ thương công việc tại CLB, nhất là với bệnh nhân nhi mắc bệnh bạch cầu và những người cần máu hiếm.\n\nTheo bác sĩ Lê Ngọc Thường, Phó Chủ nhiệm phụ trách CLB 25 Bình Định - Hiến máu tình nguyện, Nguyễn Như Quỳnh dù chưa từng hiến máu nhưng lại vận động thành công nhất và thường xuyên dẫn người đi hiến vào đêm khuya. Trong hai năm qua, chị luôn vận động đượ",
         "edits_note": "",
-        "learned_at": "2026-11-22T04:53:03"
+        "learned_at": "2026-11-22T19:12:45"
       },
       {
-        "stem": "S87141",
+        "stem": "S85028",
         "style": "báo chí - công luận",
         "n_docs": 1,
-        "compress": 0.4,
-        "ratio_bt": 0.663,
-        "extract_sample": "Người mắc bệnh tăng choleterol máu gia đình (bệnh FH) có nguy cơ mắc bệnh động mạch vành cao gấp 13 lần so với người bình thường. Nếu không được phát hiện và điều trị sớm, có thể tử vong trước khi 20 tuổi\nBáo cáo tại Hội nghị, PGS.TS. Trương Thanh Hương, Viện Tim mạch, Bệnh viện Bạch Mai cho biết: Bệnh tăng cholesterol máu gia đình (FH) là bệnh di truyền trội trên nhiễm sắc thể thường, do đột biến gen chuyển hóa LDL - cholesterol gây nên tình trạng LDL - cholesterol tăng cao trong máu ngay từ khi đứa trẻ mới được sinh ra.\nBáo cáo nghiên cứu của Hội Tim mạch Châu Âu 2019 và Hội Tim Mạch Hoa Kỳ 2018 cho biết: FH là bệnh lý phổ biến trong các rối loạn lipid máu đơn gen với tỷ lệ mắc là 1/200 - ",
-        "abstract_sample": "Cảnh báo căn bệnh di truyền có thể gây tử vong trước tuổi 20\nNgười mắc bệnh tăng cholesterol máu gia đình (bệnh FH) có nguy cơ mắc bệnh động mạch vành cao gấp 13 lần so với người bình thường và có thể tử vong trước 20 tuổi nếu không được phát hiện, điều trị sớm. Báo cáo tại Hội nghị, PGS.TS Trương Thanh Hương thuộc Viện Tim mạch, Bệnh viện Bạch Mai cho biết bệnh tăng cholesterol máu gia đình là bệnh di truyền trội trên nhiễm sắc thể thường, do đột biến gen chuyển hóa LDL - cholesterol gây nên tình trạng LDL - cholesterol tăng cao trong máu ngay từ khi đứa trẻ mới được sinh ra.\nTheo báo cáo nghiên cứu của Hội Tim mạch Châu Âu 2019 và Hội Tim Mạch Hoa Kỳ 2018, FH là bệnh lý phổ biến trong các rối loạn lipid máu đơn gen với tỷ lệ mắc là 1/200 - 1/250, ước tính nước ta có gần 500.000 người mắc bệnh. Bệnh đặc trưng bởi tăng cholesterol toàn phần và LDL-C máu. Bệnh nhân dị hợp tử có cholestero",
+        "compress": 0.417,
+        "ratio_bt": 0.572,
+        "extract_sample": "Tận mắt chứng kiến vợ sinh nở, nhiều người cho rằng cảm thấy thương vợ hơn, trân trọng vợ hơn nhưng một số khác lại thú nhận họ bị ám ảnh và ảnh hưởng đến đời sống chăn gối sau sinh.\nXu hướng để chồng vào phòng sinh cùng vợ xuất hiện ở các nước châu Âu khoảng 20 năm gần đây và ngày càng lan rộng ra nhiều nước trên thế giới. Nhưng trên thực tế, việc này cũng có ảnh hưởng rất lớn tới cuộc sinh và tâm lý vợ chồng sau khi có con.\nĐồng hành cùng vợ trong quá trình vượt cạn, các chuyên gia tâm lý cho biết việc này giúp các ông bố cảm nhận tường tận hơn nỗi khổ, thiên chức của người phụ nữ, thấy yêu thương, trân trọng vợ hơn, từ đó cải thiện mối quan hệ vợ chồng.\nTrong một cuộc khảo sát bí mật của ",
+        "abstract_sample": "Tác động tâm lý khi chồng vào phòng sinh cùng vợ\n\nXu hướng để chồng vào phòng sinh cùng vợ xuất hiện ở châu Âu khoảng 20 năm gần đây và lan rộng ra nhiều nước, trong đó có Việt Nam. Tận mắt chứng kiến vợ sinh nở, nhiều người thấy thương và trân trọng vợ hơn, nhưng số khác lại thú nhận bị ám ảnh, ảnh hưởng đến đời sống chăn gối sau sinh. Theo chuyên gia tâm lý, đồng hành cùng vợ vượt cạn giúp các ông bố cảm nhận tường tận nỗi khổ, thiên chức của phụ nữ, từ đó cải thiện quan hệ vợ chồng.\n\nTuy nhiên, việc này cũng ảnh hưởng rất lớn tới cuộc sinh và tâm lý vợ chồng sau khi có con. Một khảo sát bí mật của bác sĩ sản khoa tiết lộ các ông bố thấy có thể sống mà không cần chứng kiến chuyện sinh nở; nhiều người có mặt chỉ vì thấy mình \"nên\" ở đó. Tiến sĩ tâm lý học lâm sàng người Anh Rachel Andrew phân tích, đàn ông thường trải qua cảm giác tuyệt vọng, bất lực, tội lỗi vì không thể giúp vợ đỡ đau",
         "edits_note": "",
-        "learned_at": "2026-11-22T04:45:00"
+        "learned_at": "2026-11-22T19:12:15"
       }
     ],
     "chính luận": []

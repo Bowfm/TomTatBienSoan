@@ -132,10 +132,10 @@ def collect_rows(cfg: dict, files: list[Path] | None = None, reverse: bool = Tru
         issues = chk.get("issues") or []
         judge = st.get("judge") or {}
 
-        # Kiểm tra file bất thường có thể bị hủy và quyết định của người duyệt
+        # Kiểm tra file bất thường có thể bị hủy (kèm tầng tự học) và quyết định của người duyệt
         from .suspicious import SUSPICIOUS_DECISION_VALID, resolve_suspicious_status
 
-        susp_info = resolve_suspicious_status(st, units if units else None)
+        susp_info = resolve_suspicious_status(st, units if units else None, work_dir=cfg.work_dir)
         susp_confirmed_valid = susp_info["suspicious_decision"] == SUSPICIOUS_DECISION_VALID
 
         warn_msgs = list(st.get("flags") or [])
@@ -176,6 +176,8 @@ def collect_rows(cfg: dict, files: list[Path] | None = None, reverse: bool = Tru
             "is_suspicious": susp_info["is_suspicious"],
             "suspicious_reasons": susp_info["suspicious_reasons"],
             "suspicious_decision": susp_info["suspicious_decision"],
+            "suspicious_note": susp_info.get("suspicious_note", ""),
+            "manual_discard": bool(susp_info.get("manual_discard", False)),
             "suspicious_blocked": susp_info["blocked_auto"],
             "suspicious_needs_review": susp_info["needs_review"],
             "status": st.get("status"),

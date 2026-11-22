@@ -94,6 +94,7 @@ def api_files():
         "primary_model": g.get("model", ""),
         "fallback_models": g.get("fallback_models") or [],
         "learned_count": svc.get_learned_count(),
+        "memory_stats": svc.get_memory_compact_stats(),
         "rpd_status": rpd_status,
         "running_stems": running_stems,
         "running_steps": running_steps,
@@ -261,7 +262,7 @@ def api_upload():
         try:
             _, st_inspected, units_inspected = svc.inspect_file(dst, force=True, reset=overwrite)
             processed_stems.append(dst.stem)
-            susp_info = resolve_suspicious_status(st_inspected, units_inspected)
+            susp_info = resolve_suspicious_status(st_inspected, units_inspected, work_dir=cfg.work_dir)
             if susp_info["blocked_auto"]:
                 suspicious_stems.append(dst.stem)
                 suspicious_reasons_map[dst.stem] = susp_info["suspicious_reasons"]

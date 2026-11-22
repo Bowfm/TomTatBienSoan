@@ -41,8 +41,18 @@ TextProcessor = TextConfig
 _active_config: TextConfig = TextConfig()
 
 _SPLIT_RE = re.compile(r'([.!?…]+["”’\')\]]*)\s+')
+_NO_SPACE_SPLIT_RE = re.compile(
+    r'(?<=[^\W\d_]{2})([.!?…]+["”’\')\]]*)(?=[^\W\d_]{2})'
+)
 _ROMAN_RE = re.compile(r"^[IVXLCDM]{1,6}$")
 _QUOTES = '"“”‘’()[]'
+_STARTER_PUNCT = frozenset('"“‘([«-–—+*#~>•·▪▫●○◆◇■□►▸»')
+_DOMAIN_TLDS = frozenset({
+    "com", "net", "org", "vn", "edu", "gov", "io", "co", "uk", "info", "biz",
+    "html", "htm", "php", "asp", "aspx", "jsp", "pdf", "doc", "docx", "xls", "xlsx",
+    "jpg", "jpeg", "png", "gif", "webp", "mp3", "mp4", "zip", "rar",
+})
+_ALPHA_WORD_RE = re.compile(r"[A-Za-zÀ-ỹđĐ]+")
 _WIN_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:[A-Za-z]:|\\\\[A-Za-z0-9_.-]+)"
     r"(?:\\(?:[^\s\\.,;)\"'”’]+(?:\.[^\s\\.,;)\"'”’]+)*|\.\.?))+(?<!\.)"
@@ -316,23 +326,103 @@ def _no_split_after_dot(text: str, start: int, dot_pos: int, config: TextConfig 
     return False
 
 
+def _is_sentence_starter_prefix_char(ch: str) -> bool:
+    """Ký tự ký hiệu/emoji/gạch đầu dòng có thể đứng trước chữ cái đầu câu mới."""
+    if ch in _STARTER_PUNCT:
+        return True
+    cat = unicodedata.category(ch)
+    return cat in ("So", "No", "Mn", "Cf")
+
+
+def _starts_next_sentence(rest: str) -> bool:
+    """Kiểm tra phần sau dấu kết câu có bắt đầu một câu mới không (hỗ trợ emoji/bullet/markdown)."""
+    if not rest:
+        return False
+    ch0 = rest[0]
+    if ch0.isupper() or ch0.isdigit() or ch0 in '"“‘([':
+        return True
+    if not _is_sentence_starter_prefix_char(ch0):
+        return False
+    i = 0
+    n = min(len(rest), 20)
+    seen_prefix = False
+    while i < n:
+        c = rest[i]
+        if _is_sentence_starter_prefix_char(c):
+            seen_prefix = True
+            i += 1
+        elif c.isspace() and seen_prefix:
+            i += 1
+        else:
+            break
+    if not seen_prefix or i >= len(rest):
+        return False
+    nxt = rest[i]
+    return nxt.isupper() or nxt.isdigit() or nxt in '"“‘(['
+
+
+def _no_space_split_allowed(text: str, start: int, m: re.Match[str], cfg: TextConfig) -> bool:
+    """Cho phép tách khi thiếu khoảng trắng sau dấu kết câu (vd 'bạn.Môi nứt nẻ') nhưng tránh URL/viết tắt/CamelCase."""
+    dot_pos = m.start()
+    end_pos = m.end()
+    if end_pos + 1 >= len(text) or not (text[end_pos].isupper() and text[end_pos + 1].islower()):
+        return False
+    # Kiểm tra token đứng trước dấu kết câu
+    k = dot_pos - 1
+    while k >= start and not text[k].isspace():
+        k -= 1
+    prior_tok = text[k + 1:dot_pos]
+    prior_low = prior_tok.lower()
+    if "://" in prior_low or "@" in prior_low or "www." in prior_low:
+        return False
+    prior_alpha = prior_tok.lstrip(_QUOTES)
+    if not prior_alpha or not prior_alpha.islower():
+        return False
+    # Kiểm tra từ ngay sau dấu kết câu để tránh tên miền/đuôi file (vd '.Com', '.Net', '.Docx')
+    rm = _ALPHA_WORD_RE.match(text, end_pos)
+    if not rm:
+        return False
+    if rm.group(0).lower() in _DOMAIN_TLDS:
+        return False
+    punct = m.group(1).rstrip('"”’\')]')
+    if punct == "." and _no_split_after_dot(text, start, dot_pos, cfg):
+        return False
+    return True
+
+
 def split_sentences(text: str | None, config: TextConfig | None = None) -> list[str]:
     """Tách một đoạn thành các câu (gần đúng, thiên về KHÔNG tách khi mơ hồ)."""
     text = norm(text)
     if not text:
         return []
     cfg = config or _active_config
+    # Thu thập ứng viên tách: có khoảng trắng sau dấu kết câu, hoặc thiếu khoảng trắng (chữ thường.Chữ hoa)
+    candidates: list[tuple[int, int, str, bool]] = []
+    for m in _SPLIT_RE.finditer(text):
+        candidates.append((m.start(), m.end(), m.group(1), True))
+    for m in _NO_SPACE_SPLIT_RE.finditer(text):
+        candidates.append((m.start(), m.end(), m.group(1), False))
+    candidates.sort(key=lambda x: (x[0], 0 if x[3] else 1))
+
     out: list[str] = []
     start = 0
-    for m in _SPLIT_RE.finditer(text):
-        nxt = text[m.end():m.end() + 1]
-        if not nxt or not (nxt.isupper() or nxt.isdigit() or nxt in '"“‘(['):
+    for c_start, c_end, raw_punct, has_space in candidates:
+        if c_start < start:
             continue
-        punct = m.group(1).rstrip('"”’\')]')
-        if punct == "." and _no_split_after_dot(text, start, m.start(), cfg):
-            continue
-        out.append(text[start:m.end()].strip())
-        start = m.end()
+        if has_space:
+            if not _starts_next_sentence(text[c_end:]):
+                continue
+            punct = raw_punct.rstrip('"”’\')]')
+            if punct == "." and _no_split_after_dot(text, start, c_start, cfg):
+                continue
+        else:
+            m_ns = _NO_SPACE_SPLIT_RE.match(text, c_start)
+            if not m_ns or not _no_space_split_allowed(text, start, m_ns, cfg):
+                continue
+        seg = text[start:c_end].strip()
+        if seg:
+            out.append(seg)
+        start = c_end
     tail = text[start:].strip()
     if tail:
         out.append(tail)

@@ -11,8 +11,9 @@ from ... import STYLES
 from ...checks import resolve_suspicious_status
 from ...llm import get_rpd_status
 from ...pipeline import sync_manual_label_metadata
+from ...services.batch_service import _client_has_available_quota, _is_unrecoverable_batch_error
 from ...services.file_service import FileService
-from ...state import FileWorkspace
+from ...state import STATUS_ERROR, FileWorkspace
 from ...textutil import count_words, nfc
 from ..batch import BatchManager, make_client
 
@@ -121,6 +122,11 @@ def api_process_batch():
             continue
 
         def _run_target(ev, path=p):
+            raw_retries = cfg.get("batch_auto_retries", 3)
+            try:
+                max_auto_retries = max(0, int(raw_retries))
+            except (TypeError, ValueError):
+                max_auto_retries = 3
             out = svc.process(
                 path,
                 client,
@@ -129,6 +135,28 @@ def api_process_batch():
                 skip_suspicious=not allow_suspicious,
                 allow_suspicious=allow_suspicious,
             )
+            attempt = 0
+            while (
+                attempt < max_auto_retries
+                and isinstance(out, dict)
+                and out.get("error")
+                and not out.get("cancelled")
+                and not out.get("suspicious_blocked")
+                and not ev.is_set()
+                and str(((out.get("state") or {}).get("status")) or "") == STATUS_ERROR
+                and not _is_unrecoverable_batch_error(str(out.get("error") or ""))
+                and _client_has_available_quota(client)
+            ):
+                attempt += 1
+                out = svc.process(
+                    path,
+                    client,
+                    force=True,
+                    restart=False,
+                    cancel_event=ev,
+                    skip_suspicious=not allow_suspicious,
+                    allow_suspicious=allow_suspicious,
+                )
             return out, 200
 
         res, _ = mgr.run_rerun_job(
@@ -189,7 +217,7 @@ def api_rerun(stem: str):
     if step != "inspect":
         units_pre = ws_pre.load_units(copy_data=False)
         if units_pre is not None or has_state_pre:
-            susp_info = resolve_suspicious_status(st_pre, units_pre)
+            susp_info = resolve_suspicious_status(st_pre, units_pre, work_dir=cfg.work_dir)
             if susp_info["blocked_auto"]:
                 if confirm_suspicious:
                     svc.set_suspicious_decision(stem, "valid")
@@ -310,6 +338,11 @@ def api_rerun(stem: str):
             }, 200
 
         def _execute(ev: threading.Event) -> tuple[dict, int]:
+            raw_retries = cfg.get("batch_auto_retries", 3)
+            try:
+                max_auto_retries = max(0, int(raw_retries))
+            except (TypeError, ValueError):
+                max_auto_retries = 3
             out = svc.process(
                 docx_path,
                 client,
@@ -321,6 +354,31 @@ def api_rerun(stem: str):
                 skip_suspicious=not allow_suspicious,
                 allow_suspicious=allow_suspicious,
             )
+            attempt = 0
+            while (
+                attempt < max_auto_retries
+                and isinstance(out, dict)
+                and out.get("error")
+                and not out.get("cancelled")
+                and not out.get("suspicious_blocked")
+                and not out.get("validation_error")
+                and not ev.is_set()
+                and str(((out.get("state") or {}).get("status")) or "") == STATUS_ERROR
+                and not _is_unrecoverable_batch_error(str(out.get("error") or ""))
+                and _client_has_available_quota(client)
+            ):
+                attempt += 1
+                out = svc.process(
+                    docx_path,
+                    client,
+                    force=True,
+                    only_step=step if step != "all" else None,
+                    ignore_mismatch=ignore_mismatch,
+                    restart=False if step in (None, "all") else restart,
+                    cancel_event=ev,
+                    skip_suspicious=not allow_suspicious,
+                    allow_suspicious=allow_suspicious,
+                )
             rpd = get_rpd_status(cfg)
             detail = svc.get_file_detail(stem)
             if out.get("suspicious_blocked"):

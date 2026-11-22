@@ -2777,6 +2777,20 @@ def _parse_json(text: str) -> dict:
     return json.loads(t)
 
 
+def _effective_semaphore_limit(
+    cfg: dict | None,
+    scaling: dict,
+    *,
+    requested_workers: int | None = None,
+) -> int:
+    """Tính số slot semaphore gọi API đồng thời, đảm bảo đủ chỗ khi chạy song song label + extract."""
+    base_limit = max(1, int(scaling.get("max_concurrent_calls") or 1))
+    eff_workers = max(int(scaling.get("recommended_workers") or 1), int(requested_workers or 0))
+    if cfg and cfg.get("parallel_label_extract", True):
+        return max(base_limit, eff_workers * 2)
+    return base_limit
+
+
 class BaseClient:
     model = "base"
     _semaphore: threading.Semaphore | None = None
@@ -2787,7 +2801,7 @@ class BaseClient:
         self.cfg = cfg
         from ..config import get_pool_scaling
         scaling = get_pool_scaling(cfg)
-        limit = max(1, int(scaling["max_concurrent_calls"]))
+        limit = _effective_semaphore_limit(cfg, scaling)
         with BaseClient._sem_lock:
             if BaseClient._semaphore is None or BaseClient._sem_limit != limit:
                 BaseClient._semaphore = threading.Semaphore(limit)

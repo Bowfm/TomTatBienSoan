@@ -160,3 +160,31 @@ class MockClient(BaseClient):
     def _mock_judge(self, ctx, attempt):
         return {"relevance": 4.5, "coherence": 4.5, "consistency": 5, "fluency": 4.5,
                 "issues": [], "summary": "Giả lập (--mock): không chấm thật."}
+
+    def _mock_distill_rules(self, ctx, attempt):
+        corrs = ctx.get("label_corrections") or []
+        label_rules: list[str] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for c in corrs:
+            ai_g = str(c.get("ai_guessed") or "").strip()
+            hum = str(c.get("human_approved") or "").strip()
+            if hum in STYLES and ai_g and ai_g != hum and (ai_g, hum) not in seen_pairs:
+                seen_pairs.add((ai_g, hum))
+                label_rules.append(
+                    f"Phân biệt kỹ ranh giới `{ai_g}` vs `{hum}`: ưu tiên chốt `{hum}` khi giọng văn và cấu trúc tương đồng mẫu đã duyệt."
+                )
+            if len(label_rules) >= 5:
+                break
+        if not label_rules:
+            label_rules = [
+                "Ưu tiên căn cứ vào mục đích giao tiếp chủ đạo của toàn văn bản thay vì một vài từ khóa đơn lẻ."
+            ]
+        abstract_rules = [
+            "Giữ nguyên thuật ngữ và con số của bản gốc, gom nhóm các mục liệt kê dài để đảm bảo B/T <= 60% ngay lần đầu.",
+        ]
+        return {
+            "label_rules": label_rules,
+            "abstract_rules": abstract_rules,
+            "style_rules": {s: [] for s in STYLES},
+            "summary": f"Giả lập (--mock): đã đúc kết {len(label_rules)} quy tắc nhãn và {len(abstract_rules)} quy tắc biên soạn.",
+        }

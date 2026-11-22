@@ -5,6 +5,7 @@ from flask import Blueprint, current_app, jsonify, request
 
 from ...docx_io import DocxError
 from ...services.file_service import FileService
+from ...state import DONE_STATUSES
 from ...textutil import nfc
 
 bp = Blueprint("review", __name__)
@@ -69,6 +70,47 @@ def api_assemble(stem: str):
     except FileNotFoundError as exc:
         return jsonify({"error": str(exc)}), 404
     except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@bp.post("/api/file/<stem>/units/split")
+def api_split_unit(stem: str):
+    """Tách thủ công 1 đơn vị câu thành 2 đơn vị trong units.json (chặn nếu file đang chạy AI)."""
+    err_running = _check_not_running(stem)
+    if err_running:
+        return jsonify({"error": err_running, "already_running": True}), 409
+
+    svc = _service()
+    payload = request.get_json(force=True) or {}
+    try:
+        doc_n = int(payload.get("doc", 1))
+        unit_id = int(payload.get("unit_id", 0))
+        split_pos = int(payload.get("split_pos", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Tham số doc / unit_id / split_pos không hợp lệ."}), 400
+    try:
+        res = svc.split_unit(stem=stem, doc_n=doc_n, unit_id=unit_id, split_pos=split_pos)
+        return jsonify(res)
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except (ValueError, DocxError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@bp.post("/api/file/<stem>/units/resplit")
+def api_resplit_units(stem: str):
+    """Chạy lại bộ tách câu từ file .docx gốc (giữ nguyên bản nháp & tự động ánh xạ lại selections)."""
+    err_running = _check_not_running(stem)
+    if err_running:
+        return jsonify({"error": err_running, "already_running": True}), 409
+
+    svc = _service()
+    try:
+        res = svc.resplit_units_from_docx(stem=stem)
+        return jsonify(res)
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except (ValueError, DocxError) as exc:
         return jsonify({"error": str(exc)}), 400
 
 
@@ -219,8 +261,29 @@ def api_suspicious_decision(stem: str):
     svc = _service()
     payload = request.get_json(silent=True) or {}
     decision = payload.get("decision", "")
+    note = str(payload.get("note") or "")
+    enqueue_batch = bool(payload.get("enqueue_batch", True))
     try:
-        res = svc.set_suspicious_decision(stem, str(decision or ""))
+        res = svc.set_suspicious_decision(stem, str(decision or ""), note=note)
+        mgr = current_app.config.get("TOMTAT_BATCH_MGR")
+        if mgr is not None:
+            st = res.get("state") or {}
+            st_status = str(st.get("status") or "")
+            if (
+                res.get("suspicious_decision") == "valid"
+                and enqueue_batch
+                and st_status not in DONE_STATUSES
+                and hasattr(mgr, "enqueue_batch_stem")
+            ):
+                eq = mgr.enqueue_batch_stem(stem)
+                res["enqueued_in_batch"] = bool(eq.get("enqueued_in_batch"))
+                res["batch_active"] = bool(eq.get("batch_active"))
+            elif res.get("suspicious_decision") == "invalid":
+                with mgr.lock:
+                    if stem in getattr(mgr, "skipped_suspicious_stems", []):
+                        mgr.skipped_suspicious_stems = [
+                            s for s in mgr.skipped_suspicious_stems if s != stem
+                        ]
         return jsonify(res)
     except FileNotFoundError as exc:
         return jsonify({"error": str(exc)}), 404

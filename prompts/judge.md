@@ -1,6 +1,31 @@
+## BẢN BIÊN SOẠN CẦN CHẤM ({{ abstract_words }} từ)
+{{ abstract }}
+
+{% if merged_source %}
+## VĂN BẢN GỐC KÈM ĐÁNH DẤU BẢN TRÍCH CHỌN (Các phần trong `【...】` là Bản trích chọn)
+{{ merged_source }}
+{% else %}
+## BẢN TRÍCH CHỌN
+{{ extract }}
+
+## VĂN BẢN GỐC
+{{ source_text }}
+{% endif %}
+
+## THÔNG TIN BÀI CẦN CHẤM
+- Phong cách đã gán: **{{ style }}**
+- Loại bài: **{{ "Đa văn bản (" ~ ((docs or []) | length) ~ " văn bản độc lập)" if (docs or []) | length > 1 else "Đơn văn bản" }}**
+{% if query %}
+
+## CÂU TRUY VẤN (QUERY) CẦN TRẢ LỜI
+{{ query }}
+{% endif %}
+
+---
+
 # NHIỆM VỤ: BƯỚC 5 (TÙY CHỌN) - CHẤM ĐIỂM G-EVAL VÀ SOÁT LỖI NỘI DUNG
 
-Bạn đóng vai giám khảo độc lập, nghiêm khắc chấm chất lượng **Bản biên soạn** so với **Văn bản gốc** và **Bản trích chọn** theo chuẩn G-Eval (4 tiêu chí, thang 1.0–5.0, bước 0.5).
+Bạn đóng vai giám khảo độc lập, nghiêm khắc chấm chất lượng **Bản biên soạn** ở trên so với **Văn bản gốc** và **Bản trích chọn** theo chuẩn G-Eval (4 tiêu chí, thang 1.0–5.0, bước 0.5).
 KHÔNG mặc định cho điểm cao (4.5–5.0) nếu chưa rà soát từng câu; phải tìm lỗi và đối chiếu bằng chứng trước, sau đó mới chốt điểm.
 
 ## QUY TRÌNH KIỂM TRA BẮT BUỘC (THỰC HIỆN THEO ĐÚNG THỨ TỰ)
@@ -33,26 +58,3 @@ KHÔNG mặc định cho điểm cao (4.5–5.0) nếu chưa rà soát từng c�
 1. Điền **`issues`** TRƯỚC: Liệt kê từng lỗi theo mẫu `"[Tên tiêu chí] chỗ sai -> cách sửa ngắn gọn"` (nếu hoàn hảo trả về `[]`).
 2. Điền **`summary`**: Nhận xét đối chiếu ngắn gọn cả 4 tiêu chí.
 3. Cuối cùng mới chốt 4 điểm số `relevance`, `coherence`, `consistency`, `fluency` nhất quán chặt chẽ với `issues` và `summary`.
-
-## THÔNG TIN BÀI CẦN CHẤM
-- Phong cách đã gán: **{{ style }}**
-- Loại bài: **{{ "Đa văn bản (" ~ ((docs or []) | length) ~ " văn bản độc lập)" if (docs or []) | length > 1 else "Đơn văn bản" }}**
-{% if query %}
-
-## CÂU TRUY VẤN (QUERY) CẦN TRẢ LỜI
-{{ query }}
-{% endif %}
-
-## BẢN BIÊN SOẠN CẦN CHẤM ({{ abstract_words }} từ)
-{{ abstract }}
-
-{% if merged_source %}
-## VĂN BẢN GỐC KÈM ĐÁNH DẤU BẢN TRÍCH CHỌN (Các phần trong `【...】` là Bản trích chọn)
-{{ merged_source }}
-{% else %}
-## BẢN TRÍCH CHỌN
-{{ extract }}
-
-## VĂN BẢN GỐC
-{{ source_text }}
-{% endif %}

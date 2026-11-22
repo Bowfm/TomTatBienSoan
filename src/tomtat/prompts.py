@@ -115,6 +115,35 @@ JUDGE_SCHEMA = {
     "required": ["issues", "summary", "relevance", "coherence", "consistency", "fluency"],
 }
 
+DISTILL_RULES_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "label_rules": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Tối đa 10 quy tắc ngắn gọn (1 câu/mục) phân biệt 5 phong cách chức năng rút ra từ các ca người duyệt đã sửa nhãn.",
+        },
+        "abstract_rules": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Tối đa 8 quy tắc ngắn gọn về hành văn, độ súc tích và cách gom ý khi biên soạn rút ra từ các bài đã duyệt/chỉnh sửa.",
+        },
+        "style_rules": {
+            "type": "object",
+            "description": "Quy tắc bổ sung riêng theo từng phong cách chức năng (tối đa 3 mục/phong cách).",
+            "properties": {
+                s: {"type": "array", "items": {"type": "string"}}
+                for s in STYLES
+            },
+        },
+        "summary": {
+            "type": "string",
+            "description": "Tóm tắt ngắn 1-2 câu về những kinh nghiệm cốt lõi vừa đúc kết được.",
+        },
+    },
+    "required": ["label_rules", "abstract_rules", "summary"],
+}
+
 
 class PromptRenderer:
     def __init__(self, prompts_dir: Path):

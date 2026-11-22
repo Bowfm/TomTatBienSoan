@@ -48,6 +48,7 @@ from .suspicious import (
     SUSPICIOUS_DECISION_VALID,
     VI_STOPWORDS,
     check_suspicious_document,
+    evaluate_suspicious_rules,
     normalize_suspicious_decision,
     resolve_suspicious_status,
     sync_suspicious_state,
@@ -85,6 +86,7 @@ __all__ = [
     "quality_key",
     # Suspicious re-exports
     "check_suspicious_document",
+    "evaluate_suspicious_rules",
     "normalize_suspicious_decision",
     "resolve_suspicious_status",
     "sync_suspicious_state",

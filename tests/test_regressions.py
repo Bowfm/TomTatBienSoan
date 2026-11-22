@@ -559,6 +559,7 @@ def test_bug_016_payload_qps_429_does_not_exhaust_keys_and_falls_back_cleanly(tm
     cfg["gemini"]["backoff_max_s"] = 0.0
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["reserve_lite_until_non_lite_exhausted"] = False  # test fallback QPS xuyên suốt cả 5 model gồm *-lite
 
     client = GeminiClient(cfg, keys)
     client_map: dict[str, object] = {}
@@ -1928,6 +1929,7 @@ def test_bug_022_timeout_escalates_evicts_client_and_falls_back_across_models(tm
     }
     cfg["gemini"]["max_timeouts_per_model"] = 2
     cfg["gemini"]["prioritize_primary_model_rpd"] = False  # test cơ chế fallback theo ngưỡng khi tắt ưu tiên cạn RPD model chính
+    cfg["gemini"]["reserve_lite_until_non_lite_exhausted"] = False  # test fallback timeout xuyên suốt cả 5 model gồm *-lite
 
     client = GeminiClient(cfg, keys)
     created_clients: list[tuple[str, object]] = []
@@ -2889,6 +2891,7 @@ def test_bug_027_503_circuit_breaker_and_outage_cooldown_saves_rpd(tmp_path, mon
     cfg["gemini"]["max_transient_per_model"] = 8
     cfg["gemini"]["model_outage_threshold"] = 5
     cfg["gemini"]["model_outage_cooldown_s"] = 1.2
+    cfg["gemini"]["prioritize_primary_model_rpd"] = False  # test mạch ngắt bão 503 khi không ép quét cạn toàn bộ 58 key model chính
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["qps_global_cooldown_s"] = 0.0
 
@@ -4764,7 +4767,7 @@ def test_bug_036_config_thinking_level_and_deadline_helpers(monkeypatch, tmp_pat
     assert float(g["model_timeout_outage_cooldown_s"]) >= 60
     assert g["thinking_level"] == {
         "label": "low",
-        "extract": "low",
+        "extract": "medium",
         "abstract": "medium",
         "judge": "low",
     }
@@ -4785,10 +4788,10 @@ def test_bug_036_config_thinking_level_and_deadline_helpers(monkeypatch, tmp_pat
     assert _is_server_deadline_exceeded(exc_read) is False
 
     client = GeminiClient(cfg, ["AIzaFakeKeyForTest036"])
-    # Free Tier sạch: label/extract/judge=low (giảm latency đồng bộ), abstract=medium giữ chất lượng biên soạn
+    # Free Tier sạch: label/judge=low (giảm latency đồng bộ), extract/abstract=medium giữ chất lượng trích chọn & biên soạn
     for model_name in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"):
         assert client._gen_config("label", model_name)["thinking_level"] == "low"
-        assert client._gen_config("extract", model_name)["thinking_level"] == "low"
+        assert client._gen_config("extract", model_name)["thinking_level"] == "medium"
         assert client._gen_config("abstract", model_name)["thinking_level"] == "medium"
         assert client._gen_config("judge", model_name)["thinking_level"] == "low"
     # Flash-Lite nâng riêng abstract lên low khi fallback sâu, còn judge/label/extract vẫn giữ minimal gốc nếu không override
@@ -5864,6 +5867,7 @@ def test_bug_040_regional_per_minute_429_does_not_exhaust_keys_across_models(tmp
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["reserve_lite_until_non_lite_exhausted"] = False  # test 429 regional RPM xuyên suốt cả 5 model gồm *-lite
 
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
@@ -6345,6 +6349,7 @@ def test_bug_040_per_pair_cooldown_fast_fallback_skip_and_recovery_under_prod_co
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["reserve_lite_until_non_lite_exhausted"] = False  # test cooldown & recovery xuyên suốt cả 5 model gồm *-lite
 
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
@@ -6455,6 +6460,7 @@ def test_bug_040_per_pair_cooldown_fast_fallback_skip_and_recovery_under_prod_co
     cfg_pure["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg_pure["gemini"]["max_rounds_per_model"] = 3
     cfg_pure["gemini"]["max_errors_per_call"] = 0
+    cfg_pure["gemini"]["reserve_lite_until_non_lite_exhausted"] = False  # test cooldown thuần xuyên suốt cả 5 model gồm *-lite
     client_pure = GeminiClient(cfg_pure, keys)
     monkeypatch.setattr(client_pure, "_get_or_create_client", lambda k: object())
     client_ref = client_pure
@@ -6732,6 +6738,7 @@ def test_bug_040_concurrent_workers_permanent_regional_429_bounded_recovery(tmp_
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["reserve_lite_until_non_lite_exhausted"] = False  # test 3 luồng đồng thời xuyên suốt cả 5 model gồm *-lite
 
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
@@ -7076,6 +7083,7 @@ def test_bug_040_concurrent_workers_identical_payload_backoff_no_wait_amplificat
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["reserve_lite_until_non_lite_exhausted"] = False  # test 3 luồng đồng thời xuyên suốt cả 5 model gồm *-lite
 
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
@@ -10393,13 +10401,17 @@ def test_bug_052_clean_traffic_no_prompt_mutation_zero_quota_quarantine_and_caps
     assert raw_cfg["max_workers"] == 3
     assert g_raw["payload_differentiation"] is False
     assert g_raw["stop_at_local_ok_rpd"] is True
-    assert g_raw["max_errors_per_call"] == 20
-    assert g_raw["prioritize_primary_model_rpd"] is False
+    # BUG-061: theo yêu cầu ưu tiên chất lượng (dùng hết Hydrogen trước, khóa *-lite khi non-lite còn RPD),
+    # max_errors_per_call chuyển sang "auto" (tự giãn theo số key khi ưu tiên model chính, vẫn chặn bão lỗi vô hạn;
+    # giá trị số nguyên tường minh như 4 ở mục 5 bên dưới vẫn được tuân thủ tuyệt đối).
+    assert g_raw["max_errors_per_call"] == "auto"
+    assert g_raw["prioritize_primary_model_rpd"] is True
+    assert g_raw["reserve_lite_until_non_lite_exhausted"] is True
     assert g_raw["background_execution"] == "never"
     assert g_raw["background_models"] == []
     assert g_raw["max_rounds_per_model"] == 2
     assert float(g_raw["global_min_dispatch_interval_s"]) >= 3.0
-    assert g_raw["thinking_level"] == {"label": "low", "extract": "low", "abstract": "medium", "judge": "low"}
+    assert g_raw["thinking_level"] == {"label": "low", "extract": "medium", "abstract": "medium", "judge": "low"}
 
     real_keys_file = PROJECT_ROOT / "api_keys.txt"
     if real_keys_file.exists():

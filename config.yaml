@@ -19,10 +19,13 @@ gemini:
     - gemini-3.6-flash            # Cấp 3: Gemini 3.6 Flash (20 RPD, 5 RPM)
     - gemini-3.5-flash-lite       # Cấp 4 (Chủ lực cày số lượng): Gemini 3.5 Flash Lite (500 RPD, 15 RPM)
     - gemini-3.1-flash-lite       # Cấp 5 (Dự phòng số lượng): Gemini 3.1 Flash Lite (500 RPD, 15 RPM)
-  model_by_step:                  # Cho phép tách model riêng theo bước (judge dùng Flash-Lite 500 RPD/key để giữ quota 20 RPD cho biên soạn)
+  model_by_step:                  # Cho phép tách model riêng theo bước (judge & distill_rules dùng Flash-Lite 500 RPD/key để giữ quota 20 RPD cho biên soạn)
     judge: gemini-3.5-flash-lite
+    distill_rules: gemini-3.5-flash-lite
   fallback_models_by_step:        # Chuỗi dự phòng riêng theo bước (nếu không khai báo sẽ tự cắt từ chuỗi chính)
     judge:
+      - gemini-3.1-flash-lite
+    distill_rules:
       - gemini-3.1-flash-lite
   rpd_limits:                     # Giới hạn số requests/ngày (RPD) trên mỗi API key của từng model:
     gemini-4-hydrogen: 20
@@ -49,11 +52,16 @@ gemini:
     gemini-3.6-flash: 360         # Tối đa 6 phút
     gemini-3.5-flash-lite: 180    # Tối đa 3 phút
     gemini-3.1-flash-lite: 180    # Tối đa 3 phút
+  timeout_s_by_step:              # Trần timeout gọn hơn cho các bước nhẹ (label/extract) để không treo 420–600s khi model nghẽn; giữ nguyên trần rộng cho abstract
+    label: 120
+    extract: 210
   max_timeouts_per_model: 2       # tối đa số lần lỗi timeout mạng/server trên cùng 1 model trước khi trượt model kế tiếp (0 = không giới hạn)
-  prioritize_primary_model_rpd: false  # false: lỗi timeout/QPS quá ngưỡng thì trượt xuống model dự phòng sạch thay vì cố quét cạn mọi key trên 1 model
+  prioritize_primary_model_rpd: true   # true: ưu tiên chất lượng — giữ model chính (gemini-4-hydrogen) dùng trần 600s, không hạ cấp slow_step/503 sớm; chỉ tạm trượt sang 3.8/3.6 nếu TẤT CẢ key Hydrogen đều bị 503/timeout
+  reserve_lite_until_non_lite_exhausted: true  # true: với các bước chính (label/extract/abstract), TUYỆT ĐỐI không dùng nhóm *-lite khi các model non-lite (Hydrogen/3.8/3.6) vẫn còn RPD; chỉ mở khóa *-lite khi toàn bộ model non-lite đều cạn RPD (riêng bước judge vẫn dùng *-lite theo model_by_step)
   payload_differentiation: false  # false: luôn giữ nguyên prompt tự nhiên gửi Google, không chèn thẻ ngữ cảnh giả hay đảo thứ tự mục
+  inline_system_instruction: true # true: gộp nguyên tắc hệ thống vào cuối input (sau nội dung văn bản gốc riêng biệt) và bỏ trường system_instruction tĩnh để tránh Google gom hash QPS chéo mọi file/model/key
   stop_at_local_ok_rpd: true      # true: tự dừng gọi (key, model) khi đã đủ số lượt 200 OK trong chu kỳ PT để tránh bắn thêm 3 lượt bị từ chối 429
-  max_errors_per_call: 20         # trần cứng số lỗi retry/QPS/503/timeout tối đa cho 1 lượt gọi bước (chống bão 100-230 request lỗi/file; 0 = không giới hạn)
+  max_errors_per_call: auto       # "auto": tự cân bằng theo số key khi ưu tiên model chính (max(20, số_key + 15)) để đủ quét hết mọi key Hydrogen + 3.8/3.6 mà vẫn chặn bão lỗi vô hạn; đặt số nguyên cụ thể (vd 20) để cố định, 0 = không giới hạn
   background_execution: never     # "never": gọi đồng bộ store=False gọn nhẹ (không polling interactions.get và tránh lỗi ẩn 429 nền)
   background_min_timeout_s: 540   # ngưỡng timeout (giây) nếu bật chế độ background_execution: auto
   background_poll_interval_s: 3.0 # chu kỳ thăm dò kết quả khi chạy nền (giây)
@@ -64,8 +72,12 @@ gemini:
   model_timeout_outage_threshold: 2   # số lần timeout/504 liên tiếp trên cùng 1 model để tạm hạ nhiệt model cho cả pool luồng
   model_timeout_outage_cooldown_s: 180 # thời gian tạm hạ nhiệt model đang treo timeout/504 (giây) trước khi thử thăm dò lại
   max_transient_per_model: 6      # tối đa số lần lỗi 503/tạm thời liên tiếp trên cùng 1 model cho mỗi lượt gọi trước khi tạm trượt model kế tiếp (tiết kiệm RPD khi model chính nghẽn; 0 = không giới hạn)
-  model_outage_threshold: 5       # số lỗi 503 liên tiếp trên toàn pool để tạm hạ nhiệt model cho cả pool luồng (tránh nối đuôi đốt RPD)
-  model_outage_cooldown_s: 30     # thời gian tạm hạ nhiệt model đang bão 503 (giây) trước khi thử thăm dò lại
+  model_outage_threshold: 3       # số lỗi 503 liên tiếp trên toàn pool để tạm hạ nhiệt model cho cả pool luồng (ngắt nhanh hơn khi model nghẽn bão 503)
+  model_outage_cooldown_s: 90     # thời gian tạm hạ nhiệt gốc (giây) cho model đang bão 503 (tự leo thang 90s->180s->300s nếu vẫn nghẽn, reset ngay khi có 200 OK)
+  slow_step_threshold_s:          # Ngưỡng phản hồi quá chậm (giây) riêng cho các bước nhẹ (label/extract): nếu model chính nghẽn hàng đợi vượt ngưỡng này, tạm ưu tiên model dự phòng nhanh hơn cho bước nhẹ và giữ nguyên model chính cho bước abstract
+    label: 50
+    extract: 100
+  slow_step_cooldown_s: 300       # thời gian (giây) tạm chuyển bước nhẹ sang model nhanh hơn khi model đang quá chậm (0 = tắt)
   global_min_dispatch_interval_s: 3.0  # giãn nhịp tối thiểu (giây) giữa mọi lượt gửi API trên toàn bộ các luồng (giảm burst gây 429 QPS tự nhiên)
   qps_global_cooldown_s: 20       # thời gian hạ nhiệt cổng chung tối đa (giây) khi gặp 429 QPS
   max_qps_recovery_rounds: 1      # tối đa 1 vòng phục hồi sau khi hạ nhiệt cổng 429 QPS (tránh quét lặp nhiều vòng gây bão lỗi)
@@ -76,7 +88,7 @@ gemini:
   temperature: null               # null = để mặc định của model
   thinking_level:                 # Mức suy nghĩ cân bằng tốc độ & chất lượng cho Gemini 3.x / 4.x (tránh treo timeout đồng bộ); không tự ép lên *-lite
     label: low                    # Gán nhãn phong cách dùng low để phản hồi nhanh (tránh chờ 100-250s và giảm trùng QPS)
-    extract: low                  # Chọn ID câu dùng low cho nhanh và gọn
+    extract: medium               # Trích chọn ID câu dùng medium để chọn ý chính/đa văn bản và bám ngân sách số từ tốt hơn
     abstract: medium              # Biên soạn giữ medium để bảo toàn chất lượng viết tóm tắt
     judge: low
   thinking_level_by_model:        # Nâng riêng bước biên soạn (abstract) trên nhóm *-lite lên low nếu phải fallback sâu; giữ judge/các bước nhẹ ở minimal
@@ -94,6 +106,9 @@ gemini:
 
 workers: 3      # chạy 3 luồng file song song để đẩy nhanh tốc độ; vẫn có pacing <= 60/min_interval_s RPM/key và giãn nhịp global_min_dispatch_interval_s
 max_workers: 3  # TRẦN CỨNG: giao diện / API / CLI không thể chạy quá số luồng này (kể cả khi workers: auto)
+parallel_label_extract: true  # chạy song song bước Gán nhãn (label) và Trích chọn (extract) cho cùng 1 file vì 2 bước độc lập nhau (giảm ~40% thời gian chờ)
+batch_auto_retries: 3         # số vòng tự động chạy lại tối đa cho các file bị lỗi tạm thời (429 QPS, 503, timeout...) trong batch để hoàn thành 100% danh sách
+batch_retry_cooldown_s: 3.0   # thời gian nghỉ ngắn (giây) trước mỗi vòng tự động chạy lại các file lỗi để cổng API hạ nhiệt
 
 # ---------------- Đếm từ ----------------
 word_count:

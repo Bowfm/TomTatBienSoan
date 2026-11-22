@@ -9,6 +9,7 @@ let _stopFileHandler = null;
 export const STEP_SHORT_VI = {
   inspect: "Đọc cấu trúc",
   label: "Gán nhãn",
+  label_extract: "Gán nhãn & Trích chọn",
   extract: "Trích chọn",
   extract_abstract: "Trích & Biên soạn",
   from_extract: "Từ Trích chọn → hết",
@@ -117,7 +118,7 @@ export function isApprovedStatus(st) {
 }
 
 export function isRowSuspiciousBlocked(r) {
-  return Boolean(r && r.is_suspicious && r.suspicious_decision !== "valid");
+  return Boolean(r && ((r.is_suspicious && r.suspicious_decision !== "valid") || r.suspicious_decision === "invalid"));
 }
 
 export function pendingFiles() {
@@ -126,7 +127,7 @@ export function pendingFiles() {
     if (isApprovedStatus(r.status)) return false;
     if (!f) return true;
     if (f === "__suspicious_pending__") return Boolean(r.is_suspicious && !r.suspicious_decision);
-    if (f === "__suspicious_invalid__") return Boolean(r.is_suspicious && r.suspicious_decision === "invalid");
+    if (f === "__suspicious_invalid__") return Boolean(r.suspicious_decision === "invalid");
     return r.status === f;
   });
   return sortFiles(list);
@@ -284,6 +285,15 @@ export async function loadFileList(keepCurrent = true) {
     });
     renderRpdStatus(fallbackRpd);
   }
+  const memBtn = $("btn-memory-modal");
+  if (memBtn) {
+    const ms = data.memory_stats || {};
+    const rulesN = Number(ms.distilled_rules_count || 0);
+    const rulesOn = ms.distilled_rules_enabled !== false;
+    const learnedN = Number(data.learned_count || ms.total_approved_learned || 0);
+    const extra = rulesN > 0 && rulesOn ? ` · ${rulesN} quy tắc` : "";
+    memBtn.textContent = learnedN > 0 ? `🧠 Bộ nhớ (${learnedN}${extra})` : "🧠 Bộ nhớ học";
+  }
   const badge = $("mode-badge");
   if (badge) {
     if (data.mock || !data.has_api_key) {
@@ -362,7 +372,7 @@ function buildFileItemState(r, defaultPillText) {
       : stepVi
         ? `⏳ Chờ lượt${qPos ? ` #${qPos}` : ""} (${stepVi})`
         : `⏳ Chờ lượt${qPos ? ` #${qPos}` : ""}...`;
-  } else if (isSusp && suspDecision === "invalid" && !isApprovedStatus(r.status)) {
+  } else if (suspDecision === "invalid" && !isApprovedStatus(r.status)) {
     pillClass = "st-suspicious-invalid";
     pillText = "⛔ Đã hủy";
   } else if (isSusp && !suspDecision && r.status === "chua_xu_ly") {
@@ -372,13 +382,14 @@ function buildFileItemState(r, defaultPillText) {
   const stopItemHtml = isBusy
     ? `<button type="button" class="btn-stop-item" data-stop-stem="${escapeHtml(stem)}" title="${isStopping ? "Đang dừng..." : isQueued ? `Hủy chờ lượt AI cho ${escapeHtml(r.file)}` : `Dừng chạy AI cho ${escapeHtml(r.file)}`}" ${isStopping ? "disabled" : ""}>${isStopping ? "⏳" : "⏹"}</button>`
     : "";
-  const reasonsHint = (r.suspicious_reasons || []).join("; ") || "File có dấu hiệu lỗi cần hủy";
+  const reasonsHint = (r.suspicious_reasons || []).join("; ") || r.suspicious_note || "File có dấu hiệu lỗi cần hủy";
   let suspBadge = "";
-  if (isSusp) {
+  if (suspDecision === "invalid") {
+    const manualTag = !isSusp ? " (thủ công)" : "";
+    suspBadge = `<span class="badge-suspicious-invalid" title="Đã đánh dấu không hợp lệ / hủy bài${manualTag} — không chạy AI. Lý do: ${escapeHtml(reasonsHint)}">⛔ Hủy bài</span>`;
+  } else if (isSusp) {
     if (suspDecision === "valid") {
       suspBadge = `<span class="badge-suspicious-valid" title="Đã xem và xác nhận hợp lệ (được phép chạy AI). Cảnh báo ban đầu: ${escapeHtml(reasonsHint)}">✓ Hợp lệ</span>`;
-    } else if (suspDecision === "invalid") {
-      suspBadge = `<span class="badge-suspicious-invalid" title="Đã đánh dấu không hợp lệ / hủy bài — không chạy AI. Lý do: ${escapeHtml(reasonsHint)}">⛔ Hủy bài</span>`;
     } else {
       suspBadge = `<span class="badge-suspicious" title="Không chạy tự động — bấm để xem nội dung và quyết định hợp lệ hay hủy: ${escapeHtml(reasonsHint)}">⚠️ Nghi hủy</span>`;
     }

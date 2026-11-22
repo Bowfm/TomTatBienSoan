@@ -5,14 +5,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Duyệt Tóm tắt - Biên soạn</title>
-  <link rel="stylesheet" href="/static/app.css?v=20261122d">
+  <link rel="stylesheet" href="/static/app.css?v=20261123a">
 </head>
 
 <body>
   <header class="topbar">
     <div class="brand">
       <strong>Tóm tắt – Biên soạn</strong>
-      <span id="mode-badge" class="badge"></span>
+      <span id="mode-badge" class="badge mode-badge-clickable" role="button" tabindex="0"
+        title="Bấm để mở hộp thoại Bộ nhớ tự học &amp; Sổ tay quy tắc"></span>
     </div>
     <div class="shortcuts-hint">
       Phím tắt: <kbd>Alt+↑/↓</kbd> chuyển nhanh giữa các file
@@ -20,6 +21,9 @@
     <div class="top-actions">
       <button id="btn-self-update" class="btn" title="Tải bản cập nhật code & prompt mới nhất từ GitHub">🔄 Cập
         nhật</button>
+      <button id="btn-memory-modal" class="btn"
+        title="Xem kho bài tự học, đúc kết sổ tay quy tắc (Flash-Lite, 0 RPD model chính) và thống kê tự học file nghi hủy">🧠
+        Bộ nhớ học</button>
       <button id="btn-logs" class="btn">📋 Xem log AI</button>
       <button id="btn-preview" class="btn">Xem trước bảng cuối</button>
       <button id="btn-approve" class="btn btn-primary">Duyệt &amp; Ghi .docx</button>
@@ -158,6 +162,9 @@
             </div>
             <div class="status-box">
               Trạng thái: <span id="cur-status" class="status-pill"></span>
+              <button id="btn-manual-discard" type="button" class="btn btn-sm btn-susp-invalid hidden"
+                title="Đánh dấu file này không hợp lệ / hủy bài và ghi vào lịch sử tự học để tự cảnh báo ở các lần sau">⛔
+                Đánh dấu hủy</button>
             </div>
           </div>
           <div id="flags-box" class="flags-box hidden"></div>
@@ -205,7 +212,11 @@
             <div class="card">
               <div class="section-head">
                 <h3>Văn bản gốc (tick câu để đưa vào bản trích chọn)</h3>
-                <span class="muted" id="budget-hint"></span>
+                <div class="source-head-actions">
+                  <span class="muted" id="budget-hint"></span>
+                  <button id="btn-resplit-units" type="button" class="btn btn-sm"
+                    title="Chạy lại bộ tách câu mới từ file .docx gốc (giữ nguyên bản nháp hiện tại)">↻ Tách lại câu</button>
+                </div>
               </div>
               <div id="docs-container" class="docs-container"></div>
             </div>

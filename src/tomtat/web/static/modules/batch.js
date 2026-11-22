@@ -7,11 +7,13 @@ import {
   syncRerunButtonsState,
 } from "./editor.js";
 import {
+  isApprovedStatus,
   isRowSuspiciousBlocked,
   loadFileList,
   pendingFiles,
   renderFileList,
   renderRpdStatus,
+  sortFiles,
   syncPoolScalingUI,
   syncRunningProgressBar,
 } from "./sidebar.js";
@@ -72,7 +74,8 @@ export async function uploadFiles(fileList, overwrite = false) {
     const isUploadedSuspBlocked = (s) => suspSet.has(s) || isRowSuspiciousBlocked(rowByStem.get(s));
 
     if (data.stems && data.stems.length > 0) {
-      const orderedStems = pendingFiles()
+      const allPendingRows = sortFiles((store.FILES || []).filter((r) => !isApprovedStatus(r.status)));
+      const orderedStems = allPendingRows
         .map((r) => r.file.replace(/\.docx$/i, ""))
         .filter((s) => data.stems.includes(s));
       const allOrdered = orderedStems.length
@@ -91,10 +94,10 @@ export async function uploadFiles(fileList, overwrite = false) {
 
       if (runNow) {
         if (runnableStems.length > 0) {
-          await runBatchOnServer(runnableStems, useMock);
+          await runBatchOnServer(allOrdered, useMock);
           if (heldSuspStems.length > 0) {
             showToast(
-              `⚠️ Đã bỏ qua tự động chạy AI cho ${heldSuspStems.length} file nghi hủy (${heldSuspStems.map((s) => `${s}.docx`).join(", ")}). Hãy xem từng file và tự quyết định hợp lệ!`,
+              `⚠️ Đã bỏ qua tự động chạy AI cho ${heldSuspStems.length} file nghi hủy (${heldSuspStems.map((s) => `${s}.docx`).join(", ")}). Khi bạn xem và chọn Hợp lệ, file sẽ tự chạy luôn!`,
               "warn"
             );
           }
@@ -308,8 +311,16 @@ export async function handleBatchStatus(st) {
     const maxW = Number(st.allowed_workers || store.ALLOWED_WORKERS || 0);
     const slotText = maxW > 0 ? `${store.RUNNING_STEMS.size}/${maxW}` : `${store.RUNNING_STEMS.size}`;
     const queuedSuffix = queuedList ? ` · Chờ lượt: ${queuedList}` : "";
+    const retryRound = Number(st.retry_round || 0);
+    const pendingRetryCnt = Number(st.pending_retry_count || 0);
+    const retrySuffix =
+      retryRound > 0
+        ? ` · Tự chạy bù lỗi vòng ${retryRound}`
+        : pendingRetryCnt > 0
+          ? ` · Sẽ tự chạy bù ${pendingRetryCnt} file lỗi`
+          : "";
     setBatchProgress(
-      `⏳ Đang chạy song song ${slotText} luồng (${st.done_count + st.err_count}/${st.total} xong) — Đang xử lý: ${activeList || "..."}${queuedSuffix}`
+      `⏳ Đang chạy song song ${slotText} luồng (${st.done_count + st.err_count}/${st.total} xong)${retrySuffix} — Đang xử lý: ${activeList || "..."}${queuedSuffix}`
     );
     syncRerunButtonsState();
 
@@ -511,8 +522,14 @@ export function startBatchPolling() {
 export async function runPendingFiles() {
   const useMock = $("chk-mock") ? $("chk-mock").checked : false;
   await loadFileList(true);
-  const unprocessed = pendingFiles().filter(
-    (r) => r.status === "chua_xu_ly" || r.status === "loi" || r.status === "dang_lam_do" || r.status === "can_xu_ly_tay"
+  // Quét toàn bộ file chưa duyệt (không bị giới hạn bởi bộ lọc #filter-status hiện tại trên sidebar)
+  const allUnapproved = sortFiles((store.FILES || []).filter((r) => !isApprovedStatus(r.status)));
+  const unprocessed = allUnapproved.filter(
+    (r) =>
+      r.status === "chua_xu_ly" ||
+      r.status === "loi" ||
+      r.status === "dang_lam_do" ||
+      r.status === "can_xu_ly_tay"
   );
   const suspBlocked = unprocessed.filter((r) => isRowSuspiciousBlocked(r));
   const candidates = unprocessed
@@ -535,10 +552,12 @@ export async function runPendingFiles() {
     showToast("Các file chưa xử lý đều đang được AI xử lý!");
     return;
   }
-  await runBatchOnServer(todo, useMock);
+  const suspBlockedStems = suspBlocked.map((r) => r.file.replace(/\.docx$/i, ""));
+  const batchTargets = [...todo, ...suspBlockedStems.filter((s) => !todo.includes(s))];
+  await runBatchOnServer(batchTargets, useMock);
   if (suspBlocked.length > 0) {
     showToast(
-      `⚠️ Đã giữ lại ${suspBlocked.length} file nghi hủy chưa chạy AI tự động — hãy xem từng file để quyết định hợp lệ hay hủy.`,
+      `⚠️ Đã giữ lại ${suspBlocked.length} file nghi hủy chưa chạy AI tự động — khi bạn xem và bấm Hợp lệ, file sẽ tự chạy luôn!`,
       "warn"
     );
   }

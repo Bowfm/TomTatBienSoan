@@ -3,7 +3,9 @@ import { runPendingFiles, startBatchPolling, startBatchPollingFallback, stopBatc
 import {
   approveAndExport,
   onStyleChange,
+  openManualDiscardModal,
   rerunStep,
+  resplitUnitsFromDocx,
   rollbackPreviousVersion,
   saveDraft,
   scheduleCheck,
@@ -14,6 +16,7 @@ import {
   closePreviewModal,
   initUpdateChecker,
   openLogsModal,
+  openMemoryModal,
   openPreviewModal,
   openRpdModal,
   openVersionsModal,
@@ -91,6 +94,7 @@ window.addEventListener("DOMContentLoaded", () => {
     scheduleCheck();
   });
   if ($("btn-save")) $("btn-save").addEventListener("click", saveDraft);
+  if ($("btn-resplit-units")) $("btn-resplit-units").addEventListener("click", resplitUnitsFromDocx);
   if ($("btn-rollback-prev")) $("btn-rollback-prev").addEventListener("click", rollbackPreviousVersion);
   if ($("btn-versions-modal")) $("btn-versions-modal").addEventListener("click", () => openVersionsModal(null));
   if ($("version-note")) {
@@ -102,6 +106,17 @@ window.addEventListener("DOMContentLoaded", () => {
     });
   }
   $("btn-approve").addEventListener("click", () => approveAndExport(false));
+  if ($("btn-manual-discard")) $("btn-manual-discard").addEventListener("click", openManualDiscardModal);
+  if ($("btn-memory-modal")) $("btn-memory-modal").addEventListener("click", openMemoryModal);
+  if ($("mode-badge")) {
+    $("mode-badge").addEventListener("click", openMemoryModal);
+    $("mode-badge").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openMemoryModal();
+      }
+    });
+  }
   if ($("btn-logs")) $("btn-logs").addEventListener("click", () => openLogsModal());
   if ($("btn-rpd-details")) $("btn-rpd-details").addEventListener("click", () => openRpdModal("ALL"));
   if ($("rpd-models-list")) {

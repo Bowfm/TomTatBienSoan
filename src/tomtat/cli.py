@@ -11,6 +11,8 @@ from pathlib import Path
 from .config import Config, clamp_workers, get_pool_scaling
 from .pipeline import STEPS_ORDER
 from .services import FileService, make_client
+from .services.batch_service import _client_has_available_quota, _is_unrecoverable_batch_error
+from .state import STATUS_ERROR
 from .textutil import configure as configure_textutil
 
 
@@ -97,7 +99,7 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
     )
 
     allow_susp = bool(getattr(args, "allow_suspicious", False))
-    results = []
+    results_by_path: dict[Path, dict] = {}
     if workers == 1 or len(files) == 1:
         for i, fpath in enumerate(files, start=1):
             r = service.process(
@@ -107,7 +109,7 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
                 allow_suspicious=allow_susp,
             )
             _print_file_summary(i, len(files), r)
-            results.append(r)
+            results_by_path[fpath] = r
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             fut_map = {
@@ -121,10 +123,49 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
                 for fpath in files
             }
             for i, fut in enumerate(concurrent.futures.as_completed(fut_map), start=1):
+                fpath = fut_map[fut]
                 r = fut.result()
                 _print_file_summary(i, len(files), r)
-                results.append(r)
+                results_by_path[fpath] = r
 
+    raw_retries = cfg.get("batch_auto_retries", 3)
+    try:
+        max_auto_retries = max(0, int(raw_retries))
+    except (TypeError, ValueError):
+        max_auto_retries = 3
+
+    for retry_round in range(1, max_auto_retries + 1):
+        if not _client_has_available_quota(client):
+            break
+        retry_paths = [
+            fpath
+            for fpath in files
+            if (
+                fpath in results_by_path
+                and str(((results_by_path[fpath].get("state") or {}).get("status")) or "") == STATUS_ERROR
+                and not _is_unrecoverable_batch_error(str(results_by_path[fpath].get("error") or ""))
+            )
+        ]
+        if not retry_paths:
+            break
+        print(f"\n[Tự phục hồi vòng {retry_round}/{max_auto_retries}] Chạy lại {len(retry_paths)} file gặp lỗi tạm thời...")
+        for idx, fpath in enumerate(retry_paths, start=1):
+            if not _client_has_available_quota(client):
+                break
+            r = service.process(
+                fpath,
+                client,
+                force=True,
+                only_step=args.only,
+                ignore_mismatch=args.ignore_mismatch,
+                restart=False,
+                skip_suspicious=not allow_susp,
+                allow_suspicious=allow_susp,
+            )
+            _print_file_summary(idx, len(retry_paths), r)
+            results_by_path[fpath] = r
+
+    results = [results_by_path[fpath] for fpath in files if fpath in results_by_path]
     counts: dict[str, int] = {}
     for r in results:
         st_name = r["state"]["status_vi"]

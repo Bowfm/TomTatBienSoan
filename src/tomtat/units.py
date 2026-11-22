@@ -11,7 +11,7 @@ import re
 from typing import TYPE_CHECKING
 
 from .docx_io import DocxError, check_filename_convention, detect_layout, filename_kind, load_table, row_text
-from .textutil import bigrams, count_words, nfc, split_sentences
+from .textutil import bigrams, count_words, nfc, norm, split_sentences
 
 if TYPE_CHECKING:
     from .models import DocSegment, DocumentBudget, UnitItem, UnitsData
@@ -467,3 +467,90 @@ def trim_extract_selections(
             _try_drop_pass(allow_under_min=True, allow_empty_doc=False, stop_at=max_words)
             trimmed = {dn: sorted(ids) for dn, ids in active.items() if ids}
     return trimmed, changed
+
+
+def split_unit_in_data(
+    data: dict,
+    doc_n: int,
+    unit_id: int,
+    split_pos: int,
+    cfg: dict,
+) -> tuple[dict, tuple[int, int]]:
+    """Tách 1 đơn vị câu trong `units_data` thành 2 đơn vị liên tiếp cùng đoạn và đánh số lại.
+
+    Trả về `(new_data, (unit_id, unit_id + 1))`. Không làm thay đổi trực tiếp `data` đầu vào.
+    """
+    import copy
+
+    new_data = copy.deepcopy(data)
+    target_doc = None
+    for d in new_data.get("docs") or []:
+        if int(d.get("n", 0)) == int(doc_n):
+            target_doc = d
+            break
+    if target_doc is None:
+        raise ValueError(f"Không tìm thấy văn bản số {doc_n}.")
+
+    units = target_doc.get("units") or []
+    idx = None
+    for i, u in enumerate(units):
+        if int(u.get("id", 0)) == int(unit_id):
+            idx = i
+            break
+    if idx is None:
+        raise ValueError(f"Văn bản {doc_n} không có đơn vị số {unit_id}.")
+
+    orig = units[idx]
+    raw_text = str(orig.get("text") or "")
+    pos = int(split_pos)
+    if pos <= 0 or pos >= len(raw_text):
+        raise ValueError(f"Vị trí tách ({pos}) phải nằm trong khoảng 1..{max(1, len(raw_text) - 1)}.")
+
+    left = norm(raw_text[:pos])
+    right = norm(raw_text[pos:])
+    if not left or not right:
+        raise ValueError("Cả hai nửa sau khi tách đều phải có nội dung.")
+
+    para_no = int(orig.get("para", 1))
+    u1 = {"id": 0, "para": para_no, "text": left, "words": count_words(left)}
+    u2 = {"id": 0, "para": para_no, "text": right, "words": count_words(right)}
+    new_units = units[:idx] + [u1, u2] + units[idx + 1:]
+    for new_id, u in enumerate(new_units, start=1):
+        u["id"] = new_id
+    target_doc["units"] = new_units
+    target_doc["words"] = sum(int(u.get("words", 0)) for u in new_units)
+
+    total = sum(int(d.get("words", 0)) for d in (new_data.get("docs") or []))
+    new_data["budget"] = compute_budget(total, cfg)
+    return new_data, (idx + 1, idx + 2)
+
+
+def shift_selections_after_split(selections: dict | None, doc_n: int, unit_id: int) -> dict[str, list[int]]:
+    """Dịch chuyển danh sách `selections` sau khi tách `unit_id` của `doc_n` thành `(unit_id, unit_id + 1)`.
+
+    Nếu `unit_id` đang được chọn thì giữ chọn cả 2 nửa mới để không làm mất nội dung bản trích chọn.
+    """
+    out: dict[str, list[int]] = {}
+    for k, vals in (selections or {}).items():
+        try:
+            dn = int(k)
+        except (TypeError, ValueError):
+            continue
+        clean: list[int] = []
+        for raw_id in (vals or []):
+            try:
+                uid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if dn == int(doc_n):
+                if uid < int(unit_id):
+                    clean.append(uid)
+                elif uid == int(unit_id):
+                    clean.append(uid)
+                    clean.append(uid + 1)
+                else:
+                    clean.append(uid + 1)
+            else:
+                clean.append(uid)
+        out[str(dn)] = sorted(set(clean))
+    return out

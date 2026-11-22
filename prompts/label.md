@@ -1,6 +1,16 @@
+## DỮ LIỆU ĐẦU VÀO
+{{ source_text }}
+
+Thông tin văn bản: {{ docs | length }} văn bản gốc ({{ "đa văn bản" if (docs | length) > 1 else "đơn văn bản" }})
+{% for d in docs %}
+- Văn bản {{ d.n }}: {{ d.words }} từ
+{% endfor %}
+
+---
+
 # NHIỆM VỤ: BƯỚC 1 - GÁN NHÃN PHONG CÁCH CHỨC NĂNG
 
-Hãy đọc kỹ (các) văn bản gốc dưới đây và xác định phong cách chức năng của từng văn bản cũng như nhãn chung cho toàn bài.
+Hãy đọc kỹ (các) văn bản gốc ở trên và xác định phong cách chức năng của từng văn bản cũng như nhãn chung cho toàn bài.
 
 ## 5 NHÃN HỢP LỆ (phải chọn đúng một chuỗi, viết thường, đúng dấu và khoảng trắng quanh gạch nối)
 1. `sinh hoạt hằng ngày`
@@ -35,11 +45,3 @@ Hãy đọc kỹ (các) văn bản gốc dưới đây và xác định phong c�
 {% if learned_label_memory %}
 {{ learned_label_memory }}
 {% endif %}
-
-## DỮ LIỆU ĐẦU VÀO
-Số lượng văn bản gốc: {{ docs | length }} ({{ "đa văn bản" if (docs | length) > 1 else "đơn văn bản" }})
-{% for d in docs %}
-- Văn bản {{ d.n }}: {{ d.words }} từ
-{% endfor %}
-
-{{ source_text }}

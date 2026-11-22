@@ -46,7 +46,7 @@ class Config(dict):
             fresh = load_config(root=getattr(self, "root", None))
             for k in ("extract", "abstract", "grading", "gemini", "word_count",
                       "sentence_split", "judge", "workers", "max_workers",
-                      "review", "layout", "label"):
+                      "parallel_label_extract", "review", "layout", "label"):
                 if k in fresh:
                     self[k] = fresh[k]
             if "max_workers" not in fresh:

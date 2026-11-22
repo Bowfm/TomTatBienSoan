@@ -11,6 +11,7 @@ from ..checks import (
     SUSPICIOUS_DECISION_INVALID,
     SUSPICIOUS_DECISION_PENDING,
     SUSPICIOUS_DECISION_VALID,
+    evaluate_suspicious_rules,
     run_checks,
     sync_suspicious_state,
 )
@@ -23,9 +24,21 @@ from ..llm.base import (
     _is_transient_processing_429,
     _is_zero_quota_limit_token,
 )
-from ..memory import load_memory, record_approved_sample
+from ..memory import (
+    backfill_memory_from_workspace,
+    delete_suspicious_history_item,
+    get_memory_compact_stats,
+    get_memory_summary,
+    load_memory,
+    record_approved_sample,
+    record_suspicious_feedback,
+    reset_suspicious_calibration,
+    set_suspicious_calibration_enabled,
+    update_distilled_rules,
+)
 from ..models import FileState, UnitsData
 from ..pipeline import Pipeline, _mark_stale_after, finalize_status, process_file, step_inspect, sync_manual_label_metadata
+from ..prompts import DISTILL_RULES_SCHEMA, PromptRenderer
 from ..report import _infer_model_from_logs, collect_rows, infer_step_models_from_logs, write_reports
 from ..state import (
     STATUS_APPROVED,
@@ -40,7 +53,14 @@ from ..state import (
     write_json_atomic,
 )
 from ..textutil import count_words, nfc
-from ..units import assemble_extract, compute_budget, normalize_selections
+from ..units import (
+    assemble_extract,
+    compute_budget,
+    inspect_docx,
+    normalize_selections,
+    shift_selections_after_split,
+    split_unit_in_data,
+)
 from .batch_service import resolve_files
 
 _EXTRACT_STALE_PREFIX = "Bản trích chọn vừa được chỉnh sửa"
@@ -131,7 +151,7 @@ class FileService:
         if units is None and docx_path.exists():
             units = step_inspect(ws, self.cfg, st)
         elif units is not None:
-            sync_suspicious_state(st, units)
+            sync_suspicious_state(st, units, work_dir=self.cfg.work_dir)
         if units and "total_words" in (units.get("budget") or {}):
             units["budget"] = compute_budget(units["budget"]["total_words"], self.cfg)
         return ws, st, units
@@ -273,9 +293,12 @@ class FileService:
             st["abstract"]["text"],
             self.cfg,
             suspicious_decision=st.get("suspicious_decision"),
+            suspicious_note=st.get("suspicious_note"),
+            work_dir=self.cfg.work_dir,
+            exclude_stem=stem,
         )
         st["checks"] = chk.to_dict()
-        sync_suspicious_state(st, units_data)
+        sync_suspicious_state(st, units_data, work_dir=self.cfg.work_dir)
         if st["status"] not in (STATUS_APPROVED, STATUS_EXPORTED):
             st["status"] = STATUS_DRAFT if chk.ok else STATUS_PENDING
 
@@ -503,7 +526,7 @@ class FileService:
             )
 
         if units_data:
-            finalize_status(units_data, st, self.cfg, ignore_mismatch=True)
+            finalize_status(units_data, st, self.cfg, ignore_mismatch=True, work_dir=self.cfg.work_dir)
             if st.get("status") not in (STATUS_APPROVED, STATUS_EXPORTED):
                 st["output_path"] = None
 
@@ -544,6 +567,13 @@ class FileService:
         extract = nfc(extract)
         abstract = nfc(abstract)
 
+        if st.get("suspicious_decision") == SUSPICIOUS_DECISION_INVALID:
+            return {
+                "ok": False,
+                "error": "File này đã được đánh dấu HỦY BÀI. Hãy bỏ đánh dấu hủy trước khi duyệt và ghi file .docx.",
+                "checks": st.get("checks"),
+            }
+
         self._apply_draft_fields(st, units_data, style, extract, abstract, cfg=self.cfg)
         chk = run_checks(
             units_data,
@@ -552,6 +582,9 @@ class FileService:
             abstract,
             self.cfg,
             suspicious_decision=st.get("suspicious_decision"),
+            suspicious_note=st.get("suspicious_note"),
+            work_dir=self.cfg.work_dir,
+            exclude_stem=stem,
         )
         st["checks"] = chk.to_dict()
 
@@ -653,6 +686,9 @@ class FileService:
                 abstract,
                 self.cfg,
                 suspicious_decision=st.get("suspicious_decision"),
+                suspicious_note=st.get("suspicious_note"),
+                work_dir=self.cfg.work_dir,
+                exclude_stem=docx_path.stem,
             )
             if not chk.ok:
                 failed += 1
@@ -722,8 +758,91 @@ class FileService:
 
     def get_learned_count(self) -> int:
         """Lấy tổng số mẫu bài đã duyệt được hệ thống tự học."""
+        return int(get_memory_compact_stats(self.cfg.work_dir).get("total_approved_learned", 0))
+
+    def get_memory_compact_stats(self) -> dict:
+        """Lấy thống kê gọn của bộ nhớ tự học cho `/api/files`."""
+        return get_memory_compact_stats(self.cfg.work_dir)
+
+    def get_memory_info(self) -> dict:
+        """Lấy thông tin đầy đủ của bộ nhớ tự học cho modal quản lý."""
+        return get_memory_summary(self.cfg.work_dir)
+
+    def backfill_memory(self) -> dict:
+        """Quét `work/` nạp các bài đã duyệt và file nghi hủy trước đó vào kho tìm kiếm."""
+        return backfill_memory_from_workspace(self.cfg.work_dir)
+
+    def save_distilled_rules(self, payload: dict) -> dict:
+        """Lưu chỉnh sửa thủ công hoặc bật/tắt Sổ tay quy tắc."""
+        summary = update_distilled_rules(
+            self.cfg.work_dir,
+            enabled=payload.get("enabled") if "enabled" in payload else None,
+            label_rules=payload.get("label_rules") if "label_rules" in payload else None,
+            abstract_rules=payload.get("abstract_rules") if "abstract_rules" in payload else None,
+            style_rules=payload.get("style_rules") if "style_rules" in payload else None,
+            summary=payload.get("summary") if "summary" in payload else None,
+        )
+        return {"ok": True, "summary": summary}
+
+    def distill_rules_with_ai(self, client) -> dict:
+        """Chạy bước `distill_rules` (khóa cứng trên Flash-Lite) để đúc kết Sổ tay quy tắc."""
         mem = load_memory(self.cfg.work_dir)
-        return int(mem.get("total_approved_learned", 0))
+        corrs = list(mem.get("label_corrections") or [])[:40]
+        hist = list(mem.get("approved_history") or [])
+        edited_first = [h for h in hist if h.get("abstract_edited") or h.get("edits_note")]
+        others = [h for h in hist if not (h.get("abstract_edited") or h.get("edits_note"))]
+        abs_samples = (edited_first[:15] + others[:10])[:20]
+
+        if not corrs and not abs_samples:
+            raise ValueError(
+                "Chưa có bài duyệt hoặc ca sửa nhãn nào trong kho lịch sử để đúc kết quy tắc. "
+                "Hãy duyệt bài hoặc bấm 'Quét nạp lịch sử từ work/' trước."
+            )
+
+        renderer = PromptRenderer(self.cfg.prompts_dir)
+        prompt = renderer.render(
+            "distill_rules.md",
+            label_corrections=corrs,
+            edited_abstracts=abs_samples,
+            existing_rules=mem.get("distilled_rules") or {},
+        )
+        log_dir = self.cfg.work_dir / "_memory_logs"
+        res = client.generate_json(
+            "distill_rules",
+            renderer.system(),
+            prompt,
+            DISTILL_RULES_SCHEMA,
+            log_dir=log_dir,
+            attempt=1,
+            context={"label_corrections": corrs, "edited_abstracts": abs_samples},
+        )
+        out = res.data or {}
+        summary = update_distilled_rules(
+            self.cfg.work_dir,
+            enabled=True,
+            label_rules=out.get("label_rules") or [],
+            abstract_rules=out.get("abstract_rules") or [],
+            style_rules=out.get("style_rules") if isinstance(out.get("style_rules"), dict) else None,
+            summary=out.get("summary") or "",
+            model_used=res.model or "",
+            source_approved_count=int(mem.get("total_approved_learned") or len(hist)),
+            source_corrections_count=len(mem.get("label_corrections") or []),
+        )
+        return {
+            "ok": True,
+            "model_used": res.model or "",
+            "duration_s": round(float(res.duration_s or 0.0), 2),
+            "summary": summary,
+        }
+
+    def delete_suspicious_learned_item(self, stem: str) -> dict:
+        return delete_suspicious_history_item(self.cfg.work_dir, stem)
+
+    def reset_suspicious_learning_calibration(self) -> dict:
+        return reset_suspicious_calibration(self.cfg.work_dir)
+
+    def set_suspicious_learning_calibration_enabled(self, enabled: bool) -> dict:
+        return set_suspicious_calibration_enabled(self.cfg.work_dir, enabled)
 
     def get_file_detail(self, stem: str) -> dict:
         """Lấy chi tiết state, units (kèm kiểm tra cơ học mới nhất) và danh sách phiên bản của một file."""
@@ -738,9 +857,12 @@ class FileService:
                 st.get("abstract", {}).get("text", ""),
                 self.cfg,
                 suspicious_decision=st.get("suspicious_decision"),
+                suspicious_note=st.get("suspicious_note"),
+                work_dir=self.cfg.work_dir,
+                exclude_stem=stem,
             )
             st["checks"] = chk.to_dict()
-        sync_suspicious_state(st, units_data)
+        sync_suspicious_state(st, units_data, work_dir=self.cfg.work_dir)
         step_models = infer_step_models_from_logs(ws, st)
         for step_name, m_name in step_models.items():
             if step_name == "label" and isinstance(st.get("label"), dict) and st["label"].get("manual_edited"):
@@ -779,8 +901,8 @@ class FileService:
             "versions": versions,
         }
 
-    def set_suspicious_decision(self, stem: str, decision: str) -> dict:
-        """Ghi nhận quyết định của người dùng với file nghi hủy ('valid', 'invalid', hoặc '' để xem xét lại)."""
+    def set_suspicious_decision(self, stem: str, decision: str, *, note: str = "") -> dict:
+        """Ghi nhận quyết định của người dùng với file nghi hủy hoặc đánh dấu hủy thủ công ('valid', 'invalid', hoặc '')."""
         raw = nfc(str(decision or "")).strip().lower()
         if raw in ("", "reset", "pending"):
             clean_dec = SUSPICIOUS_DECISION_PENDING
@@ -791,11 +913,32 @@ class FileService:
                 f"Quyết định không hợp lệ: {decision!r}. Chỉ nhận 'valid', 'invalid' hoặc ''."
             )
 
+        clean_note = nfc(str(note or "")).strip()[:240]
         docx_path = self.resolve_file(stem)
         ws, st, units_data = self.inspect_file(docx_path)
-        susp_info = sync_suspicious_state(st, units_data)
+        rule_hits = [h["rule_id"] for h in evaluate_suspicious_rules(units_data)] if units_data else []
+        sync_suspicious_state(st, units_data, work_dir=self.cfg.work_dir)
         st["suspicious_decision"] = clean_dec
         st["suspicious_decided_at"] = now_iso() if clean_dec else None
+        if clean_dec == SUSPICIOUS_DECISION_INVALID:
+            st["suspicious_note"] = clean_note
+            if st.get("status") in (STATUS_APPROVED, STATUS_EXPORTED):
+                st["status"] = STATUS_PENDING
+                st["output_path"] = None
+        else:
+            st["suspicious_note"] = ""
+
+        # Ghi nhận vào bộ nhớ tự học nghi hủy (hoặc gỡ bỏ nếu người dùng hoàn tác về '')
+        record_suspicious_feedback(
+            self.cfg.work_dir,
+            units_data,
+            st,
+            clean_dec,
+            user_reason=st.get("suspicious_note", ""),
+            triggered_rules=rule_hits,
+        )
+
+        susp_info = sync_suspicious_state(st, units_data, work_dir=self.cfg.work_dir)
         if units_data:
             chk = run_checks(
                 units_data,
@@ -803,7 +946,10 @@ class FileService:
                 (st.get("extract") or {}).get("text", ""),
                 (st.get("abstract") or {}).get("text", ""),
                 self.cfg,
-                suspicious_decision=clean_dec,
+                suspicious_decision=st.get("suspicious_decision"),
+                suspicious_note=st.get("suspicious_note"),
+                work_dir=self.cfg.work_dir,
+                exclude_stem=stem,
             )
             st["checks"] = chk.to_dict()
         ws.save_state(st)
@@ -812,11 +958,14 @@ class FileService:
             "ok": True,
             "stem": stem,
             "suspicious_decision": detail["state"].get("suspicious_decision", ""),
+            "suspicious_note": detail["state"].get("suspicious_note", ""),
             "is_suspicious": susp_info["is_suspicious"],
+            "manual_discard": bool(susp_info.get("manual_discard", False)),
             "suspicious_reasons": susp_info["suspicious_reasons"],
             "state": detail["state"],
             "units": detail["units"],
             "versions": detail["versions"],
+            "memory_stats": get_memory_compact_stats(self.cfg.work_dir),
         }
 
     def cleanup_orphaned_running_states(
@@ -1096,6 +1245,9 @@ class FileService:
             abstract,
             self.cfg,
             suspicious_decision=st.get("suspicious_decision"),
+            suspicious_note=st.get("suspicious_note"),
+            work_dir=self.cfg.work_dir,
+            exclude_stem=stem,
         )
         return {"checks": chk.to_dict()}
 
@@ -1120,6 +1272,9 @@ class FileService:
             abstract,
             self.cfg,
             suspicious_decision=st.get("suspicious_decision"),
+            suspicious_note=st.get("suspicious_note"),
+            work_dir=self.cfg.work_dir,
+            exclude_stem=stem,
         )
         return {
             "extract": text,
@@ -1127,6 +1282,105 @@ class FileService:
             "per_doc_words": {str(k): v for k, v in per_doc_words.items()},
             "id_errors": id_errors,
             "checks": chk.to_dict(),
+        }
+
+    def split_unit(self, stem: str, doc_n: int, unit_id: int, split_pos: int) -> dict:
+        """Tách thủ công 1 đơn vị câu thành 2 câu trong `units.json`, dịch chuyển `selections` và kiểm tra lại."""
+        docx_path = self.resolve_file(stem)
+        ws = self.get_workspace(docx_path)
+        st = ws.load_state()
+        units_data = ws.load_units()
+        if not units_data:
+            if docx_path.exists():
+                units_data = step_inspect(ws, self.cfg, st)
+            else:
+                raise ValueError("File chưa được inspect.")
+
+        new_units, new_pair = split_unit_in_data(units_data, int(doc_n), int(unit_id), int(split_pos), self.cfg)
+        ws.save_units(new_units)
+
+        ext = st.setdefault("extract", {})
+        ext["selections"] = shift_selections_after_split(ext.get("selections"), int(doc_n), int(unit_id))
+        total = int((new_units.get("budget") or {}).get("total_words") or 0)
+        ext_text = str(ext.get("text") or "")
+        ext["words"] = count_words(ext_text)
+        ext["compress"] = round(ext["words"] / total, 4) if total else 0.0
+
+        chk = run_checks(
+            new_units,
+            (st.get("label") or {}).get("value", ""),
+            ext_text,
+            (st.get("abstract") or {}).get("text", ""),
+            self.cfg,
+            suspicious_decision=st.get("suspicious_decision"),
+            suspicious_note=st.get("suspicious_note"),
+            work_dir=self.cfg.work_dir,
+            exclude_stem=stem,
+        )
+        st["checks"] = chk.to_dict()
+        sync_suspicious_state(st, new_units, work_dir=self.cfg.work_dir)
+        ws.save_state(st)
+        return {
+            "ok": True,
+            "doc": int(doc_n),
+            "new_unit_ids": list(new_pair),
+            "state": st,
+            "units": new_units,
+            "checks": st["checks"],
+        }
+
+    def resplit_units_from_docx(self, stem: str) -> dict:
+        """Chạy lại bộ tách câu từ file `.docx` gốc và tự động ánh xạ lại `selections` mà vẫn giữ nguyên bản nháp."""
+        docx_path = self.resolve_file(stem)
+        if not docx_path.exists():
+            raise FileNotFoundError(f"Không tìm thấy file gốc '{docx_path.name}'.")
+        ws = self.get_workspace(docx_path)
+        st = ws.load_state()
+        old_units = ws.load_units()
+        old_count = sum(len(d.get("units") or []) for d in (old_units or {}).get("docs") or [])
+
+        new_units = inspect_docx(docx_path, self.cfg)
+        new_count = sum(len(d.get("units") or []) for d in (new_units or {}).get("docs") or [])
+        ws.save_units(new_units)
+
+        ext = st.setdefault("extract", {})
+        ext_text = str(ext.get("text") or "")
+        style = (st.get("label") or {}).get("value", "")
+        abstract_text = (st.get("abstract") or {}).get("text", "")
+
+        chk = run_checks(
+            new_units,
+            style,
+            ext_text,
+            abstract_text,
+            self.cfg,
+            suspicious_decision=st.get("suspicious_decision"),
+            suspicious_note=st.get("suspicious_note"),
+            work_dir=self.cfg.work_dir,
+            exclude_stem=stem,
+        )
+        if ext_text.strip():
+            remapped: dict[str, list[int]] = {}
+            for item in chk.matched_units:
+                dn_key = str(int(item["doc"]))
+                remapped.setdefault(dn_key, []).append(int(item["id"]))
+            for k in remapped:
+                remapped[k] = sorted(set(remapped[k]))
+            ext["selections"] = remapped
+            total = int((new_units.get("budget") or {}).get("total_words") or 0)
+            ext["words"] = count_words(ext_text)
+            ext["compress"] = round(ext["words"] / total, 4) if total else 0.0
+
+        st["checks"] = chk.to_dict()
+        sync_suspicious_state(st, new_units, work_dir=self.cfg.work_dir)
+        ws.save_state(st)
+        return {
+            "ok": True,
+            "old_unit_count": old_count,
+            "new_unit_count": new_count,
+            "state": st,
+            "units": new_units,
+            "checks": st["checks"],
         }
 
     def write_reports(self, out_xlsx: Path | None = None) -> tuple[Path, Path]:

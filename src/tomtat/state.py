@@ -196,7 +196,9 @@ class FileWorkspace:
             "output_path": None,
             "is_suspicious": False,
             "suspicious_reasons": [],
+            "suspicious_rule_ids": [],
             "suspicious_decision": "",
+            "suspicious_note": "",
             "suspicious_decided_at": None,
         }
 

@@ -85,7 +85,9 @@ class FileState(TypedDict, total=False):
     current_step: str | None
     is_suspicious: bool
     suspicious_reasons: list[str]
+    suspicious_rule_ids: list[str]
     suspicious_decision: str
+    suspicious_note: str
     suspicious_decided_at: str | None
 
 

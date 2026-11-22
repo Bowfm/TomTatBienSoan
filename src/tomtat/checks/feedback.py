@@ -1,8 +1,11 @@
 """Orchestration: run_checks, retry_feedback, needs_retry, quality_key."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from .. import STYLES
 from .suspicious import (
+    SUSPICIOUS_DECISION_INVALID,
     SUSPICIOUS_DECISION_VALID,
     check_suspicious_document,
     normalize_suspicious_decision,
@@ -21,6 +24,9 @@ def run_checks(
     cfg: dict,
     *,
     suspicious_decision: str | None = None,
+    suspicious_note: str | None = None,
+    work_dir: Path | None = None,
+    exclude_stem: str = "",
 ) -> CheckResult:
     """Kiểm tra toàn bộ. style/extract/abstract có thể rỗng (kiểm tra từng phần).
 
@@ -33,20 +39,32 @@ def run_checks(
     extract = nfc(extract or "")
     abstract = nfc(abstract or "")
 
-    # Kiểm tra file bất thường có thể bị hủy
-    suspicious_reasons = check_suspicious_document(data)
+    # Kiểm tra file bất thường có thể bị hủy (kèm tầng tự học nếu caller truyền tường minh `work_dir`)
+    suspicious_reasons = check_suspicious_document(
+        data, work_dir=work_dir, exclude_stem=exclude_stem
+    )
     susp_dec = normalize_suspicious_decision(suspicious_decision)
+    clean_note = nfc(str(suspicious_note or "")).strip()
     if suspicious_reasons:
         res.metrics["is_suspicious"] = True
         res.metrics["suspicious_reasons"] = suspicious_reasons
         res.metrics["suspicious_decision"] = susp_dec
+        res.metrics["manual_discard"] = False
         if susp_dec != SUSPICIOUS_DECISION_VALID:
             for reason in suspicious_reasons:
                 res.add(WARNING, "suspicious_file", f"[CẢNH BÁO HỦY BÀI] {reason}", "extract")
+    elif susp_dec == SUSPICIOUS_DECISION_INVALID:
+        res.metrics["is_suspicious"] = False
+        res.metrics["suspicious_reasons"] = []
+        res.metrics["suspicious_decision"] = SUSPICIOUS_DECISION_INVALID
+        res.metrics["manual_discard"] = True
+        note_msg = f"Người duyệt đã đánh dấu hủy bài thủ công (Lý do: {clean_note})." if clean_note else "Người duyệt đã đánh dấu hủy bài thủ công."
+        res.add(WARNING, "suspicious_file", f"[CẢNH BÁO HỦY BÀI] {note_msg}", "extract")
     else:
         res.metrics["is_suspicious"] = False
         res.metrics["suspicious_reasons"] = []
         res.metrics["suspicious_decision"] = ""
+        res.metrics["manual_discard"] = False
 
     if not style:
         res.add(ERROR, "label_missing", "Chưa có nhãn phong cách chức năng.", "label")

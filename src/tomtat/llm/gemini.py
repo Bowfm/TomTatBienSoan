@@ -49,6 +49,7 @@ from .base import (
     _remove_manual_locks_unlocked,
     _save_manual_locked_keys_unlocked,
     _status_of,
+    _effective_semaphore_limit,
     bind_cancel_event,
     check_not_cancelled,
     get_active_cancel_event,
@@ -64,6 +65,11 @@ from .base import (
 _UNSET = object()
 _RPM_WINDOW_SAFETY_S = 2.5   # Đệm an toàn trên cửa sổ 60s chống lệch đồng hồ & trễ kết nối TLS/HTTP
 _MAX_CONTINUATION_HOPS = 8
+
+
+def _is_lite_model(model_name: str | None) -> bool:
+    """Trả True nếu model thuộc nhóm *-lite (vd gemini-3.5-flash-lite, gemini-3.1-flash-lite)."""
+    return "lite" in str(model_name or "").lower()
 
 
 def _supports_automatic_continuation(create_fn: object) -> bool:
@@ -133,11 +139,12 @@ class _BackgroundInteractionError(Exception):
 
 
 class _PreCallSkipped(Exception):
-    """Báo hiệu cặp (key, model) vừa chuyển sang outage/exhausted/cooldown mới ngay trước lúc gọi API."""
+    """Báo hiệu cặp (key, model) vừa chuyển sang outage/slow/exhausted/cooldown mới ngay trước lúc gọi API."""
 
-    def __init__(self, *, entered_outage: bool = False):
+    def __init__(self, *, entered_outage: bool = False, entered_slow: bool = False):
         super().__init__("pre_call_skipped")
         self.entered_outage = entered_outage
+        self.entered_slow = entered_slow
 
 
 def _extract_interaction_text(resp: object) -> str:
@@ -284,6 +291,18 @@ class GeminiClient(BaseClient):
         self._model_503_streak: dict[str, int] = {}  # số lần lỗi 503/tạm thời liên tiếp trên toàn pool theo từng model
         self._model_timeout_streak: dict[str, int] = {}  # số lần lỗi timeout/504 liên tiếp trên toàn pool theo từng model
         self._model_outage_until: dict[str, float] = {}  # model -> timestamp hết thời gian tạm hạ nhiệt sau bão 503 / treo timeout
+        self._model_outage_set_at: dict[str, float] = {}  # model -> timestamp đặt outage gần nhất (chặn sibling cũ xóa oan)
+        self._model_outage_strikes: dict[str, int] = {}  # model -> số chu kỳ bão 503 liên tiếp chưa có 200 OK (leo thang cooldown)
+        self._model_timeout_outage_strikes: dict[str, int] = {}  # model -> số chu kỳ timeout outage liên tiếp (leo thang 180s->360s->600s)
+        self._model_recovering: set[str] = set()  # model vừa rời outage, chỉ cho 1 probe thăm dò tại một thời điểm (chống dẫm đạp)
+        self._model_outage_probe_owner: dict[str, object] = {}  # model -> probe_token đang nắm quyền 1-probe half-open sau outage
+        self._step_slow_model_until: dict[tuple[str, str], float] = {}  # (model, step) -> timestamp hết hạ nhiệt khi model quá chậm ở bước nhẹ
+        self._step_slow_model_set_at: dict[tuple[str, str], float] = {}  # (model, step) -> timestamp đặt hạ nhiệt chậm (chặn sibling cũ xóa oan)
+        self._step_slow_strikes: dict[str, int] = {}  # model -> số chu kỳ chậm liên tiếp ở bước nhẹ (leo thang 300s->600s->900s)
+        self._step_slow_recovering: set[str] = set()  # model vừa hết slow cooldown, chỉ cho 1 probe bước nhẹ thăm dò
+        self._step_slow_probe_owner: dict[str, object] = {}  # model -> probe_token đang nắm quyền 1-probe half-open bước nhẹ
+        self._active_model_calls: dict[str, int] = {}  # model -> số cuộc gọi API đang in-flight
+        self._active_step_calls: dict[tuple[str, str], list[float]] = {}  # (model, step) -> danh sách mốc t0 đang in-flight
 
         self._api_key = self._api_keys[0]
         self._tls_timeout = threading.local()
@@ -294,6 +313,7 @@ class GeminiClient(BaseClient):
         self._tls_api_hops = threading.local()
         self._tls_hop_epochs = threading.local()
         self._tls_payload_model = threading.local()
+        self._tls_api_start_ts = threading.local()
         self._cfg_gemini_snapshot: dict | None = None
         self._apply_gemini_config(cfg.get("gemini") or {})
 
@@ -331,13 +351,20 @@ class GeminiClient(BaseClient):
             ),
             "timeout_s": g.get("timeout_s"),
             "timeout_s_by_model": dict(g.get("timeout_s_by_model") or {}) if isinstance(g.get("timeout_s_by_model"), dict) else g.get("timeout_s_by_model"),
+            "timeout_s_by_step": (
+                dict(g.get("timeout_s_by_step") or {})
+                if isinstance(g.get("timeout_s_by_step"), dict)
+                else g.get("timeout_s_by_step")
+            ),
             "max_retries": g.get("max_retries"),
             "backoff_base_s": g.get("backoff_base_s"),
             "backoff_max_s": g.get("backoff_max_s"),
             "max_rounds_per_model": g.get("max_rounds_per_model"),
             "max_timeouts_per_model": g.get("max_timeouts_per_model"),
             "prioritize_primary_model_rpd": bool(g.get("prioritize_primary_model_rpd", False)),
+            "reserve_lite_until_non_lite_exhausted": bool(g.get("reserve_lite_until_non_lite_exhausted", False)),
             "payload_differentiation": bool(g.get("payload_differentiation", False)),
+            "inline_system_instruction": bool(g.get("inline_system_instruction", True)),
             "stop_at_local_ok_rpd": bool(g.get("stop_at_local_ok_rpd", False)),
             "max_errors_per_call": g.get("max_errors_per_call"),
             "background_execution": g.get("background_execution"),
@@ -352,6 +379,12 @@ class GeminiClient(BaseClient):
             "max_transient_per_model": g.get("max_transient_per_model"),
             "model_outage_threshold": g.get("model_outage_threshold"),
             "model_outage_cooldown_s": g.get("model_outage_cooldown_s"),
+            "slow_step_threshold_s": (
+                dict(g.get("slow_step_threshold_s") or {})
+                if isinstance(g.get("slow_step_threshold_s"), dict)
+                else g.get("slow_step_threshold_s")
+            ),
+            "slow_step_cooldown_s": g.get("slow_step_cooldown_s"),
             "global_min_dispatch_interval_s": g.get("global_min_dispatch_interval_s"),
             "qps_global_cooldown_s": g.get("qps_global_cooldown_s"),
             "max_qps_recovery_rounds": g.get("max_qps_recovery_rounds"),
@@ -429,6 +462,17 @@ class GeminiClient(BaseClient):
                 self.timeout = max(1.0, parsed_t) if parsed_t is not None else None
         else:
             self.timeout = None
+        raw_t_step = g.get("timeout_s_by_step")
+        parsed_t_step: dict[str, float] = {}
+        if isinstance(raw_t_step, dict):
+            for s_k, s_v in raw_t_step.items():
+                try:
+                    fv = float(s_v)
+                    if s_k and fv > 0.0:
+                        parsed_t_step[str(s_k).strip()] = fv
+                except (TypeError, ValueError):
+                    continue
+        self.timeout_s_by_step = parsed_t_step
         self.max_retries = int(g.get("max_retries", 2))
         self.backoff_base = float(g.get("backoff_base_s", 2))
         self.backoff_max = float(g.get("backoff_max_s", 15))
@@ -441,12 +485,20 @@ class GeminiClient(BaseClient):
         except (TypeError, ValueError):
             self.max_timeouts_per_model = 2
         self.prioritize_primary_model_rpd = bool(g.get("prioritize_primary_model_rpd", False))
+        self.reserve_lite_until_non_lite_exhausted = bool(g.get("reserve_lite_until_non_lite_exhausted", False))
         self.payload_differentiation = bool(g.get("payload_differentiation", False))
+        self.inline_system_instruction = bool(g.get("inline_system_instruction", True))
         self.stop_at_local_ok_rpd = bool(g.get("stop_at_local_ok_rpd", False))
-        try:
-            self.max_errors_per_call = max(0, int(g.get("max_errors_per_call", 0) or 0))
-        except (TypeError, ValueError):
-            self.max_errors_per_call = 0
+        raw_max_err = g.get("max_errors_per_call", 0)
+        if isinstance(raw_max_err, str) and raw_max_err.strip().lower() == "auto":
+            self._max_errors_per_call_auto = True
+            self.max_errors_per_call = self._compute_auto_max_errors_per_call()
+        else:
+            self._max_errors_per_call_auto = False
+            try:
+                self.max_errors_per_call = max(0, int(raw_max_err or 0))
+            except (TypeError, ValueError):
+                self.max_errors_per_call = 0
         raw_bg = g.get("background_execution", "auto")
         if raw_bg is True:
             self.background_execution = "always"
@@ -498,6 +550,21 @@ class GeminiClient(BaseClient):
             self.model_outage_cooldown_s = max(0.0, float(g.get("model_outage_cooldown_s", 30.0)))
         except (TypeError, ValueError):
             self.model_outage_cooldown_s = 30.0
+        raw_slow_thr = g.get("slow_step_threshold_s")
+        parsed_slow_thr: dict[str, float] = {}
+        if isinstance(raw_slow_thr, dict):
+            for s_k, s_v in raw_slow_thr.items():
+                try:
+                    fv = float(s_v)
+                    if s_k and fv > 0.0:
+                        parsed_slow_thr[str(s_k).strip()] = fv
+                except (TypeError, ValueError):
+                    continue
+        self.slow_step_threshold_s = parsed_slow_thr
+        try:
+            self.slow_step_cooldown_s = max(0.0, float(g.get("slow_step_cooldown_s", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            self.slow_step_cooldown_s = 0.0
         try:
             self.global_min_dispatch_interval_s = max(0.0, float(g.get("global_min_dispatch_interval_s", 2.5)))
         except (TypeError, ValueError):
@@ -512,6 +579,18 @@ class GeminiClient(BaseClient):
             self.max_qps_recovery_rounds = 3
         self._cfg_gemini_snapshot = self._snapshot_gemini_cfg(g)
 
+    def _compute_auto_max_errors_per_call(self) -> int:
+        if getattr(self, "prioritize_primary_model_rpd", False):
+            return max(20, len(self._api_keys) + 15)
+        return 20
+
+    def _effective_max_errors_per_call(self) -> int:
+        if getattr(self, "_max_errors_per_call_auto", False):
+            val = self._compute_auto_max_errors_per_call()
+            self.max_errors_per_call = val
+            return val
+        return self.max_errors_per_call
+
     def sync_config(self, new_cfg: dict | None = None) -> None:
         """Đồng bộ nóng cấu hình gemini (timeout, fallback_models, max_timeouts_per_model...) nếu config.yaml được nạp lại."""
         with self._key_lock:
@@ -523,6 +602,18 @@ class GeminiClient(BaseClient):
             snap = self._snapshot_gemini_cfg(g)
             if snap != self._cfg_gemini_snapshot:
                 self._apply_gemini_config(g)
+                if self.prioritize_primary_model_rpd and self.model and not _is_lite_model(self.model):
+                    # Xóa trạng thái outage/slow cũ của model chính khi bật ưu tiên chất lượng qua hot-reload
+                    self._model_outage_until.pop(self.model, None)
+                    self._model_outage_set_at.pop(self.model, None)
+                    self._model_outage_strikes.pop(self.model, None)
+                    self._model_timeout_outage_strikes.pop(self.model, None)
+                    self._model_recovering.discard(self.model)
+                    for s_k in list(self.slow_step_threshold_s):
+                        self._step_slow_model_until.pop((self.model, s_k), None)
+                        self._step_slow_model_set_at.pop((self.model, s_k), None)
+                    self._step_slow_strikes.pop(self.model, None)
+                    self._step_slow_recovering.discard(self.model)
 
     def sync_keys(self, new_keys: list[str] | None = None) -> int:
         """Đồng bộ nóng danh sách API keys từ api_keys.txt / biến môi trường mà không làm mất lịch sử RPM/RPD đang chạy."""
@@ -542,8 +633,9 @@ class GeminiClient(BaseClient):
                 self._api_key = cleaned[0]
                 self._apply_disabled_keys_unlocked()
                 self._apply_manual_locks_unlocked()
+                self._effective_max_errors_per_call()
                 scaling = get_pool_scaling(self.cfg, api_keys=cleaned)
-                BaseClient.ensure_concurrency_limit(scaling["max_concurrent_calls"])
+                BaseClient.ensure_concurrency_limit(_effective_semaphore_limit(self.cfg, scaling))
         return len(self._api_keys)
 
     def _save_quota_state_unlocked(self) -> None:
@@ -715,6 +807,16 @@ class GeminiClient(BaseClient):
             self._model_503_streak.clear()
             self._model_timeout_streak.clear()
             self._model_outage_until.clear()
+            self._model_outage_set_at.clear()
+            self._model_outage_strikes.clear()
+            self._model_timeout_outage_strikes.clear()
+            self._model_recovering.clear()
+            self._model_outage_probe_owner.clear()
+            self._step_slow_model_until.clear()
+            self._step_slow_model_set_at.clear()
+            self._step_slow_strikes.clear()
+            self._step_slow_recovering.clear()
+            self._step_slow_probe_owner.clear()
             with _QUOTA_FILE_LOCK:
                 try:
                     if self._exhausted_file.exists():
@@ -1414,6 +1516,17 @@ class GeminiClient(BaseClient):
                 self._legacy_key_cooldown_keys.clear()
                 self._key_cooldown_reason.clear()
                 self._key_cooldown.clear()
+                self._model_outage_until.clear()
+                self._model_outage_set_at.clear()
+                self._model_outage_strikes.clear()
+                self._model_timeout_outage_strikes.clear()
+                self._model_recovering.clear()
+                self._model_outage_probe_owner.clear()
+                self._step_slow_model_until.clear()
+                self._step_slow_model_set_at.clear()
+                self._step_slow_strikes.clear()
+                self._step_slow_recovering.clear()
+                self._step_slow_probe_owner.clear()
             elif key is not None and model is None:
                 if self._clear_cooldown_unlocked(key, model=None) > 0:
                     unlocked = max(unlocked, 1)
@@ -2262,8 +2375,9 @@ class GeminiClient(BaseClient):
             # (giữ flash-lite ở mức minimal mặc định trừ khi khai báo riêng trong thinking_level_by_model).
             if step_lvl and not model_name.startswith("gemini-2.") and "lite" not in (model_name or "").lower():
                 lvl = step_lvl
+        raw_tls_to = getattr(self._tls_timeout_retries, "value", 0)
         eff_to_retries = (
-            int(getattr(self._tls_timeout_retries, "value", 0) or 0)
+            (int(raw_tls_to) if isinstance(raw_tls_to, (int, float)) and not isinstance(raw_tls_to, bool) else 0)
             if timeout_retries is None
             else int(timeout_retries)
         )
@@ -2282,20 +2396,37 @@ class GeminiClient(BaseClient):
         return gc
 
     def _compute_call_timeout_s(
-        self, model_name: str, system: str, prompt: str, timeout_retries: int = 0
+        self,
+        model_name: str,
+        system: str,
+        prompt: str,
+        timeout_retries: int = 0,
+        *,
+        step: str | None = None,
     ) -> float | None:
         """Tính timeout cho 1 lượt gọi API; trả về None nếu cấu hình tắt timeout (chờ tới khi model trả kết quả)."""
         base = get_model_timeout_s(model_name, self.cfg)
         if base is None:
             return None
+        step_cap: float | None = None
+        if (
+            step
+            and step in self.timeout_s_by_step
+            and self.backoff_max > 0.5
+            and not self._is_prioritized_primary_model(model_name, step)
+        ):
+            step_cap = float(self.timeout_s_by_step[step])
+            base = min(base, step_cap)
         total_chars = len(system or "") + len(prompt or "")
         eff = base
         if total_chars > 25_000:
             eff += min(120.0, ((total_chars - 25_000) / 10_000.0) * 30.0)
         if timeout_retries > 0:
-            cap = max(900.0, eff)
+            cap = min(900.0, step_cap * 1.5) if step_cap is not None else max(900.0, eff)
             for _ in range(timeout_retries):
                 eff = min(cap, max(eff * 1.35, eff + min(60.0, base)))
+        elif step_cap is not None:
+            eff = min(eff, step_cap + 30.0)
         return round(max(1.0, eff), 1)
 
     def _should_use_background(
@@ -2346,6 +2477,26 @@ class GeminiClient(BaseClient):
             except Exception:
                 pass
 
+    def _compose_wire_inputs(self, system: str, prompt: str) -> tuple[str, str | None]:
+        """Đóng gói (input, system_instruction) gửi lên Interactions API.
+
+        Khi `inline_system_instruction=True` (mặc định): gộp nguyên tắc hệ thống vào cuối `input`
+        (sau nội dung văn bản gốc riêng biệt của từng file) và BỎ trường `system_instruction` tĩnh,
+        ngăn cổng Google gom hash QPS chéo mọi file/bước/model/key trên cùng một chuỗi system tĩnh.
+        Bản ghi log JSON trên đĩa và `_differentiate_request_payload` vẫn giữ nguyên `system`/`prompt` gốc sạch.
+        """
+        sys_raw = system or ""
+        prm_raw = prompt or ""
+        if self.inline_system_instruction:
+            sys_clean = sys_raw.strip()
+            prm_clean = prm_raw.strip()
+            if sys_clean:
+                if prm_clean:
+                    return f"{prm_clean}\n\n## NGUYÊN TẮC NGHIỆP VỤ CHUNG\n{sys_clean}", None
+                return sys_clean, None
+            return prm_raw, None
+        return prm_raw, (sys_raw if sys_raw else None)
+
     def _call_background(
         self,
         sdk_client,
@@ -2361,17 +2512,20 @@ class GeminiClient(BaseClient):
         t_start = time.monotonic()
         deadline_ts = (t_start + float(eff_timeout)) if eff_timeout is not None else None
         create_timeout = min(60.0, float(eff_timeout)) if eff_timeout is not None else 60.0
+        wire_input, wire_system = self._compose_wire_inputs(system, prompt)
+        bg_kwargs: dict = {
+            "model": model_name,
+            "input": wire_input,
+            "response_format": {"type": "text", "mime_type": "application/json", "schema": schema},
+            "generation_config": self._gen_config(step, model_name),
+            "background": True,
+            "store": True,
+            "timeout": float(create_timeout),
+        }
+        if wire_system is not None:
+            bg_kwargs["system_instruction"] = wire_system
         try:
-            resp = sdk_client.interactions.create(
-                model=model_name,
-                input=prompt,
-                system_instruction=system,
-                response_format={"type": "text", "mime_type": "application/json", "schema": schema},
-                generation_config=self._gen_config(step, model_name),
-                background=True,
-                store=True,
-                timeout=float(create_timeout),
-            )
+            resp = sdk_client.interactions.create(**bg_kwargs)
         except Exception as exc:  # noqa: BLE001
             st_c = _status_of(exc)
             low = str(exc).lower()
@@ -2556,15 +2710,17 @@ class GeminiClient(BaseClient):
         create_fn = getattr(client.interactions, "create", None)
         use_manual_cont = _supports_automatic_continuation(create_fn)
 
+        wire_input, wire_system = self._compose_wire_inputs(system, prompt)
         base_kwargs: dict = {
             "model": model_name,
-            "input": prompt,
-            "system_instruction": system,
+            "input": wire_input,
             "response_format": {"type": "text", "mime_type": "application/json", "schema": schema},
             "generation_config": self._gen_config(step, model_name),
             "store": False,
             "timeout": float(eff_timeout) if eff_timeout is not None else None,
         }
+        if wire_system is not None:
+            base_kwargs["system_instruction"] = wire_system
         if use_manual_cont:
             base_kwargs["automatic_continuation"] = False
 
@@ -2797,11 +2953,37 @@ class GeminiClient(BaseClient):
         return (system or ""), (prompt or "")
 
     def _is_prioritized_primary_model(self, cur_model: str, step: str | None = None) -> bool:
-        """Trả True nếu đang bật ưu tiên dùng cạn RPD model chính và `cur_model` là model đầu chuỗi của bước."""
+        """Trả True nếu đang bật ưu tiên dùng cạn RPD model chính (non-lite) và `cur_model` là model đầu chuỗi của bước."""
         if not self.prioritize_primary_model_rpd:
+            return False
+        if _is_lite_model(cur_model):
             return False
         chain = self.models_chain_for_step(step)
         return bool(chain and cur_model == chain[0])
+
+    def _effective_step_chain_unlocked(self, step: str | None = None) -> tuple[list[str], bool]:
+        """Trả về `(active_chain, lite_reserved)` (gọi trong `_key_lock`).
+
+        Khi `reserve_lite_until_non_lite_exhausted=True` và bước có cả model non-lite lẫn *-lite:
+        - Nếu ít nhất 1 model non-lite vẫn còn >= 1 API key chưa cạn RPD (`_exhausted`), chỉ trả về
+          danh sách các model non-lite (`lite_reserved=True`) — tuyệt đối không hạ xuống *-lite.
+        - Khi toàn bộ model non-lite đều cạn RPD (0 key khả dụng), tự động mở khóa nhóm *-lite (`lite_reserved=False`).
+        - Với bước chỉ có *-lite (vd `judge`), luôn giữ nguyên chuỗi (`lite_reserved=False`).
+        """
+        full_chain = self.models_chain_for_step(step)
+        if not self.reserve_lite_until_non_lite_exhausted:
+            return full_chain, False
+        non_lite = [m for m in full_chain if not _is_lite_model(m)]
+        lite = [m for m in full_chain if _is_lite_model(m)]
+        if not non_lite or not lite:
+            return full_chain, False
+        has_non_lite_avail = any(
+            any((k, m) not in self._exhausted for k in self._api_keys)
+            for m in non_lite
+        )
+        if has_non_lite_avail:
+            return non_lite, True
+        return full_chain, False
 
     def _has_untried_available_key(self, model: str, tried: set[str] | None = None) -> bool:
         """Kiểm tra còn API key nào chưa bị khóa RPD và chưa thử trong vòng hiện tại cho `model` hay không."""
@@ -2811,36 +2993,348 @@ class GeminiClient(BaseClient):
                 for k in self._api_keys
             )
 
-    def _has_non_outage_fallback_unlocked(
-        self, cur_model: str, now: float, models_chain: list[str] | None = None
+    def _has_other_outage_probe_unlocked(
+        self,
+        model: str,
+        owner_token: object | None = None,
+        *,
+        exclude_self_active: bool = False,
     ) -> bool:
-        """Kiểm tra có model dự phòng nào còn key khả dụng và không đang hạ nhiệt bão 503 không (gọi trong _key_lock)."""
+        """Trả True nếu `model` đang ở trạng thái half-open sau outage và đã có luồng khác nắm quyền probe."""
+        if model not in self._model_recovering:
+            return False
+        cur_owner = self._model_outage_probe_owner.get(model)
+        if cur_owner is not None:
+            return cur_owner is not owner_token
+        min_other = 2 if exclude_self_active else 1
+        return self._active_model_calls.get(model, 0) >= min_other
+
+    def _has_other_slow_probe_unlocked(
+        self,
+        model: str,
+        step: str | None,
+        owner_token: object | None = None,
+        *,
+        exclude_self_active: bool = False,
+    ) -> bool:
+        """Trả True nếu `model` đang ở trạng thái half-open sau slow_step ở bước nhẹ và đã có luồng khác nắm quyền probe."""
+        if (
+            not step
+            or step not in self.slow_step_threshold_s
+            or self._is_prioritized_primary_model(model, step)
+            or model not in self._step_slow_recovering
+        ):
+            return False
+        cur_owner = self._step_slow_probe_owner.get(model)
+        if cur_owner is not None:
+            return cur_owner is not owner_token
+        min_other = 2 if exclude_self_active else 1
+        # Không để cuộc gọi bước nặng đang chạy (vd abstract) chặn luồng bước nhẹ thăm dò hồi phục slow_step,
+        # đồng thời vẫn tương thích ngược với kiểm tra/test chỉ tăng trực tiếp _active_model_calls.
+        non_light_active = sum(
+            len(starts)
+            for (m_act, s_act), starts in self._active_step_calls.items()
+            if m_act == model and s_act not in self.slow_step_threshold_s
+        )
+        light_or_legacy_active = max(0, self._active_model_calls.get(model, 0) - non_light_active)
+        return light_or_legacy_active >= min_other
+
+    def _has_non_outage_fallback_unlocked(
+        self,
+        cur_model: str,
+        now: float,
+        models_chain: list[str] | None = None,
+        *,
+        owner_token: object | None = None,
+    ) -> bool:
+        """Kiểm tra có model dự phòng nào còn key khả dụng, không đang hạ nhiệt bão 503/timeout
+        và không bị luồng khác giữ probe half-open không (gọi trong _key_lock)."""
         chain = models_chain if models_chain is not None else self.models_chain
         for m in chain:
             if m == cur_model:
                 continue
             if self._model_outage_until.get(m, 0.0) > now:
                 continue
+            if self._has_other_outage_probe_unlocked(m, owner_token):
+                continue
             if any((k, m) not in self._exhausted for k in self._api_keys):
                 return True
         return False
 
-    def _ordered_models_for_call(self, step: str | None = None) -> list[str]:
-        """Ưu tiên các model không đang trong giai đoạn hạ nhiệt bão 503; model đang hạ nhiệt dồn xuống cuối làm phương án cuối."""
-        chain = self.models_chain_for_step(step)
+    def _mark_model_slow_steps_unlocked(
+        self, cur_model: str, now_ts: float, *, escalate: bool = True
+    ) -> None:
+        """Đẩy model đang chậm sang cuối chuỗi cho toàn bộ bước nhẹ đã cấu hình trong `slow_step_threshold_s`
+        (KHÔNG bao giờ hạ cấp `abstract`). Gọi bên trong `_key_lock`."""
+        if self.backoff_max <= 0.5 or self.slow_step_cooldown_s <= 0.0 or not self.slow_step_threshold_s:
+            return
+        eligible_steps = [
+            s for s in self.slow_step_threshold_s
+            if not self._is_prioritized_primary_model(cur_model, s)
+        ]
+        if not eligible_steps:
+            return
+        already_cooling = any(
+            self._step_slow_model_until.get((cur_model, s), 0.0) > now_ts
+            for s in eligible_steps
+        )
+        if not already_cooling:
+            s_strikes = self._step_slow_strikes.get(cur_model, 0) + 1
+            self._step_slow_strikes[cur_model] = s_strikes
+        else:
+            s_strikes = max(1, self._step_slow_strikes.get(cur_model, 1))
+        eff_slow_cd = (
+            min(900.0, self.slow_step_cooldown_s * min(s_strikes, 3))
+            if (escalate and self.backoff_max >= 2.0)
+            else self.slow_step_cooldown_s
+        )
+        until_ts = now_ts + eff_slow_cd
+        for s in eligible_steps:
+            pair = (cur_model, s)
+            if until_ts > self._step_slow_model_until.get(pair, 0.0):
+                self._step_slow_model_until[pair] = until_ts
+            self._step_slow_model_set_at[pair] = now_ts
+        self._step_slow_recovering.add(cur_model)
+
+    def _has_fast_healthy_fallback_unlocked(
+        self,
+        cur_model: str,
+        step: str,
+        now: float,
+        models_chain: list[str] | None = None,
+        *,
+        owner_token: object | None = None,
+    ) -> bool:
+        """Kiểm tra có model dự phòng còn key, không outage, không đang probe half-open
+        và không đang chậm (cooldown hoặc in-flight) ở `step` không (gọi trong `_key_lock`)."""
+        chain = models_chain if models_chain is not None else self.models_chain
+        for m in chain:
+            if m == cur_model:
+                continue
+            if self._model_outage_until.get(m, 0.0) > now:
+                continue
+            if self._has_other_outage_probe_unlocked(m, owner_token):
+                continue
+            if self._step_slow_model_until.get((m, step), 0.0) > now:
+                continue
+            if self._has_other_slow_probe_unlocked(m, step, owner_token):
+                continue
+            if self._is_model_inflight_slow_unlocked(m, now):
+                continue
+            if any((k, m) not in self._exhausted for k in self._api_keys):
+                return True
+        return False
+
+    def _is_model_inflight_slow_unlocked(self, model: str, now: float) -> bool:
+        """Trả True nếu `model` đang có cuộc gọi bước nhẹ in-flight đã treo vượt ngưỡng `slow_step_threshold_s`."""
+        if not self.slow_step_threshold_s or self.slow_step_cooldown_s <= 0.0:
+            return False
+        for s_cfg, thr in self.slow_step_threshold_s.items():
+            starts = self._active_step_calls.get((model, s_cfg))
+            if starts and any((now - st_ts) >= thr for st_ts in starts):
+                return True
+        return False
+
+    def _try_enter_model_unlocked(
+        self,
+        cur_model: str,
+        step: str,
+        now: float,
+        *,
+        downstream_models: list[str],
+        probe_token: object,
+    ) -> tuple[bool, bool, bool]:
+        """Kiểm tra và giành quyền probe half-open một cách nguyên tử trước khi bước vào `cur_model` (gọi trong `_key_lock`).
+
+        Trả về `(skip_model, claimed_outage_probe, claimed_slow_probe)`.
+        """
+        if self.backoff_max <= 0.5:
+            return False, False, False
+
+        self._model_outage_until = {m: ts for m, ts in self._model_outage_until.items() if ts > now}
+        expired_slow = [k for k, ts in self._step_slow_model_until.items() if ts <= now]
+        for ek in expired_slow:
+            self._step_slow_model_until.pop(ek, None)
+            self._step_slow_model_set_at.pop(ek, None)
+
+        claimed_outage = False
+        claimed_slow = False
+        is_primary_prio = self._is_prioritized_primary_model(cur_model, step)
+        out_until = 0.0 if is_primary_prio else self._model_outage_until.get(cur_model, 0.0)
+        if out_until > now:
+            if self._has_non_outage_fallback_unlocked(
+                cur_model, now, models_chain=downstream_models, owner_token=probe_token
+            ):
+                return True, False, False
+        elif (not is_primary_prio) and cur_model in self._model_recovering:
+            if self._has_other_outage_probe_unlocked(cur_model, probe_token):
+                if self._has_non_outage_fallback_unlocked(
+                    cur_model, now, models_chain=downstream_models, owner_token=probe_token
+                ):
+                    return True, False, False
+            else:
+                self._model_outage_probe_owner[cur_model] = probe_token
+                claimed_outage = True
+
+        if (
+            step in self.slow_step_threshold_s
+            and not self._is_prioritized_primary_model(cur_model, step)
+        ):
+            slow_until = self._step_slow_model_until.get((cur_model, step), 0.0)
+            if slow_until > now or self._is_model_inflight_slow_unlocked(cur_model, now):
+                if self._has_fast_healthy_fallback_unlocked(
+                    cur_model, step, now, models_chain=downstream_models, owner_token=probe_token
+                ):
+                    if claimed_outage and self._model_outage_probe_owner.get(cur_model) is probe_token:
+                        self._model_outage_probe_owner.pop(cur_model, None)
+                    return True, False, False
+            elif cur_model in self._step_slow_recovering:
+                if self._has_other_slow_probe_unlocked(cur_model, step, probe_token):
+                    if self._has_fast_healthy_fallback_unlocked(
+                        cur_model, step, now, models_chain=downstream_models, owner_token=probe_token
+                    ):
+                        if claimed_outage and self._model_outage_probe_owner.get(cur_model) is probe_token:
+                            self._model_outage_probe_owner.pop(cur_model, None)
+                        return True, False, False
+                else:
+                    self._step_slow_probe_owner[cur_model] = probe_token
+                    claimed_slow = True
+
+        return False, claimed_outage, claimed_slow
+
+    def _evaluate_model_skip_unlocked(
+        self,
+        cur_model: str,
+        step: str,
+        now: float,
+        *,
+        fallback_models: list[str] | None,
+        outage_baseline: float = 0.0,
+        slow_baseline: float = 0.0,
+        owner_token: object | None = None,
+        exclude_self_active: bool = False,
+    ) -> tuple[bool, bool]:
+        """Kiểm tra dưới `_key_lock` xem `cur_model` có vừa rơi vào outage/probe-busy hoặc
+        chậm bước nhẹ (cooldown mới / probe-busy / in-flight vượt ngưỡng) để bỏ qua sang model dự phòng không.
+
+        Trả về `(entered_outage, entered_slow)`.
+        """
+        if self.backoff_max <= 0.5:
+            return False, False
+        if self._is_prioritized_primary_model(cur_model, step):
+            return False, False
+
+        out_until = self._model_outage_until.get(cur_model, 0.0)
+        outage_triggered = (
+            (out_until > outage_baseline and out_until > now)
+            or self._has_other_outage_probe_unlocked(
+                cur_model, owner_token, exclude_self_active=exclude_self_active
+            )
+        )
+        entered_outage = bool(
+            outage_triggered
+            and self._has_non_outage_fallback_unlocked(
+                cur_model, now, models_chain=fallback_models, owner_token=owner_token
+            )
+        )
+        if entered_outage:
+            return True, False
+
+        if (
+            not step
+            or step not in self.slow_step_threshold_s
+            or self._is_prioritized_primary_model(cur_model, step)
+        ):
+            return False, False
+
+        slow_until = self._step_slow_model_until.get((cur_model, step), 0.0)
+        slow_triggered = (
+            (slow_until > slow_baseline and slow_until > now)
+            or self._has_other_slow_probe_unlocked(
+                cur_model, step, owner_token, exclude_self_active=exclude_self_active
+            )
+            or self._is_model_inflight_slow_unlocked(cur_model, now)
+        )
+        entered_slow = bool(
+            slow_triggered
+            and self._has_fast_healthy_fallback_unlocked(
+                cur_model, step, now, models_chain=fallback_models, owner_token=owner_token
+            )
+        )
+        return False, entered_slow
+
+    def _unregister_active_call(self, cur_model: str, step: str, active_t0: float) -> None:
+        """Giảm bộ đếm cuộc gọi in-flight và gỡ mốc `active_t0` khỏi `_active_step_calls`."""
+        active_pair = (cur_model, step)
         with self._key_lock:
-            if self.backoff_max <= 0.5 or not self._model_outage_until:
-                return chain
+            rem_m = self._active_model_calls.get(cur_model, 1) - 1
+            if rem_m <= 0:
+                self._active_model_calls.pop(cur_model, None)
+            else:
+                self._active_model_calls[cur_model] = rem_m
+            s_list = self._active_step_calls.get(active_pair)
+            if s_list:
+                try:
+                    s_list.remove(active_t0)
+                except ValueError:
+                    pass
+                if not s_list:
+                    self._active_step_calls.pop(active_pair, None)
+
+    def _ordered_models_for_call(self, step: str | None = None) -> list[str]:
+        """Ưu tiên các model khỏe và nhanh; đẩy model quá chậm ở bước nhẹ (slow_step), model đang có probe hồi phục
+        (half-open single-probe gate) và model đang bão 503/timeout xuống cuối.
+        Tôn trọng rào chắn `reserve_lite_until_non_lite_exhausted` và `prioritize_primary_model_rpd`."""
+        with self._key_lock:
+            chain, _ = self._effective_step_chain_unlocked(step)
+            if self.backoff_max <= 0.5:
+                return list(chain)
+            if (
+                not self._model_outage_until
+                and not self._step_slow_model_until
+                and not self._model_recovering
+                and not self._step_slow_recovering
+                and not self._model_outage_probe_owner
+                and not self._step_slow_probe_owner
+                and not self._active_step_calls
+            ):
+                return list(chain)
             now = time.time()
             self._model_outage_until = {m: ts for m, ts in self._model_outage_until.items() if ts > now}
-            if not self._model_outage_until:
-                return chain
-            healthy = [m for m in chain if m not in self._model_outage_until]
-            cooling = sorted(
-                (m for m in chain if m in self._model_outage_until),
-                key=lambda m: self._model_outage_until[m],
-            )
-            return healthy + cooling
+            expired_slow = [k for k, ts in self._step_slow_model_until.items() if ts <= now]
+            for ek in expired_slow:
+                self._step_slow_model_until.pop(ek, None)
+                self._step_slow_model_set_at.pop(ek, None)
+            step_is_light = bool(step and step in self.slow_step_threshold_s)
+            healthy: list[str] = []
+            slow_only: list[str] = []
+            outage: list[str] = []
+            for m in chain:
+                is_prio_m = self._is_prioritized_primary_model(m, step)
+                is_outage = (not is_prio_m) and (
+                    m in self._model_outage_until
+                    or self._has_other_outage_probe_unlocked(m)
+                )
+                if is_outage:
+                    outage.append(m)
+                    continue
+                is_slow = False
+                if step_is_light and not is_prio_m:
+                    if (
+                        (m, step) in self._step_slow_model_until
+                        or self._has_other_slow_probe_unlocked(m, step)
+                        or self._is_model_inflight_slow_unlocked(m, now)
+                    ):
+                        is_slow = True
+                if is_slow:
+                    slow_only.append(m)
+                else:
+                    healthy.append(m)
+            if not slow_only and not outage:
+                return list(chain)
+            slow_only.sort(key=lambda m: self._step_slow_model_until.get((m, step), now + 1.0))
+            outage.sort(key=lambda m: self._model_outage_until.get(m, now + 1.0))
+            return healthy + slow_only + outage
 
     def _compute_wait_reason_unlocked(
         self,
@@ -2916,6 +3410,8 @@ class GeminiClient(BaseClient):
         *,
         step_chain: list[str] | None = None,
         outage_at_acquire: float = 0.0,
+        slow_at_acquire: float = 0.0,
+        probe_token: object | None = None,
     ) -> tuple[str, dict, object]:
         sem = self._semaphore
         acquired_sem = False
@@ -2926,6 +3422,8 @@ class GeminiClient(BaseClient):
                     in_flight=False, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
                 )
             acquired_sem = sem.acquire(timeout=0.1)
+        registered_active = False
+        active_t0 = t0
         try:
             if cancel_ev.is_set():
                 self._raise_cancelled_log(
@@ -2936,14 +3434,14 @@ class GeminiClient(BaseClient):
                 self._sync_external_locks_unlocked()
                 now_pre_call = time.time()
                 cd_pre_call = self._get_cooldown_ts_unlocked(cur_key, cur_model)
-                out_pre_call = self._model_outage_until.get(cur_model, 0.0)
-                pre_call_outage = bool(
-                    self.backoff_max > 0.5
-                    and out_pre_call > outage_at_acquire
-                    and out_pre_call > now_pre_call
-                    and self._has_non_outage_fallback_unlocked(
-                        cur_model, now_pre_call, models_chain=step_chain
-                    )
+                pre_call_outage, pre_call_slow = self._evaluate_model_skip_unlocked(
+                    cur_model,
+                    step,
+                    now_pre_call,
+                    fallback_models=step_chain,
+                    outage_baseline=outage_at_acquire,
+                    slow_baseline=slow_at_acquire,
+                    owner_token=probe_token,
                 )
                 pre_call_unusable = bool(
                     (cur_key, cur_model) in self._exhausted
@@ -2952,10 +3450,15 @@ class GeminiClient(BaseClient):
                         cur_key, cur_model, scheduled_ts, now_pre_call
                     )
                 )
-                if not (pre_call_outage or pre_call_unusable):
+                if not (pre_call_outage or pre_call_slow or pre_call_unusable):
                     self._update_call_timestamp_unlocked(cur_key, cur_model, scheduled_ts, now_pre_call)
-            if pre_call_outage or pre_call_unusable:
-                raise _PreCallSkipped(entered_outage=pre_call_outage)
+                    self._active_model_calls[cur_model] = self._active_model_calls.get(cur_model, 0) + 1
+                    self._active_step_calls.setdefault((cur_model, step), []).append(now_pre_call)
+                    registered_active = True
+                    active_t0 = now_pre_call
+            if pre_call_outage or pre_call_slow or pre_call_unusable:
+                raise _PreCallSkipped(entered_outage=pre_call_outage, entered_slow=pre_call_slow)
+            self._tls_api_start_ts.value = active_t0
             res_box: list[tuple[str, dict, object]] = []
             exc_box: list[BaseException] = []
             used_bg_box: list[bool] = []
@@ -2964,18 +3467,21 @@ class GeminiClient(BaseClient):
             call_done = threading.Event()
             tls_timeout = getattr(self._tls_timeout, "value", _UNSET)
             tls_bg = getattr(self._tls_use_background, "value", _UNSET)
+            tls_to_retries = getattr(self._tls_timeout_retries, "value", _UNSET)
             tls_key = getattr(self._tls_call_key, "value", cur_key)
 
             def _run_call_once():
                 prev_t = getattr(self._tls_timeout, "value", _UNSET)
                 prev_bg = getattr(self._tls_use_background, "value", _UNSET)
                 prev_used_bg = getattr(self._tls_used_background, "value", _UNSET)
+                prev_to_retries = getattr(self._tls_timeout_retries, "value", _UNSET)
                 prev_key = getattr(self._tls_call_key, "value", _UNSET)
                 prev_hops = getattr(self._tls_api_hops, "value", _UNSET)
                 prev_ep = getattr(self._tls_hop_epochs, "value", _UNSET)
                 self._tls_timeout.value = tls_timeout
                 self._tls_use_background.value = tls_bg
                 self._tls_used_background.value = False
+                self._tls_timeout_retries.value = tls_to_retries
                 self._tls_call_key.value = tls_key
                 self._tls_api_hops.value = 1
                 self._tls_hop_epochs.value = []
@@ -2993,6 +3499,7 @@ class GeminiClient(BaseClient):
                     self._tls_timeout.value = prev_t
                     self._tls_use_background.value = prev_bg
                     self._tls_used_background.value = prev_used_bg
+                    self._tls_timeout_retries.value = prev_to_retries
                     self._tls_call_key.value = prev_key
                     self._tls_api_hops.value = prev_hops
                     self._tls_hop_epochs.value = prev_ep
@@ -3002,7 +3509,7 @@ class GeminiClient(BaseClient):
             while not call_done.wait(timeout=0.1):
                 if cancel_ev.is_set():
                     self._raise_cancelled_log(
-                        record, log_dir, log_path, t0,
+                        record, log_dir, log_path, active_t0,
                         in_flight=True, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
                     )
             if used_bg_box:
@@ -3013,15 +3520,29 @@ class GeminiClient(BaseClient):
                 self._tls_hop_epochs.value = hop_epochs_box[-1]
             if cancel_ev.is_set():
                 self._raise_cancelled_log(
-                    record, log_dir, log_path, t0,
+                    record, log_dir, log_path, active_t0,
                     in_flight=True, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
                 )
             if exc_box:
                 raise exc_box[0]
             return res_box[0]
         finally:
+            if registered_active:
+                self._unregister_active_call(cur_model, step, active_t0)
             if acquired_sem:
                 sem.release()
+
+    def _release_probe_leases(self, held_probes: list[tuple[str, object]]) -> None:
+        """Giải phóng toàn bộ quyền probe half-open đang giữ bởi luồng hiện tại."""
+        if not held_probes:
+            return
+        with self._key_lock:
+            while held_probes:
+                m_rel, tok_rel = held_probes.pop()
+                if self._model_outage_probe_owner.get(m_rel) is tok_rel:
+                    self._model_outage_probe_owner.pop(m_rel, None)
+                if self._step_slow_probe_owner.get(m_rel) is tok_rel:
+                    self._step_slow_probe_owner.pop(m_rel, None)
 
     def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
         """Gọi model theo chiến lược TUẦN TỰ:
@@ -3034,6 +3555,21 @@ class GeminiClient(BaseClient):
         - 503 / timeout / 5xx / JSON lỗi -> chuyển sang key kế tiếp, vòng sau thử lại key này.
         - Khi mọi key đều hết RPD cho model -> chuyển sang model kế tiếp.
         """
+        held_probes: list[tuple[str, object]] = []
+        try:
+            return self._generate_json_loop(
+                step, system, prompt, schema,
+                log_dir=log_dir, attempt=attempt, context=context,
+                held_probes=held_probes,
+            )
+        finally:
+            self._release_probe_leases(held_probes)
+
+    def _generate_json_loop(
+        self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None, held_probes=None
+    ):
+        if held_probes is None:
+            held_probes = []
         self.sync_keys()
         self.sync_config()
         cancel_ev = get_active_cancel_event()
@@ -3051,27 +3587,61 @@ class GeminiClient(BaseClient):
         qps_pass = 0
         regional_passes_used = 0
         non_reg_passes_used = 0
+        routing_fallback_passes = 0
+        forced_models_override: list[str] | None = None
         saw_regional_hit = False
         storm_errors = 0
         hit_error_cap = False
+        active_chain = list(step_chain)
+        lite_reserved_this_pass = False
 
         def _hit_storm_cap() -> bool:
             nonlocal storm_errors, hit_error_cap
             storm_errors += 1
-            if self.max_errors_per_call > 0 and storm_errors >= self.max_errors_per_call:
+            eff_cap = self._effective_max_errors_per_call()
+            if eff_cap > 0 and storm_errors >= eff_cap:
                 hit_error_cap = True
                 return True
             return False
 
         while True:
-            ordered_models = self._ordered_models_for_call(step)
+            with self._key_lock:
+                self._check_and_reset_cycle()
+                self._sync_external_locks_unlocked()
+                active_chain, lite_reserved_this_pass = self._effective_step_chain_unlocked(step)
+            ordered_models = (
+                forced_models_override
+                if forced_models_override is not None
+                else self._ordered_models_for_call(step)
+            )
+            allow_routing_skip = forced_models_override is None or len(ordered_models) > 1
+            forced_models_override = None
             saw_regional_cooldown_skip = False
+            skipped_routing_models: list[str] = []
             for model_idx, cur_model in enumerate(ordered_models):
+                self._release_probe_leases(held_probes)
                 if hit_error_cap:
                     break
                 check_not_cancelled(cancel_ev)
                 if not self._has_available_key(cur_model):
                     continue  # toàn bộ key đã hết RPD cho model này -> model kế tiếp
+
+                downstream_models = ordered_models[model_idx + 1:] if allow_routing_skip else []
+                probe_token = object()
+                with self._key_lock:
+                    skip_before_enter, claimed_outage_probe, claimed_slow_probe = self._try_enter_model_unlocked(
+                        cur_model,
+                        step,
+                        time.time(),
+                        downstream_models=downstream_models,
+                        probe_token=probe_token,
+                    )
+                if skip_before_enter:
+                    if cur_model not in skipped_routing_models:
+                        skipped_routing_models.append(cur_model)
+                    continue
+                if claimed_outage_probe or claimed_slow_probe:
+                    held_probes.append((cur_model, probe_token))
 
                 round_no = 1
                 tried_this_round: set[str] = set()
@@ -3079,6 +3649,7 @@ class GeminiClient(BaseClient):
                 bg_overload_keys_this_round: set[str] = set()
                 qps_keys_this_round: set[str] = set()
                 skip_model = False
+                made_api_call_on_model = False
                 qps_streak = 0
                 timeouts_on_model = 0
                 transient_on_model = 0
@@ -3086,20 +3657,41 @@ class GeminiClient(BaseClient):
 
                 while not skip_model:
                     check_not_cancelled(cancel_ev)
-                    downstream_models = ordered_models[model_idx + 1:]
                     with self._key_lock:
                         self._check_and_reset_cycle()
                         now_skip_chk = time.time()
-                        should_skip_cooled = (
-                            self._should_skip_cooled_model_unlocked(
-                                cur_model, downstream_models, tried_this_round, now_skip_chk
+                        slow_at_acquire = (
+                            self._step_slow_model_until.get((cur_model, step), 0.0)
+                            if step in self.slow_step_threshold_s
+                            else 0.0
+                        )
+                        eff_slow_baseline = slow_at_acquire if force_bg_next is not None else 0.0
+                        retry_skip_outage = False
+                        retry_skip_slow = False
+                        if tried_this_round:
+                            retry_skip_outage, retry_skip_slow = self._evaluate_model_skip_unlocked(
+                                cur_model,
+                                step,
+                                now_skip_chk,
+                                fallback_models=downstream_models,
+                                outage_baseline=0.0,
+                                slow_baseline=eff_slow_baseline,
+                                owner_token=probe_token,
                             )
-                            if downstream_models
-                            else False
+                        should_skip_cooled = (
+                            False
+                            if (retry_skip_outage or retry_skip_slow)
+                            else (
+                                self._should_skip_cooled_model_unlocked(
+                                    cur_model, downstream_models, tried_this_round, now_skip_chk
+                                )
+                                if downstream_models
+                                else False
+                            )
                         )
                         all_regional_cooled = (
                             False
-                            if should_skip_cooled
+                            if (retry_skip_outage or retry_skip_slow or should_skip_cooled)
                             else self._all_remaining_keys_in_regional_cooldown_unlocked(
                                 cur_model, ordered_models, model_idx, tried_this_round, now_skip_chk
                             )
@@ -3115,7 +3707,13 @@ class GeminiClient(BaseClient):
                                 saw_regional_cooldown_skip = True
                         elif all_regional_cooled:
                             saw_regional_cooldown_skip = True
-                    if should_skip_cooled or all_regional_cooled:
+                    if retry_skip_outage or retry_skip_slow or should_skip_cooled or all_regional_cooled:
+                        if (
+                            not made_api_call_on_model
+                            and not all_regional_cooled
+                            and cur_model not in skipped_routing_models
+                        ):
+                            skipped_routing_models.append(cur_model)
                         skip_model = True
                         break
                     cur_key, cur_client, wait_s, scheduled_ts = self._acquire_paced_key_client_with_ts(
@@ -3147,11 +3745,17 @@ class GeminiClient(BaseClient):
                         non_reg_tried = max(0, len(non_exh_tried) - len(regional_rpm_keys_this_round))
                         if (
                             self._is_prioritized_primary_model(cur_model, step)
-                            and timeouts_on_model > 0
                             and non_reg_tried > 0
-                            and timeouts_on_model >= non_reg_tried
+                            and (
+                                (timeouts_on_model > 0 and (timeouts_on_model + transient_on_model) >= non_reg_tried)
+                                or (
+                                    self.max_transient_per_model
+                                    and transient_on_model >= self.max_transient_per_model
+                                    and transient_on_model >= non_reg_tried
+                                )
+                            )
                         ):
-                            break  # toàn bộ key khả dụng trong vòng đều timeout -> tạm chuyển model dự phòng cho lượt gọi này
+                            break  # toàn bộ key khả dụng trong vòng đều timeout/503 -> tạm chuyển model dự phòng cho lượt gọi này
                         if (
                             self._is_prioritized_primary_model(cur_model, step)
                             and qps_streak >= 3
@@ -3181,8 +3785,16 @@ class GeminiClient(BaseClient):
 
                     with self._key_lock:
                         self._sync_external_locks_unlocked()
-                        outage_at_acquire = self._model_outage_until.get(cur_model, 0.0)
                         now_pre_sleep = time.time()
+                        pre_sleep_outage, pre_sleep_slow = self._evaluate_model_skip_unlocked(
+                            cur_model,
+                            step,
+                            now_pre_sleep,
+                            fallback_models=downstream_models,
+                            outage_baseline=0.0,
+                            slow_baseline=eff_slow_baseline,
+                            owner_token=probe_token,
+                        )
                         pre_sleep_cd = self._get_cooldown_ts_unlocked(cur_key, cur_model)
                         pre_sleep_unusable = bool(
                             (cur_key, cur_model) in self._exhausted
@@ -3192,9 +3804,15 @@ class GeminiClient(BaseClient):
                             self._compute_wait_reason_unlocked(
                                 cur_key, cur_model, payload_sig, eff_wait_s, wait_s, now_pre_sleep
                             )
-                            if not pre_sleep_unusable
+                            if not (pre_sleep_outage or pre_sleep_slow or pre_sleep_unusable)
                             else ""
                         )
+                    if pre_sleep_outage or pre_sleep_slow:
+                        self._release_reserved_slot(cur_key, cur_model, scheduled_ts)
+                        if not made_api_call_on_model and cur_model not in skipped_routing_models:
+                            skipped_routing_models.append(cur_model)
+                        skip_model = True
+                        break
                     if pre_sleep_unusable:
                         self._release_reserved_slot(cur_key, cur_model, scheduled_ts)
                         continue
@@ -3207,7 +3825,7 @@ class GeminiClient(BaseClient):
                     net_try += 1
                     key_lbl = self._key_label(cur_key)
                     call_timeout = self._compute_call_timeout_s(
-                        cur_model, system, prompt, timeout_retries=timeouts_on_model
+                        cur_model, system, prompt, timeout_retries=timeouts_on_model, step=step
                     )
                     will_use_bg = self._should_use_background(
                         call_timeout, cur_client, force_bg=force_bg_next, model_name=cur_model
@@ -3253,33 +3871,39 @@ class GeminiClient(BaseClient):
                             self._sync_external_locks_unlocked()
                             now_before_wait = time.time()
                             cooldown_before_wait = self._get_cooldown_ts_unlocked(cur_key, cur_model)
-                            outage_before_wait = self._model_outage_until.get(cur_model, 0.0)
                             payload_penalty_before_wait = max(
                                 self._payload_penalty_ts.get(payload_sig, 0.0),
                                 self._payload_model_penalty_ts.get((payload_sig, cur_model), 0.0),
                             )
-                            pre_wait_outage = bool(
-                                self.backoff_max > 0.5
-                                and outage_before_wait > outage_at_acquire
-                                and outage_before_wait > now_before_wait
-                                and self._has_non_outage_fallback_unlocked(
-                                    cur_model, now_before_wait, models_chain=step_chain
-                                )
+                            pre_wait_outage, pre_wait_slow = self._evaluate_model_skip_unlocked(
+                                cur_model,
+                                step,
+                                now_before_wait,
+                                fallback_models=downstream_models,
+                                outage_baseline=0.0,
+                                slow_baseline=eff_slow_baseline,
+                                owner_token=probe_token,
                             )
                             pre_wait_unusable = bool(
                                 (cur_key, cur_model) in self._exhausted
                                 or (cooldown_before_wait > scheduled_ts + 0.01 and cooldown_before_wait > now_before_wait)
                             )
-                        if pre_wait_outage or pre_wait_unusable:
+                        if pre_wait_outage or pre_wait_slow or pre_wait_unusable:
                             self._release_reserved_slot(cur_key, cur_model, scheduled_ts)
                             record.update(
                                 in_progress=False,
                                 phase="done",
                                 status="skipped",
-                                action="fallback_model_outage" if pre_wait_outage else "requeue_after_wait",
+                                action=(
+                                    "fallback_model_outage"
+                                    if pre_wait_outage
+                                    else ("fallback_slow_model" if pre_wait_slow else "requeue_after_wait")
+                                ),
                             )
                             write_log(log_dir, record, self._api_keys, log_path=log_path)
-                            if pre_wait_outage:
+                            if pre_wait_outage or pre_wait_slow:
+                                if not made_api_call_on_model and cur_model not in skipped_routing_models:
+                                    skipped_routing_models.append(cur_model)
                                 skip_model = True
                                 break
                             tried_this_round.discard(cur_key)
@@ -3299,17 +3923,20 @@ class GeminiClient(BaseClient):
                                 time.sleep(rem_wait_s + 0.05)
                             total_waited_s += rem_wait_s
                             # Trong lúc ngủ chờ, luồng khác có thể đã đánh dấu key cạn RPD, phạt cooldown mới,
-                            # model vào bão 503, hoặc vừa gặp 429 QPS và đẩy _global_qps_next_ts / _model_qps_next_ts ra xa hơn.
+                            # model vào bão 503/probe half-open/chậm bước nhẹ (cooldown hoặc in-flight),
+                            # hoặc vừa gặp 429 QPS và đẩy _global_qps_next_ts / _model_qps_next_ts ra xa hơn.
                             with self._key_lock:
                                 self._sync_external_locks_unlocked()
                                 now_after_wait = time.time()
                                 cur_cd = self._get_cooldown_ts_unlocked(cur_key, cur_model)
-                                cur_outage = self._model_outage_until.get(cur_model, 0.0)
-                                entered_outage = (
-                                    self.backoff_max > 0.5
-                                    and cur_outage > outage_before_wait
-                                    and cur_outage > now_after_wait
-                                    and self._has_non_outage_fallback_unlocked(cur_model, now_after_wait, models_chain=step_chain)
+                                entered_outage, entered_slow = self._evaluate_model_skip_unlocked(
+                                    cur_model,
+                                    step,
+                                    now_after_wait,
+                                    fallback_models=downstream_models,
+                                    outage_baseline=0.0,
+                                    slow_baseline=eff_slow_baseline,
+                                    owner_token=probe_token,
                                 )
                                 became_unusable = (
                                     (cur_key, cur_model) in self._exhausted
@@ -3321,7 +3948,7 @@ class GeminiClient(BaseClient):
                                     self._payload_penalty_ts.get(payload_sig, 0.0),
                                     self._payload_model_penalty_ts.get((payload_sig, cur_model), 0.0),
                                 )
-                                if not (entered_outage or became_unusable):
+                                if not (entered_outage or entered_slow or became_unusable):
                                     if self.backoff_max > 0.5:
                                         qps_due = max(
                                             self._global_qps_next_ts,
@@ -3336,14 +3963,14 @@ class GeminiClient(BaseClient):
                                     )
                                 aborted_qps_spiral = bool(
                                     self.backoff_max >= 2.0
-                                    and not (entered_outage or became_unusable)
+                                    and not (entered_outage or entered_slow or became_unusable)
                                     and need_qps_gate_wait > 12.0
                                     and total_waited_s >= 10.0
                                     and self._has_non_outage_fallback_unlocked(
-                                        cur_model, now_after_wait, models_chain=step_chain
+                                        cur_model, now_after_wait, models_chain=downstream_models, owner_token=probe_token
                                     )
                                 )
-                                if not (entered_outage or became_unusable or aborted_qps_spiral):
+                                if not (entered_outage or entered_slow or became_unusable or aborted_qps_spiral):
                                     req_prelim_wait = max(need_qps_gate_wait, need_pacing_wait)
                                     if req_prelim_wait > 0.0:
                                         prelim_sched_ts = now_after_wait + req_prelim_wait
@@ -3352,7 +3979,7 @@ class GeminiClient(BaseClient):
                                                 cur_key, cur_model, scheduled_ts, prelim_sched_ts
                                             )
                                             scheduled_ts = prelim_sched_ts
-                            if entered_outage or became_unusable or aborted_qps_spiral:
+                            if entered_outage or entered_slow or became_unusable or aborted_qps_spiral:
                                 self._release_reserved_slot(cur_key, cur_model, scheduled_ts)
                                 record.update(
                                     in_progress=False,
@@ -3361,11 +3988,17 @@ class GeminiClient(BaseClient):
                                     action=(
                                         "fallback_model_outage"
                                         if entered_outage
-                                        else ("fallback_qps_wait" if aborted_qps_spiral else "requeue_after_wait")
+                                        else (
+                                            "fallback_slow_model"
+                                            if entered_slow
+                                            else ("fallback_qps_wait" if aborted_qps_spiral else "requeue_after_wait")
+                                        )
                                     ),
                                 )
                                 write_log(log_dir, record, self._api_keys, log_path=log_path)
-                                if entered_outage or aborted_qps_spiral:
+                                if entered_outage or entered_slow or aborted_qps_spiral:
+                                    if not made_api_call_on_model and cur_model not in skipped_routing_models:
+                                        skipped_routing_models.append(cur_model)
                                     abort_to_next_model = True
                                 else:
                                     tried_this_round.discard(cur_key)
@@ -3442,6 +4075,7 @@ class GeminiClient(BaseClient):
                     log_path = write_log(log_dir, record, self._api_keys, log_path=log_path)
 
                     used_bg = False
+                    api_call_t0 = t0
                     try:
                         prev_tls_timeout = getattr(self._tls_timeout, "value", _UNSET)
                         prev_tls_bg = getattr(self._tls_use_background, "value", _UNSET)
@@ -3450,6 +4084,7 @@ class GeminiClient(BaseClient):
                         prev_tls_key = getattr(self._tls_call_key, "value", _UNSET)
                         prev_tls_hops = getattr(self._tls_api_hops, "value", _UNSET)
                         prev_tls_ep = getattr(self._tls_hop_epochs, "value", _UNSET)
+                        prev_tls_api_start = getattr(self._tls_api_start_ts, "value", _UNSET)
                         self._tls_timeout.value = call_timeout
                         self._tls_use_background.value = force_bg_next if force_bg_next is not None else _UNSET
                         self._tls_used_background.value = False
@@ -3457,48 +4092,72 @@ class GeminiClient(BaseClient):
                         self._tls_call_key.value = cur_key
                         self._tls_api_hops.value = 1
                         self._tls_hop_epochs.value = []
+                        self._tls_api_start_ts.value = t0
                         try:
                             if cancel_ev is None:
                                 sem = self._semaphore
                                 with sem:
-                                    with self._key_lock:
-                                        self._sync_external_locks_unlocked()
-                                        now_pre_call = time.time()
-                                        cd_pre_call = self._get_cooldown_ts_unlocked(cur_key, cur_model)
-                                        out_pre_call = self._model_outage_until.get(cur_model, 0.0)
-                                        pre_call_outage = bool(
-                                            self.backoff_max > 0.5
-                                            and out_pre_call > outage_at_acquire
-                                            and out_pre_call > now_pre_call
-                                            and self._has_non_outage_fallback_unlocked(
-                                                cur_model, now_pre_call, models_chain=step_chain
+                                    registered_active = False
+                                    active_t0 = t0
+                                    try:
+                                        with self._key_lock:
+                                            self._sync_external_locks_unlocked()
+                                            now_pre_call = time.time()
+                                            cd_pre_call = self._get_cooldown_ts_unlocked(cur_key, cur_model)
+                                            pre_call_outage, pre_call_slow = self._evaluate_model_skip_unlocked(
+                                                cur_model,
+                                                step,
+                                                now_pre_call,
+                                                fallback_models=downstream_models,
+                                                outage_baseline=0.0,
+                                                slow_baseline=eff_slow_baseline,
+                                                owner_token=probe_token,
                                             )
+                                            pre_call_unusable = bool(
+                                                (cur_key, cur_model) in self._exhausted
+                                                or cd_pre_call > now_pre_call
+                                                or self._has_sibling_pacing_conflict_unlocked(
+                                                    cur_key, cur_model, scheduled_ts, now_pre_call
+                                                )
+                                            )
+                                            if not (pre_call_outage or pre_call_slow or pre_call_unusable):
+                                                self._update_call_timestamp_unlocked(
+                                                    cur_key, cur_model, scheduled_ts, now_pre_call
+                                                )
+                                                self._active_model_calls[cur_model] = (
+                                                    self._active_model_calls.get(cur_model, 0) + 1
+                                                )
+                                                self._active_step_calls.setdefault((cur_model, step), []).append(
+                                                    now_pre_call
+                                                )
+                                                registered_active = True
+                                                active_t0 = now_pre_call
+                                        if pre_call_outage or pre_call_slow or pre_call_unusable:
+                                            raise _PreCallSkipped(
+                                                entered_outage=pre_call_outage,
+                                                entered_slow=pre_call_slow,
+                                            )
+                                        self._tls_api_start_ts.value = active_t0
+                                        text, usage, status = self._call_once(
+                                            cur_model, step, call_system, call_prompt, schema, client=cur_client
                                         )
-                                        pre_call_unusable = bool(
-                                            (cur_key, cur_model) in self._exhausted
-                                            or cd_pre_call > now_pre_call
-                                            or self._has_sibling_pacing_conflict_unlocked(
-                                                cur_key, cur_model, scheduled_ts, now_pre_call
-                                            )
-                                        )
-                                        if not (pre_call_outage or pre_call_unusable):
-                                            self._update_call_timestamp_unlocked(
-                                                cur_key, cur_model, scheduled_ts, now_pre_call
-                                            )
-                                    if pre_call_outage or pre_call_unusable:
-                                        raise _PreCallSkipped(entered_outage=pre_call_outage)
-                                    text, usage, status = self._call_once(
-                                        cur_model, step, call_system, call_prompt, schema, client=cur_client
-                                    )
+                                    finally:
+                                        if registered_active:
+                                            self._unregister_active_call(cur_model, step, active_t0)
                             else:
                                 text, usage, status = self._call_once_cancellable(
                                     cancel_ev, cur_model, step, call_system, call_prompt, schema, cur_client,
                                     cur_key, scheduled_ts, t_init, t0, record, log_dir, log_path,
-                                    step_chain=step_chain, outage_at_acquire=outage_at_acquire,
+                                    step_chain=downstream_models,
+                                    outage_at_acquire=0.0,
+                                    slow_at_acquire=eff_slow_baseline,
+                                    probe_token=probe_token,
                                 )
                             call_hops = max(1, int(getattr(self._tls_api_hops, "value", 1) or 1))
                             extra_hop_epochs = list(getattr(self._tls_hop_epochs, "value", []) or [])
                         finally:
+                            raw_start_ts = getattr(self._tls_api_start_ts, "value", t0)
+                            api_call_t0 = float(raw_start_ts) if isinstance(raw_start_ts, (int, float)) else t0
                             used_bg = bool(getattr(self._tls_used_background, "value", False))
                             self._tls_timeout.value = prev_tls_timeout
                             self._tls_use_background.value = prev_tls_bg
@@ -3507,23 +4166,32 @@ class GeminiClient(BaseClient):
                             self._tls_call_key.value = prev_tls_key
                             self._tls_api_hops.value = prev_tls_hops
                             self._tls_hop_epochs.value = prev_tls_ep
+                            self._tls_api_start_ts.value = prev_tls_api_start
                             if used_bg:
                                 record["background"] = True
                             else:
                                 record.pop("background", None)
+                        made_api_call_on_model = True
                         qps_streak = 0
                         with self._key_lock:
                             self._idle_429_strikes.pop((cur_key, cur_model), None)
                             self._key_zero_regional_streak.pop((cur_key, cur_model), None)
                             self._clear_cooldown_unlocked(cur_key, model=cur_model)
-                            self._model_503_streak.pop(cur_model, None)
-                            self._model_timeout_streak.pop(cur_model, None)
-                            self._model_outage_until.pop(cur_model, None)
                         if call_hops > 1:
                             record["api_hops"] = call_hops
-                            record["hop_epochs"] = [round(t0, 3)] + extra_hop_epochs
+                            record["hop_epochs"] = [round(api_call_t0, 3)] + extra_hop_epochs
                         self._increment_rpd(cur_model, cur_key, category="ok", count=call_hops)
-                        dur = time.time() - t0
+                        now_ok = time.time()
+                        dur = now_ok - api_call_t0
+                        is_light_step_ok = bool(
+                            self.backoff_max > 0.5
+                            and self.slow_step_cooldown_s > 0.0
+                            and step in self.slow_step_threshold_s
+                            and not self._is_prioritized_primary_model(cur_model, step)
+                        )
+                        if is_light_step_ok and dur >= self.slow_step_threshold_s[step]:
+                            with self._key_lock:
+                                self._mark_model_slow_steps_unlocked(cur_model, now_ok, escalate=True)
                         record.update(
                             in_progress=False,
                             phase="done",
@@ -3559,6 +4227,33 @@ class GeminiClient(BaseClient):
                                 break
                             continue
                         data = _parse_json(text)
+                        with self._key_lock:
+                            outage_set_at = self._model_outage_set_at.get(cur_model, 0.0)
+                            if api_call_t0 >= outage_set_at - 1e-6:
+                                self._model_503_streak.pop(cur_model, None)
+                                self._model_timeout_streak.pop(cur_model, None)
+                                self._model_outage_until.pop(cur_model, None)
+                                self._model_outage_set_at.pop(cur_model, None)
+                                self._model_outage_strikes.pop(cur_model, None)
+                                self._model_timeout_outage_strikes.pop(cur_model, None)
+                                self._model_recovering.discard(cur_model)
+                                if self._model_outage_probe_owner.get(cur_model) is probe_token:
+                                    self._model_outage_probe_owner.pop(cur_model, None)
+                            if is_light_step_ok and dur < self.slow_step_threshold_s[step]:
+                                # Chỉ dọn slow cooldown nếu cuộc gọi này thực sự bắt đầu sau mốc ghi nhận chậm gần nhất
+                                # (tránh luồng anh em cũ tình cờ xong nhanh xóa mất cooldown luồng khác vừa đặt).
+                                latest_set_at = max(
+                                    (self._step_slow_model_set_at.get((cur_model, s), 0.0) for s in self.slow_step_threshold_s),
+                                    default=0.0,
+                                )
+                                if api_call_t0 >= latest_set_at - 1e-6:
+                                    for s in self.slow_step_threshold_s:
+                                        self._step_slow_model_until.pop((cur_model, s), None)
+                                        self._step_slow_model_set_at.pop((cur_model, s), None)
+                                    self._step_slow_strikes.pop(cur_model, None)
+                                    self._step_slow_recovering.discard(cur_model)
+                                    if self._step_slow_probe_owner.get(cur_model) is probe_token:
+                                        self._step_slow_probe_owner.pop(cur_model, None)
                         record["parsed_ok"] = True
                         write_log(log_dir, record, self._api_keys, log_path=log_path)
                         return LLMResult(data=data, text=text, usage=usage, duration_s=dur, model=cur_model)
@@ -3570,22 +4265,29 @@ class GeminiClient(BaseClient):
                             in_progress=False,
                             phase="done",
                             status="skipped",
-                            action="fallback_model_outage" if skip_exc.entered_outage else "requeue_after_wait",
+                            action=(
+                                "fallback_model_outage"
+                                if skip_exc.entered_outage
+                                else ("fallback_slow_model" if skip_exc.entered_slow else "requeue_after_wait")
+                            ),
                         )
                         write_log(log_dir, record, self._api_keys, log_path=log_path)
-                        if skip_exc.entered_outage:
+                        if skip_exc.entered_outage or skip_exc.entered_slow:
+                            if not made_api_call_on_model and cur_model not in skipped_routing_models:
+                                skipped_routing_models.append(cur_model)
                             skip_model = True
                             break
                         tried_this_round.discard(cur_key)
                         continue
                     except json.JSONDecodeError as exc:
+                        made_api_call_on_model = True
                         qps_streak = 0
                         self._touch_payload_gap_after_failure(payload_sig)
                         record.update(
                             in_progress=False,
                             phase="done",
                             status="error",
-                            duration_s=round(time.time() - t0, 2),
+                            duration_s=round(time.time() - api_call_t0, 2),
                             error=f"JSON không hợp lệ: {exc}",
                         )
                         write_log(log_dir, record, self._api_keys, log_path=log_path)
@@ -3595,6 +4297,7 @@ class GeminiClient(BaseClient):
                             break
                         continue  # thử key kế tiếp
                     except Exception as exc:  # noqa: BLE001
+                        made_api_call_on_model = True
                         err_str = _redact(f"{type(exc).__name__}: {exc}", self._api_keys)
                         st_code = _status_of(exc)
                         manual_hops_done = max(0, int(getattr(exc, "_tomtat_completed_hops", 0) or 0))
@@ -3609,7 +4312,7 @@ class GeminiClient(BaseClient):
                             record["api_hops"] = completed_hops + 1
                             hop_eps = getattr(exc, "_tomtat_hop_epochs", None)
                             if isinstance(hop_eps, list) and hop_eps:
-                                record["hop_epochs"] = [round(t0, 3)] + hop_eps
+                                record["hop_epochs"] = [round(api_call_t0, 3)] + hop_eps
                         # Lỗi 503 (high demand), 500, 502, 504 hoặc Timeout vẫn được tính vào ước tính RPD
                         if _error_consumes_rpd(err_str, st_code):
                             self._increment_rpd(cur_model, cur_key, category="transient")
@@ -3617,7 +4320,7 @@ class GeminiClient(BaseClient):
                             in_progress=False,
                             phase="done",
                             status="error",
-                            duration_s=round(time.time() - t0, 2),
+                            duration_s=round(time.time() - api_call_t0, 2),
                             error=err_str,
                         )
                         last_exc = exc
@@ -3641,7 +4344,8 @@ class GeminiClient(BaseClient):
                                 qps_streak += 1
                                 global_qps_hits += 1
                                 qps_keys_this_round.add(cur_key)
-                                self._schedule_payload_qps_backoff(payload_sig, global_qps_hits, model=cur_model)
+                                qps_backoff_step = (qps_streak + qps_pass) if self.backoff_max >= 2.0 else global_qps_hits
+                                self._schedule_payload_qps_backoff(payload_sig, qps_backoff_step, model=cur_model)
                                 record["action"] = "backoff_payload_qps"
                                 record["qps_retry"] = qps_streak
                                 if qps_pass > 0:
@@ -3674,6 +4378,10 @@ class GeminiClient(BaseClient):
                                             self._key_regional_rpm_counts.get((cur_key, cur_model), 0) + 1
                                         )
                                         self._quarantine_zero_quota_key_unlocked(cur_key, cur_model, err_str)
+                                        if self.backoff_max >= 2.0:
+                                            t_zq_gap = time.time() + 1.5
+                                            if t_zq_gap > self._payload_next_ts.get(payload_sig, 0.0):
+                                                self._payload_next_ts[payload_sig] = t_zq_gap
                                         self._save_quota_state_unlocked()
                                     record["action"] = "mark_exhausted_rpd"
                                     record["rate_limit_kind"] = "zero_quota_regional"
@@ -3692,6 +4400,10 @@ class GeminiClient(BaseClient):
                                         self._key_regional_rpm_counts.get((cur_key, cur_model), 0) + 1
                                     )
                                     self._record_zero_regional_and_cooldown_unlocked(cur_key, cur_model, err_lower)
+                                    if self.backoff_max >= 2.0:
+                                        t_rg_gap = time.time() + 1.5
+                                        if t_rg_gap > self._payload_next_ts.get(payload_sig, 0.0):
+                                            self._payload_next_ts[payload_sig] = t_rg_gap
                                     self._save_quota_state_unlocked()
                                 record["action"] = "cooldown_regional_rpm"
                                 record["rate_limit_kind"] = "regional_rpm"
@@ -3810,6 +4522,11 @@ class GeminiClient(BaseClient):
                         if perm_kind is not None:
                             # Key lỗi xác thực / bị suspended -> loại khỏi mọi model & lưu disabled_keys.json vĩnh viễn qua reset 15:00 VN
                             self._quarantine_disabled_key(cur_key, perm_kind, st_code, err_str)
+                            if self.backoff_max >= 2.0:
+                                with self._key_lock:
+                                    t_inv_gap = time.time() + 1.5
+                                    if t_inv_gap > self._payload_next_ts.get(payload_sig, 0.0):
+                                        self._payload_next_ts[payload_sig] = t_inv_gap
                             record["action"] = "invalid_key"
                             record["disabled_kind"] = perm_kind
                             write_log(log_dir, record, self._api_keys, log_path=log_path)
@@ -3817,7 +4534,7 @@ class GeminiClient(BaseClient):
                                 skip_model = True
                                 break
                             continue
-                        if (time.time() - t0) < 4.0:
+                        if (time.time() - api_call_t0) < 4.0:
                             self._touch_payload_gap_after_failure(payload_sig)
                         if st_code == 404:
                             record["action"] = "model_not_found"
@@ -3828,7 +4545,7 @@ class GeminiClient(BaseClient):
                         if _is_timeout_error(exc, err_lower, st_code):
                             self._evict_client(cur_key)
                             timeouts_on_model += 1
-                            dur_s = round(time.time() - t0, 2)
+                            dur_s = round(time.time() - api_call_t0, 2)
                             is_server_504 = _is_server_deadline_exceeded(exc, err_lower, st_code)
                             record["timeout_retry"] = timeouts_on_model
 
@@ -3854,33 +4571,138 @@ class GeminiClient(BaseClient):
                                 if self.backoff_max > 0.5:
                                     with self._key_lock:
                                         now_to = time.time()
-                                        t_streak = self._model_timeout_streak.get(cur_model, 0) + 1
-                                        self._model_timeout_streak[cur_model] = t_streak
-                                        should_cool = bool(
-                                            (is_server_504 and dur_s >= 480.0)
-                                            or (
-                                                self.model_timeout_outage_threshold
-                                                and t_streak >= self.model_timeout_outage_threshold
+                                        already_in_outage = self._model_outage_until.get(cur_model, 0.0) > now_to
+                                        outage_set_at = self._model_outage_set_at.get(cur_model, 0.0)
+                                        is_stale_pre_outage = bool(
+                                            outage_set_at > 0.0 and api_call_t0 < outage_set_at - 1e-6
+                                        )
+                                        has_outage_fb = self._has_non_outage_fallback_unlocked(
+                                            cur_model, now_to, models_chain=downstream_models, owner_token=probe_token
+                                        )
+                                        is_light_step = bool(
+                                            step in self.slow_step_threshold_s
+                                            and self.slow_step_cooldown_s > 0.0
+                                            and not self._is_prioritized_primary_model(cur_model, step)
+                                        )
+                                        latest_slow_set_at = (
+                                            max(
+                                                (
+                                                    self._step_slow_model_set_at.get((cur_model, s), 0.0)
+                                                    for s in self.slow_step_threshold_s
+                                                ),
+                                                default=0.0,
+                                            )
+                                            if is_light_step
+                                            else 0.0
+                                        )
+                                        is_stale_pre_slow = bool(
+                                            latest_slow_set_at > 0.0 and api_call_t0 < latest_slow_set_at - 1e-6
+                                        )
+                                        is_half_open_slow = bool(
+                                            is_light_step
+                                            and not is_stale_pre_slow
+                                            and cur_model in self._step_slow_recovering
+                                            and self._step_slow_model_until.get((cur_model, step), 0.0) <= now_to
+                                        )
+                                        is_slow_light_timeout = bool(
+                                            is_light_step
+                                            and (
+                                                dur_s >= self.slow_step_threshold_s[step]
+                                                or is_half_open_slow
+                                                or is_server_504
+                                                or (call_timeout is not None and dur_s >= call_timeout * 0.8)
                                             )
                                         )
-                                        if should_cool:
-                                            if self.model_timeout_outage_cooldown_s > 0.0:
-                                                self._model_outage_until[cur_model] = max(
-                                                    self._model_outage_until.get(cur_model, 0.0),
-                                                    now_to + self.model_timeout_outage_cooldown_s,
+                                        if already_in_outage:
+                                            # Model đã đang trong chu kỳ outage hiện hành -> KHÔNG đếm lặp
+                                            # để leo thang strikes từ cùng một đợt lỗi đồng thời.
+                                            if is_slow_light_timeout:
+                                                self._mark_model_slow_steps_unlocked(cur_model, now_to, escalate=False)
+                                            if has_outage_fb:
+                                                hit_timeout_outage = True
+                                        elif is_stale_pre_outage:
+                                            # Luồng cũ khởi chạy TRƯỚC mốc outage gần nhất trả timeout muộn sau khi outage hết hạn:
+                                            # không coi là probe half-open thất bại để tránh mở lại/leo thang mạch ngắt oan.
+                                            if is_slow_light_timeout:
+                                                self._mark_model_slow_steps_unlocked(
+                                                    cur_model, now_to, escalate=not is_stale_pre_slow
                                                 )
-                                            self._model_timeout_streak[cur_model] = 0
-                                            if self._has_non_outage_fallback_unlocked(
-                                                cur_model, now_to, models_chain=step_chain
+                                                if self._has_fast_healthy_fallback_unlocked(
+                                                    cur_model,
+                                                    step,
+                                                    now_to,
+                                                    models_chain=downstream_models,
+                                                    owner_token=probe_token,
+                                                ):
+                                                    hit_timeout_outage = True
+                                            if (
+                                                not hit_timeout_outage
+                                                and self._has_other_outage_probe_unlocked(cur_model, probe_token)
+                                                and has_outage_fb
                                             ):
                                                 hit_timeout_outage = True
-                                        elif (
-                                            self._model_outage_until.get(cur_model, 0.0) > now_to
-                                            and self._has_non_outage_fallback_unlocked(
-                                                cur_model, now_to, models_chain=step_chain
+                                        else:
+                                            t_streak = self._model_timeout_streak.get(cur_model, 0) + 1
+                                            self._model_timeout_streak[cur_model] = t_streak
+                                            prev_503_streak = self._model_503_streak.get(cur_model, 0)
+                                            if self.backoff_max >= 2.0:
+                                                self._model_503_streak[cur_model] = prev_503_streak + 1
+                                            is_half_open_outage = bool(
+                                                cur_model in self._model_recovering
+                                                and self._model_outage_until.get(cur_model, 0.0) <= now_to
                                             )
-                                        ):
-                                            hit_timeout_outage = True
+                                            is_mixed_503_then_long_timeout = bool(
+                                                self.backoff_max >= 2.0
+                                                and prev_503_streak >= 1
+                                                and dur_s >= 30.0
+                                                and self.model_timeout_outage_threshold
+                                                and has_outage_fb
+                                            )
+                                            should_cool = bool(
+                                                (is_server_504 and dur_s >= 480.0)
+                                                or (
+                                                    self.model_timeout_outage_threshold
+                                                    and t_streak >= self.model_timeout_outage_threshold
+                                                )
+                                                or (
+                                                    is_half_open_outage
+                                                    and self.model_timeout_outage_threshold
+                                                    and has_outage_fb
+                                                )
+                                                or is_mixed_503_then_long_timeout
+                                            )
+                                            if should_cool:
+                                                if self.model_timeout_outage_cooldown_s > 0.0:
+                                                    to_strikes = self._model_timeout_outage_strikes.get(cur_model, 0) + 1
+                                                    self._model_timeout_outage_strikes[cur_model] = to_strikes
+                                                    eff_to_cd = (
+                                                        min(600.0, self.model_timeout_outage_cooldown_s * (2 ** min(to_strikes - 1, 2)))
+                                                        if self.backoff_max >= 2.0
+                                                        else self.model_timeout_outage_cooldown_s
+                                                    )
+                                                    self._model_outage_until[cur_model] = max(
+                                                        self._model_outage_until.get(cur_model, 0.0),
+                                                        now_to + eff_to_cd,
+                                                    )
+                                                    self._model_outage_set_at[cur_model] = now_to
+                                                    self._model_recovering.add(cur_model)
+                                                self._mark_model_slow_steps_unlocked(cur_model, now_to, escalate=is_light_step)
+                                                self._model_timeout_streak[cur_model] = 0
+                                                self._model_503_streak[cur_model] = 0
+                                                if has_outage_fb:
+                                                    hit_timeout_outage = True
+                                            elif is_slow_light_timeout:
+                                                # Ngay ở lần timeout thật đầu tiên của bước nhẹ (label/extract),
+                                                # lập tức đánh dấu model chậm cho toàn bộ bước nhẹ (KHÔNG chạm abstract).
+                                                self._mark_model_slow_steps_unlocked(cur_model, now_to, escalate=True)
+                                                if self._has_fast_healthy_fallback_unlocked(
+                                                    cur_model,
+                                                    step,
+                                                    now_to,
+                                                    models_chain=downstream_models,
+                                                    owner_token=probe_token,
+                                                ):
+                                                    hit_timeout_outage = True
 
                             if hit_long_wall or reached_retry_limit or hit_timeout_outage:
                                 record["action"] = "fallback_timeout"
@@ -3902,6 +4724,8 @@ class GeminiClient(BaseClient):
                             # 503 high demand / 5xx / lỗi kết nối tạm: giãn nhịp payload, ngắt mạch khi bão 503 để bảo toàn RPD
                             transient_on_model += 1
                             record["transient_retry"] = transient_on_model
+                            is_primary_priority = self._is_prioritized_primary_model(cur_model, step)
+                            untried_keys_left = self._has_untried_available_key(cur_model, tried_this_round)
                             hit_outage_breaker = False
                             if self.backoff_max > 0.5:
                                 raw_tr = max(0.0, self.backoff_base * (1.5 ** min(max(0, transient_on_model - 1), 3)))
@@ -3915,26 +4739,106 @@ class GeminiClient(BaseClient):
                                             self._payload_model_next_ts[pair_tr] = now_tr + tr_wait
                                     elif now_tr + tr_wait > self._payload_next_ts.get(payload_sig, 0.0):
                                         self._payload_next_ts[payload_sig] = now_tr + tr_wait
-                                    streak = self._model_503_streak.get(cur_model, 0) + 1
-                                    self._model_503_streak[cur_model] = streak
-                                    if self.model_outage_threshold and streak >= self.model_outage_threshold:
-                                        if self.model_outage_cooldown_s > 0.0:
-                                            self._model_outage_until[cur_model] = now_tr + self.model_outage_cooldown_s
-                                        self._model_503_streak[cur_model] = 0
-                                        if self._has_non_outage_fallback_unlocked(cur_model, now_tr, models_chain=step_chain):
-                                            hit_outage_breaker = True
-                                    elif (
-                                        self._model_outage_until.get(cur_model, 0.0) > now_tr
-                                        and self._has_non_outage_fallback_unlocked(cur_model, now_tr, models_chain=step_chain)
-                                    ):
-                                        hit_outage_breaker = True
+                                    if not is_primary_priority:
+                                        tr_dur = now_tr - api_call_t0
+                                        already_in_outage = self._model_outage_until.get(cur_model, 0.0) > now_tr
+                                        outage_set_at = self._model_outage_set_at.get(cur_model, 0.0)
+                                        is_stale_pre_outage = bool(
+                                            outage_set_at > 0.0 and api_call_t0 < outage_set_at - 1e-6
+                                        )
+                                        has_outage_fb = self._has_non_outage_fallback_unlocked(
+                                            cur_model, now_tr, models_chain=downstream_models, owner_token=probe_token
+                                        )
+                                        if already_in_outage:
+                                            # Model đã đang hạ nhiệt outage -> KHÔNG cộng lặp strikes từ cùng đợt bão 503.
+                                            if has_outage_fb:
+                                                hit_outage_breaker = True
+                                        elif is_stale_pre_outage:
+                                            # Luồng cũ bắt đầu TRƯỚC mốc outage vừa trả 503 muộn sau khi cooldown hết:
+                                            # không coi là probe half-open thất bại để tránh leo thang mạch ngắt oan.
+                                            if (
+                                                self._has_other_outage_probe_unlocked(cur_model, probe_token)
+                                                and has_outage_fb
+                                            ):
+                                                hit_outage_breaker = True
+                                        else:
+                                            streak = self._model_503_streak.get(cur_model, 0) + 1
+                                            is_half_open_outage = bool(
+                                                cur_model in self._model_recovering
+                                                and self._model_outage_until.get(cur_model, 0.0) <= now_tr
+                                            )
+                                            # 1) Probe thăm dò half-open (_model_recovering) lỗi 503 đầu tiên, hoặc
+                                            # 2) Một lỗi 503 treo rất lâu (>= 30s, vd 81–321s trên model đang nghẽn nặng)
+                                            # -> kích hoạt/mở lại mạch ngắt ngay lập tức khi có model dự phòng khỏe.
+                                            if (
+                                                self.model_outage_threshold
+                                                and has_outage_fb
+                                                and (
+                                                    is_half_open_outage
+                                                    or (self.backoff_max >= 2.0 and tr_dur >= 30.0)
+                                                )
+                                            ):
+                                                streak = max(streak, self.model_outage_threshold)
+                                            self._model_503_streak[cur_model] = streak
+                                            if self.model_outage_threshold and streak >= self.model_outage_threshold:
+                                                if self.model_outage_cooldown_s > 0.0:
+                                                    o_strikes = self._model_outage_strikes.get(cur_model, 0) + 1
+                                                    self._model_outage_strikes[cur_model] = o_strikes
+                                                    eff_outage_cd = (
+                                                        min(300.0, self.model_outage_cooldown_s * (2 ** min(o_strikes - 1, 2)))
+                                                        if self.backoff_max >= 2.0
+                                                        else self.model_outage_cooldown_s
+                                                    )
+                                                    self._model_outage_until[cur_model] = max(
+                                                        self._model_outage_until.get(cur_model, 0.0),
+                                                        now_tr + eff_outage_cd,
+                                                    )
+                                                    self._model_outage_set_at[cur_model] = now_tr
+                                                    self._model_recovering.add(cur_model)
+                                                self._model_503_streak[cur_model] = 0
+                                                self._model_timeout_streak[cur_model] = 0
+                                                if has_outage_fb:
+                                                    hit_outage_breaker = True
+                            if is_primary_priority:
+                                # Ưu tiên chất lượng: thử hết TẤT CẢ các key khả dụng trên model chính (vd gemini-4-hydrogen)
+                                # trước khi tạm chuyển xuống model non-lite kế tiếp (3.8-flash / 3.6-flash);
+                                # KHÔNG đóng băng model chính trong _model_outage_until.
+                                # Nếu pool chỉ còn rất ít key (< max_transient_per_model), vẫn cho phép thử thêm vòng theo max_rounds_per_model
+                                # thay vì bỏ cuộc ngay sau 1-2 lần 503 thoáng qua.
+                                if not untried_keys_left and self.max_transient_per_model and transient_on_model >= self.max_transient_per_model:
+                                    if self.backoff_max >= 2.0:
+                                        with self._key_lock:
+                                            t_fb_gap = time.time() + 1.5
+                                            if t_fb_gap > self._payload_next_ts.get(payload_sig, 0.0):
+                                                self._payload_next_ts[payload_sig] = t_fb_gap
+                                    record["action"] = "fallback_transient"
+                                    write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                    _hit_storm_cap()
+                                    skip_model = True
+                                    continue
+                                record["action"] = "next_key"
+                                write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                if _hit_storm_cap():
+                                    skip_model = True
+                                    break
+                                continue
                             if hit_outage_breaker:
+                                if self.backoff_max >= 2.0:
+                                    with self._key_lock:
+                                        t_fb_gap = time.time() + 1.5
+                                        if t_fb_gap > self._payload_next_ts.get(payload_sig, 0.0):
+                                            self._payload_next_ts[payload_sig] = t_fb_gap
                                 record["action"] = "fallback_model_outage"
                                 write_log(log_dir, record, self._api_keys, log_path=log_path)
                                 _hit_storm_cap()
                                 skip_model = True
                                 continue
                             if self.max_transient_per_model and transient_on_model >= self.max_transient_per_model:
+                                if self.backoff_max >= 2.0:
+                                    with self._key_lock:
+                                        t_fb_gap = time.time() + 1.5
+                                        if t_fb_gap > self._payload_next_ts.get(payload_sig, 0.0):
+                                            self._payload_next_ts[payload_sig] = t_fb_gap
                                 record["action"] = "fallback_transient"
                                 write_log(log_dir, record, self._api_keys, log_path=log_path)
                                 _hit_storm_cap()
@@ -3952,8 +4856,40 @@ class GeminiClient(BaseClient):
                         _hit_storm_cap()
                         skip_model = True
 
+                self._release_probe_leases(held_probes)
+
+            self._release_probe_leases(held_probes)
             if hit_error_cap:
                 break
+
+            # Nếu lượt vừa rồi đang khóa nhóm *-lite (reserve_lite_until_non_lite_exhausted) và
+            # toàn bộ các model non-lite vừa cạn RPD trong chính lượt gọi này -> mở khóa ngay nhóm *-lite!
+            if lite_reserved_this_pass:
+                with self._key_lock:
+                    _, still_lite_reserved = self._effective_step_chain_unlocked(step)
+                if not still_lite_reserved and any(
+                    self._has_available_key(m) for m in step_chain if _is_lite_model(m)
+                ):
+                    continue
+
+            # Nếu có model còn key nhưng vừa bị bỏ qua vì định tuyến (outage/slow/probe_busy/cooled)
+            # trong khi toàn bộ model đứng sau lại cạn key giữa chừng (chưa gửi được lượt nào hoặc
+            # không còn model nào khác có key), tuyệt đối không báo nhầm "tất cả API key đều đã hết RPD"
+            # mà quét bù lại đúng các model khả dụng đã bị bỏ qua.
+            if (
+                skipped_routing_models
+                and not saw_regional_cooldown_skip
+                and routing_fallback_passes < max(2, len(active_chain))
+            ):
+                skipped_set = set(skipped_routing_models)
+                skipped_with_keys = [m for m in skipped_routing_models if self._has_available_key(m)]
+                other_avail = any(
+                    self._has_available_key(m) for m in ordered_models if m not in skipped_set
+                )
+                if skipped_with_keys and (last_exc is None or not other_avail):
+                    routing_fallback_passes += 1
+                    forced_models_override = skipped_with_keys
+                    continue
 
             # Nếu kết thúc 1 vòng chuỗi model mà lỗi cuối là 429 QPS tạm thời và vẫn còn key khả dụng,
             # không bỏ cuộc dừng file ngay mà tiếp tục vòng phục hồi QPS sau khi hạ nhiệt cổng chung.
@@ -3963,7 +4899,7 @@ class GeminiClient(BaseClient):
                 and (self.backoff_max < 2.0 or global_qps_hits < 16)
                 and last_exc is not None
                 and _is_payload_qps_429(str(last_exc).lower())
-                and any(self._has_available_key(m) for m in step_chain)
+                and any(self._has_available_key(m) for m in active_chain)
             )
             if can_recover_qps:
                 qps_pass += 1
@@ -3985,7 +4921,7 @@ class GeminiClient(BaseClient):
                         self._payload_next_ts[payload_sig] = rec_target
                     if rec_target > self._payload_penalty_ts.get(payload_sig, 0.0):
                         self._payload_penalty_ts[payload_sig] = rec_target
-                    for m_rec_qps in step_chain:
+                    for m_rec_qps in active_chain:
                         pair_q = (payload_sig, m_rec_qps)
                         if rec_target > self._payload_model_next_ts.get(pair_q, 0.0):
                             self._payload_model_next_ts[pair_q] = rec_target
@@ -4004,7 +4940,7 @@ class GeminiClient(BaseClient):
             can_recover_regional = (
                 regional_passes_used < max_regional_recovery
                 and (is_reg_exc or saw_regional_cooldown_skip)
-                and any(self._has_available_key(m) for m in step_chain)
+                and any(self._has_available_key(m) for m in active_chain)
             )
             if can_recover_regional:
                 check_not_cancelled(cancel_ev)
@@ -4013,7 +4949,7 @@ class GeminiClient(BaseClient):
                     earliest_reg: float | None = None
                     earliest_other_strike: float | None = None
                     earliest_any: float | None = None
-                    for m_rec in step_chain:
+                    for m_rec in active_chain:
                         for k_rec in self._api_keys:
                             if (k_rec, m_rec) in self._exhausted:
                                 continue
@@ -4053,43 +4989,44 @@ class GeminiClient(BaseClient):
 
         with self._key_lock:
             now_err = time.time()
+            diag_chain = active_chain if active_chain else step_chain
             has_regional_cd_remaining = any(
                 (k_err, m_err) not in self._exhausted
                 and self._get_cooldown_reason_unlocked(k_err, m_err) == "regional_rpm"
                 and self._get_cooldown_ts_unlocked(k_err, m_err) > now_err
-                for m_err in step_chain
+                for m_err in diag_chain
                 for k_err in self._api_keys
             )
             has_bg_cd_remaining = any(
                 (k_err, m_err) not in self._exhausted
                 and self._get_cooldown_reason_unlocked(k_err, m_err) == "bg_overload"
                 and self._get_cooldown_ts_unlocked(k_err, m_err) > now_err
-                for m_err in step_chain
+                for m_err in diag_chain
                 for k_err in self._api_keys
             )
             has_any_avail = any(
                 (k_err, m_err) not in self._exhausted
-                for m_err in step_chain
+                for m_err in diag_chain
                 for k_err in self._api_keys
             )
 
         if last_exc is None:
             if saw_regional_cooldown_skip or has_regional_cd_remaining:
                 raise LLMError(
-                    f"Gọi Gemini thất bại ở bước {step}: Mọi API key khả dụng trên các model ({', '.join(step_chain)}) "
+                    f"Gọi Gemini thất bại ở bước {step}: Mọi API key khả dụng trên các model ({', '.join(diag_chain)}) "
                     f"đều đang trong thời gian hạ nhiệt do giới hạn RPM theo vùng 'Request limit per minute for a region' "
                     f"— đây KHÔNG phải hết RPD ngày; hãy đợi qua cửa sổ 60s hoặc dùng key/region khác."
                 )
             if has_bg_cd_remaining:
                 raise LLMError(
-                    f"Gọi Gemini thất bại ở bước {step}: Mọi API key khả dụng trên các model ({', '.join(step_chain)}) "
+                    f"Gọi Gemini thất bại ở bước {step}: Mọi API key khả dụng trên các model ({', '.join(diag_chain)}) "
                     f"đều đang tạm hạ nhiệt sau lỗi 429 xử lý nền (nghi hết RPD hoặc quá tải nền); hãy đợi vài phút rồi thử lại hoặc kiểm tra bảng RPD."
                 )
             if not has_any_avail:
                 with self._key_lock:
                     reasons_in_chain = [
                         (self._exhausted_meta.get((k_err, m_err)) or {}).get("reason")
-                        for m_err in step_chain
+                        for m_err in diag_chain
                         for k_err in self._api_keys
                     ]
                 has_manual_blk = any(r in ("manual_key", "manual_pair") for r in reasons_in_chain)
@@ -4099,12 +5036,21 @@ class GeminiClient(BaseClient):
                 if has_manual_blk and all_manual_or_dis:
                     raise LLMError(
                         f"Gọi Gemini thất bại ở bước {step}: Tất cả {len(self._api_keys)} API key trên các model "
-                        f"({', '.join(step_chain)}) đều đang bị khóa thủ công hoặc vô hiệu hóa — không key nào được phép gọi Google API. "
+                        f"({', '.join(diag_chain)}) đều đang bị khóa thủ công hoặc vô hiệu hóa — không key nào được phép gọi Google API. "
                         f"Hãy mở khóa trong bảng RPD nếu muốn tiếp tục."
                     )
+                raise LLMError(
+                    f"Gọi Gemini thất bại ở bước {step}: Tất cả {len(self._api_keys)} API key đều đã hết RPD (429) hoặc liên tục quá tải (503) "
+                    f"trên mọi model ({', '.join(diag_chain)}). Vui lòng thử lại sau hoặc chờ tới 15:00 giờ VN (reset hạn mức)."
+                )
+            lite_note = (
+                " (đang giữ chế độ không hạ xuống nhóm *-lite khi các model non-lite vẫn còn hạn mức RPD)"
+                if lite_reserved_this_pass
+                else ""
+            )
             raise LLMError(
-                f"Gọi Gemini thất bại ở bước {step}: Tất cả {len(self._api_keys)} API key đều đã hết RPD (429) hoặc liên tục quá tải (503) "
-                f"trên mọi model ({', '.join(step_chain)}). Vui lòng thử lại sau hoặc chờ tới 15:00 giờ VN (reset hạn mức)."
+                f"Gọi Gemini thất bại ở bước {step}: Các model ({', '.join(diag_chain)}) đang tạm quá tải (503) hoặc tạm nghỉ; "
+                f"vui lòng thử lại sau.{lite_note}"
             )
         msg = _redact(f"{type(last_exc).__name__}: {last_exc}", self._api_keys)
         st = _status_of(last_exc)
@@ -4149,6 +5095,8 @@ class GeminiClient(BaseClient):
                 " (mọi model đã thử đều vượt quá thời gian chờ phản hồi hoặc gặp giới hạn 504 từ Google; "
                 "hãy kiểm tra kết nối mạng, giữ background_execution: auto hoặc thử lại sau khi máy chủ bớt nghẽn)"
             )
+        if lite_reserved_this_pass and has_any_avail:
+            hint = f"{hint} (đang giữ chế độ không hạ xuống nhóm *-lite khi các model non-lite vẫn còn hạn mức RPD)"
         if hit_error_cap:
             hint = f"{hint} (đã dừng sớm sau {storm_errors} lỗi thử lại theo giới hạn max_errors_per_call)"
         raise LLMError(f"Gọi Gemini thất bại ở bước {step}: {msg}{hint}")

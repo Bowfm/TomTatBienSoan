@@ -1,9 +1,20 @@
+## VĂN BẢN ĐÁNH SỐ
+{{ units_listing }}
+
+## CÂU TRUY VẤN (QUERY)
+{{ query if query else "(Không có câu truy vấn)" }}
+
+## GỢI Ý CỦA AI TRƯỚC ĐÓ (chỉ tham khảo ý chính, KHÔNG bắt chước nếu quá dài/ngắn)
+{{ ai_extract if ai_extract else "(Trống)" }}
+
+---
+
 # NHIỆM VỤ: BƯỚC 2 - TRÍCH CHỌN NỘI DUNG QUAN TRỌNG
 
-Hãy chọn các đơn vị câu/đề mục quan trọng nhất từ (các) văn bản gốc đã được đánh số `[id]` dưới đây để tạo bản tóm tắt trích chọn.
+Hãy chọn các đơn vị câu/đề mục quan trọng nhất từ (các) văn bản gốc đã được đánh số `[id]` ở trên để tạo bản tóm tắt trích chọn.
 
 ## QUY TẮC BẮT BUỘC
-1. **CHỈ TRẢ VỀ DANH SÁCH SỐ ID (`ids`)** theo từng văn bản (`doc`). Tuyệt đối không tự gõ lại câu văn; hệ thống sẽ tự động ghép nguyên văn từ danh sách `ids` bạn chọn theo đúng thứ tự gốc.
+1. **CHỈ TRẢ VỀ DANH SÁCH SỐ ID (`ids`) HỢP LỆ CÓ TRONG DANH SÁCH CỦA TỪNG VĂN BẢN (`doc`)**. Tuyệt đối không tự gõ lại câu văn; hệ thống sẽ tự động ghép nguyên văn từ danh sách `ids` bạn chọn theo đúng thứ tự gốc.
 2. **NGÂN SÁCH SỐ TỪ:**
    - Tổng số từ văn bản gốc: **{{ budget.total_words }} từ**.
    - Giới hạn bắt buộc (10% - 50%): từ **{{ budget.extract_min }}** đến **{{ budget.extract_max }} từ**.
@@ -24,12 +35,3 @@ Hãy chọn các đơn vị câu/đề mục quan trọng nhất từ (các) vă
 ## YÊU CẦU ĐIỀU CHỈNH TỪ LẦN THỬ TRƯỚC (BẮT BUỘC KHẮC PHỤC)
 {{ retry_message }}
 {% endif %}
-
-## CÂU TRUY VẤN (QUERY)
-{{ query if query else "(Không có câu truy vấn)" }}
-
-## GỢI Ý CỦA AI TRƯỚC ĐÓ (chỉ tham khảo ý chính, KHÔNG bắt chước nếu quá dài/ngắn)
-{{ ai_extract if ai_extract else "(Trống)" }}
-
-## CÁC ĐƠN VỊ VĂN BẢN GỐC (chỉ chọn các số `id` hợp lệ có trong danh sách của từng văn bản)
-{{ units_listing }}
