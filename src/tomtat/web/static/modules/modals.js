@@ -61,7 +61,14 @@ export function openPreviewModal() {
   stopLogsPolling();
   setPreviewModalWide(false);
   if (!store.CURRENT_UNITS) return;
-  if ($("preview-modal-title")) $("preview-modal-title").textContent = "Xem trước bảng .docx cuối cùng";
+  const fileName =
+    (store.CURRENT_STATE && store.CURRENT_STATE.file) ||
+    (store.CURRENT_STEM ? `${store.CURRENT_STEM}.docx` : "");
+  if ($("preview-modal-title")) {
+    $("preview-modal-title").textContent = fileName
+      ? `Xem trước bảng .docx cuối cùng — ${fileName}`
+      : "Xem trước bảng .docx cuối cùng";
+  }
   const body = $("preview-modal-body");
   if (body) body.innerHTML = `<table class="docx-preview-table" id="preview-table"></table>`;
   const tbl = $("preview-table");
@@ -84,6 +91,33 @@ export function openPreviewModal() {
   $("preview-modal").classList.remove("hidden");
 }
 
+function formatWaitLogLabels(lg) {
+  const w = lg.wait_s;
+  const reason = lg.wait_reason || "";
+  if (reason === "qps_payload" || reason === "qps_gateway") {
+    return {
+      badge: `⏳ Đang chờ hạ nhiệt 429 QPS (${w}s) trước khi gọi lại...`,
+      body: `⏳ Luồng đang chờ hạ nhiệt 429 QPS (${w}s) trên ${lg.key_label || "API key"} để tránh lỗi trùng lặp payload, sau đó sẽ gửi request ngay...`,
+    };
+  }
+  if (reason === "dispatch_stagger") {
+    return {
+      badge: `⏳ Đang giãn nhịp luồng (${w}s) trước khi gọi API...`,
+      body: `⏳ Luồng đang xếp hàng giãn nhịp giữa các luồng (${w}s) trên ${lg.key_label || "API key"} để tránh bắn dồn, sau đó sẽ gửi request ngay...`,
+    };
+  }
+  if (reason === "cooldown") {
+    return {
+      badge: `⏳ Đang chờ hết hạ nhiệt key (${w}s) trước khi gọi API...`,
+      body: `⏳ Luồng đang chờ hết thời gian hạ nhiệt key (${w}s) trên ${lg.key_label || "API key"}, sau đó sẽ gửi request ngay...`,
+    };
+  }
+  return {
+    badge: `⏳ Đang chờ giãn cách RPM (${w}s) trước khi gọi API...`,
+    body: `⏳ Luồng đang chờ giãn cách RPM (${w}s) trên ${lg.key_label || "API key"} để tránh lỗi 429, sau đó sẽ gửi request ngay...`,
+  };
+}
+
 function buildLogSummaryHtml(lg) {
   const u = lg.usage || {};
   const tok = u.total_tokens
@@ -99,7 +133,7 @@ function buildLogSummaryHtml(lg) {
   if (lg.in_progress) {
     durHtml = `<strong class="live-elapsed" data-started="${lg.started_epoch || 0}">${lg.duration_s}s</strong>`;
     if (lg.phase === "waiting_rpm") {
-      stBadge = `<span class="log-badge-waiting">⏳ Đang chờ giãn cách RPM (${lg.wait_s}s) trước khi gọi API...</span>`;
+      stBadge = `<span class="log-badge-waiting">${escapeHtml(formatWaitLogLabels(lg).badge)}</span>`;
     } else if (lg.background) {
       stBadge = `<span class="log-badge-running">⚡ Đang gọi Gemini API (chạy nền)...</span>`;
     } else {
@@ -108,7 +142,30 @@ function buildLogSummaryHtml(lg) {
   } else if (lg.status === "cancelled") {
     stBadge = `<span style="color:#b45309;font-weight:700">⏹ ĐÃ DỪNG: ${escapeHtml(lg.error || "Đã dừng theo yêu cầu.")}</span>`;
   } else if (lg.error) {
-    stBadge = `<span style="color:#b91c1c;font-weight:700">✕ LỖI: ${escapeHtml(lg.error)}</span>`;
+    if (lg.action === "mark_exhausted_rpd") {
+      let reasonNote = "";
+      if (lg.rate_limit_kind === "bg_processing_429") {
+        reasonNote = " (3/3 lỗi 429 xử lý nền)";
+      } else if (lg.rate_limit_kind === "zero_quota_regional") {
+        reasonNote = " (Quota vùng = 0 / nghi Warned)";
+      }
+      stBadge = `<span style="color:#b91c1c;font-weight:700">✕ HẾT RPD / KHÓA KEY${reasonNote}: ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "invalid_key") {
+      stBadge = `<span style="color:#6b21a8;font-weight:700">⛔ KEY BỊ KHÓA / SUSPENDED: ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.rate_limit_kind === "regional_rpm" || lg.action === "cooldown_regional_rpm") {
+      stBadge = `<span style="color:#0369a1;font-weight:700">⏳ GIỚI HẠN RPM VÙNG (không khóa RPD): ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.rate_limit_kind === "payload_qps" || lg.action === "backoff_payload_qps") {
+      stBadge = `<span style="color:#b45309;font-weight:700">⏳ GIỚI HẠN QPS TẠM THỜI: ${escapeHtml(lg.error)}</span>`;
+    } else if (
+      lg.rate_limit_kind === "bg_processing_429" ||
+      lg.action === "cooldown_bg_overload" ||
+      lg.action === "next_key_bg_overload"
+    ) {
+      const stTxt = lg.strikes_429 ? ` (tạm hạ nhiệt ${lg.strikes_429}/3)` : "";
+      stBadge = `<span style="color:#b45309;font-weight:700">⏳ QUÁ TẢI XỬ LÝ NỀN${stTxt}: ${escapeHtml(lg.error)}</span>`;
+    } else {
+      stBadge = `<span style="color:#b91c1c;font-weight:700">✕ LỖI: ${escapeHtml(lg.error)}</span>`;
+    }
   } else {
     stBadge = `<span style="color:#047857;font-weight:700">✓ Thành công</span>`;
   }
@@ -132,7 +189,7 @@ function buildLogBodyHtml(lg) {
   let respContent = "";
   if (lg.in_progress) {
     if (lg.phase === "waiting_rpm") {
-      respContent = `⏳ Luồng đang chờ giãn cách RPM (${lg.wait_s}s) trên ${lg.key_label || "API key"} để tránh lỗi 429, sau đó sẽ gửi request ngay...`;
+      respContent = formatWaitLogLabels(lg).body;
     } else {
       respContent = `⏳ Đã gửi prompt tới model ${lg.model} (${lg.key_label || "API key"}), đang chờ Gemini suy nghĩ và trả kết quả JSON theo thời gian thực...`;
     }
@@ -181,16 +238,33 @@ function ensureLogsModalShell() {
 }
 
 function renderLogsToolbar(data) {
-  const runningSet = new Set([...(data.running_stems || []), ...store.RUNNING_STEMS]);
-  const runningSteps = { ...store.RUNNING_STEPS, ...(data.running_steps || {}) };
-  if (data.current_step && LOG_VIEW_STEM) {
+  const hasServerRunningList = Array.isArray(data.running_stems);
+  const runningSet = hasServerRunningList
+    ? new Set([...data.running_stems, ...store.LOCAL_RERUN_STEMS])
+    : new Set([...(data.running_stems || []), ...store.RUNNING_STEMS]);
+  const runningSteps = hasServerRunningList
+    ? { ...(data.running_steps || {}) }
+    : { ...store.RUNNING_STEPS, ...(data.running_steps || {}) };
+  if (data.current_step && LOG_VIEW_STEM && runningSet.has(LOG_VIEW_STEM)) {
     runningSteps[LOG_VIEW_STEM] = data.current_step;
   }
+  if (hasServerRunningList) {
+    store.RUNNING_STEMS = new Set(runningSet);
+    store.RUNNING_STEPS = { ...runningSteps };
+  }
+  const hasServerQueuedList = Array.isArray(data.queued_rerun_stems);
   const queuedSet = new Set(
-    [...(data.queued_rerun_stems || []), ...store.QUEUED_STEMS].filter((s) => !runningSet.has(s))
+    (hasServerQueuedList
+      ? [...data.queued_rerun_stems, ...store.LOCAL_QUEUED_STEMS]
+      : [...(data.queued_rerun_stems || []), ...store.QUEUED_STEMS]
+    ).filter((s) => !runningSet.has(s))
   );
-  const queuedSteps = { ...store.QUEUED_STEPS, ...(data.queued_rerun_steps || {}) };
-  const queuedPositions = { ...store.QUEUED_POSITIONS, ...(data.queued_rerun_positions || {}) };
+  const queuedSteps = hasServerQueuedList
+    ? { ...(data.queued_rerun_steps || {}) }
+    : { ...store.QUEUED_STEPS, ...(data.queued_rerun_steps || {}) };
+  const queuedPositions = hasServerQueuedList
+    ? { ...(data.queued_rerun_positions || {}) }
+    : { ...store.QUEUED_POSITIONS, ...(data.queued_rerun_positions || {}) };
 
   const sel = $("logs-file-select");
   if (sel) {
@@ -233,13 +307,13 @@ function renderLogsToolbar(data) {
   }
 
   const hasInProgressCall = (data.logs || []).some((lg) => lg.in_progress);
-  const isThisRunning = Boolean(
-    (LOG_VIEW_STEM && runningSet.has(LOG_VIEW_STEM)) || data.current_step || hasInProgressCall
-  );
+  const isThisRunning = hasServerRunningList
+    ? Boolean(LOG_VIEW_STEM && runningSet.has(LOG_VIEW_STEM))
+    : Boolean((LOG_VIEW_STEM && runningSet.has(LOG_VIEW_STEM)) || data.current_step || hasInProgressCall);
   const isThisQueued = Boolean(!isThisRunning && LOG_VIEW_STEM && queuedSet.has(LOG_VIEW_STEM));
   const ind = $("logs-live-indicator");
   if (ind) {
-    const curStep = (LOG_VIEW_STEM && runningSteps[LOG_VIEW_STEM]) || data.current_step || "";
+    const curStep = (LOG_VIEW_STEM && runningSteps[LOG_VIEW_STEM]) || (isThisRunning ? data.current_step : "") || "";
     const stepVi = STEP_NAMES_VI[curStep] || curStep || "";
     if (isThisRunning) {
       ind.className = "logs-live-indicator is-live";
@@ -266,24 +340,24 @@ function renderLogsToolbar(data) {
       runBar.classList.remove("hidden");
       const runHtml = runList.length
         ? `<span style="font-weight:600;font-size:12px;color:#1e40af">⚡ Các luồng đang chạy song song (${runList.length}):</span>` +
-          runList
-            .map((s) => {
-              const stp = STEP_NAMES_VI[runningSteps[s]] || runningSteps[s] || "Đang xử lý";
-              const activeCls = s === LOG_VIEW_STEM ? " active" : "";
-              return `<button type="button" class="log-run-pill${activeCls}" data-log-stem="${escapeHtml(s)}">⏳ ${escapeHtml(s)}.docx <small>(${escapeHtml(stp)})</small></button>`;
-            })
-            .join("")
+        runList
+          .map((s) => {
+            const stp = STEP_NAMES_VI[runningSteps[s]] || runningSteps[s] || "Đang xử lý";
+            const activeCls = s === LOG_VIEW_STEM ? " active" : "";
+            return `<button type="button" class="log-run-pill${activeCls}" data-log-stem="${escapeHtml(s)}">⏳ ${escapeHtml(s)}.docx <small>(${escapeHtml(stp)})</small></button>`;
+          })
+          .join("")
         : "";
       const qHtml = qList.length
         ? `<span style="font-weight:600;font-size:12px;color:#0369a1;margin-left:4px">🕒 Hàng chờ (${qList.length}):</span>` +
-          qList
-            .map((s) => {
-              const stp = STEP_NAMES_VI[queuedSteps[s]] || queuedSteps[s] || "Đang chờ";
-              const qPos = queuedPositions[s];
-              const activeCls = s === LOG_VIEW_STEM ? " active" : "";
-              return `<button type="button" class="log-run-pill log-queue-pill${activeCls}" data-log-stem="${escapeHtml(s)}">🕒 ${qPos ? `#${qPos} ` : ""}${escapeHtml(s)}.docx <small>(${escapeHtml(stp)})</small></button>`;
-            })
-            .join("")
+        qList
+          .map((s) => {
+            const stp = STEP_NAMES_VI[queuedSteps[s]] || queuedSteps[s] || "Đang chờ";
+            const qPos = queuedPositions[s];
+            const activeCls = s === LOG_VIEW_STEM ? " active" : "";
+            return `<button type="button" class="log-run-pill log-queue-pill${activeCls}" data-log-stem="${escapeHtml(s)}">🕒 ${qPos ? `#${qPos} ` : ""}${escapeHtml(s)}.docx <small>(${escapeHtml(stp)})</small></button>`;
+          })
+          .join("")
         : "";
       runBar.innerHTML = runHtml + qHtml;
       runBar.querySelectorAll("button[data-log-stem]").forEach((btn) => {
@@ -305,18 +379,42 @@ function renderLogsItems(data) {
   const container = $("logs-items-list");
   if (!container) return;
 
-  const logs = data.logs || [];
+  const hasServerRunningList = Array.isArray(data.running_stems);
+  const runningSet = hasServerRunningList
+    ? new Set([...data.running_stems, ...store.LOCAL_RERUN_STEMS])
+    : new Set([...(data.running_stems || []), ...store.RUNNING_STEMS]);
+  const isThisRunning = hasServerRunningList
+    ? Boolean(LOG_VIEW_STEM && runningSet.has(LOG_VIEW_STEM))
+    : true;
+  const logs = (data.logs || []).map((lg) => {
+    if (lg && lg.in_progress && !isThisRunning) {
+      return {
+        ...lg,
+        in_progress: false,
+        status: lg.status === "running" || lg.status === "waiting" ? "error" : (lg.status || "error"),
+        error: lg.error || "Quá thời gian chờ hoặc tiến trình cũ đã kết thúc",
+      };
+    }
+    return lg;
+  });
   if (container.dataset.viewStem !== LOG_VIEW_STEM) {
     container.dataset.viewStem = LOG_VIEW_STEM || "";
     container.innerHTML = "";
   }
 
-  const runningSet = new Set([...(data.running_stems || []), ...store.RUNNING_STEMS]);
+  const hasServerQueuedList = Array.isArray(data.queued_rerun_stems);
   const queuedSet = new Set(
-    [...(data.queued_rerun_stems || []), ...store.QUEUED_STEMS].filter((s) => !runningSet.has(s))
+    (hasServerQueuedList
+      ? [...data.queued_rerun_stems, ...store.LOCAL_QUEUED_STEMS]
+      : [...(data.queued_rerun_stems || []), ...store.QUEUED_STEMS]
+    ).filter((s) => !runningSet.has(s))
   );
-  const queuedSteps = { ...store.QUEUED_STEPS, ...(data.queued_rerun_steps || {}) };
-  const queuedPositions = { ...store.QUEUED_POSITIONS, ...(data.queued_rerun_positions || {}) };
+  const queuedSteps = hasServerQueuedList
+    ? { ...(data.queued_rerun_steps || {}) }
+    : { ...store.QUEUED_STEPS, ...(data.queued_rerun_steps || {}) };
+  const queuedPositions = hasServerQueuedList
+    ? { ...(data.queued_rerun_positions || {}) }
+    : { ...store.QUEUED_POSITIONS, ...(data.queued_rerun_positions || {}) };
   const isThisQueued = Boolean(LOG_VIEW_STEM && queuedSet.has(LOG_VIEW_STEM));
 
   if (!logs.length) {
@@ -786,9 +884,10 @@ registerPreviewVersionHandler((ver) => openVersionsModal(ver));
 
 function rpdStatusIcon(st) {
   if (st === "available") return "🟢";
-  if (st === "cooldown") return "⏳";
+  if (st === "cooldown" || st === "cooldown_regional_rpm" || st === "cooldown_bg_overload") return "⏳";
   if (st === "warning_429") return "🟡";
   if (st === "invalid_key") return "⛔";
+  if (st === "manual_locked") return "🔒";
   return "🔴";
 }
 
@@ -824,7 +923,15 @@ export async function openRpdModal(initialModel = "ALL") {
   const matchesFilter = (cell) => {
     if (!cell) return false;
     if (filterMode === "exhausted") return Boolean(cell.exhausted);
-    if (filterMode === "warn") return cell.status === "warning_429" || cell.status === "cooldown";
+    if (filterMode === "manual_locked") return cell.status === "manual_locked" || Boolean(cell.manual_locked);
+    if (filterMode === "warn") {
+      return (
+        cell.status === "warning_429" ||
+        cell.status === "cooldown" ||
+        cell.status === "cooldown_regional_rpm" ||
+        cell.status === "cooldown_bg_overload"
+      );
+    }
     if (filterMode === "available") return !cell.exhausted;
     if (filterMode === "used") return Number(cell.used || 0) > 0;
     return true;
@@ -832,6 +939,9 @@ export async function openRpdModal(initialModel = "ALL") {
 
   const renderContent = () => {
     if (!rpdData) return;
+    const prevBodyScroll = body.scrollTop || 0;
+    const prevTableWrap = body.querySelector(".rpd-table-wrap");
+    const prevTableScroll = prevTableWrap ? (prevTableWrap.scrollTop || 0) : 0;
     const models = rpdData.models || [];
     const keys = rpdData.keys || [];
     if (selectedModel !== "ALL" && !models.some((m) => m.model === selectedModel)) {
@@ -855,8 +965,30 @@ export async function openRpdModal(initialModel = "ALL") {
       (acc, kRow) => acc + models.filter((m) => (kRow.models[m.model] || {}).exhausted).length,
       0
     );
+    const disabledKeys = Array.isArray(rpdData.disabled_keys) ? rpdData.disabled_keys : [];
+    const manualLockedKeys = Array.isArray(rpdData.manual_locked_keys) ? rpdData.manual_locked_keys : [];
+    const manualLockedPairs = Array.isArray(rpdData.manual_locked_pairs) ? rpdData.manual_locked_pairs : [];
+    const zeroQuotaKeys = Array.isArray(rpdData.zero_quota_keys) ? rpdData.zero_quota_keys : [];
     const selModelInfo = models.find((m) => m.model === selectedModel) || null;
-    const selExhCount = selModelInfo ? Number(selModelInfo.exhausted_keys || 0) : totalExhAll;
+    const probeTargets =
+      selectedModel === "ALL"
+        ? []
+        : keys.filter((kRow) => {
+          const c = kRow.models[selectedModel] || {};
+          return c.exhausted && c.status !== "invalid_key" && c.status !== "manual_locked" && !c.manual_locked;
+        });
+    const unlockableCount =
+      selectedModel === "ALL"
+        ? keys.reduce(
+          (acc, kRow) =>
+            acc +
+            models.filter((m) => {
+              const c = kRow.models[m.model] || {};
+              return c.exhausted && c.status !== "invalid_key" && c.status !== "manual_locked" && !c.manual_locked;
+            }).length,
+          0
+        )
+        : probeTargets.length;
 
     const tabsHtml = [
       `<button type="button" class="rpd-tab-btn${selectedModel === "ALL" ? " active" : ""}" data-rpd-tab="ALL">
@@ -866,9 +998,11 @@ export async function openRpdModal(initialModel = "ALL") {
       ...models.map((m) => {
         const activeCls = selectedModel === m.model ? " active" : "";
         const qpsTabTxt = m.qps_429_used > 0 ? ` (+${m.qps_429_used} QPS)` : "";
+        const regTabTxt = m.regional_rpm_429_used > 0 ? ` (+${m.regional_rpm_429_used} RPM vùng)` : "";
+        const bgTabTxt = m.bg_429_used > 0 ? ` (+${m.bg_429_used} 429 nền)` : "";
         return `<button type="button" class="rpd-tab-btn${activeCls}" data-rpd-tab="${escapeHtml(m.model)}">
           <strong>${escapeHtml(m.model)}</strong>
-          <small>Còn ${m.available_keys}/${keys.length} key · OK:${m.ok_used} · RPD:${m.used}/${m.limit}${escapeHtml(qpsTabTxt)}</small>
+          <small>Còn ${m.available_keys}/${keys.length} key · OK:${m.ok_used} · RPD:${m.used}/${m.limit}${escapeHtml(qpsTabTxt)}${escapeHtml(regTabTxt)}${escapeHtml(bgTabTxt)}</small>
         </button>`;
       }),
     ].join("");
@@ -893,7 +1027,12 @@ export async function openRpdModal(initialModel = "ALL") {
               const icon = rpdStatusIcon(c.status);
               const trTxt = c.transient_used > 0 ? ` (+${c.transient_used} lỗi)` : "";
               const qpsTxt = c.qps_429_count > 0 ? ` · +${c.qps_429_count} QPS` : "";
+              const regTxt = c.regional_rpm_429_count > 0 ? ` · +${c.regional_rpm_429_count} RPM vùng` : "";
+              const bgTxt = c.bg_429_count > 0 ? ` · +${c.bg_429_count} 429 nền` : "";
               const strikeTxt = c.strikes_429 > 0 && !c.exhausted ? ` · 429:${c.strikes_429}/3` : "";
+              const zeroNote = c.zero_quota_suspected
+                ? `<div style="font-size:10.5px;color:#b45309">⚠️ Nghi quota vùng = 0 (OK=0)</div>`
+                : "";
               const reasonLine = c.exhausted && c.reason_vi ? `<div style="font-size:10.5px;color:#991b1b">${escapeHtml(c.reason_vi)}</div>` : "";
               const totalGoogleLine =
                 c.qps_429_count > 0
@@ -903,9 +1042,10 @@ export async function openRpdModal(initialModel = "ALL") {
                 <div class="rpd-matrix-cell" data-drill-model="${escapeHtml(m.model)}" title="Bấm để xem chi tiết ${escapeHtml(m.model)}">
                   <div><span class="rpd-st-pill rpd-st-${escapeHtml(c.status || "available")}">${icon} ${escapeHtml(c.status_vi || "Còn RPD")}</span></div>
                   <div style="margin-top:3px;font-family:Consolas,monospace;font-size:11.5px">
-                    OK:<strong>${c.ok_used || 0}</strong> · RPD:<strong>${c.used || 0}/${c.rpd_limit || m.rpd_per_key}</strong>${escapeHtml(trTxt)}${escapeHtml(qpsTxt)}${escapeHtml(strikeTxt)}
+                    OK:<strong>${c.ok_used || 0}</strong> · RPD:<strong>${c.used || 0}/${c.rpd_limit || m.rpd_per_key}</strong>${escapeHtml(trTxt)}${escapeHtml(qpsTxt)}${escapeHtml(regTxt)}${escapeHtml(bgTxt)}${escapeHtml(strikeTxt)}
                   </div>
                   ${totalGoogleLine}
+                  ${zeroNote}
                   ${reasonLine}
                 </div>
               </td>`;
@@ -915,8 +1055,29 @@ export async function openRpdModal(initialModel = "ALL") {
             kRow.total_qps_429 > 0
               ? ` (+${kRow.total_qps_429} QPS = ${kRow.total_sent_with_qps} gửi)`
               : "";
+          const keyRegNote =
+            kRow.total_regional_rpm_429 > 0
+              ? ` (+${kRow.total_regional_rpm_429} RPM vùng)`
+              : "";
+          const keyBgNote =
+            kRow.total_bg_429 > 0
+              ? ` (+${kRow.total_bg_429} 429 nền)`
+              : "";
+          const manualBadge = kRow.manual_locked
+            ? `<div class="rpd-key-badge-manual">🔒 Đang khóa cả key${kRow.manual_lock_permanent === false ? " (hôm nay)" : " (qua 15h)"}</div>`
+            : "";
+          const keyActionBtn = kRow.disabled
+            ? ""
+            : kRow.manual_locked
+              ? `<button type="button" class="btn btn-sm" data-unlock-key-all="${escapeHtml(kRow.key_id)}" title="Mở khóa toàn bộ các model của key này" ${busyOp ? "disabled" : ""}>🔓 Mở key</button>`
+              : `<button type="button" class="btn btn-sm btn-rpd-lock" data-lock-key="${escapeHtml(kRow.key_id)}" title="Tự khóa thủ công cả key này (không bao giờ gọi nữa cho tới khi tự mở)" ${busyOp ? "disabled" : ""}>🔒 Khóa cả key</button>`;
           return `<tr>
-            <td class="rpd-key-code">${escapeHtml(kRow.key_label)}<div style="font-weight:400;font-size:11px;color:#64748b">Chu kỳ PT: ${kRow.total_ok_used} OK / ${kRow.total_used} RPD${escapeHtml(keyQpsNote)}</div></td>
+            <td class="rpd-key-code">
+              ${escapeHtml(kRow.key_label)}
+              ${manualBadge}
+              <div style="font-weight:400;font-size:11px;color:#64748b">Chu kỳ PT: ${kRow.total_ok_used} OK / ${kRow.total_used} RPD${escapeHtml(keyQpsNote)}${escapeHtml(keyRegNote)}${escapeHtml(keyBgNote)}</div>
+              ${keyActionBtn ? `<div class="rpd-key-actions">${keyActionBtn}</div>` : ""}
+            </td>
             ${cells}
           </tr>`;
         })
@@ -940,21 +1101,54 @@ export async function openRpdModal(initialModel = "ALL") {
           const trDetail = trParts.length ? ` (${trParts.join(", ")})` : "";
           const errInfo = c.reason_vi
             ? `<div><strong style="color:#991b1b">${escapeHtml(c.reason_vi)}</strong></div>`
-            : "";
+            : (c.zero_quota_suspected ? `<div><strong style="color:#b45309">⚠️ Nghi project bị cấp quota vùng = 0 (OK=0)</strong></div>` : "");
           const rawErr = c.last_error
             ? `<div class="rpd-err-snippet">${escapeHtml(c.last_error)}</div>`
             : `<span class="muted">—</span>`;
           const timeLine = c.last_call_at
             ? `<div class="muted" style="font-size:11px">Gần nhất: ${escapeHtml(c.last_call_at)}</div>`
             : "";
-          const unlockBtn =
-            c.exhausted || c.strikes_429 > 0 || c.cooldown_remaining_s > 0
-              ? `<button type="button" class="btn btn-sm" data-unlock-key="${escapeHtml(kRow.key_id)}" data-unlock-model="${escapeHtml(selectedModel)}" title="Mở khóa trạng thái hết RPD/cooldown cho key này (không tốn request)" ${busyOp ? "disabled" : ""}>🔓 Mở</button>`
-              : "";
-          const probeBtn = `<button type="button" class="btn btn-sm" data-probe-key="${escapeHtml(kRow.key_id)}" data-probe-model="${escapeHtml(selectedModel)}" title="Gửi 1 request nhỏ kiểm tra thực tế với Google API (tốn 1 RPD nếu key còn hạn mức)" ${busyOp || rpdData.mock ? "disabled" : ""}>🧪 Test</button>`;
+          const isCellManual = Boolean(c.manual_locked || c.status === "manual_locked");
+          const isWholeManual = Boolean(kRow.manual_locked || c.manual_lock_scope === "key");
+          const probeDisabled = busyOp || rpdData.mock || isCellManual;
+          const probeTitle = isCellManual
+            ? "Key/model này đang khóa thủ công — không gửi request test tới Google"
+            : "Gửi 1 request nhỏ kiểm tra thực tế với Google API (tốn 1 RPD nếu key còn hạn mức)";
+          const rowActionBtns = [
+            `<button type="button" class="btn btn-sm" data-probe-key="${escapeHtml(kRow.key_id)}" data-probe-model="${escapeHtml(selectedModel)}" title="${escapeHtml(probeTitle)}" ${probeDisabled ? "disabled" : ""}>🧪 Test</button>`,
+          ];
+          if (isWholeManual) {
+            rowActionBtns.push(
+              `<button type="button" class="btn btn-sm" data-unlock-key-all="${escapeHtml(kRow.key_id)}" title="Key này đang khóa cả key — bấm để mở khóa toàn bộ các model" ${busyOp ? "disabled" : ""}>🔓 Mở key</button>`
+            );
+          } else if (isCellManual) {
+            rowActionBtns.push(
+              `<button type="button" class="btn btn-sm" data-unlock-key="${escapeHtml(kRow.key_id)}" data-unlock-model="${escapeHtml(selectedModel)}" title="Mở khóa thủ công cho ${escapeHtml(selectedModel)}" ${busyOp ? "disabled" : ""}>🔓 Mở</button>`
+            );
+            if (!kRow.disabled) {
+              rowActionBtns.push(
+                `<button type="button" class="btn btn-sm btn-rpd-lock" data-lock-key="${escapeHtml(kRow.key_id)}" title="Tự khóa thủ công toàn bộ các model của key này" ${busyOp ? "disabled" : ""}>🔒 Cả key</button>`
+              );
+            }
+          } else {
+            if (c.exhausted || c.strikes_429 > 0 || c.cooldown_remaining_s > 0) {
+              rowActionBtns.push(
+                `<button type="button" class="btn btn-sm" data-unlock-key="${escapeHtml(kRow.key_id)}" data-unlock-model="${escapeHtml(selectedModel)}" title="Mở khóa trạng thái hết RPD/cooldown cho key này (không tốn request)" ${busyOp ? "disabled" : ""}>🔓 Mở</button>`
+              );
+            }
+            if (!kRow.disabled) {
+              rowActionBtns.push(
+                `<button type="button" class="btn btn-sm btn-rpd-lock" data-lock-key="${escapeHtml(kRow.key_id)}" data-lock-model="${escapeHtml(selectedModel)}" title="Tự khóa thủ công key này riêng trên ${escapeHtml(selectedModel)} (tới 15:00 VN hoặc khi tự mở)" ${busyOp ? "disabled" : ""}>🔒 Khóa</button>`,
+                `<button type="button" class="btn btn-sm btn-rpd-lock" data-lock-key="${escapeHtml(kRow.key_id)}" title="Tự khóa thủ công toàn bộ các model của key này (giữ qua 15:00 VN tới khi tự mở)" ${busyOp ? "disabled" : ""}>🔒 Cả key</button>`
+              );
+            }
+          }
+          const manualRowBadge = kRow.manual_locked
+            ? `<div class="rpd-key-badge-manual">🔒 Khóa cả key</div>`
+            : "";
 
           return `<tr>
-            <td class="rpd-key-code">${escapeHtml(kRow.key_label)}</td>
+            <td class="rpd-key-code">${escapeHtml(kRow.key_label)}${manualRowBadge}</td>
             <td><span class="rpd-st-pill rpd-st-${escapeHtml(c.status || "available")}">${icon} ${escapeHtml(c.status_vi || "Còn RPD")}</span></td>
             <td><strong style="color:#047857">${c.ok_used || 0}</strong> <span class="muted">(ước còn ${c.remaining_ok_est ?? lim})</span></td>
             <td>${c.transient_used || 0}${escapeHtml(trDetail)}</td>
@@ -963,9 +1157,9 @@ export async function openRpdModal(initialModel = "ALL") {
               <div class="rpd-mini-bar${barCls}"><span style="width:${pct}%"></span></div>
               ${c.qps_429_count > 0 ? `<div class="muted" style="font-size:11px">Gửi Google (gồm QPS): <strong>${c.total_sent_with_qps || 0}</strong></div>` : ""}
             </td>
-            <td>Strike: <strong>${c.strikes_429 || 0}/3</strong><br><span class="muted">QPS: ${c.qps_429_count || 0}</span></td>
+            <td>Strike: <strong>${c.strikes_429 || 0}/3</strong><br><span class="muted">QPS: ${c.qps_429_count || 0}${c.regional_rpm_429_count > 0 ? ` · RPM vùng: ${c.regional_rpm_429_count}` : ""}${c.bg_429_count > 0 ? ` · Nền: ${c.bg_429_count}` : ""}</span></td>
             <td>${errInfo}${rawErr}${timeLine}</td>
-            <td><div class="rpd-row-actions">${probeBtn}${unlockBtn}</div></td>
+            <td><div class="rpd-row-actions">${rowActionBtns.join("")}</div></td>
           </tr>`;
         })
         .join("");
@@ -978,7 +1172,7 @@ export async function openRpdModal(initialModel = "ALL") {
             <th title="Số lượt phản hồi thành công (200 OK) — sát nhất với RPD trên Google AI Studio">Thành công (200)</th>
             <th title="Các lỗi 503 high demand / Timeout / Hủy giữa chừng mà Google AI Studio có thể không trừ RPD">503 / Timeout / Hủy</th>
             <th>Tổng gửi / Cấu hình</th>
-            <th>429 (Strike / QPS)</th>
+            <th>429 (Strike / QPS / RPM vùng)</th>
             <th>Lý do khóa / Lỗi gần nhất</th>
             <th>Thao tác</th>
           </tr>
@@ -988,13 +1182,52 @@ export async function openRpdModal(initialModel = "ALL") {
     }
 
     const probeExhaustedBtn =
-      selectedModel !== "ALL" && selExhCount > 0 && !rpdData.mock
-        ? `<button type="button" id="btn-rpd-probe-exh" class="btn btn-sm" ${busyOp ? "disabled" : ""}>🧪 Test ${selExhCount} key đang khóa</button>`
+      selectedModel !== "ALL" && probeTargets.length > 0 && !rpdData.mock
+        ? `<button type="button" id="btn-rpd-probe-exh" class="btn btn-sm" ${busyOp ? "disabled" : ""}>🧪 Test ${probeTargets.length} key đang khóa</button>`
         : "";
     const unlockBulkBtn =
-      selExhCount > 0
-        ? `<button type="button" id="btn-rpd-unlock-bulk" class="btn btn-sm" ${busyOp ? "disabled" : ""}>🔓 Mở khóa ${selectedModel === "ALL" ? `tất cả (${selExhCount})` : `${selExhCount} key`}</button>`
+      unlockableCount > 0
+        ? `<button type="button" id="btn-rpd-unlock-bulk" class="btn btn-sm" ${busyOp ? "disabled" : ""}>🔓 Mở khóa ${selectedModel === "ALL" ? `tất cả (${unlockableCount})` : `${unlockableCount} key`}</button>`
         : "";
+
+    const activeCount = Number(rpdData.active_key_count ?? keys.length);
+    const disabledBannerHtml = disabledKeys.length > 0
+      ? `<div class="rpd-probe-banner is-err" style="margin-bottom:8px">
+          <div style="font-weight:700">⛔ ${disabledKeys.length} API key đã bị Google vô hiệu hóa / suspended (đã cách ly vĩnh viễn qua reset 15:00 VN)</div>
+          <div style="margin-top:3px;font-size:12px">
+            Các key: <strong>${escapeHtml(disabledKeys.map((d) => d.key_label).join(", "))}</strong>.
+            Hệ thống sẽ không tự gửi request lại vào các key này (và bỏ qua khi bấm Test/Mở khóa hàng loạt) để bảo vệ tài khoản. Hãy gỡ khỏi <code>api_keys.txt</code> hoặc kiểm tra/kháng nghị trong Google AI Studio.
+          </div>
+        </div>`
+      : "";
+    const manualBannerParts = [];
+    if (manualLockedKeys.length > 0) {
+      manualBannerParts.push(`Cả key (${manualLockedKeys.length}): <strong>${escapeHtml(manualLockedKeys.map((d) => d.key_label).join(", "))}</strong>`);
+    }
+    if (manualLockedPairs.length > 0) {
+      manualBannerParts.push(`Theo model (${manualLockedPairs.length}): <strong>${escapeHtml(manualLockedPairs.map((p) => `${p.key_label} (${p.model})`).join(", "))}</strong>`);
+    }
+    const manualLockedBannerHtml = (manualLockedKeys.length > 0 || manualLockedPairs.length > 0)
+      ? `<div class="rpd-probe-banner is-warn" style="margin-bottom:8px">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px">
+            <div style="font-weight:700">🔒 Đang khóa thủ công theo yêu cầu của bạn (không tự gọi &amp; không Test)</div>
+            <button type="button" id="btn-rpd-unlock-manual-all" class="btn btn-sm" ${busyOp ? "disabled" : ""}>🔓 Mở tất cả khóa thủ công</button>
+          </div>
+          <div style="margin-top:3px;font-size:12px">
+            ${manualBannerParts.join(" · ")}.
+            Các key tự khóa sẽ bị bỏ qua khi chạy tự động, khi bấm <em>Test hàng loạt</em> và khi bấm <em>Mở khóa RPD hàng loạt</em> (khóa cả key được giữ qua cả mốc reset <code>15:00 VN</code> tới khi bạn bấm Mở).
+          </div>
+        </div>`
+      : "";
+    const zeroQuotaBannerHtml = zeroQuotaKeys.length > 0
+      ? `<div class="rpd-probe-banner is-warn" style="margin-bottom:8px">
+          <div style="font-weight:700">⚠️ ${zeroQuotaKeys.length} API key nghi bị cấp hạn mức = 0 theo vùng (OK=0, lỗi <code>quota_limit_value=0</code>)</div>
+          <div style="margin-top:3px;font-size:12px">
+            Các key: <strong>${escapeHtml(zeroQuotaKeys.map((z) => z.key_label).join(", "))}</strong>.
+            Hệ thống tự động giãn hạ nhiệt lũy thừa (15p → 1h → 2h) để không bắn dò liên tục vào project bị Google siết quota về 0.
+          </div>
+        </div>`
+      : "";
 
     body.innerHTML = `
       <div class="rpd-modal-banner">
@@ -1002,7 +1235,7 @@ export async function openRpdModal(initialModel = "ALL") {
           <div>
             <strong>Chu kỳ ngày (Pacific Time):</strong> <code>${escapeHtml(rpdData.cycle_date || "")}</code>
             · <strong>Reset tiếp theo:</strong> ${escapeHtml(rpdData.next_reset_local || "15:00 giờ VN")}
-            · <strong>Tổng key:</strong> ${keys.length}
+            · <strong>Tổng key:</strong> ${keys.length}${(disabledKeys.length > 0 || manualLockedKeys.length > 0) ? ` (còn hoạt động: <strong>${activeCount}</strong>)` : ""}
             ${rpdData.mock ? ' · <span class="badge">Đang chạy --mock</span>' : ""}
           </div>
           <div class="muted">Hiển thị ${filteredKeys.length}/${keys.length} key</div>
@@ -1011,19 +1244,23 @@ export async function openRpdModal(initialModel = "ALL") {
           <summary style="cursor:pointer;font-weight:600;color:#1e40af">ℹ️ Vì sao số RPD/RPM trong code có thể khác Google AI Studio Rate Limit?</summary>
           <ul>
             <li><strong>Cửa sổ thời gian khác nhau:</strong> Google AI Studio hiển thị <em>"Peak usage ... over the last 1 day"</em> (<strong>24 giờ trượt gần nhất</strong>, gồm cả lượt trước mốc <code>15:00 VN</code> hoặc log cũ đã xóa), còn Web đếm theo <strong>chu kỳ ngày <code>00:00 Pacific Time</code></strong>.</li>
-            <li><strong>Lỗi <code>429 QPS</code> &amp; <code>503</code>:</strong> Google AI Studio vẫn có thể cộng cả <code>429 QPS</code> (nếu gửi trùng payload) và một phần <code>503</code> vào biểu đồ RPM/RPD. Web tách riêng <strong>Thành công (200)</strong>, <strong>503/Timeout/Hủy</strong> và <strong>+QPS / Gửi Google (gồm QPS)</strong> để dễ đối chiếu.</li>
+            <li><strong>Lỗi <code>429 QPS</code>, <code>429 RPM vùng</code> &amp; <code>503</code>:</strong> Google AI Studio vẫn có thể cộng cả <code>429 QPS</code> (nếu gửi trùng payload) và một phần <code>503</code> vào biểu đồ RPM/RPD, trong khi Web tách riêng <strong>+QPS</strong> và <strong>+RPM vùng</strong> (lỗi <code>Request limit per minute for a region</code> chỉ hạ nhiệt tạm thời, không khóa RPD ngày). Bấm <strong>∑ Đã gửi</strong> để đối chiếu sát với Google AI Studio.</li>
             <li><strong>Kiểm tra trùng Google Cloud Project:</strong> Nếu nhiều API key trong <code>api_keys.txt</code> vô tình tạo chung <strong>1 Project</strong> trên AI Studio (xem cột <em>Project</em> ở trang API Keys), Google sẽ <strong>cộng gộp RPM và RPD của mọi key thuộc Project đó</strong> — dễ làm RPM vượt 5 và RPD tăng gấp bội dù mỗi key chỉ gửi 1–2 lượt.</li>
-            <li><strong>Kiểm tra / Mở khóa:</strong> Bấm <strong>🔓 Mở</strong> để bỏ đánh dấu khóa (miễn phí RPD), hoặc bấm <strong>🧪 Test</strong> để gọi thử 1 request nhỏ tới Google (tuân thủ pacing RPM) xác nhận trạng thái thật.</li>
+            <li><strong>Khóa thủ công / Kiểm tra / Mở khóa:</strong> Khi thấy trên AI Studio một key đã tới giới hạn RPD, bấm <strong>🔒 Khóa cả key</strong> (giữ qua reset 15:00 VN) hoặc <strong>🔒 Khóa</strong> theo model để tool <strong>không bao giờ gọi hay Test</strong> key đó nữa (vẫn giữ nguyên số thứ tự <code>Key #</code>).</li>
           </ul>
         </details>
       </div>
       <div class="rpd-model-tabs">${tabsHtml}</div>
+      ${disabledBannerHtml}
+      ${manualLockedBannerHtml}
+      ${zeroQuotaBannerHtml}
       ${buildRpdProbeBannerHtml(probeBanner)}
       <div class="rpd-modal-toolbar">
         <div class="rpd-modal-filters">
           <input id="rpd-search-input" type="text" value="${escapeHtml(searchQuery)}" placeholder="Tìm Key # hoặc 4 ký tự cuối...">
           <select id="rpd-filter-select">
             <option value="all"${filterMode === "all" ? " selected" : ""}>Tất cả trạng thái</option>
+            <option value="manual_locked"${filterMode === "manual_locked" ? " selected" : ""}>🔒 Tự khóa thủ công</option>
             <option value="exhausted"${filterMode === "exhausted" ? " selected" : ""}>🔴 Đang bị khóa / Hết RPD</option>
             <option value="warn"${filterMode === "warn" ? " selected" : ""}>🟡 Cảnh báo 429 / Cooldown</option>
             <option value="available"${filterMode === "available" ? " selected" : ""}>🟢 Còn RPD</option>
@@ -1079,20 +1316,40 @@ export async function openRpdModal(initialModel = "ALL") {
     if (unlockBulk) {
       unlockBulk.addEventListener("click", async () => {
         const targetScope = selectedModel === "ALL" ? "tất cả model" : `model ${selectedModel}`;
-        if (!window.confirm(`Mở khóa trạng thái hết RPD/cooldown cho ${targetScope}?`)) return;
+        const disNote =
+          disabledKeys.length > 0 || manualLockedKeys.length > 0 || manualLockedPairs.length > 0
+            ? "\n(Các key bị Google vô hiệu hóa và các mục bạn tự khóa thủ công vẫn được giữ khóa an toàn.)"
+            : "";
+        if (!window.confirm(`Mở khóa trạng thái hết RPD/cooldown cho ${targetScope}?${disNote}`)) return;
         await doUnlock(null, selectedModel === "ALL" ? null : selectedModel);
+      });
+    }
+    const unlockManualAllBtn = $("btn-rpd-unlock-manual-all");
+    if (unlockManualAllBtn) {
+      unlockManualAllBtn.addEventListener("click", async () => {
+        if (
+          !window.confirm(
+            "Mở khóa lại TOÀN BỘ các key và model mà bạn đã tự khóa thủ công?\nSau khi mở, hệ thống sẽ được phép gọi các key này trở lại."
+          )
+        ) {
+          return;
+        }
+        await doUnlock(null, null, { includeManual: true });
       });
     }
     const probeExhBtn = $("btn-rpd-probe-exh");
     if (probeExhBtn && selModelInfo) {
       probeExhBtn.addEventListener("click", async () => {
-        const targets = keys.filter((kRow) => (kRow.models[selectedModel] || {}).exhausted);
+        const targets = keys.filter((kRow) => {
+          const cell = kRow.models[selectedModel] || {};
+          return cell.exhausted && cell.status !== "invalid_key" && cell.status !== "manual_locked" && !cell.manual_locked;
+        });
         if (!targets.length) return;
         if (
           !window.confirm(
             `Sẽ gửi lần lượt ${targets.length} request nhỏ để kiểm tra các key đang bị khóa của ${selectedModel}.\n` +
-              `- Key nào thật sự hết RPD -> Google trả 429 (không tốn thêm RPD).\n` +
-              `- Key nào thực chất vẫn còn -> tốn 1 RPD để xác nhận và tự động mở khóa.\nTiếp tục?`
+            `- Key nào thật sự hết RPD -> Google trả 429 (không tốn thêm RPD).\n` +
+            `- Key nào thực chất vẫn còn -> tốn 1 RPD để xác nhận và tự động mở khóa.\nTiếp tục?`
           )
         ) {
           return;
@@ -1131,6 +1388,16 @@ export async function openRpdModal(initialModel = "ALL") {
       });
     }
 
+    body.querySelectorAll("button[data-lock-key]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await doLock(btn.dataset.lockKey, btn.dataset.lockModel || "");
+      });
+    });
+    body.querySelectorAll("button[data-unlock-key-all]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await doUnlock(btn.dataset.unlockKeyAll, null, { includeManual: true });
+      });
+    });
     body.querySelectorAll("button[data-unlock-key]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         await doUnlock(btn.dataset.unlockKey, btn.dataset.unlockModel);
@@ -1141,6 +1408,11 @@ export async function openRpdModal(initialModel = "ALL") {
         await doProbeOne(btn.dataset.probeKey, btn.dataset.probeModel);
       });
     });
+    body.scrollTop = prevBodyScroll;
+    const nextTableWrap = body.querySelector(".rpd-table-wrap");
+    if (nextTableWrap && prevTableScroll > 0) {
+      nextTableWrap.scrollTop = prevTableScroll;
+    }
   };
 
   const refreshData = async () => {
@@ -1159,13 +1431,51 @@ export async function openRpdModal(initialModel = "ALL") {
     }
   };
 
-  const doUnlock = async (keyId, modelName) => {
+  const doLock = async (keyId, modelName) => {
+    busyOp = true;
+    renderContent();
+    try {
+      const isWholeKey = !modelName;
+      const res = await api("/api/rpd/lock", {
+        method: "POST",
+        body: JSON.stringify({
+          key_id: keyId || "",
+          model: modelName || "",
+          permanent: isWholeKey,
+        }),
+      });
+      if (res.details) rpdData = { ...rpdData, ...res.details };
+      if (res.rpd_status) renderRpdStatus(res.rpd_status);
+      const matchedRow = (rpdData && Array.isArray(rpdData.keys) ? rpdData.keys : []).find((r) => r.key_id === keyId);
+      const keyLbl = matchedRow ? matchedRow.key_label : (keyId || "Key");
+      const scopeDesc = isWholeKey
+        ? `TOÀN BỘ model (giữ qua reset 15:00 VN tới khi bạn bấm Mở)`
+        : `riêng model ${modelName} (tới 15:00 VN)`;
+      probeBanner = {
+        tone: "warn",
+        title: "🔒 Đã tự khóa thủ công",
+        message: `Đã khóa ${keyLbl} trên ${scopeDesc}. Hệ thống sẽ không gọi key này nữa.`,
+      };
+      showToast(`Đã khóa thủ công ${keyLbl}.`);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      busyOp = false;
+      renderContent();
+    }
+  };
+
+  const doUnlock = async (keyId, modelName, opts = {}) => {
     busyOp = true;
     renderContent();
     try {
       const res = await api("/api/rpd/unlock", {
         method: "POST",
-        body: JSON.stringify({ key_id: keyId || "", model: modelName || "" }),
+        body: JSON.stringify({
+          key_id: keyId || "",
+          model: modelName || "",
+          include_manual: Boolean(opts.includeManual),
+        }),
       });
       if (res.details) rpdData = { ...rpdData, ...res.details };
       if (res.rpd_status) renderRpdStatus(res.rpd_status);

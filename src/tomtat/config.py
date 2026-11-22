@@ -94,21 +94,41 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return merged
 
 
+_YAML_PARSE_CACHE: dict[tuple[str, bytes, bytes | None], dict] = {}
+
+
 def load_config(path: str | os.PathLike | None = None, root: str | os.PathLike | None = None) -> Config:
+    import copy
+
     root_p = Path(root) if root else PROJECT_ROOT
     cfg_path = Path(path) if path else root_p / "config.yaml"
-    with open(cfg_path, encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    if path is None:
-        local_cfg_path = root_p / "config.local.yaml"
-        if local_cfg_path.exists():
+    cfg_bytes = cfg_path.read_bytes()
+    local_bytes: bytes | None = None
+    local_cfg_path = (root_p / "config.local.yaml") if path is None else None
+    if local_cfg_path is not None and local_cfg_path.exists():
+        try:
+            local_bytes = local_cfg_path.read_bytes()
+        except Exception as exc:
+            logger.warning("Không đọc được config.local.yaml (%s); bỏ qua.", exc)
+            local_bytes = None
+
+    cache_key = (str(cfg_path), cfg_bytes, local_bytes)
+    cached_data = _YAML_PARSE_CACHE.get(cache_key)
+    if cached_data is not None:
+        data = copy.deepcopy(cached_data)
+    else:
+        data = yaml.safe_load(cfg_bytes.decode("utf-8")) or {}
+        if local_bytes is not None:
             try:
-                with open(local_cfg_path, encoding="utf-8-sig") as lf:
-                    local_data = yaml.safe_load(lf) or {}
+                local_data = yaml.safe_load(local_bytes.decode("utf-8-sig")) or {}
                 if isinstance(local_data, dict):
                     data = _deep_merge(data, local_data)
             except Exception as exc:
                 logger.warning("Không đọc được config.local.yaml (%s); bỏ qua.", exc)
+        if len(_YAML_PARSE_CACHE) > 16:
+            _YAML_PARSE_CACHE.clear()
+        _YAML_PARSE_CACHE[cache_key] = copy.deepcopy(data)
+
     cfg = Config(data)
     cfg.root = root_p
     _load_dotenv(root_p)
@@ -135,9 +155,12 @@ def get_api_keys(root: Path | None = None) -> list[str]:
     kf = base_root / "api_keys.txt"
     if kf.exists():
         try:
-            for line in kf.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#") and line not in keys:
+            for raw_line in kf.read_text(encoding="utf-8-sig").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                line = re.sub(r"\s+#.*$", "", line).strip()
+                if line and line not in keys:
                     keys.append(line)
         except Exception:
             pass

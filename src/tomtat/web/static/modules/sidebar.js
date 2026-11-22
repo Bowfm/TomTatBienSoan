@@ -11,7 +11,9 @@ export const STEP_SHORT_VI = {
   label: "Gán nhãn",
   extract: "Trích chọn",
   extract_abstract: "Trích & Biên soạn",
+  from_extract: "Từ Trích chọn → hết",
   abstract: "Biên soạn",
+  from_abstract: "Từ Biên soạn → hết",
   judge: "Chấm G-Eval",
   all: "Chạy lại cả bài",
 };
@@ -114,9 +116,19 @@ export function isApprovedStatus(st) {
   return st === "da_duyet" || st === "da_xuat";
 }
 
+export function isRowSuspiciousBlocked(r) {
+  return Boolean(r && r.is_suspicious && r.suspicious_decision !== "valid");
+}
+
 export function pendingFiles() {
   const f = $("filter-status") ? $("filter-status").value : "";
-  const list = store.FILES.filter((r) => !isApprovedStatus(r.status) && (!f || r.status === f));
+  const list = store.FILES.filter((r) => {
+    if (isApprovedStatus(r.status)) return false;
+    if (!f) return true;
+    if (f === "__suspicious_pending__") return Boolean(r.is_suspicious && !r.suspicious_decision);
+    if (f === "__suspicious_invalid__") return Boolean(r.is_suspicious && r.suspicious_decision === "invalid");
+    return r.status === f;
+  });
   return sortFiles(list);
 }
 
@@ -144,7 +156,13 @@ export function renderRpdStatus(rpdList) {
     const perKey = Number(item.rpd_per_key ?? limit);
     const keyCount = Number(item.key_count ?? 1);
     const exhKeys = Number(item.exhausted_keys ?? 0);
+    const disKeys = Number(item.disabled_keys_count ?? 0);
+    const manualKeys = Number(item.manual_locked_keys_count ?? 0);
     const availKeys = item.available_keys != null ? Number(item.available_keys) : Math.max(0, keyCount - exhKeys);
+    const regUsed = Number(item.regional_rpm_429_used ?? 0);
+    const regNote = regUsed > 0 ? ` · RPM vùng 429: ${regUsed}` : "";
+    const disNote = disKeys > 0 ? ` · Khóa vĩnh viễn: ${disKeys}` : "";
+    const manualNote = manualKeys > 0 ? ` · Khóa thủ công: ${manualKeys}` : "";
     const text = exhKeys > 0 ? `${model}: ${used}/${limit} (hết ${exhKeys} key)` : `${model}: ${used}/${limit}`;
 
     let stateCls = "rpd-ok";
@@ -162,7 +180,7 @@ export function renderRpdStatus(rpdList) {
     span.setAttribute("role", "button");
     span.setAttribute("tabindex", "0");
     span.textContent = text;
-    span.title = `${model}: Đã gửi ${used}/${limit} requests (Thành công: ${okUsed} · Lỗi 503/Timeout/Hủy: ${trUsed} · Còn ${availKeys}/${keyCount} key · ${perKey} RPD/key · Bấm để xem chi tiết từng key)`;
+    span.title = `${model}: Đã gửi ${used}/${limit} requests (Thành công: ${okUsed} · Lỗi 503/Timeout/Hủy: ${trUsed}${regNote}${disNote}${manualNote} · Còn ${availKeys}/${keyCount} key · ${perKey} RPD/key · Bấm để xem chi tiết từng key)`;
     container.appendChild(span);
   }
 }
@@ -300,6 +318,8 @@ export async function loadFileList(keepCurrent = true) {
         curRow.label !== ((st.label || {}).value || "") ||
         curRow.n_errors !== ((st.checks || {}).n_errors || 0) ||
         curRow.n_warnings !== ((st.checks || {}).n_warnings || 0) ||
+        Boolean(curRow.is_suspicious) !== Boolean(st.is_suspicious) ||
+        (curRow.suspicious_decision || "") !== (st.suspicious_decision || "") ||
         Number(curRow.current_version || 0) !== Number(st.current_version || 0);
       const activeId = document.activeElement ? document.activeElement.id : "";
       const isActivelyEditing =
@@ -330,7 +350,9 @@ function buildFileItemState(r, defaultPillText) {
     : ((store.RUNNING_STEPS && store.RUNNING_STEPS[stem]) || r.current_step || "");
   const stepVi = STEP_SHORT_VI[stepCode] || "";
   const qPos = store.QUEUED_POSITIONS ? store.QUEUED_POSITIONS[stem] : 0;
-  const pillClass = isRunning ? "st-running" : isQueued ? "st-queued" : `st-${r.status}`;
+  const suspDecision = r.suspicious_decision || "";
+  const isSusp = Boolean(r.is_suspicious);
+  let pillClass = isRunning ? "st-running" : isQueued ? "st-queued" : `st-${r.status}`;
   let pillText = defaultPillText;
   if (isRunning) {
     pillText = isStopping ? "⏳ Đang dừng..." : (stepVi ? `⏳ Đang chạy (${stepVi})...` : "⏳ Đang chạy AI...");
@@ -340,13 +362,27 @@ function buildFileItemState(r, defaultPillText) {
       : stepVi
         ? `⏳ Chờ lượt${qPos ? ` #${qPos}` : ""} (${stepVi})`
         : `⏳ Chờ lượt${qPos ? ` #${qPos}` : ""}...`;
+  } else if (isSusp && suspDecision === "invalid" && !isApprovedStatus(r.status)) {
+    pillClass = "st-suspicious-invalid";
+    pillText = "⛔ Đã hủy";
+  } else if (isSusp && !suspDecision && r.status === "chua_xu_ly") {
+    pillClass = "st-suspicious-pending";
+    pillText = "⏸ Chờ xem xét";
   }
   const stopItemHtml = isBusy
     ? `<button type="button" class="btn-stop-item" data-stop-stem="${escapeHtml(stem)}" title="${isStopping ? "Đang dừng..." : isQueued ? `Hủy chờ lượt AI cho ${escapeHtml(r.file)}` : `Dừng chạy AI cho ${escapeHtml(r.file)}`}" ${isStopping ? "disabled" : ""}>${isStopping ? "⏳" : "⏹"}</button>`
     : "";
-  const suspBadge = r.is_suspicious
-    ? `<span class="badge-suspicious" title="${escapeHtml((r.suspicious_reasons || []).join("; ") || "File có dấu hiệu lỗi cần hủy")}">⚠️ Nghi hủy</span>`
-    : "";
+  const reasonsHint = (r.suspicious_reasons || []).join("; ") || "File có dấu hiệu lỗi cần hủy";
+  let suspBadge = "";
+  if (isSusp) {
+    if (suspDecision === "valid") {
+      suspBadge = `<span class="badge-suspicious-valid" title="Đã xem và xác nhận hợp lệ (được phép chạy AI). Cảnh báo ban đầu: ${escapeHtml(reasonsHint)}">✓ Hợp lệ</span>`;
+    } else if (suspDecision === "invalid") {
+      suspBadge = `<span class="badge-suspicious-invalid" title="Đã đánh dấu không hợp lệ / hủy bài — không chạy AI. Lý do: ${escapeHtml(reasonsHint)}">⛔ Hủy bài</span>`;
+    } else {
+      suspBadge = `<span class="badge-suspicious" title="Không chạy tự động — bấm để xem nội dung và quyết định hợp lệ hay hủy: ${escapeHtml(reasonsHint)}">⚠️ Nghi hủy</span>`;
+    }
+  }
   return { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge };
 }
 
@@ -373,13 +409,20 @@ export function renderFileList() {
     (r) => r.status === "chua_xu_ly" || r.status === "dang_lam_do" || r.status === "can_xu_ly_tay"
   ).length;
   const errorCount = allPending.filter((r) => r.status === "loi").length;
+  const suspBlockedCount = allPending.filter((r) => isRowSuspiciousBlocked(r)).length;
 
   setText("cnt-total", store.FILES.length);
   setText("cnt-draft", draftCount);
   setText("cnt-unprocessed", unprocessedCount);
+  setText("cnt-suspicious", suspBlockedCount);
   setText("cnt-approved", allApproved.length);
   setText("badge-pending", allPending.length);
   setText("done-count", allApproved.length);
+  const suspWrap = $("cnt-suspicious-wrap");
+  if (suspWrap) {
+    suspWrap.classList.toggle("hidden", suspBlockedCount === 0);
+    suspWrap.title = `${suspBlockedCount} file nghi hủy chưa được xác nhận hợp lệ (không tự chạy AI)`;
+  }
   const unprocWrap = $("cnt-unprocessed-wrap");
   if (unprocWrap) {
     unprocWrap.title = errorCount > 0

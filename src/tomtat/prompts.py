@@ -73,7 +73,10 @@ ABSTRACT_SCHEMA = {
     "properties": {
         "abstract": {
             "type": "string",
-            "description": "Văn bản tóm tắt biên soạn hoàn chỉnh (ngắt đoạn bằng xuống dòng thực sự, tuyệt đối không viết ký tự \\n theo nghĩa đen hay Markdown).",
+            "description": (
+                "Văn bản tóm tắt biên soạn hoàn chỉnh (ngắt đoạn bằng xuống dòng thực sự, "
+                "tuyệt đối không viết ký tự \\n theo nghĩa đen, thực thể HTML/XML như &#10; hay thẻ <br>/Markdown)."
+            ),
         },
         "note": {
             "type": "string",

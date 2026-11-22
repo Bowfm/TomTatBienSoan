@@ -8,7 +8,7 @@ paths:                        # đường dẫn tương đối tính từ thư m
   output: output
   work: work
   prompts: prompts
-  report: output/baocao.xlsx
+  report: output/baocao.xlsx    # chỉ dùng khi chạy thủ công lệnh 'tomtat report' (không tự động tạo trong output/)
 
 # ---------------- Gemini: Chế độ Miễn Phí Tối Ưu (Free Tier 100%, 0 đồng) ----------------
 # Tự động ưu tiên model chất lượng cao nhất trước; khi hết 20 lượt/ngày sẽ tự trượt xuống model tiếp theo
@@ -50,25 +50,34 @@ gemini:
     gemini-3.5-flash-lite: 180    # Tối đa 3 phút
     gemini-3.1-flash-lite: 180    # Tối đa 3 phút
   max_timeouts_per_model: 2       # tối đa số lần lỗi timeout mạng/server trên cùng 1 model trước khi trượt model kế tiếp (0 = không giới hạn)
-  background_execution: auto      # "auto": tự dùng chạy nền (background=True, store=True) khi timeout >= background_min_timeout_s hoặc null để tránh trần 600s đồng bộ (504 deadline_exceeded) của Google
-  background_min_timeout_s: 540   # ngưỡng timeout (giây) tự chuyển sang thực thi nền thay vì giữ HTTP đồng bộ dễ đứt ở 600s
+  prioritize_primary_model_rpd: false  # false: lỗi timeout/QPS quá ngưỡng thì trượt xuống model dự phòng sạch thay vì cố quét cạn mọi key trên 1 model
+  payload_differentiation: false  # false: luôn giữ nguyên prompt tự nhiên gửi Google, không chèn thẻ ngữ cảnh giả hay đảo thứ tự mục
+  stop_at_local_ok_rpd: true      # true: tự dừng gọi (key, model) khi đã đủ số lượt 200 OK trong chu kỳ PT để tránh bắn thêm 3 lượt bị từ chối 429
+  max_errors_per_call: 20         # trần cứng số lỗi retry/QPS/503/timeout tối đa cho 1 lượt gọi bước (chống bão 100-230 request lỗi/file; 0 = không giới hạn)
+  background_execution: never     # "never": gọi đồng bộ store=False gọn nhẹ (không polling interactions.get và tránh lỗi ẩn 429 nền)
+  background_min_timeout_s: 540   # ngưỡng timeout (giây) nếu bật chế độ background_execution: auto
   background_poll_interval_s: 3.0 # chu kỳ thăm dò kết quả khi chạy nền (giây)
+  background_models: []           # mặc định trống (không chạy nền tự động; người dùng nâng cao có thể ghi đè trong config.local.yaml)
+  background_min_wait_s: 900      # Trần chờ tối đa (15 phút) nếu bật tác vụ chạy nền
+  background_queue_timeout_s: 300 # Ngắt sớm nếu tác vụ chạy nền kẹt ở 'queued' quá 5 phút
+  adaptive_thinking_on_timeout: true   # Khi bị timeout, tự hạ 1 nấc thinking_level (vd medium -> low) lúc thử lại trên key kế tiếp cùng model
   model_timeout_outage_threshold: 2   # số lần timeout/504 liên tiếp trên cùng 1 model để tạm hạ nhiệt model cho cả pool luồng
   model_timeout_outage_cooldown_s: 180 # thời gian tạm hạ nhiệt model đang treo timeout/504 (giây) trước khi thử thăm dò lại
-  max_transient_per_model: 8      # tối đa số lần lỗi 503/tạm thời liên tiếp trên cùng 1 model cho mỗi lượt gọi trước khi tạm trượt model kế tiếp (tiết kiệm RPD khi model chính nghẽn; 0 = không giới hạn)
-  model_outage_threshold: 5       # số lỗi 503 liên tiếp trên toàn pool để tạm hạ nhiệt model cho cả 3 luồng (tránh nối đuôi đốt RPD)
+  max_transient_per_model: 6      # tối đa số lần lỗi 503/tạm thời liên tiếp trên cùng 1 model cho mỗi lượt gọi trước khi tạm trượt model kế tiếp (tiết kiệm RPD khi model chính nghẽn; 0 = không giới hạn)
+  model_outage_threshold: 5       # số lỗi 503 liên tiếp trên toàn pool để tạm hạ nhiệt model cho cả pool luồng (tránh nối đuôi đốt RPD)
   model_outage_cooldown_s: 30     # thời gian tạm hạ nhiệt model đang bão 503 (giây) trước khi thử thăm dò lại
-  global_min_dispatch_interval_s: 1.5  # giãn nhịp tối thiểu (giây) giữa mọi lượt gửi API trên toàn bộ các luồng (chống burst đồng thời gây 429 QPS)
-  qps_global_cooldown_s: 15       # thời gian hạ nhiệt cổng chung (giây) khi bất kỳ luồng nào gặp 429 QPS payload gần giống nhau
+  global_min_dispatch_interval_s: 3.0  # giãn nhịp tối thiểu (giây) giữa mọi lượt gửi API trên toàn bộ các luồng (giảm burst gây 429 QPS tự nhiên)
+  qps_global_cooldown_s: 20       # thời gian hạ nhiệt cổng chung tối đa (giây) khi gặp 429 QPS
+  max_qps_recovery_rounds: 1      # tối đa 1 vòng phục hồi sau khi hạ nhiệt cổng 429 QPS (tránh quét lặp nhiều vòng gây bão lỗi)
   max_retries: 2
   backoff_base_s: 2
   backoff_max_s: 10
   max_output_tokens: 65536        # Gồm CẢ thinking + output tokens; 65536 là trần synchronous của Gemini 3.x/4.x (16384 dễ bị cắt khi thinking dài)
   temperature: null               # null = để mặc định của model
-  thinking_level:                 # Mức suy nghĩ đồng bộ cho các model chính Gemini 3.x / 4.x (4-hydrogen, 3.8-flash, 3.6-flash); không tự ép lên *-lite
-    label: medium                 # Gán nhãn phong cách ở mức medium đồng đều cho cả chuỗi model chính
-    extract: medium               # Chọn ID câu ở mức medium để không tụt chất lượng chọn ý khi đổi model
-    abstract: medium              # Biên soạn dùng medium: cân bằng chất lượng, tránh tự đẩy sang thinking quá dài gây vượt 600s
+  thinking_level:                 # Mức suy nghĩ cân bằng tốc độ & chất lượng cho Gemini 3.x / 4.x (tránh treo timeout đồng bộ); không tự ép lên *-lite
+    label: low                    # Gán nhãn phong cách dùng low để phản hồi nhanh (tránh chờ 100-250s và giảm trùng QPS)
+    extract: low                  # Chọn ID câu dùng low cho nhanh và gọn
+    abstract: medium              # Biên soạn giữ medium để bảo toàn chất lượng viết tóm tắt
     judge: low
   thinking_level_by_model:        # Nâng riêng bước biên soạn (abstract) trên nhóm *-lite lên low nếu phải fallback sâu; giữ judge/các bước nhẹ ở minimal
     gemini-3.5-flash-lite:
@@ -77,13 +86,13 @@ gemini:
       abstract: low
   max_concurrent_calls: auto      # "auto" = tự động tăng/giảm theo tổng số API keys trong api_keys.txt
   # Chiến lược gọi key TUẦN TỰ: mỗi model có 1 con trỏ, gọi lần lượt key #1 -> key cuối rồi quay vòng lại #1.
-  #  - 429  -> đủ 3 lần trên cùng (key, model) mới đánh dấu hết RPD tới chu kỳ mới (15:00 VN)
+  #  - 429  -> đủ 3 lần trên cùng (key, model) mới đánh dấu hết RPD tới chu kỳ mới (15:00 VN); riêng quota_limit_value=0 khóa ngay trong chu kỳ
   #  - 503 / 5xx -> model đang quá tải, giãn nhịp và đổi key kế tiếp; vượt ngưỡng max_transient_per_model hoặc bão 503 toàn pool thì tạm trượt sang model kế tiếp để bảo toàn RPD
   #  - Timeout -> tự nới timeout thử lại tối đa max_timeouts_per_model lần trên kết nối mới, sau đó trượt ngay sang model kế tiếp
   #  - Chỉ khi MỌI key đều hết RPD (hoặc model lỗi/quá tải liên tiếp) -> chuyển sang model kế tiếp trong fallback_models
-  max_rounds_per_model: 3         # số vòng quét hết pool mà toàn bộ key đều lỗi 503/tạm thời trước khi tạm hạ model cho lượt gọi này (0 = quay vòng vô hạn)
+  max_rounds_per_model: 2         # tối đa 2 vòng quét pool mỗi model trước khi chuyển model kế tiếp (0 = quay vòng vô hạn)
 
-workers: 3      # xử lý tối đa 3 file song song; có giãn nhịp toàn cục chống 429 QPS, ngắt mạch bão 503 bảo toàn RPD và pacing <= 60/min_interval_s RPM/key
+workers: 3      # chạy 3 luồng file song song để đẩy nhanh tốc độ; vẫn có pacing <= 60/min_interval_s RPM/key và giãn nhịp global_min_dispatch_interval_s
 max_workers: 3  # TRẦN CỨNG: giao diện / API / CLI không thể chạy quá số luồng này (kể cả khi workers: auto)
 
 # ---------------- Đếm từ ----------------
@@ -112,19 +121,19 @@ grading:
 # ---------------- Trích chọn ----------------
 extract:
   target: 0.33                # tỉ lệ nhắm tới (~33%, nâng nhẹ từ 0.30 để trích chọn nhiều từ hơn)
-  target_low: 0.20            # khoảng an toàn; ngoài khoảng này -> thử lại / cảnh báo
-  target_high: 0.45           # biên trên khoảng an toàn (chỉnh từ 0.40 lên 0.45 theo yêu cầu)
-  max_attempts: 3             # số lần gọi AI tối đa cho bước trích chọn
+  target_low: 0.20            # khoảng an toàn để cảnh báo (không ép retry khi đã đạt chuẩn cứng 10%-50%)
+  target_high: 0.45           # biên trên khoảng an toàn; nếu AI chọn > 50% hệ thống tự cắt tỉa local về <= 45%
+  max_attempts: 2             # số lần gọi AI tối đa cho bước trích chọn (hầu hết chỉ cần 1 lượt)
 
 # ---------------- Biên soạn ----------------
 abstract:
   ratio_limit: 0.70           # quy tắc 70%: B/T <= 0,70 (bản biên soạn bắt buộc ngắn hơn bản trích chọn)
-  short_target_low: 0.55      # nhắm B/T trong [0,55; 0,68]
-  short_target_high: 0.68
+  short_target_low: 0.48      # nhắm B/T trong [0,48; 0,60] để có biên độ an toàn xa trần cứng 0,70 ngay từ lần đầu
+  short_target_high: 0.60
   long_target_factor: 1.55    # không còn dùng (giữ lại để tương thích cấu hình cũ)
   allow_longer_below_words: 0 # 0 = luôn bắt buộc ngắn hơn bản trích chọn (B/T <= 70%)
   too_short_warn: 0.40        # B/T < 0,40 -> cảnh báo quá ngắn
-  max_attempts: 3             # số lần gọi AI tối đa cho bước biên soạn
+  max_attempts: 2             # số lần gọi AI tối đa cho bước biên soạn (giảm từ 3 xuống 2 để tiết kiệm RPD)
   coverage_warn: 0.35         # tỉ lệ cặp từ của bản biên soạn có trong bản gốc < 0,35 -> cảnh báo
   # Mã cảnh báo vẫn kích hoạt thử lại và được gửi cho model
   retry_on_warnings: [number_missing, decimal_point_suspect]

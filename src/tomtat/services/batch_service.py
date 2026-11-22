@@ -10,6 +10,7 @@ from typing import Callable
 import uuid
 
 from .. import config as _cfg_mod
+from ..checks import resolve_suspicious_status
 from ..config import Config, clamp_workers, get_pool_scaling
 from ..llm import (
     BaseClient,
@@ -18,11 +19,11 @@ from ..llm import (
     bind_cancel_event,
     get_key_rpd_details,
     get_rpd_status,
+    lock_quota_on_disk,
     unlock_quota_on_disk,
 )
 from ..llm.base import _safe_key_id
 from ..pipeline import process_file
-from ..report import write_reports
 from ..state import FileWorkspace, discover_docx_files
 
 
@@ -104,8 +105,10 @@ def unlock_rpd_quota(
     *,
     key_id: str | None = None,
     model: str | None = None,
+    include_disabled: bool = False,
+    include_manual: bool = False,
 ) -> dict:
-    """Mở khóa trạng thái hết RPD / strikes_429 / cooldown trên cả RAM (_CACHED_CLIENT) và đĩa."""
+    """Mở khóa trạng thái hết RPD / strikes_429 / cooldown / khóa thủ công trên cả RAM (_CACHED_CLIENT) và đĩa."""
     keys = _cfg_mod.get_api_keys()
     target_key: str | None = None
     if key_id:
@@ -115,13 +118,67 @@ def unlock_rpd_quota(
 
     live = get_live_client_if_any(cfg)
     if live is not None:
-        unlocked = live.unlock_quota(key=target_key, model=model)
+        unlocked = live.unlock_quota(
+            key=target_key,
+            model=model,
+            include_disabled=include_disabled,
+            include_manual=include_manual,
+        )
     else:
-        unlocked = unlock_quota_on_disk(cfg, api_keys=keys, key=target_key, model=model)
+        unlocked = unlock_quota_on_disk(
+            cfg,
+            api_keys=keys,
+            key=target_key,
+            model=model,
+            include_disabled=include_disabled,
+            include_manual=include_manual,
+        )
 
     return {
         "ok": True,
         "unlocked": unlocked,
+        "rpd_status": get_rpd_status(cfg, api_keys=keys),
+        "details": get_rpd_details(cfg, api_keys=keys),
+    }
+
+
+def lock_rpd_quota(
+    cfg: Config,
+    *,
+    key_id: str,
+    model: str | None = None,
+    permanent: bool | None = None,
+    note: str = "",
+) -> dict:
+    """Khóa thủ công 1 API key (toàn bộ model) hoặc 1 cặp `(key, model)` trên cả RAM (_CACHED_CLIENT) và đĩa."""
+    keys = _cfg_mod.get_api_keys()
+    target_key = _resolve_key_by_id(keys, key_id)
+    if target_key is None:
+        raise ValueError("Không tìm thấy API key cần khóa trong cấu hình hiện hành.")
+
+    model_clean = model.strip() if isinstance(model, str) and model.strip() else None
+    live = get_live_client_if_any(cfg)
+    if live is not None:
+        locked = live.lock_quota(
+            key=target_key,
+            model=model_clean,
+            permanent=permanent,
+            note=note,
+        )
+    else:
+        locked = lock_quota_on_disk(
+            cfg,
+            api_keys=keys,
+            key=target_key,
+            model=model_clean,
+            permanent=permanent,
+            note=note,
+        )
+
+    return {
+        "ok": True,
+        "locked": locked,
+        "scope": "pair" if model_clean else "key",
         "rpd_status": get_rpd_status(cfg, api_keys=keys),
         "details": get_rpd_details(cfg, api_keys=keys),
     }
@@ -190,8 +247,23 @@ class BatchManager:
         self._stopping_stems: set[str] = set()
         self.completed_stems: list[str] = []
         self.cancelled_stems: list[str] = []
+        self.skipped_suspicious_stems: list[str] = []
         self.errors: dict[str, str] = {}
         self.executor: ThreadPoolExecutor | None = None
+
+    def _is_stem_suspicious_blocked(
+        self, stem: str, files_map: dict[str, Path] | None = None
+    ) -> tuple[bool, list[str]]:
+        """Kiểm tra nhanh file đã inspect có bị nghi hủy và chưa xác nhận hợp lệ hay không."""
+        docx_path = (files_map or {}).get(stem) or (self.cfg.input_dir / f"{stem}.docx")
+        ws = FileWorkspace(self.cfg.work_dir, docx_path)
+        units_data = ws.load_units(copy_data=False)
+        has_state = ws.state_path.exists()
+        if units_data is None and not has_state:
+            return False, []
+        st = ws.load_state() if has_state else {}
+        info = resolve_suspicious_status(st, units_data)
+        return info["blocked_auto"], info["suspicious_reasons"]
 
     def _allowed_workers_unlocked(self, requested_concurrency: int | None = None) -> int:
         limit = clamp_workers(None, self.cfg)
@@ -238,6 +310,7 @@ class BatchManager:
                 "label_changed": bool(payload.get("label_changed")),
                 "previous_label": payload.get("previous_label", ""),
                 "new_label": payload.get("new_label", ""),
+                "judge_skipped_reason": payload.get("judge_skipped_reason") or "",
                 "stale_steps": list(((payload.get("state") or {}).get("stale_steps")) or []),
                 "completed_at": time.time(),
             }
@@ -261,6 +334,20 @@ class BatchManager:
         with self.lock:
             return self._allowed_workers_unlocked(requested_concurrency)
 
+    def get_active_stems(self) -> list[str]:
+        """Lấy nhanh danh sách các file đang chạy AI trong RAM mà không đọc lại log hay state trên đĩa."""
+        with self.lock:
+            return sorted(set(self.running_stems) | set(self.rerun_stems.keys()))
+
+    def check_stem_busy(self, stem: str) -> str | None:
+        """Kiểm tra nhanh O(1) xem một file có đang chạy hoặc đang chờ lượt AI hay không."""
+        with self.lock:
+            if stem in self.running_stems or stem in self.rerun_stems:
+                return f"File '{stem}.docx' đang được AI xử lý, vui lòng đợi hoàn tất."
+            if self._is_stem_queued_unlocked(stem):
+                return f"File '{stem}.docx' đang chờ lượt chạy AI, vui lòng đợi hoàn tất hoặc bấm Dừng AI."
+            return None
+
     def get_queue_position(self, job_id: str) -> int:
         with self.lock:
             for idx, item in enumerate(self._queued_reruns, start=1):
@@ -275,29 +362,64 @@ class BatchManager:
             if not stems:
                 return {"ok": False, "message": "Danh sách file rỗng."}
             self.cfg.reload()
+            files_map = self._files_resolver(self.cfg)
+            runnable_stems: list[str] = []
+            skipped_susp: list[str] = []
+            for s in stems:
+                blocked, _ = self._is_stem_suspicious_blocked(s, files_map)
+                if blocked:
+                    skipped_susp.append(s)
+                else:
+                    runnable_stems.append(s)
+
+            if not runnable_stems:
+                return {
+                    "ok": False,
+                    "all_suspicious_blocked": True,
+                    "skipped_suspicious": skipped_susp,
+                    "message": (
+                        f"Tất cả {len(skipped_susp)} file đều đang ở trạng thái Nghi hủy "
+                        "và chưa được xác nhận hợp lệ nên không chạy AI tự động. "
+                        "Hãy xem từng file và chọn Hợp lệ trước khi chạy."
+                    ),
+                }
+
             self.is_active = True
             self.stop_requested = False
-            self.stems = list(stems)
-            self.total = len(stems)
+            self.stems = list(runnable_stems)
+            self.total = len(runnable_stems)
             self.done_count = 0
             self.err_count = 0
             self.running_stems = set()
-            self._batch_pending = deque(stems)
+            self._batch_pending = deque(runnable_stems)
             self._batch_cancelled_by_user.clear()
             self.completed_stems = []
             self.cancelled_stems = []
+            self.skipped_suspicious_stems = list(skipped_susp)
             self.errors = {}
             scaling = get_pool_scaling(self.cfg)
             # Luôn kẹp theo trần cứng max_workers (chặn cả khi gọi API trực tiếp với concurrency lớn)
             requested_conc = clamp_workers(concurrency, self.cfg)
             self._batch_requested_concurrency = requested_conc
-            eff_concurrency = max(1, min(requested_conc, len(stems)))
+            eff_concurrency = max(1, min(requested_conc, len(runnable_stems)))
             BaseClient.ensure_concurrency_limit(max(requested_conc, scaling["max_concurrent_calls"]))
             self.executor = ThreadPoolExecutor(max_workers=eff_concurrency, thread_name_prefix="tomtat_batch")
             self._slot_cv.notify_all()
 
-        threading.Thread(target=self._run_all, args=(stems, use_mock), daemon=True).start()
-        return {"ok": True, "message": f"Đã khởi động xử lý {len(stems)} file trên {eff_concurrency} luồng (pool {scaling['key_count']} keys)."}
+        threading.Thread(target=self._run_all, args=(runnable_stems, use_mock), daemon=True).start()
+        skip_note = (
+            f" (bỏ qua {len(skipped_susp)} file nghi hủy chờ bạn xem và xác nhận)"
+            if skipped_susp
+            else ""
+        )
+        return {
+            "ok": True,
+            "skipped_suspicious": skipped_susp,
+            "message": (
+                f"Đã khởi động xử lý {len(runnable_stems)} file trên {eff_concurrency} luồng "
+                f"(pool {scaling['key_count']} keys){skip_note}."
+            ),
+        }
 
     def _run_all(self, stems: list[str], use_mock: bool):
         files_map = self._files_resolver(self.cfg)
@@ -312,11 +434,21 @@ class BatchManager:
                     return
                 docx_path = files_map.get(stem) or (self.cfg.input_dir / f"{stem}.docx")
                 with bind_cancel_event(cancel_ev):
-                    res = process_file(docx_path, self.cfg, client, force=True, ignore_mismatch=False)
+                    res = process_file(
+                        docx_path,
+                        self.cfg,
+                        client,
+                        force=True,
+                        ignore_mismatch=False,
+                        skip_suspicious=True,
+                    )
                 with self._slot_cv:
                     if isinstance(res, dict) and res.get("cancelled"):
                         if stem not in self.cancelled_stems:
                             self.cancelled_stems.append(stem)
+                    elif isinstance(res, dict) and res.get("suspicious_blocked"):
+                        if stem not in self.skipped_suspicious_stems:
+                            self.skipped_suspicious_stems.append(stem)
                     else:
                         self.done_count += 1
                         self.completed_stems.append(stem)
@@ -391,11 +523,6 @@ class BatchManager:
                 f.result()
             except Exception:
                 pass
-
-        try:
-            write_reports(self.cfg)
-        except Exception:
-            pass
 
         with self._slot_cv:
             self.is_active = False
@@ -672,6 +799,7 @@ class BatchManager:
             stems_list = list(self.stems)
             completed_list = list(self.completed_stems)
             cancelled_list = list(self.cancelled_stems)
+            skipped_suspicious_list = list(self.skipped_suspicious_stems)
             errors_dict = dict(self.errors)
             is_active = self.is_active
             total = self.total
@@ -746,6 +874,7 @@ class BatchManager:
             "stopping_stems": stopping_list,
             "completed": completed_list,
             "cancelled": cancelled_list,
+            "skipped_suspicious": skipped_suspicious_list,
             "errors": errors_dict,
             "stopped": stopped,
             "api_key_count": len(keys),

@@ -241,6 +241,7 @@ def test_rpd_counts_503_and_log_reconciliation(tmp_path, monkeypatch):
     cfg["gemini"]["min_interval_s"] = 0.0
     cfg["gemini"]["backoff_base_s"] = 0.01
     cfg["gemini"]["backoff_max_s"] = 0.02
+    cfg["gemini"]["max_rounds_per_model"] = 3
 
     keys = ["key_1", "key_2"]
     monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
@@ -298,6 +299,9 @@ def _sequential_client(tmp_path, monkeypatch, n_keys):
     cfg["gemini"]["rpm_limits"] = {}
     cfg["gemini"]["backoff_base_s"] = 0.0
     cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_transient_per_model"] = 0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
     keys = [f"key_{i}" for i in range(1, n_keys + 1)]
     monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
     monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)

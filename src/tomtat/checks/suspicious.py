@@ -6,6 +6,23 @@ import re
 
 from ..textutil import count_words, nfc, norm
 
+SUSPICIOUS_DECISION_PENDING = ""
+SUSPICIOUS_DECISION_VALID = "valid"
+SUSPICIOUS_DECISION_INVALID = "invalid"
+VALID_SUSPICIOUS_DECISIONS = {
+    SUSPICIOUS_DECISION_PENDING,
+    SUSPICIOUS_DECISION_VALID,
+    SUSPICIOUS_DECISION_INVALID,
+}
+
+
+def normalize_suspicious_decision(decision: str | None) -> str:
+    """Chuẩn hóa quyết định của người dùng đối với file nghi hủy ('', 'valid', 'invalid')."""
+    val = nfc(str(decision or "")).strip().lower()
+    if val in (SUSPICIOUS_DECISION_VALID, SUSPICIOUS_DECISION_INVALID):
+        return val
+    return SUSPICIOUS_DECISION_PENDING
+
 # Từ khóa nhận diện nội dung chuyển tiền / biên lai giao dịch ngân hàng
 BANK_KEYWORDS = {
     "chuyển khoản", "chuyển tiền", "số tài khoản", "stk", "ngân hàng", "mã giao dịch",
@@ -126,3 +143,48 @@ def check_suspicious_document(data: dict) -> list[str]:
             reasons.append(f"File chứa quá nhiều ký tự lạ/ký hiệu bất thường ({noise_ratio:.1%}).")
 
     return reasons
+
+
+def resolve_suspicious_status(st: dict | None, units_data: dict | None = None) -> dict:
+    """Xác định trạng thái nghi hủy và quyền chạy AI tự động của một hồ sơ.
+
+    File có dấu hiệu nghi hủy (`is_suspicious=True`) chỉ được phép chạy AI khi
+    người dùng đã xem nội dung và xác nhận `suspicious_decision == "valid"`.
+    """
+    st_dict = st if isinstance(st, dict) else {}
+    if units_data:
+        reasons = check_suspicious_document(units_data)
+        is_susp = bool(reasons)
+    else:
+        chk = st_dict.get("checks") or {}
+        metrics = chk.get("metrics") if isinstance(chk, dict) else {}
+        if isinstance(metrics, dict) and metrics.get("suspicious_reasons") is not None:
+            reasons = list(metrics.get("suspicious_reasons") or [])
+            is_susp = bool(metrics.get("is_suspicious") or reasons)
+        else:
+            reasons = list(st_dict.get("suspicious_reasons") or [])
+            is_susp = bool(st_dict.get("is_suspicious") or reasons)
+    decision = normalize_suspicious_decision(st_dict.get("suspicious_decision"))
+    return {
+        "is_suspicious": is_susp,
+        "suspicious_reasons": reasons,
+        "suspicious_decision": decision,
+        "needs_review": bool(is_susp and decision == SUSPICIOUS_DECISION_PENDING),
+        "blocked_auto": bool(is_susp and decision != SUSPICIOUS_DECISION_VALID),
+    }
+
+
+def sync_suspicious_state(st: dict, units_data: dict | None = None) -> dict:
+    """Đồng bộ thông tin nghi hủy từ `units_data` (nếu có) vào `state`."""
+    info = resolve_suspicious_status(st, units_data)
+    st["is_suspicious"] = info["is_suspicious"]
+    st["suspicious_reasons"] = list(info["suspicious_reasons"])
+    if units_data and not info["is_suspicious"]:
+        st["suspicious_decision"] = SUSPICIOUS_DECISION_PENDING
+        st["suspicious_decided_at"] = None
+        info["suspicious_decision"] = SUSPICIOUS_DECISION_PENDING
+        info["needs_review"] = False
+        info["blocked_auto"] = False
+    else:
+        st["suspicious_decision"] = info["suspicious_decision"]
+    return info

@@ -11,7 +11,7 @@ from ..textutil import (
     nfc,
     unescape_escaped_newlines,
 )
-from ..units import abstract_targets
+from ..units import EXTRACT_MARK_CLOSE, EXTRACT_MARK_OPEN, abstract_targets
 from .core import ERROR, INFO, WARNING, CheckResult, is_heading_like
 from .scoring import estimate_bartscore, estimate_geval_heuristic
 
@@ -62,15 +62,29 @@ def clean_multi_doc_abstract(
     return "\n".join(paras)
 
 
+def _strip_prompt_extract_markers(text: str, preserve_source: str | None = None) -> str:
+    """Gỡ dấu đánh dấu trích chọn `【`/`】` nếu LLM vô tình chép từ prompt ra bản biên soạn."""
+    if not text:
+        return text
+    src = preserve_source or ""
+    out = text
+    if EXTRACT_MARK_OPEN not in src:
+        out = out.replace(EXTRACT_MARK_OPEN, "")
+    if EXTRACT_MARK_CLOSE not in src:
+        out = out.replace(EXTRACT_MARK_CLOSE, "")
+    return out
+
+
 def clean_abstract_text(
     abstract: str,
     n_docs: int = 1,
     preserve_source: str | None = None,
 ) -> str:
     """Chuẩn hóa văn bản biên soạn từ LLM cho cả đơn văn bản lẫn đa văn bản."""
+    cleaned_input = _strip_prompt_extract_markers(abstract, preserve_source=preserve_source)
     if n_docs > 1:
-        return clean_multi_doc_abstract(abstract, n_docs=n_docs, preserve_source=preserve_source)
-    return unescape_escaped_newlines(abstract, preserve_source=preserve_source)
+        return clean_multi_doc_abstract(cleaned_input, n_docs=n_docs, preserve_source=preserve_source)
+    return unescape_escaped_newlines(cleaned_input, preserve_source=preserve_source)
 
 
 def check_length(n_ext: int, n_abs: int, cfg: dict, res: CheckResult) -> None:
@@ -117,8 +131,8 @@ def check_abstract(data: dict, style: str, extract: str, abstract: str, cfg: dic
         res.add(
             ERROR,
             "literal_escape",
-            f"Bản biên soạn chứa ký tự xuống dòng/điều khiển viết thô ({samples}); "
-            "hãy thay bằng xuống dòng thực sự (Enter).",
+            f"Bản biên soạn chứa ký tự xuống dòng/mã thoát hoặc thực thể HTML viết thô ({samples}); "
+            "hãy thay bằng ký tự hoặc xuống dòng thực sự (Enter).",
             "abstract",
         )
 

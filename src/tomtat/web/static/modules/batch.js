@@ -7,6 +7,7 @@ import {
   syncRerunButtonsState,
 } from "./editor.js";
 import {
+  isRowSuspiciousBlocked,
   loadFileList,
   pendingFiles,
   renderFileList,
@@ -64,22 +65,55 @@ export async function uploadFiles(fileList, overwrite = false) {
     }
 
     await loadFileList(true);
-    if (data.stems && data.stems.length > 0) {
-      await selectFile(data.stems[0]);
-    }
+    const suspSet = new Set(data.suspicious_stems || []);
+    const rowByStem = new Map(
+      (store.FILES || []).map((r) => [r.file.replace(/\.docx$/i, ""), r])
+    );
+    const isUploadedSuspBlocked = (s) => suspSet.has(s) || isRowSuspiciousBlocked(rowByStem.get(s));
 
-    if (runNow && data.stems && data.stems.length > 0) {
-      const addedSet = new Set(data.stems);
+    if (data.stems && data.stems.length > 0) {
       const orderedStems = pendingFiles()
         .map((r) => r.file.replace(/\.docx$/i, ""))
-        .filter((s) => addedSet.has(s));
-      const stemsToRun = orderedStems.length
+        .filter((s) => data.stems.includes(s));
+      const allOrdered = orderedStems.length
         ? orderedStems
         : [...data.stems].sort((a, b) => {
-            const cmp = a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
-            return store.SORT_ORDER === "desc" ? -cmp : cmp;
-          });
-      await runBatchOnServer(stemsToRun, useMock);
+          const cmp = a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+          return store.SORT_ORDER === "desc" ? -cmp : cmp;
+        });
+      const runnableStems = allOrdered.filter((s) => !isUploadedSuspBlocked(s));
+      const heldSuspStems = allOrdered.filter((s) => isUploadedSuspBlocked(s));
+
+      const focusStem = heldSuspStems.length > 0 && runnableStems.length === 0
+        ? heldSuspStems[0]
+        : data.stems[0];
+      await selectFile(focusStem);
+
+      if (runNow) {
+        if (runnableStems.length > 0) {
+          await runBatchOnServer(runnableStems, useMock);
+          if (heldSuspStems.length > 0) {
+            showToast(
+              `⚠️ Đã bỏ qua tự động chạy AI cho ${heldSuspStems.length} file nghi hủy (${heldSuspStems.map((s) => `${s}.docx`).join(", ")}). Hãy xem từng file và tự quyết định hợp lệ!`,
+              "warn"
+            );
+          }
+        } else if (heldSuspStems.length > 0) {
+          showToast(
+            `⚠️ ${heldSuspStems.length} file vừa thêm có dấu hiệu NGHI HỦY nên KHÔNG tự động chạy AI. Vui lòng xem nội dung và quyết định có hợp lệ để chạy không!`,
+            "warn"
+          );
+        }
+      } else if (heldSuspStems.length > 0) {
+        showToast(
+          `⚠️ Đã thêm ${data.added.length} file, trong đó có ${heldSuspStems.length} file nghi hủy (sẽ không chạy tự động khi chưa xác nhận hợp lệ).`,
+          "warn"
+        );
+      } else if (data.errors && data.errors.length > 0) {
+        showToast(`Đã thêm (${data.added.length} file), có lưu ý: ${data.errors[0]}`, true);
+      } else {
+        showToast(`Đã thêm ${data.added.length} file vào cột Chờ duyệt.`);
+      }
     } else if (data.errors && data.errors.length > 0) {
       showToast(`Đã thêm (${data.added.length} file), có lưu ý: ${data.errors[0]}`, true);
     } else {
@@ -334,9 +368,11 @@ export async function handleBatchStatus(st) {
   setBatchProgress("");
 
   const curUpdated = store.CURRENT_STEM ? ((st.running_updated || {})[store.CURRENT_STEM] || "") : "";
+  const isCurrentRunning = Boolean(store.CURRENT_STEM && store.RUNNING_STEMS.has(store.CURRENT_STEM));
   const isCurrentBusy = Boolean(store.CURRENT_STEM && isStemBusy(store.CURRENT_STEM));
   const currentStepUpdated = Boolean(curUpdated && curUpdated !== LAST_CURRENT_UPDATED);
-  const currentFinishedJustNow = wasCurrentBusy && !isCurrentBusy;
+  const currentFinishedJustNow =
+    (wasCurrentRunning && !isCurrentRunning) || (wasCurrentBusy && !isCurrentBusy);
   const currentRerunFinished = Boolean(
     store.CURRENT_STEM && completedReruns.some((item) => item.stem === store.CURRENT_STEM)
   );
@@ -362,7 +398,6 @@ export async function handleBatchStatus(st) {
     (currentStepUpdated ||
       currentFinishedJustNow ||
       currentRerunFinished ||
-      wasCurrentRunning ||
       (batchJustFinished &&
         ((st.stems || []).includes(store.CURRENT_STEM) ||
           (st.completed || []).includes(store.CURRENT_STEM) ||
@@ -380,13 +415,20 @@ export async function handleBatchStatus(st) {
     applyRerunOutcome(item.stem, item.pend.step, item.pend.labelVi, item.res);
   }
   if (batchJustFinished) {
+    const skippedSusp = Array.isArray(st.skipped_suspicious) ? st.skipped_suspicious : [];
+    const suspNote = skippedSusp.length
+      ? ` (bỏ qua ${skippedSusp.length} file nghi hủy chờ bạn xem & quyết định)`
+      : "";
     if (st.stopped) {
-      showToast(`⏹ Đã dừng theo yêu cầu (đã xong ${st.done_count}/${st.total} file).`, "warn");
+      showToast(`⏹ Đã dừng theo yêu cầu (đã xong ${st.done_count}/${st.total} file)${suspNote}.`, "warn");
     } else if (st.total > 0) {
       showToast(
         `Hoàn tất chạy AI: thành công ${st.done_count}/${st.total} file` +
-          (st.err_count ? ` (${st.err_count} file lỗi).` : "!")
+        (st.err_count ? ` (${st.err_count} file lỗi)` : "") +
+        `${suspNote}${!st.err_count && !skippedSusp.length ? "!" : "."}`
       );
+    } else if (skippedSusp.length > 0) {
+      showToast(`⚠️ Đã bỏ qua ${skippedSusp.length} file nghi hủy (chờ bạn xem và xác nhận hợp lệ).`, "warn");
     }
   }
   if (hasServerRunning && !BATCH_POLL_TIMER && !BATCH_EVENTS) {
@@ -469,11 +511,23 @@ export function startBatchPolling() {
 export async function runPendingFiles() {
   const useMock = $("chk-mock") ? $("chk-mock").checked : false;
   await loadFileList(true);
-  const candidates = pendingFiles()
-    .filter((r) => r.status === "chua_xu_ly" || r.status === "loi" || r.status === "dang_lam_do" || r.status === "can_xu_ly_tay")
+  const unprocessed = pendingFiles().filter(
+    (r) => r.status === "chua_xu_ly" || r.status === "loi" || r.status === "dang_lam_do" || r.status === "can_xu_ly_tay"
+  );
+  const suspBlocked = unprocessed.filter((r) => isRowSuspiciousBlocked(r));
+  const candidates = unprocessed
+    .filter((r) => !isRowSuspiciousBlocked(r))
     .map((r) => r.file.replace(/\.docx$/i, ""));
+
   if (!candidates.length) {
-    showToast("Tất cả các file trong danh sách đều đã ở trạng thái 'đã có nháp' hoặc 'đã duyệt'!");
+    if (suspBlocked.length > 0) {
+      showToast(
+        `⚠️ Có ${suspBlocked.length} file nghi hủy chưa được xác nhận hợp lệ (sẽ không chạy AI tự động). Hãy bấm vào từng file để xem nội dung và quyết định!`,
+        "warn"
+      );
+    } else {
+      showToast("Tất cả các file trong danh sách đều đã ở trạng thái 'đã có nháp' hoặc 'đã duyệt'!");
+    }
     return;
   }
   const todo = candidates.filter((s) => !isStemBusy(s));
@@ -482,4 +536,10 @@ export async function runPendingFiles() {
     return;
   }
   await runBatchOnServer(todo, useMock);
+  if (suspBlocked.length > 0) {
+    showToast(
+      `⚠️ Đã giữ lại ${suspBlocked.length} file nghi hủy chưa chạy AI tự động — hãy xem từng file để quyết định hợp lệ hay hủy.`,
+      "warn"
+    );
+  }
 }

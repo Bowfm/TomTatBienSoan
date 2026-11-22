@@ -479,6 +479,10 @@ kbd {
   padding-top: 0;
   border-top: none;
 }
+#abstract-stale-prompt.stale-inline-prompt {
+  margin-top: 2px;
+  margin-bottom: 8px;
+}
 .stale-action-buttons {
   margin-top: 6px;
   display: flex;
@@ -635,6 +639,118 @@ kbd {
   display: inline-flex;
   align-items: center;
   white-space: nowrap;
+}
+.badge-suspicious-valid {
+  background: #d1fae5;
+  color: #065f46;
+  border: 1px solid #34d399;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 5px;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+.badge-suspicious-invalid {
+  background: #f1f5f9;
+  color: #991b1b;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 5px;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+.st-suspicious-pending {
+  background: #fff1f2;
+  color: #be123c;
+  border: 1px dashed #f43f5e;
+}
+.st-suspicious-invalid {
+  background: #f1f5f9;
+  color: #991b1b;
+  border: 1px solid #cbd5e1;
+}
+.suspicious-review-banner {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.suspicious-review-banner.is-pending {
+  background: #fff1f2;
+  color: #9f1239;
+  border: 1px solid #fb7185;
+  border-left: 5px solid #e11d48;
+}
+.suspicious-review-banner.is-valid {
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #6ee7b7;
+  border-left: 5px solid #059669;
+}
+.suspicious-review-banner.is-invalid {
+  background: #f8fafc;
+  color: #475569;
+  border: 1px solid #cbd5e1;
+  border-left: 5px solid #dc2626;
+}
+.suspicious-review-title {
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.suspicious-review-reasons {
+  margin: 4px 0 6px 0;
+  font-size: 12.6px;
+}
+.suspicious-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-top: 8px;
+}
+.btn-susp-valid-run {
+  background: #059669;
+  color: #fff;
+  border-color: #047857;
+  font-weight: 600;
+}
+.btn-susp-valid-run:hover:not(:disabled) {
+  background: #047857;
+}
+.btn-susp-valid {
+  background: #ecfdf5;
+  color: #065f46;
+  border-color: #34d399;
+  font-weight: 600;
+}
+.btn-susp-valid:hover:not(:disabled) {
+  background: #d1fae5;
+}
+.btn-susp-invalid {
+  background: #fff;
+  color: #b91c1c;
+  border-color: #fca5a5;
+  font-weight: 600;
+}
+.btn-susp-invalid:hover:not(:disabled) {
+  background: #fef2f2;
+}
+.alert-suspicious-confirmed {
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #6ee7b7;
+  border-left: 5px solid #059669;
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 13px;
+  margin-bottom: 8px;
+  line-height: 1.45;
 }
 
 .label-row { display: flex; gap: 10px; align-items: center; }
@@ -1227,9 +1343,39 @@ textarea {
 }
 .rpd-st-available { background: #dcfce7; color: #166534; }
 .rpd-st-cooldown { background: #dbeafe; color: #1e40af; }
+.rpd-st-cooldown_regional_rpm { background: #e0f2fe; color: #0369a1; }
+.rpd-st-cooldown_bg_overload { background: #fef3c7; color: #b45309; }
 .rpd-st-warning_429 { background: #fef3c7; color: #92400e; }
 .rpd-st-exhausted { background: #fee2e2; color: #991b1b; }
 .rpd-st-invalid_key { background: #f3e8ff; color: #6b21a8; }
+.rpd-st-manual_locked { background: #fce7f3; color: #9d174d; border: 1px solid #f9a8d4; }
+.rpd-key-badge-manual {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 3px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: #fce7f3;
+  color: #9d174d;
+  border: 1px solid #f9a8d4;
+}
+.rpd-key-actions {
+  margin-top: 4px;
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.btn-rpd-lock {
+  border-color: #fda4af;
+  color: #be123c;
+}
+.btn-rpd-lock:hover:not(:disabled) {
+  background: #fff1f2;
+  border-color: #fb7185;
+}
 .rpd-mini-bar {
   width: 84px;
   height: 5px;

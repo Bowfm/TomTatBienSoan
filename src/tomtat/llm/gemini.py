@@ -20,20 +20,34 @@ from .base import (
     _COOLDOWN_S,
     _QUOTA_FILE_LOCK,
     _RPM_WINDOW_S,
+    _classify_permanent_key_error,
+    _disabled_keys_path,
     _error_consumes_rpd,
     _format_key_label,
     _heal_qps_exhausted_items,
+    _heal_regional_rpm_exhausted_items,
     _is_connection_error,
     _is_payload_qps_429,
+    _is_regional_rpm_429,
     _is_server_deadline_exceeded,
     _is_timeout_error,
+    _is_transient_processing_429,
+    _is_zero_quota_limit_token,
+    _load_disabled_keys,
+    _load_manual_locked_keys,
+    _load_manual_locked_keys_unlocked,
+    _manual_locked_keys_path,
     _match_log_key_label,
     _parse_json,
     _parse_timeout_value,
     _reconcile_recent_rpm_from_logs,
     _reconcile_rpd_details_from_logs,
     _reconcile_rpd_from_logs,
+    _record_disabled_key,
     _redact,
+    _remove_disabled_keys,
+    _remove_manual_locks_unlocked,
+    _save_manual_locked_keys_unlocked,
     _status_of,
     bind_cancel_event,
     check_not_cancelled,
@@ -118,6 +132,14 @@ class _BackgroundInteractionError(Exception):
         self.status_code = status_code
 
 
+class _PreCallSkipped(Exception):
+    """Báo hiệu cặp (key, model) vừa chuyển sang outage/exhausted/cooldown mới ngay trước lúc gọi API."""
+
+    def __init__(self, *, entered_outage: bool = False):
+        super().__init__("pre_call_skipped")
+        self.entered_outage = entered_outage
+
+
 def _extract_interaction_text(resp: object) -> str:
     """Lấy text đầu ra từ Interaction (ưu tiên output_text, dự phòng ghép từ steps model_output)."""
     text = getattr(resp, "output_text", None) or ""
@@ -148,7 +170,18 @@ def _map_interaction_error_code(err_code: str, err_msg: str) -> int | None:
         return 504
     if any(t in low for t in ("unavailable", "high demand", "overloaded")):
         return 503
-    if any(t in low for t in ("unauthenticated", "permission_denied", "not valid")):
+    if any(t in low for t in ("consumer_suspended", "has been suspended", "service_disabled")):
+        return 403
+    if any(t in low for t in (
+        "unauthenticated",
+        "permission_denied",
+        "not valid",
+        "account_state_invalid",
+        "deleted or disabled",
+        "bound service account",
+        "api_key_invalid",
+        "key expired",
+    )):
         return 401
     if any(t in low for t in ("invalid_argument", "bad_request")):
         return 400
@@ -159,6 +192,41 @@ def _get_quota_cycle_date() -> str:
     """Delegate tới tomtat.llm._get_quota_cycle_date để monkeypatch hoạt động đúng."""
     import tomtat.llm as _llm_pkg
     return _llm_pkg._get_quota_cycle_date()
+
+
+class _MirrorCooldownDict(dict):
+    """Dict tương thích ngược cho `_key_cooldown`: giữ API `.get()`/`.clear()`/`.pop()` cũ nhưng đồng bộ sạch với `_pair_cooldown`."""
+
+    def __init__(self, owner: "GeminiClient"):
+        super().__init__()
+        self._owner = owner
+
+    def __setitem__(self, key: str, value: float) -> None:
+        self._owner._legacy_key_cooldown_keys.add(key)
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        self._owner._legacy_key_cooldown_keys.discard(key)
+        self._owner._key_cooldown_reason.pop(key, None)
+        for pair in [p for p in self._owner._pair_cooldown if p[0] == key]:
+            self._owner._pair_cooldown.pop(pair, None)
+            self._owner._pair_cooldown_reason.pop(pair, None)
+        super().__delitem__(key)
+
+    def pop(self, key: str, *args):
+        self._owner._legacy_key_cooldown_keys.discard(key)
+        self._owner._key_cooldown_reason.pop(key, None)
+        for pair in [p for p in self._owner._pair_cooldown if p[0] == key]:
+            self._owner._pair_cooldown.pop(pair, None)
+            self._owner._pair_cooldown_reason.pop(pair, None)
+        return super().pop(key, *args)
+
+    def clear(self) -> None:
+        self._owner._legacy_key_cooldown_keys.clear()
+        self._owner._key_cooldown_reason.clear()
+        self._owner._pair_cooldown.clear()
+        self._owner._pair_cooldown_reason.clear()
+        super().clear()
 
 
 class GeminiClient(BaseClient):
@@ -178,7 +246,8 @@ class GeminiClient(BaseClient):
             raise ValueError("Cần ít nhất một API Key hợp lệ.")
 
         self._key_index = 0
-        self._key_lock = threading.Lock()
+        self._key_lock = threading.RLock()
+        self._client_init_lock = threading.Lock()
         self._clients: dict[str, genai.Client] = {}  # lazy init: tạo khi cần
         self._genai = genai
         self._retry_config_cls = RetryConfig
@@ -189,13 +258,27 @@ class GeminiClient(BaseClient):
         self._key_ok_counts: dict[tuple[str, str], int] = {}   # (key, model) -> số lượt gọi thành công/có phản hồi
         self._key_transient_counts: dict[tuple[str, str], int] = {}  # (key, model) -> số lượt lỗi 503/timeout/hủy
         self._key_qps_counts: dict[tuple[str, str], int] = {}  # (key, model) -> số lượt bị 429 QPS payload
-        self._key_cooldown: dict[str, float] = {}       # key -> timestamp hết cooldown (sau 429)
+        self._key_regional_rpm_counts: dict[tuple[str, str], int] = {}  # (key, model) -> số lượt bị 429 RPM theo vùng
+        self._key_bg_429_counts: dict[tuple[str, str], int] = {}  # (key, model) -> số lượt bị 429 xử lý nền
+        self._pair_cooldown: dict[tuple[str, str], float] = {}  # (key, model) -> timestamp hết cooldown (sau 429)
+        self._pair_cooldown_reason: dict[tuple[str, str], str] = {}  # (key, model) -> nguyên nhân cooldown
+        self._legacy_key_cooldown_keys: set[str] = set()  # các key có cooldown toàn key (legacy hoặc gán trực tiếp _key_cooldown)
+        self._key_cooldown: dict[str, float] = _MirrorCooldownDict(self)  # mirror tương thích ngược theo key
+        self._key_cooldown_reason: dict[str, str] = {}  # nguyên nhân cooldown toàn key (legacy)
         self._rpm_tracker: dict[str, list[float]] = {}  # key -> danh sách timestamp request gần đây (chung cho key)
         self._model_rpm_tracker: dict[tuple[str, str], list[float]] = {}  # (key, model) -> timestamps request gần đây
         self._next_allowed_ts: dict[tuple[str, str], float] = {}          # (key, model) -> thời điểm sớm nhất được gọi tiếp
         self._idle_429_strikes: dict[tuple[str, str], int] = {}  # đếm số lần lỗi 429 theo từng cặp (key, model)
+        self._key_zero_regional_streak: dict[tuple[str, str], int] = {}  # chuỗi lỗi 429 RPM vùng với quota_limit_value=0
+        self._disabled_keys: dict[str, dict] = {}  # key -> metadata khóa/vô hiệu hóa vĩnh viễn (disabled_keys.json)
+        self._manual_locked_keys: dict[str, dict] = {}  # key -> metadata người dùng tự khóa cả key (manual_locked_keys.json)
+        self._manual_locked_pairs: dict[tuple[str, str], dict] = {}  # (key, model) -> metadata người dùng tự khóa cặp
         self._model_cursor: dict[str, int] = {}  # model -> chỉ số key tiếp theo sẽ gọi (gọi tuần tự #1 -> #N rồi quay vòng)
         self._payload_next_ts: dict[str, float] = {}  # payload_sig -> thời điểm sớm nhất được gửi lại payload giống nhau
+        self._payload_penalty_ts: dict[str, float] = {}  # payload_sig -> mốc phạt QPS thực tế (dùng để đánh thức/giãn lại luồng đang ngủ)
+        self._payload_model_next_ts: dict[tuple[str, str], float] = {}  # (payload_sig, model) -> pacing/QPS backoff theo model
+        self._payload_model_penalty_ts: dict[tuple[str, str], float] = {}  # (payload_sig, model) -> mốc phạt QPS thực tế theo model
+        self._model_qps_next_ts: dict[str, float] = {}  # model -> thời điểm sớm nhất hết hạ nhiệt 429 QPS của model
         self._global_qps_next_ts: float = 0.0  # thời điểm sớm nhất cổng chung hết hạ nhiệt sau lỗi 429 QPS
         self._dispatch_slots: list[float] = []  # mốc thời gian gửi API gần nhất/đã đặt chỗ trên toàn bộ luồng
         self._model_503_streak: dict[str, int] = {}  # số lần lỗi 503/tạm thời liên tiếp trên toàn pool theo từng model
@@ -206,18 +289,31 @@ class GeminiClient(BaseClient):
         self._tls_timeout = threading.local()
         self._tls_use_background = threading.local()
         self._tls_used_background = threading.local()
+        self._tls_timeout_retries = threading.local()
         self._tls_call_key = threading.local()
         self._tls_api_hops = threading.local()
         self._tls_hop_epochs = threading.local()
+        self._tls_payload_model = threading.local()
         self._cfg_gemini_snapshot: dict | None = None
         self._apply_gemini_config(cfg.get("gemini") or {})
 
         # File lưu danh sách (key, model) đã cạn quota và bộ đếm RPD trong ngày (theo chu kỳ 00:00 Pacific Time = 15:00 VN)
         work_path = cfg.work_dir if hasattr(cfg, "work_dir") else Path(cfg.get("paths", {}).get("work", "work"))
         self._exhausted_file = Path(work_path) / "quota_exhausted.json"
+        self._disabled_keys_file = _disabled_keys_path(Path(work_path))
+        self._manual_locked_keys_file = _manual_locked_keys_path(Path(work_path))
+        self._disabled_keys_file_sig: tuple[bool, int, int] = (False, 0, 0)
+        self._manual_locks_file_sig: tuple[bool, int, int] = (False, 0, 0)
         self._current_cycle_date = _get_quota_cycle_date()
-        self._reset_prefix: str = ""
         self._load_exhausted()
+
+    @staticmethod
+    def _file_sig(path: Path) -> tuple[bool, int, int]:
+        try:
+            st = path.stat()
+            return (True, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
+        except OSError:
+            return (False, 0, 0)
 
     @staticmethod
     def _snapshot_gemini_cfg(g: dict) -> dict:
@@ -240,9 +336,17 @@ class GeminiClient(BaseClient):
             "backoff_max_s": g.get("backoff_max_s"),
             "max_rounds_per_model": g.get("max_rounds_per_model"),
             "max_timeouts_per_model": g.get("max_timeouts_per_model"),
+            "prioritize_primary_model_rpd": bool(g.get("prioritize_primary_model_rpd", False)),
+            "payload_differentiation": bool(g.get("payload_differentiation", False)),
+            "stop_at_local_ok_rpd": bool(g.get("stop_at_local_ok_rpd", False)),
+            "max_errors_per_call": g.get("max_errors_per_call"),
             "background_execution": g.get("background_execution"),
             "background_min_timeout_s": g.get("background_min_timeout_s"),
             "background_poll_interval_s": g.get("background_poll_interval_s"),
+            "background_models": list(g.get("background_models") or []),
+            "background_min_wait_s": g.get("background_min_wait_s"),
+            "background_queue_timeout_s": g.get("background_queue_timeout_s"),
+            "adaptive_thinking_on_timeout": bool(g.get("adaptive_thinking_on_timeout", False)),
             "model_timeout_outage_threshold": g.get("model_timeout_outage_threshold"),
             "model_timeout_outage_cooldown_s": g.get("model_timeout_outage_cooldown_s"),
             "max_transient_per_model": g.get("max_transient_per_model"),
@@ -250,6 +354,7 @@ class GeminiClient(BaseClient):
             "model_outage_cooldown_s": g.get("model_outage_cooldown_s"),
             "global_min_dispatch_interval_s": g.get("global_min_dispatch_interval_s"),
             "qps_global_cooldown_s": g.get("qps_global_cooldown_s"),
+            "max_qps_recovery_rounds": g.get("max_qps_recovery_rounds"),
             "thinking_level": dict(raw_tl) if isinstance(raw_tl, dict) else raw_tl,
             "thinking_level_by_model": (
                 {k: dict(v) if isinstance(v, dict) else v for k, v in raw_tl_m.items()}
@@ -335,6 +440,13 @@ class GeminiClient(BaseClient):
             self.max_timeouts_per_model = max(0, int(g.get("max_timeouts_per_model", 2)))
         except (TypeError, ValueError):
             self.max_timeouts_per_model = 2
+        self.prioritize_primary_model_rpd = bool(g.get("prioritize_primary_model_rpd", False))
+        self.payload_differentiation = bool(g.get("payload_differentiation", False))
+        self.stop_at_local_ok_rpd = bool(g.get("stop_at_local_ok_rpd", False))
+        try:
+            self.max_errors_per_call = max(0, int(g.get("max_errors_per_call", 0) or 0))
+        except (TypeError, ValueError):
+            self.max_errors_per_call = 0
         raw_bg = g.get("background_execution", "auto")
         if raw_bg is True:
             self.background_execution = "always"
@@ -351,6 +463,21 @@ class GeminiClient(BaseClient):
             self.background_poll_interval_s = max(0.01, float(g.get("background_poll_interval_s", 3.0)))
         except (TypeError, ValueError):
             self.background_poll_interval_s = 3.0
+        raw_bg_models = g.get("background_models") or []
+        self.background_models = (
+            {str(m).strip() for m in raw_bg_models if isinstance(m, str) and m.strip()}
+            if isinstance(raw_bg_models, (list, tuple, set))
+            else set()
+        )
+        try:
+            self.background_min_wait_s = max(0.0, float(g.get("background_min_wait_s", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            self.background_min_wait_s = 0.0
+        try:
+            self.background_queue_timeout_s = max(0.0, float(g.get("background_queue_timeout_s", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            self.background_queue_timeout_s = 0.0
+        self.adaptive_thinking_on_timeout = bool(g.get("adaptive_thinking_on_timeout", False))
         try:
             self.model_timeout_outage_threshold = max(0, int(g.get("model_timeout_outage_threshold", 2)))
         except (TypeError, ValueError):
@@ -372,13 +499,17 @@ class GeminiClient(BaseClient):
         except (TypeError, ValueError):
             self.model_outage_cooldown_s = 30.0
         try:
-            self.global_min_dispatch_interval_s = max(0.0, float(g.get("global_min_dispatch_interval_s", 1.5)))
+            self.global_min_dispatch_interval_s = max(0.0, float(g.get("global_min_dispatch_interval_s", 2.5)))
         except (TypeError, ValueError):
-            self.global_min_dispatch_interval_s = 1.5
+            self.global_min_dispatch_interval_s = 2.5
         try:
-            self.qps_global_cooldown_s = max(0.0, float(g.get("qps_global_cooldown_s", 15.0)))
+            self.qps_global_cooldown_s = max(0.0, float(g.get("qps_global_cooldown_s", 20.0)))
         except (TypeError, ValueError):
-            self.qps_global_cooldown_s = 15.0
+            self.qps_global_cooldown_s = 20.0
+        try:
+            self.max_qps_recovery_rounds = max(0, int(g.get("max_qps_recovery_rounds", 3)))
+        except (TypeError, ValueError):
+            self.max_qps_recovery_rounds = 3
         self._cfg_gemini_snapshot = self._snapshot_gemini_cfg(g)
 
     def sync_config(self, new_cfg: dict | None = None) -> None:
@@ -405,9 +536,12 @@ class GeminiClient(BaseClient):
             return len(self._api_keys)
 
         with self._key_lock:
+            self._sync_external_locks_unlocked()
             if cleaned != self._api_keys:
                 self._api_keys = cleaned
                 self._api_key = cleaned[0]
+                self._apply_disabled_keys_unlocked()
+                self._apply_manual_locks_unlocked()
                 scaling = get_pool_scaling(self.cfg, api_keys=cleaned)
                 BaseClient.ensure_concurrency_limit(scaling["max_concurrent_calls"])
         return len(self._api_keys)
@@ -424,6 +558,7 @@ class GeminiClient(BaseClient):
                         "key": k,
                         "model": m,
                         "reason": str(meta.get("reason") or ""),
+                        **({"disabled_kind": str(meta["disabled_kind"])} if meta.get("disabled_kind") else {}),
                         "error": str(meta.get("error") or ""),
                         "at": str(meta.get("at") or ""),
                     }
@@ -436,14 +571,18 @@ class GeminiClient(BaseClient):
                     | set(self._key_ok_counts)
                     | set(self._key_transient_counts)
                     | set(self._key_qps_counts)
+                    | set(self._key_regional_rpm_counts)
+                    | set(self._key_bg_429_counts)
                 )
                 for (k, m) in all_rpd_pairs:
                     tot = int(self._key_rpd_counts.get((k, m), 0))
                     ok_c = int(self._key_ok_counts.get((k, m), 0))
                     tr_c = int(self._key_transient_counts.get((k, m), 0))
                     qps_c = int(self._key_qps_counts.get((k, m), 0))
+                    reg_c = int(self._key_regional_rpm_counts.get((k, m), 0))
+                    bg_c = int(self._key_bg_429_counts.get((k, m), 0))
                     tot = max(tot, ok_c + tr_c)
-                    if tot > 0 or qps_c > 0:
+                    if tot > 0 or qps_c > 0 or reg_c > 0 or bg_c > 0:
                         row_cnt = {
                             "key": k,
                             "model": m,
@@ -453,6 +592,10 @@ class GeminiClient(BaseClient):
                         }
                         if qps_c > 0:
                             row_cnt["qps"] = qps_c
+                        if reg_c > 0:
+                            row_cnt["regional_rpm"] = reg_c
+                        if bg_c > 0:
+                            row_cnt["bg_429"] = bg_c
                         key_rpd_counts.append(row_cnt)
                 rpm_cutoff = now - (_RPM_WINDOW_S + _RPM_WINDOW_SAFETY_S + 2.5)
                 recent_rpm_ts = []
@@ -475,15 +618,35 @@ class GeminiClient(BaseClient):
                     for (k, m), ts in self._next_allowed_ts.items()
                     if ts > now
                 ]
+                pair_cooldowns = [
+                    {"key": k, "model": m, "ts": round(ts, 3)}
+                    for (k, m), ts in self._pair_cooldown.items()
+                    if ts > now
+                ]
+                pair_cooldown_reasons = [
+                    {"key": k, "model": m, "reason": self._pair_cooldown_reason[(k, m)]}
+                    for (k, m), ts in self._pair_cooldown.items()
+                    if ts > now and self._pair_cooldown_reason.get((k, m))
+                ]
                 cooldowns = {
                     k: round(ts, 3)
                     for k, ts in self._key_cooldown.items()
-                    if ts > now
+                    if ts > now and k in self._legacy_key_cooldown_keys
+                }
+                cooldown_reasons = {
+                    k: self._key_cooldown_reason[k]
+                    for k in cooldowns
+                    if self._key_cooldown_reason.get(k)
                 }
                 strikes_429 = [
                     {"key": k, "model": m, "count": cnt}
                     for (k, m), cnt in self._idle_429_strikes.items()
                     if cnt > 0 and (k, m) not in self._exhausted
+                ]
+                zero_regional_streaks = [
+                    {"key": k, "model": m, "count": cnt}
+                    for (k, m), cnt in self._key_zero_regional_streak.items()
+                    if cnt > 0 and k in self._api_keys
                 ]
                 payload = {
                     "date": today,
@@ -495,9 +658,12 @@ class GeminiClient(BaseClient):
                     **({"key_rpd_counts": key_rpd_counts} if key_rpd_counts else {}),
                     **({"recent_rpm_ts": recent_rpm_ts} if recent_rpm_ts else {}),
                     **({"next_allowed_ts": next_allowed} if next_allowed else {}),
+                    **({"pair_cooldown": pair_cooldowns} if pair_cooldowns else {}),
+                    **({"pair_cooldown_reasons": pair_cooldown_reasons} if pair_cooldown_reasons else {}),
                     **({"key_cooldown": cooldowns} if cooldowns else {}),
+                    **({"key_cooldown_reasons": cooldown_reasons} if cooldown_reasons else {}),
                     **({"strikes_429": strikes_429} if strikes_429 else {}),
-                    **({"reset_prefix": self._reset_prefix} if self._reset_prefix else {}),
+                    **({"zero_regional_streaks": zero_regional_streaks} if zero_regional_streaks else {}),
                 }
                 self._exhausted_file.parent.mkdir(parents=True, exist_ok=True)
                 tmp = self._exhausted_file.with_suffix(f".{threading.get_ident()}.tmp")
@@ -526,37 +692,68 @@ class GeminiClient(BaseClient):
             self._key_ok_counts.clear()
             self._key_transient_counts.clear()
             self._key_qps_counts.clear()
+            self._key_regional_rpm_counts.clear()
+            self._key_bg_429_counts.clear()
+            self._pair_cooldown.clear()
+            self._pair_cooldown_reason.clear()
+            self._legacy_key_cooldown_keys.clear()
+            self._key_cooldown_reason.clear()
             self._key_cooldown.clear()
             self._rpm_tracker.clear()
             self._model_rpm_tracker.clear()
             self._next_allowed_ts.clear()
             self._idle_429_strikes.clear()
+            self._key_zero_regional_streak.clear()
             self._model_cursor.clear()
             self._payload_next_ts.clear()
+            self._payload_penalty_ts.clear()
+            self._payload_model_next_ts.clear()
+            self._payload_model_penalty_ts.clear()
+            self._model_qps_next_ts.clear()
             self._global_qps_next_ts = 0.0
             self._dispatch_slots.clear()
             self._model_503_streak.clear()
             self._model_timeout_streak.clear()
             self._model_outage_until.clear()
-            self._reset_prefix = ""
             with _QUOTA_FILE_LOCK:
                 try:
                     if self._exhausted_file.exists():
                         self._exhausted_file.unlink(missing_ok=True)
                 except Exception:
                     pass
+            # Key đã bị Google khóa/suspended (disabled_keys.json) PHẢI tiếp tục bị cách ly qua các chu kỳ 15:00 VN
+            loaded_dis = _load_disabled_keys(self._exhausted_file.parent)
+            if loaded_dis:
+                self._disabled_keys.update(loaded_dis)
+            self._disabled_keys_file_sig = self._file_sig(self._disabled_keys_file)
+            self._apply_disabled_keys_unlocked()
+            # Key/cặp người dùng tự khóa thủ công (manual_locked_keys.json): loại cặp hết chu kỳ, giữ bản vĩnh viễn qua 15:00 VN
+            ml_keys, ml_pairs = _load_manual_locked_keys(self._exhausted_file.parent, cycle_date=today)
+            self._manual_locked_keys = ml_keys
+            self._manual_locked_pairs = ml_pairs
+            self._manual_locks_file_sig = self._file_sig(self._manual_locked_keys_file)
+            self._apply_manual_locks_unlocked()
+            if self._exhausted:
+                self._save_quota_state_unlocked()
+        else:
+            self._sync_external_locks_unlocked()
 
     def _load_exhausted(self) -> None:
         today = _get_quota_cycle_date()
         now = time.time()
         loaded_schema_v = 2
+        self._disabled_keys = _load_disabled_keys(self._exhausted_file.parent)
+        self._disabled_keys_file_sig = self._file_sig(self._disabled_keys_file)
+        self._manual_locked_keys, self._manual_locked_pairs = _load_manual_locked_keys(
+            self._exhausted_file.parent, cycle_date=today
+        )
+        self._manual_locks_file_sig = self._file_sig(self._manual_locked_keys_file)
         with _QUOTA_FILE_LOCK:
             if self._exhausted_file.exists():
                 try:
                     data = json.loads(self._exhausted_file.read_text(encoding="utf-8"))
                     if data.get("date") == today:
                         loaded_schema_v = int(data.get("schema_version") or 1)
-                        self._reset_prefix = str(data.get("reset_prefix") or "")
                         for item in data.get("exhausted", []):
                             k = item.get("key")
                             m = item.get("model")
@@ -568,6 +765,7 @@ class GeminiClient(BaseClient):
                             if k in self._api_keys and m:
                                 self._exhausted_meta[(k, m)] = {
                                     "reason": str(item.get("reason") or ""),
+                                    **({"disabled_kind": str(item["disabled_kind"])} if item.get("disabled_kind") else {}),
                                     "error": str(item.get("error") or ""),
                                     "at": str(item.get("at") or ""),
                                 }
@@ -582,6 +780,8 @@ class GeminiClient(BaseClient):
                                 ok_c = max(0, int(item.get("ok") or 0))
                                 tr_c = max(0, int(item.get("transient") or 0))
                                 qps_c = max(0, int(item.get("qps") or 0))
+                                reg_c = max(0, int(item.get("regional_rpm") or 0))
+                                bg_c = max(0, int(item.get("bg_429") or 0))
                                 self._key_rpd_counts[(k, m)] = max(tot, ok_c + tr_c)
                                 if ok_c:
                                     self._key_ok_counts[(k, m)] = ok_c
@@ -589,6 +789,10 @@ class GeminiClient(BaseClient):
                                     self._key_transient_counts[(k, m)] = tr_c
                                 if qps_c:
                                     self._key_qps_counts[(k, m)] = qps_c
+                                if reg_c:
+                                    self._key_regional_rpm_counts[(k, m)] = reg_c
+                                if bg_c:
+                                    self._key_bg_429_counts[(k, m)] = bg_c
                         rpm_cutoff = now - (_RPM_WINDOW_S + _RPM_WINDOW_SAFETY_S + 2.5)
                         for item in data.get("recent_rpm_ts") or []:
                             k = item.get("key")
@@ -620,26 +824,77 @@ class GeminiClient(BaseClient):
                             ts = item.get("ts")
                             if k in self._api_keys and m and isinstance(ts, (int, float)) and ts > now:
                                 self._next_allowed_ts[(k, m)] = float(ts)
+                        for item in data.get("pair_cooldown") or []:
+                            k = item.get("key")
+                            m = item.get("model")
+                            ts = item.get("ts")
+                            if k in self._api_keys and m and isinstance(ts, (int, float)) and ts > now:
+                                self._pair_cooldown[(k, m)] = float(ts)
+                                dict.__setitem__(
+                                    self._key_cooldown,
+                                    k,
+                                    max(dict.get(self._key_cooldown, k, 0.0), float(ts)),
+                                )
+                        for item in data.get("pair_cooldown_reasons") or []:
+                            k = item.get("key")
+                            m = item.get("model")
+                            rsn = item.get("reason")
+                            if k in self._api_keys and m and (k, m) in self._pair_cooldown and rsn:
+                                self._pair_cooldown_reason[(k, m)] = str(rsn)
                         for k, ts in (data.get("key_cooldown") or {}).items():
                             if k in self._api_keys and isinstance(ts, (int, float)) and ts > now:
-                                self._key_cooldown[k] = float(ts)
+                                self._legacy_key_cooldown_keys.add(k)
+                                dict.__setitem__(
+                                    self._key_cooldown,
+                                    k,
+                                    max(dict.get(self._key_cooldown, k, 0.0), float(ts)),
+                                )
+                        for k, rsn in (data.get("key_cooldown_reasons") or {}).items():
+                            if k in self._legacy_key_cooldown_keys and rsn:
+                                self._key_cooldown_reason[k] = str(rsn)
                         for item in data.get("strikes_429", []):
                             k = item.get("key")
                             m = item.get("model")
                             cnt = item.get("count")
                             if k in self._api_keys and m and isinstance(cnt, int) and cnt > 0:
                                 self._idle_429_strikes[(k, m)] = cnt
+                        for item in data.get("zero_regional_streaks") or []:
+                            k = item.get("key")
+                            m = item.get("model")
+                            cnt = item.get("count")
+                            if k in self._api_keys and m and isinstance(cnt, int) and cnt > 0:
+                                self._key_zero_regional_streak[(k, m)] = cnt
                     else:
                         self._exhausted_file.unlink(missing_ok=True)
                 except Exception:
                     pass
         changed = False
+        # Đồng bộ mọi key bị khóa vĩnh viễn (401/403/ACCOUNT_STATE_INVALID) từ quota_exhausted.json sang disabled_keys.json
+        for (ek, _em), emeta in list(self._exhausted_meta.items()):
+            if emeta.get("reason") == "invalid_key" and ek and ek not in self._disabled_keys:
+                err_txt = str(emeta.get("error") or "")
+                d_kind = str(emeta.get("disabled_kind") or _classify_permanent_key_error(err_txt.lower()) or "invalid_key")
+                entry = _record_disabled_key(
+                    self._exhausted_file.parent,
+                    ek,
+                    kind=d_kind,
+                    status_code=401 if "401" in err_txt else (403 if "403" in err_txt else None),
+                    error=err_txt,
+                    detected_at=str(emeta.get("at") or ""),
+                )
+                if entry:
+                    self._disabled_keys[ek] = entry
+        if self._disabled_keys:
+            before_n = len(self._exhausted)
+            self._apply_disabled_keys_unlocked()
+            if len(self._exhausted) != before_n and self._exhausted_file.exists():
+                changed = True
         # Tự phục hồi các cặp (key, model) bị khóa oan do lỗi 429 QPS payload trùng lặp ở phiên bản cũ
         if loaded_schema_v < 2 and self._exhausted:
             try:
                 cur_items = [{"key": k, "model": m} for (k, m) in self._exhausted]
                 healed_items, healed = _heal_qps_exhausted_items(
-                    self._exhausted_file.parent, today, cur_items, min_prefix=self._reset_prefix
+                    self._exhausted_file.parent, today, cur_items
                 )
                 if healed:
                     self._exhausted = {(x["key"], x["model"]) for x in healed_items}
@@ -648,10 +903,30 @@ class GeminiClient(BaseClient):
                 pass
         if loaded_schema_v < 2 and self._exhausted_file.exists():
             changed = True
+        # Tự phục hồi mọi mục bị khóa oan do lỗi 429 RPM theo vùng ('Request limit per minute for a region'),
+        # bất kể schema_version 1 hay 2 (vẫn giữ nguyên 401/403, 429_bg_3x và hết RPD/RPM thật).
+        if self._exhausted or self._idle_429_strikes:
+            try:
+                cur_items = [{"key": k, "model": m} for (k, m) in self._exhausted]
+                healed_items, healed_meta, healed_strikes, healed_reg = _heal_regional_rpm_exhausted_items(
+                    self._exhausted_file.parent,
+                    today,
+                    cur_items,
+                    dict(self._exhausted_meta),
+                    dict(self._idle_429_strikes),
+                    api_keys=self._api_keys,
+                )
+                if healed_reg:
+                    self._exhausted = {(x["key"], x["model"]) for x in healed_items}
+                    self._exhausted_meta = healed_meta
+                    self._idle_429_strikes = healed_strikes
+                    changed = True
+            except Exception:
+                pass
         # Đối soát với log thực tế trong ngày (theo cả model lẫn từng cặp key/model)
         try:
             log_details = _reconcile_rpd_details_from_logs(
-                self._exhausted_file.parent, today, min_prefix=self._reset_prefix
+                self._exhausted_file.parent, today
             )
             for m_name, l_cnt in (log_details.get("by_model_total") or {}).items():
                 if l_cnt > self._rpd_counts.get(m_name, 0):
@@ -675,13 +950,43 @@ class GeminiClient(BaseClient):
                 l_qps = int(lstat.get("qps_429") or 0)
                 if l_qps > self._key_qps_counts.get(pair, 0):
                     self._key_qps_counts[pair] = l_qps
+                l_reg = int(lstat.get("regional_rpm_429") or 0)
+                if l_reg > self._key_regional_rpm_counts.get(pair, 0):
+                    self._key_regional_rpm_counts[pair] = l_reg
+                l_zero_reg = int(lstat.get("zero_regional_429") or 0)
+                if l_zero_reg > 0 and l_ok == 0 and pair not in self._exhausted:
+                    prev_zs = self._key_zero_regional_streak.get(pair, 0)
+                    if l_zero_reg > prev_zs:
+                        self._key_zero_regional_streak[pair] = l_zero_reg
+                        changed = True
+                    cur_zs = self._key_zero_regional_streak.get(pair, 0)
+                    if self.backoff_max > 0.5 and cur_zs >= 4:
+                        esc_cd = 7200.0 if cur_zs >= 6 else (3600.0 if cur_zs == 5 else 900.0)
+                        last_iso = str(lstat.get("last_call_at") or "")
+                        last_ep = 0.0
+                        if last_iso:
+                            try:
+                                last_ep = datetime.fromisoformat(last_iso).timestamp()
+                            except Exception:
+                                last_ep = 0.0
+                        target_cd = (last_ep + esc_cd) if last_ep > 0 else (now + min(esc_cd, 900.0))
+                        if target_cd > now and target_cd > self._pair_cooldown.get(pair, 0.0):
+                            self._pair_cooldown[pair] = target_cd
+                            self._pair_cooldown_reason[pair] = "regional_rpm"
+                            dict.__setitem__(
+                                self._key_cooldown,
+                                matched_k,
+                                max(dict.get(self._key_cooldown, matched_k, 0.0), target_cd),
+                            )
+                l_bg = int(lstat.get("bg_429") or 0)
+                if l_bg > self._key_bg_429_counts.get(pair, 0):
+                    self._key_bg_429_counts[pair] = l_bg
             rpm_window_scan = _RPM_WINDOW_S + _RPM_WINDOW_SAFETY_S + 2.5
             recent_from_logs = _reconcile_recent_rpm_from_logs(
                 self._exhausted_file.parent,
                 self._api_keys,
                 today,
                 window_s=rpm_window_scan,
-                min_prefix=self._reset_prefix,
             )
             for (k_log, m_log), ts_list in recent_from_logs.items():
                 pair_rpm = (k_log, m_log)
@@ -704,8 +1009,219 @@ class GeminiClient(BaseClient):
                         )
         except Exception:
             pass
+        # Loại bỏ đánh dấu manual_key / manual_pair cũ nếu manual_locked_keys.json đã mở khóa khi offline,
+        # đồng thời áp dụng lại toàn bộ khóa thủ công đang hiệu lực từ manual_locked_keys.json.
+        for pair in list(self._exhausted):
+            rsn = (self._exhausted_meta.get(pair) or {}).get("reason")
+            if (
+                rsn == "manual_key"
+                and pair[0] not in self._manual_locked_keys
+                and pair not in self._manual_locked_pairs
+            ) or (
+                rsn == "manual_pair"
+                and pair not in self._manual_locked_pairs
+                and pair[0] not in self._manual_locked_keys
+            ):
+                self._exhausted.discard(pair)
+                self._exhausted_meta.pop(pair, None)
+                changed = True
+        if self._manual_locked_keys or self._manual_locked_pairs:
+            before_ml = len(self._exhausted)
+            self._apply_manual_locks_unlocked()
+            if len(self._exhausted) != before_ml and self._exhausted_file.exists():
+                changed = True
         if changed:
             self._save_quota_state_unlocked()
+
+    def _apply_disabled_keys_unlocked(self) -> None:
+        """Đảm bảo mọi API key đang cách ly vĩnh viễn đều bị khóa trên toàn bộ model (kể cả sau reset 15:00 VN)."""
+        if not self._disabled_keys or not self._api_keys:
+            return
+        models = self._all_configured_models()
+        key_set = set(self._api_keys)
+        for dk, info in self._disabled_keys.items():
+            if dk not in key_set:
+                continue
+            d_kind = str((info or {}).get("kind") or "invalid_key")
+            d_err = str((info or {}).get("error") or "")[:500]
+            d_at = str((info or {}).get("detected_at") or datetime.now().isoformat(timespec="seconds"))
+            for m in models:
+                self._exhausted.add((dk, m))
+                self._exhausted_meta[(dk, m)] = {
+                    "reason": "invalid_key",
+                    "disabled_kind": d_kind,
+                    "error": d_err,
+                    "at": d_at,
+                }
+                self._idle_429_strikes.pop((dk, m), None)
+                self._key_zero_regional_streak.pop((dk, m), None)
+
+    def _apply_manual_locks_unlocked(self) -> None:
+        """Đảm bảo mọi API key hoặc cặp `(key, model)` người dùng tự khóa đều được đưa vào `_exhausted`."""
+        if not self._api_keys or (not self._manual_locked_keys and not self._manual_locked_pairs):
+            return
+        models = self._all_configured_models()
+        key_set = set(self._api_keys)
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        for mk, info in self._manual_locked_keys.items():
+            if mk not in key_set:
+                continue
+            note_txt = str((info or {}).get("note") or "")[:500]
+            at_txt = str((info or {}).get("locked_at") or now_iso)
+            is_perm = not bool((info or {}).get("cycle_date"))
+            targets = list(dict.fromkeys([*models, *[m for (k2, m) in self._manual_locked_pairs if k2 == mk]]))
+            for m in targets:
+                pair = (mk, m)
+                cur_reason = (self._exhausted_meta.get(pair) or {}).get("reason")
+                self._exhausted.add(pair)
+                if cur_reason != "invalid_key":
+                    self._exhausted_meta[pair] = {
+                        "reason": "manual_key",
+                        "error": note_txt,
+                        "at": at_txt,
+                        "manual_permanent": is_perm,
+                    }
+                self._idle_429_strikes.pop(pair, None)
+                self._key_zero_regional_streak.pop(pair, None)
+        for (mk, mm), info in self._manual_locked_pairs.items():
+            if mk not in key_set or not mm or mk in self._manual_locked_keys:
+                continue
+            pair = (mk, mm)
+            cur_reason = (self._exhausted_meta.get(pair) or {}).get("reason")
+            self._exhausted.add(pair)
+            if cur_reason != "invalid_key":
+                note_txt = str((info or {}).get("note") or "")[:500]
+                at_txt = str((info or {}).get("locked_at") or now_iso)
+                is_perm = not bool((info or {}).get("cycle_date"))
+                self._exhausted_meta[pair] = {
+                    "reason": "manual_pair",
+                    "error": note_txt,
+                    "at": at_txt,
+                    "manual_permanent": is_perm,
+                }
+            self._idle_429_strikes.pop(pair, None)
+            self._key_zero_regional_streak.pop(pair, None)
+
+    def _sync_external_locks_unlocked(self) -> None:
+        """Đồng bộ nhanh khóa thủ công / khóa vĩnh viễn nếu file trên đĩa thay đổi bởi tiến trình ngoài (vd CLI)."""
+        work_p = self._exhausted_file.parent
+        cur_ml_sig = self._file_sig(self._manual_locked_keys_file)
+        if cur_ml_sig != self._manual_locks_file_sig:
+            with _QUOTA_FILE_LOCK:
+                m_keys, m_pairs, pruned_ml = _load_manual_locked_keys_unlocked(
+                    work_p, cycle_date=self._current_cycle_date
+                )
+                if pruned_ml:
+                    _save_manual_locked_keys_unlocked(work_p, m_keys, m_pairs)
+                cur_ml_sig = self._file_sig(self._manual_locked_keys_file)
+            self._manual_locks_file_sig = cur_ml_sig
+            self._manual_locked_keys = m_keys
+            self._manual_locked_pairs = m_pairs
+            for pair in list(self._exhausted):
+                rsn = (self._exhausted_meta.get(pair) or {}).get("reason")
+                if rsn == "manual_key" and pair[0] not in m_keys and pair not in m_pairs:
+                    self._exhausted.discard(pair)
+                    self._exhausted_meta.pop(pair, None)
+                elif rsn == "manual_pair" and pair not in m_pairs and pair[0] not in m_keys:
+                    self._exhausted.discard(pair)
+                    self._exhausted_meta.pop(pair, None)
+            self._apply_manual_locks_unlocked()
+
+        cur_dis_sig = self._file_sig(self._disabled_keys_file)
+        if cur_dis_sig != self._disabled_keys_file_sig:
+            prev_exists = self._disabled_keys_file_sig[0]
+            self._disabled_keys_file_sig = cur_dis_sig
+            if cur_dis_sig[0]:
+                loaded_dis = _load_disabled_keys(work_p)
+                self._disabled_keys.update(loaded_dis)
+                self._apply_disabled_keys_unlocked()
+            elif prev_exists:
+                # disabled_keys.json vừa bị xóa ngoài bộ nhớ
+                self._disabled_keys.clear()
+
+    def _quarantine_zero_quota_key_unlocked(self, key: str, model: str, error: str) -> None:
+        """Khóa ngay API key bị Google đặt quota vùng = 0 trên mọi model trong chu kỳ hiện tại."""
+        self._check_and_reset_cycle()
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        err_trunc = (error or "")[:500]
+        models = list(dict.fromkeys([*self._all_configured_models(), model]))
+        for m_all in models:
+            pair = (key, m_all)
+            self._exhausted.add(pair)
+            self._exhausted_meta[pair] = {
+                "reason": "429_zero_quota",
+                "error": err_trunc,
+                "at": now_iso,
+            }
+            self._idle_429_strikes.pop(pair, None)
+            self._key_zero_regional_streak.pop(pair, None)
+            self._clear_cooldown_unlocked(key, model=m_all)
+
+    def _quarantine_disabled_key(
+        self,
+        key: str,
+        kind: str,
+        status_code: int | None,
+        error: str,
+    ) -> None:
+        """Khóa toàn bộ model và lưu API key bị vô hiệu hóa / suspended vào `disabled_keys.json` để tồn tại qua các chu kỳ sau."""
+        entry = _record_disabled_key(
+            self._exhausted_file.parent,
+            key,
+            kind=kind or "invalid_key",
+            status_code=status_code,
+            error=error,
+        )
+        with self._key_lock:
+            self._check_and_reset_cycle()
+            if entry:
+                self._disabled_keys[key] = entry
+            elif key not in self._disabled_keys:
+                self._disabled_keys[key] = {
+                    "key": key,
+                    "key_tail": key[-4:] if len(key) > 6 else "***",
+                    "kind": kind or "invalid_key",
+                    "status_code": status_code,
+                    "error": (error or "")[:500],
+                    "detected_at": datetime.now().isoformat(timespec="seconds"),
+                }
+            self._apply_disabled_keys_unlocked()
+            self._save_quota_state_unlocked()
+
+    def _record_zero_regional_and_cooldown_unlocked(
+        self,
+        key: str,
+        model: str,
+        err_lower: str,
+    ) -> float:
+        """Đặt thời gian hạ nhiệt cho lỗi RPM theo vùng; leo thang lũy thừa nếu dự án bị quota_limit_value=0 kéo dài."""
+        cd_s = max(_COOLDOWN_S, 65.0) if _COOLDOWN_S > 0 else _COOLDOWN_S
+        if not (_COOLDOWN_S > 0 and self.backoff_max > 0.5 and _is_zero_quota_limit_token(err_lower)):
+            self._set_cooldown(key, cd_s, model=model, reason="regional_rpm")
+            return cd_s
+
+        streak = self._key_zero_regional_streak.get((key, model), 0) + 1
+        self._key_zero_regional_streak[(key, model)] = streak
+        # Bảo toàn invariant BUG-040 trong 3 lần đầu (65s); chỉ leo thang mạnh từ lần thứ 4 liên tiếp vẫn limit=0
+        if streak >= 6:
+            cd_s = max(cd_s, 7200.0)
+        elif streak == 5:
+            cd_s = max(cd_s, 3600.0)
+        elif streak == 4:
+            cd_s = max(cd_s, 900.0)
+        self._set_cooldown(key, cd_s, model=model, reason="regional_rpm")
+
+        if streak >= 4:
+            affected_models = sum(
+                1 for (zk, _zm), cnt in self._key_zero_regional_streak.items()
+                if zk == key and cnt >= 4
+            )
+            if affected_models >= 3:
+                spread_cd = max(cd_s, 3600.0)
+                for m_other in self._all_configured_models():
+                    if m_other != model and (key, m_other) not in self._exhausted:
+                        self._set_cooldown(key, spread_cd, model=m_other, reason="regional_rpm")
+        return cd_s
 
     def _mark_exhausted(
         self,
@@ -714,19 +1230,117 @@ class GeminiClient(BaseClient):
         *,
         reason: str = "manual",
         error: str = "",
+        disabled_kind: str = "",
     ) -> None:
         with self._key_lock:
             self._check_and_reset_cycle()
             self._exhausted.add((key, model))
-            self._exhausted_meta[(key, model)] = {
+            cur_rsn = (self._exhausted_meta.get((key, model)) or {}).get("reason")
+            # Không ghi đè nhãn khóa thủ công nếu người dùng đã tự khóa key/cặp trong lúc request đang bay
+            if cur_rsn in ("manual_key", "manual_pair") and reason != "invalid_key":
+                self._save_quota_state_unlocked()
+                return
+            meta = {
                 "reason": reason,
-                "error": error[:280] if error else "",
+                "error": error[:500] if error else "",
                 "at": datetime.now().isoformat(timespec="seconds"),
             }
+            if disabled_kind:
+                meta["disabled_kind"] = disabled_kind
+            self._exhausted_meta[(key, model)] = meta
             self._save_quota_state_unlocked()
 
-    def unlock_quota(self, key: str | None = None, model: str | None = None) -> int:
-        """Mở khóa trạng thái hết RPD / strikes_429 / cooldown cho (key, model) chỉ định (hoặc toàn bộ nếu None)."""
+    def lock_quota(
+        self,
+        key: str,
+        model: str | None = None,
+        *,
+        permanent: bool | None = None,
+        note: str = "",
+    ) -> int:
+        """Khóa thủ công toàn bộ API key (`model is None`) hoặc 1 cặp `(key, model)` để hệ thống không gọi nữa.
+
+        - Toàn bộ key (`model is None`): mặc định `permanent=True` (bền vững qua reset 15:00 VN cho tới khi người dùng tự mở).
+        - Theo model (`model is not None`): mặc định `permanent=False` (khóa hết chu kỳ hiện tại tới 15:00 VN, trừ khi `permanent=True`).
+        """
+        if not key or not key.strip():
+            raise ValueError("API key cần khóa không hợp lệ.")
+        key = key.strip()
+        model_clean = model.strip() if isinstance(model, str) and model.strip() else None
+        eff_permanent = (True if model_clean is None else False) if permanent is None else bool(permanent)
+        tail = key[-4:] if len(key) > 6 else "***"
+        note_clean = (note or "").strip()[:500]
+
+        with self._key_lock:
+            self._check_and_reset_cycle()
+            today = self._current_cycle_date
+            cdate = "" if eff_permanent else today
+            now_iso = datetime.now().isoformat(timespec="seconds")
+
+            with _QUOTA_FILE_LOCK:
+                lk, lp, _ = _load_manual_locked_keys_unlocked(
+                    self._exhausted_file.parent, cycle_date=today
+                )
+                if model_clean is None:
+                    default_note = (
+                        "Người dùng tự khóa thủ công cả key (giữ qua reset 15:00 VN tới khi tự mở)"
+                        if eff_permanent
+                        else "Người dùng tự khóa thủ công cả key trong chu kỳ hôm nay (tới 15:00 VN)"
+                    )
+                    lk[key] = {
+                        "key": key,
+                        "key_tail": tail,
+                        "note": note_clean or default_note,
+                        "locked_at": now_iso,
+                        "cycle_date": cdate,
+                    }
+                    for p in [pair for pair in lp if pair[0] == key]:
+                        lp.pop(p, None)
+                    targets = list(
+                        dict.fromkeys([*self._all_configured_models(), *[m for (k2, m) in lp if k2 == key]])
+                    )
+                else:
+                    default_note = (
+                        f"Người dùng tự khóa thủ công cho {model_clean} (tới khi tự mở)"
+                        if eff_permanent
+                        else f"Người dùng tự khóa thủ công cho {model_clean} trong chu kỳ hôm nay (tới 15:00 VN)"
+                    )
+                    lp[(key, model_clean)] = {
+                        "key": key,
+                        "model": model_clean,
+                        "key_tail": tail,
+                        "note": note_clean or default_note,
+                        "locked_at": now_iso,
+                        "cycle_date": cdate,
+                    }
+                    targets = [model_clean]
+                _save_manual_locked_keys_unlocked(self._exhausted_file.parent, lk, lp)
+                self._manual_locked_keys = lk
+                self._manual_locked_pairs = lp
+                self._manual_locks_file_sig = self._file_sig(self._manual_locked_keys_file)
+
+            self._apply_manual_locks_unlocked()
+            self._clear_cooldown_unlocked(key, model=model_clean)
+            self._save_quota_state_unlocked()
+            return max(1, len(targets))
+
+    def unlock_quota(
+        self,
+        key: str | None = None,
+        model: str | None = None,
+        *,
+        include_disabled: bool = False,
+        include_manual: bool = False,
+    ) -> int:
+        """Mở khóa trạng thái hết RPD / strikes_429 / cooldown / khóa thủ công cho (key, model) chỉ định.
+
+        Khi mở khóa hàng loạt (`key is None`), mặc định vẫn GIỮ NGUYÊN:
+        - Các key bị Google khóa/suspended (`disabled_keys.json` / `invalid_key`), trừ khi `include_disabled=True`.
+        - Các key / model do người dùng tự khóa thủ công (`manual_locked_keys.json` / `manual_key` / `manual_pair`),
+          trừ khi `include_manual=True`.
+        """
+        allow_unlock_disabled = bool(include_disabled or key is not None)
+        allow_unlock_manual = bool(include_manual or key is not None)
         with self._key_lock:
             self._check_and_reset_cycle()
             unlocked = 0
@@ -734,34 +1348,90 @@ class GeminiClient(BaseClient):
             def _matches(k_val: str, m_val: str) -> bool:
                 return (key is None or k_val == key) and (model is None or m_val == model)
 
+            if allow_unlock_manual and (self._manual_locked_keys or self._manual_locked_pairs):
+                with _QUOTA_FILE_LOCK:
+                    lk, lp, pruned_ml = _load_manual_locked_keys_unlocked(
+                        self._exhausted_file.parent, cycle_date=self._current_cycle_date
+                    )
+                    ml_removed = _remove_manual_locks_unlocked(lk, lp, key=key, model=model)
+                    if ml_removed > 0 or pruned_ml:
+                        _save_manual_locked_keys_unlocked(self._exhausted_file.parent, lk, lp)
+                    self._manual_locked_keys = lk
+                    self._manual_locked_pairs = lp
+                    self._manual_locks_file_sig = self._file_sig(self._manual_locked_keys_file)
+                unlocked += ml_removed
+            elif allow_unlock_manual:
+                # Dù _manual_locked_* rỗng trong RAM, vẫn kiểm tra nếu trên đĩa vừa bị ghi
+                self._sync_external_locks_unlocked()
+
+            def _is_preserved_disabled(k_val: str, m_val: str) -> bool:
+                rsn = (self._exhausted_meta.get((k_val, m_val)) or {}).get("reason")
+                if k_val in self._manual_locked_keys or (k_val, m_val) in self._manual_locked_pairs:
+                    return True
+                if not allow_unlock_manual and rsn in ("manual_key", "manual_pair"):
+                    return True
+                if allow_unlock_disabled:
+                    return False
+                if k_val in self._disabled_keys:
+                    return True
+                return rsn == "invalid_key"
+
+            if allow_unlock_disabled and self._disabled_keys:
+                if key is not None:
+                    if self._disabled_keys.pop(key, None) is not None:
+                        unlocked += 1
+                    _remove_disabled_keys(self._exhausted_file.parent, {key})
+                else:
+                    unlocked += len(self._disabled_keys)
+                    self._disabled_keys.clear()
+                    _remove_disabled_keys(self._exhausted_file.parent, None)
+                self._disabled_keys_file_sig = self._file_sig(self._disabled_keys_file)
+
             for pair in list(self._exhausted):
-                if _matches(pair[0], pair[1]):
+                if _matches(pair[0], pair[1]) and not _is_preserved_disabled(pair[0], pair[1]):
                     self._exhausted.discard(pair)
                     self._exhausted_meta.pop(pair, None)
                     unlocked += 1
             for pair in list(self._exhausted_meta):
-                if _matches(pair[0], pair[1]):
+                if _matches(pair[0], pair[1]) and not _is_preserved_disabled(pair[0], pair[1]):
                     self._exhausted_meta.pop(pair, None)
             for pair in list(self._idle_429_strikes):
-                if _matches(pair[0], pair[1]):
+                if _matches(pair[0], pair[1]) and not _is_preserved_disabled(pair[0], pair[1]):
                     self._idle_429_strikes.pop(pair, None)
                     unlocked = max(unlocked, 1)
-            for pair in list(self._next_allowed_ts):
-                if _matches(pair[0], pair[1]):
-                    self._next_allowed_ts.pop(pair, None)
-            if key is None:
-                if self._key_cooldown:
-                    unlocked = max(unlocked, len(self._key_cooldown))
-                    self._key_cooldown.clear()
-            else:
-                if self._key_cooldown.pop(key, None) is not None:
+            for pair in list(self._key_zero_regional_streak):
+                if _matches(pair[0], pair[1]) and not _is_preserved_disabled(pair[0], pair[1]):
+                    self._key_zero_regional_streak.pop(pair, None)
                     unlocked = max(unlocked, 1)
+            for pair in list(self._next_allowed_ts):
+                if _matches(pair[0], pair[1]) and not _is_preserved_disabled(pair[0], pair[1]):
+                    self._next_allowed_ts.pop(pair, None)
+            if key is None and model is None:
+                if self._key_cooldown or self._pair_cooldown:
+                    unlocked = max(unlocked, len(self._key_cooldown), len(self._pair_cooldown))
+                self._pair_cooldown.clear()
+                self._pair_cooldown_reason.clear()
+                self._legacy_key_cooldown_keys.clear()
+                self._key_cooldown_reason.clear()
+                self._key_cooldown.clear()
+            elif key is not None and model is None:
+                if self._clear_cooldown_unlocked(key, model=None) > 0:
+                    unlocked = max(unlocked, 1)
+            elif key is not None and model is not None:
+                if self._clear_cooldown_unlocked(key, model=model) > 0:
+                    unlocked = max(unlocked, 1)
+            else:
+                for pair in [p for p in self._pair_cooldown if p[1] == model]:
+                    if self._clear_cooldown_unlocked(pair[0], model=pair[1]) > 0:
+                        unlocked = max(unlocked, 1)
+            self._apply_manual_locks_unlocked()
             self._save_quota_state_unlocked()
             return unlocked
 
     def probe_key_model(self, key: str, model: str) -> dict:
         """Gửi 1 request kiểm tra thực tế tới Google API cho cặp (key, model) để đối chiếu còn/hết RPD.
 
+        - Tuyệt đối không gửi request nếu key/cặp đã bị người dùng khóa thủ công.
         - Không dùng cơ chế xoay key hay bỏ qua key đã đánh dấu _exhausted.
         - Nếu API phản hồi thành công -> mở khóa (key, model) và ghi nhận 1 RPD.
         - Nếu Google trả 429 -> phân biệt rõ QPS / RPM-TPM / Daily RPD và trả nguyên văn lỗi để đối chiếu.
@@ -773,6 +1443,27 @@ class GeminiClient(BaseClient):
             except ValueError:
                 idx = 1
             key_lbl = _format_key_label(idx, key)
+            cell_rsn = (self._exhausted_meta.get((key, model)) or {}).get("reason")
+            if (
+                key in self._manual_locked_keys
+                or (key, model) in self._manual_locked_pairs
+                or cell_rsn in ("manual_key", "manual_pair")
+            ):
+                is_whole_key = key in self._manual_locked_keys or cell_rsn == "manual_key"
+                return {
+                    "ok": True,
+                    "outcome": "manual_locked",
+                    "unlocked": False,
+                    "key_label": key_lbl,
+                    "model": model,
+                    "status_vi": "Đang khóa thủ công (không gửi request)",
+                    "message": (
+                        f"{key_lbl} đang được bạn TỰ KHÓA THỦ CÔNG"
+                        + (" (cả key)" if is_whole_key else f" trên {model}")
+                        + ". Hệ thống từ chối gửi request test tới Google để bảo vệ API key. Hãy bấm Mở khóa nếu bạn muốn dùng lại."
+                    ),
+                    "error": "",
+                }
             sdk_client = self._get_or_create_client(key)
 
         wait_s, reserved_ts = self._reserve_specific_key_wait(key, model)
@@ -800,7 +1491,15 @@ class GeminiClient(BaseClient):
                 self._exhausted.discard((key, model))
                 self._exhausted_meta.pop((key, model), None)
                 self._idle_429_strikes.pop((key, model), None)
-                self._key_cooldown.pop(key, None)
+                self._key_zero_regional_streak.pop((key, model), None)
+                if key in self._disabled_keys:
+                    self._disabled_keys.pop(key, None)
+                    _remove_disabled_keys(self._exhausted_file.parent, {key})
+                    for m_all in self._all_configured_models():
+                        if (self._exhausted_meta.get((key, m_all)) or {}).get("reason") == "invalid_key":
+                            self._exhausted.discard((key, m_all))
+                            self._exhausted_meta.pop((key, m_all), None)
+                self._clear_cooldown_unlocked(key, model=model)
                 self._save_quota_state_unlocked()
             return {
                 "ok": True,
@@ -839,17 +1538,60 @@ class GeminiClient(BaseClient):
                         "message": f"{key_lbl} trên {model} gặp 429 QPS payload trùng lặp (chưa kết luận hết RPD).",
                         "error": err_str,
                     }
-                is_daily = any(t in err_lower for t in (
+                if _is_regional_rpm_429(err_lower):
+                    with self._key_lock:
+                        self._key_regional_rpm_counts[(key, model)] = (
+                            self._key_regional_rpm_counts.get((key, model), 0) + 1
+                        )
+                        if _is_zero_quota_limit_token(err_lower):
+                            self._quarantine_zero_quota_key_unlocked(key, model, err_str)
+                            self._save_quota_state_unlocked()
+                            zero_quarantined = True
+                        else:
+                            self._record_zero_regional_and_cooldown_unlocked(key, model, err_lower)
+                            self._save_quota_state_unlocked()
+                            zero_quarantined = False
+                    if zero_quarantined:
+                        return {
+                            "ok": True,
+                            "outcome": "exhausted_rpd",
+                            "unlocked": False,
+                            "key_label": key_lbl,
+                            "model": model,
+                            "status_vi": "Project bị đặt quota vùng = 0 (nghi Warned)",
+                            "message": (
+                                f"{key_lbl} bị Google đặt hạn mức vùng = 0 ('quota_limit_value': '0') "
+                                "— project có thể đang bị Warned/Restricted. Đã tự khóa trên mọi model "
+                                "trong chu kỳ này để tránh gửi lặp."
+                            ),
+                            "error": err_str,
+                        }
+                    return {
+                        "ok": True,
+                        "outcome": "rate_limited_regional_rpm",
+                        "unlocked": False,
+                        "key_label": key_lbl,
+                        "model": model,
+                        "status_vi": "Giới hạn RPM theo vùng (chưa hết RPD)",
+                        "message": (
+                            f"{key_lbl} trên {model} gặp giới hạn RPM theo vùng "
+                            f"('Request limit per minute for a region'), KHÔNG phải hết RPD ngày."
+                        ),
+                        "error": err_str,
+                    }
+                is_zero_quota_limit = _is_zero_quota_limit_token(err_lower)
+                is_daily = is_zero_quota_limit or any(t in err_lower for t in (
                     "per day", "per_day", "perday", "requests per day", "requestsperday",
                     "tokensperday", "daily", "rpd", "limit: 0",
                 ))
-                is_rpm = any(t in err_lower for t in (
+                is_rpm = (not is_zero_quota_limit) and any(t in err_lower for t in (
                     "per minute", "per_minute", "perminute", "requests per minute", "requestsperminute",
                     "tokensperminute", "rpm", "tpm",
                 ))
                 if is_rpm and not is_daily:
                     with self._key_lock:
-                        self._set_cooldown(key, max(_COOLDOWN_S, 65.0) if _COOLDOWN_S > 0 else 0.0)
+                        cd_s = max(_COOLDOWN_S, 65.0) if _COOLDOWN_S > 0 else 0.0
+                        self._set_cooldown(key, cd_s, model=model, reason="rpm")
                         self._save_quota_state_unlocked()
                     return {
                         "ok": True,
@@ -863,6 +1605,8 @@ class GeminiClient(BaseClient):
                     }
                 if is_daily:
                     self._mark_exhausted(key, model, reason="429_daily", error=err_str)
+                else:
+                    self._mark_exhausted(key, model, reason="429_probe", error=err_str)
                 return {
                     "ok": True,
                     "outcome": "exhausted_rpd",
@@ -873,17 +1617,23 @@ class GeminiClient(BaseClient):
                     "message": f"{key_lbl} trên {model} bị Google trả về 429: chưa dùng lại được lúc này.",
                     "error": err_str,
                 }
-            if st_code in (401, 403) or "unauthenticated" in err_lower or "not valid" in err_lower:
-                for m in self._all_configured_models():
-                    self._mark_exhausted(key, m, reason="invalid_key", error=err_str)
+            perm_kind = _classify_permanent_key_error(err_lower, st_code)
+            if perm_kind is not None:
+                self._quarantine_disabled_key(key, perm_kind, st_code, err_str)
+                is_suspended = perm_kind in ("suspended_sa", "suspended_project")
                 return {
                     "ok": True,
                     "outcome": "invalid_key",
+                    "disabled_kind": perm_kind,
                     "unlocked": False,
                     "key_label": key_lbl,
                     "model": model,
-                    "status_vi": "Key lỗi (401/403)",
-                    "message": f"{key_lbl} bị từ chối xác thực/quyền (401/403). Đã khóa trên mọi model.",
+                    "status_vi": "Key bị Google khóa / suspended" if is_suspended else "Key lỗi (401/403)",
+                    "message": (
+                        f"{key_lbl} bị Google vô hiệu hóa/tạm ngưng ({perm_kind}). Đã cách ly vĩnh viễn trên mọi model (giữ qua reset 15:00 VN)."
+                        if is_suspended
+                        else f"{key_lbl} bị từ chối xác thực/quyền (401/403). Đã khóa trên mọi model."
+                    ),
                     "error": err_str,
                 }
             if st_code == 404:
@@ -928,8 +1678,14 @@ class GeminiClient(BaseClient):
         return None
 
     def _get_or_create_client(self, key: str):
-        """Lazy init: chỉ tạo genai.Client khi key được dùng lần đầu, tiết kiệm RAM."""
-        if key not in self._clients:
+        """Lazy init (thread-safe ngoài `_key_lock`): chỉ tạo genai.Client khi key được dùng lần đầu, tiết kiệm RAM."""
+        cached = self._clients.get(key)
+        if cached is not None:
+            return cached
+        with self._client_init_lock:
+            cached = self._clients.get(key)
+            if cached is not None:
+                return cached
             http_opts = self._build_http_options()
             if http_opts is not None:
                 try:
@@ -943,7 +1699,7 @@ class GeminiClient(BaseClient):
             except Exception:
                 pass
             self._clients[key] = c
-        return self._clients[key]
+            return c
 
     def _evict_client(self, key: str) -> None:
         """Loại bỏ client khỏi cache khi gặp timeout/lỗi kết nối để lượt gọi sau tạo kết nối HTTP sạch."""
@@ -981,7 +1737,20 @@ class GeminiClient(BaseClient):
             used_on_key = self._key_rpd_counts.get(pair, 0) + inc
             self._key_rpd_counts[pair] = used_on_key
             if category == "ok":
-                self._key_ok_counts[pair] = self._key_ok_counts.get(pair, 0) + inc
+                ok_used = self._key_ok_counts.get(pair, 0) + inc
+                self._key_ok_counts[pair] = ok_used
+                if getattr(self, "stop_at_local_ok_rpd", False):
+                    rpd_lim = get_model_rpd_per_key(model, self.cfg)
+                    if rpd_lim > 0 and ok_used >= rpd_lim and pair not in self._exhausted:
+                        self._exhausted.add(pair)
+                        self._exhausted_meta[pair] = {
+                            "reason": "local_ok_rpd",
+                            "error": f"Đã đạt đủ {ok_used}/{rpd_lim} RPD OK trong chu kỳ",
+                            "at": datetime.now().isoformat(timespec="seconds"),
+                        }
+                        self._idle_429_strikes.pop(pair, None)
+                        self._key_zero_regional_streak.pop(pair, None)
+                        self._clear_cooldown_unlocked(key, model=model)
             else:
                 self._key_transient_counts[pair] = self._key_transient_counts.get(pair, 0) + inc
         self._save_quota_state_unlocked()
@@ -1045,13 +1814,51 @@ class GeminiClient(BaseClient):
             return len(self._rpm_tracker[key])
         return 0
 
+    def _get_cooldown_ts_unlocked(self, key: str, model: str) -> float:
+        """Lấy mốc hết cooldown của cặp (key, model), có dự phòng cooldown toàn key legacy."""
+        pair_cd = self._pair_cooldown.get((key, model), 0.0)
+        key_cd = dict.get(self._key_cooldown, key, 0.0) if key in self._legacy_key_cooldown_keys else 0.0
+        return max(pair_cd, key_cd)
+
+    def _clear_cooldown_unlocked(self, key: str, model: str | None = None) -> int:
+        """Xóa cooldown theo (key, model) hoặc toàn bộ key và đồng bộ lại mirror `_key_cooldown`."""
+        removed = 0
+        if model is None:
+            for pair in [p for p in self._pair_cooldown if p[0] == key]:
+                self._pair_cooldown.pop(pair, None)
+                self._pair_cooldown_reason.pop(pair, None)
+                removed += 1
+            if key in self._legacy_key_cooldown_keys:
+                self._legacy_key_cooldown_keys.discard(key)
+                removed = max(removed, 1)
+            self._key_cooldown_reason.pop(key, None)
+            if dict.pop(self._key_cooldown, key, None) is not None:
+                removed = max(removed, 1)
+            return removed
+        pair = (key, model)
+        if self._pair_cooldown.pop(pair, None) is not None:
+            removed = 1
+        self._pair_cooldown_reason.pop(pair, None)
+        now = time.time()
+        rem_max = max(
+            (ts for (pk, _), ts in self._pair_cooldown.items() if pk == key and ts > now),
+            default=0.0,
+        )
+        if key in self._legacy_key_cooldown_keys:
+            rem_max = max(rem_max, dict.get(self._key_cooldown, key, 0.0))
+        if rem_max > now:
+            dict.__setitem__(self._key_cooldown, key, rem_max)
+        else:
+            dict.pop(self._key_cooldown, key, None)
+        return removed
+
     def _earliest_ready_ts_unlocked(self, key: str, model: str, now: float) -> float:
         """Tính thời điểm sớm nhất mà cặp (key, model) được phép gọi request tiếp theo (đảm bảo không vượt RPM và cách nhau >= min_interval_s)."""
         min_interval = get_model_min_interval_s(model, self.cfg)
         rpm_limit = get_model_rpm_per_key(model, self.cfg)
         ready = max(
             now,
-            self._key_cooldown.get(key, 0.0),
+            self._get_cooldown_ts_unlocked(key, model),
             self._next_allowed_ts.get((key, model), 0.0),
         )
         # Kiểm tra cửa sổ trượt 60s (+ đệm an toàn _RPM_WINDOW_SAFETY_S chống lệch đồng hồ & trễ mạng) của (key, model)
@@ -1068,11 +1875,106 @@ class GeminiClient(BaseClient):
             ready = max(ready, hist[-1] + min_interval)
         return ready
 
-    def _set_cooldown(self, key: str, duration_s: float | None = None) -> None:
-        """Đặt cooldown cho key sau khi bị 429 RPM/TPM/Quota limit."""
+    def _should_skip_cooled_model_unlocked(
+        self,
+        cur_model: str,
+        downstream_models: list[str],
+        skip: set[str] | None,
+        now: float,
+    ) -> bool:
+        """Trả True nếu mọi key còn lại trên `cur_model` đều đang kẹt cooldown (> 1s) trong khi model dự phòng sẵn sàng sớm hơn."""
+        if not downstream_models:
+            return False
+        cands = [
+            k for k in self._api_keys
+            if (k, cur_model) not in self._exhausted and (not skip or k not in skip)
+        ]
+        if not cands:
+            return False
+        if not all(self._get_cooldown_ts_unlocked(k, cur_model) > now for k in cands):
+            return False
+        cur_earliest = min(self._earliest_ready_ts_unlocked(k, cur_model, now) for k in cands)
+        if cur_earliest - now <= 1.0:
+            return False
+        for fb_m in downstream_models:
+            for k in self._api_keys:
+                if (k, fb_m) in self._exhausted:
+                    continue
+                fb_rts = self._earliest_ready_ts_unlocked(k, fb_m, now)
+                if fb_rts <= now + 1.0 or fb_rts < cur_earliest - 1.0:
+                    return True
+        return False
+
+    def _get_cooldown_reason_unlocked(self, key: str, model: str) -> str:
+        """Lấy nguyên nhân cooldown của cặp (key, model) hoặc toàn key legacy (gọi trong `_key_lock`)."""
+        reason = self._pair_cooldown_reason.get((key, model), "")
+        if not reason and key in self._legacy_key_cooldown_keys:
+            reason = self._key_cooldown_reason.get(key, "")
+        return reason
+
+    def _all_remaining_keys_in_regional_cooldown_unlocked(
+        self,
+        cur_model: str,
+        ordered_models: list[str],
+        model_idx: int,
+        skip: set[str] | None,
+        now: float,
+    ) -> bool:
+        """Trả True nếu mọi key khả dụng còn lại trên `cur_model` đều đang cooldown sâu do RPM vùng (> 15s)
+        hoặc một model ưu tiên đứng trước trong chuỗi sẽ sẵn sàng sớm hơn/cùng lúc, tránh ngủ lặp theo từng model."""
+        cands = [
+            k for k in self._api_keys
+            if (k, cur_model) not in self._exhausted and (not skip or k not in skip)
+        ]
+        if not cands:
+            return False
+        for k in cands:
+            if self._get_cooldown_ts_unlocked(k, cur_model) <= now + 1.0:
+                return False
+            if self._get_cooldown_reason_unlocked(k, cur_model) != "regional_rpm":
+                return False
+        cur_earliest = min(self._earliest_ready_ts_unlocked(k, cur_model, now) for k in cands)
+        if cur_earliest - now > 15.0:
+            return True
+        for prev_m in ordered_models[:model_idx]:
+            for k in self._api_keys:
+                if (k, prev_m) in self._exhausted:
+                    continue
+                if self._earliest_ready_ts_unlocked(k, prev_m, now) <= cur_earliest + 1.0:
+                    return True
+        return False
+
+    def _set_cooldown(
+        self,
+        key: str,
+        duration_s: float | None = None,
+        *,
+        model: str | None = None,
+        reason: str = "",
+    ) -> None:
+        """Đặt cooldown cho cặp (key, model) (hoặc toàn key khi model=None) sau khi bị 429."""
         cd = _COOLDOWN_S if duration_s is None else duration_s
         if cd > 0:
-            self._key_cooldown[key] = max(self._key_cooldown.get(key, 0.0), time.time() + cd)
+            until = time.time() + cd
+            if model is not None:
+                pair = (key, model)
+                self._pair_cooldown[pair] = max(self._pair_cooldown.get(pair, 0.0), until)
+                if reason:
+                    self._pair_cooldown_reason[pair] = reason
+                dict.__setitem__(
+                    self._key_cooldown,
+                    key,
+                    max(dict.get(self._key_cooldown, key, 0.0), until),
+                )
+            else:
+                self._legacy_key_cooldown_keys.add(key)
+                dict.__setitem__(
+                    self._key_cooldown,
+                    key,
+                    max(dict.get(self._key_cooldown, key, 0.0), until),
+                )
+                if reason:
+                    self._key_cooldown_reason[key] = reason
 
     def _next_key_client(self) -> tuple[str, any]:
         with self._key_lock:
@@ -1080,14 +1982,24 @@ class GeminiClient(BaseClient):
             self._key_index += 1
             return k, self._get_or_create_client(k)
 
+    def _is_suspected_zero_regional_unlocked(self, key: str, model: str) -> bool:
+        """Trả True nếu cặp (key, model) đang có chuỗi lỗi quota_limit_value=0 theo vùng mà chưa có lượt OK."""
+        pair = (key, model)
+        return (
+            self._key_ok_counts.get(pair, 0) == 0
+            and self._key_zero_regional_streak.get(pair, 0) >= 1
+        )
+
     def _acquire_paced_key_client_with_ts(
         self, model: str, skip: set[str] | None = None
     ) -> tuple[str | None, any, float, float]:
-        """Chọn API key TUẦN TỰ cho `model`: ưu tiên key sẵn sàng ngay từ con trỏ model,
-        nếu mọi key còn lại đều đang chờ RPM/cooldown thì chọn key sẵn sàng sớm nhất.
+        """Chọn API key TUẦN TỰ cho `model`: ưu tiên key khỏe sẵn sàng ngay từ con trỏ model,
+        đẩy các key nghi quota_limit_value=0 vùng xuống sau key khỏe, nếu mọi key còn lại
+        đều đang chờ RPM/cooldown thì chọn key sẵn sàng sớm nhất.
 
         - Bỏ qua các cặp (key, model) đã hết RPD và các key trong `skip` (đã thử trong vòng hiện tại).
         - Đặt chỗ (reserve) thời điểm gọi để mỗi (key, model) không bao giờ vượt RPM / min_interval_s.
+        - Khởi tạo genai.Client() bên ngoài `_key_lock` để không chặn luồng khác và không ăn vào cửa sổ pacing.
         Trả về (key, client, wait_seconds, scheduled_ts); nếu không còn key phù hợp, trả về (None, None, 0.0, 0.0).
         """
         with self._key_lock:
@@ -1099,6 +2011,9 @@ class GeminiClient(BaseClient):
             start = self._model_cursor.get(model, 0) % n
             chosen_idx: int | None = None
             chosen_ready_ts: float = 0.0
+            suspect_ready_idx: int | None = None
+            suspect_wait_idx: int | None = None
+            suspect_wait_ts: float = 0.0
 
             for off in range(n):
                 idx = (start + off) % n
@@ -1108,6 +2023,15 @@ class GeminiClient(BaseClient):
                 if skip and cand in skip:
                     continue
                 ready_ts = self._earliest_ready_ts_unlocked(cand, model, now)
+                is_zero_suspect = self._is_suspected_zero_regional_unlocked(cand, model)
+                if is_zero_suspect:
+                    if ready_ts <= now:
+                        if suspect_ready_idx is None:
+                            suspect_ready_idx = idx
+                    elif suspect_wait_idx is None or ready_ts < suspect_wait_ts:
+                        suspect_wait_idx = idx
+                        suspect_wait_ts = ready_ts
+                    continue
                 if ready_ts <= now:
                     chosen_idx = idx
                     chosen_ready_ts = now
@@ -1115,6 +2039,22 @@ class GeminiClient(BaseClient):
                 if chosen_idx is None or ready_ts < chosen_ready_ts:
                     chosen_idx = idx
                     chosen_ready_ts = ready_ts
+
+            if chosen_idx is None:
+                if suspect_ready_idx is not None:
+                    chosen_idx = suspect_ready_idx
+                    chosen_ready_ts = now
+                elif suspect_wait_idx is not None:
+                    chosen_idx = suspect_wait_idx
+                    chosen_ready_ts = suspect_wait_ts
+            elif (
+                chosen_ready_ts > now + 20.0
+                and suspect_ready_idx is not None
+                and self._key_zero_regional_streak.get((self._api_keys[suspect_ready_idx], model), 0) < 3
+            ):
+                # Chỉ fallback sang key nghi 0 quota vùng khi streak < 3 và key khỏe phải chờ > 20s
+                chosen_idx = suspect_ready_idx
+                chosen_ready_ts = now
 
             if chosen_idx is None:
                 return None, None, 0.0, 0.0
@@ -1136,8 +2076,16 @@ class GeminiClient(BaseClient):
                     scheduled_ts + min_interval,
                 )
             self._save_quota_state_unlocked()
+            need_init = k not in self._clients
 
-            return k, self._get_or_create_client(k), wait_s, scheduled_ts
+        sdk_client = self._get_or_create_client(k)
+        if need_init and wait_s == 0.0:
+            actual_now = time.time()
+            if actual_now > scheduled_ts + 0.02:
+                self._update_call_timestamp(k, model, scheduled_ts, actual_now)
+                scheduled_ts = actual_now
+
+        return k, sdk_client, wait_s, scheduled_ts
 
     def _acquire_paced_key_client(
         self, model: str, skip: set[str] | None = None
@@ -1146,28 +2094,106 @@ class GeminiClient(BaseClient):
         k, client, wait_s, _ = self._acquire_paced_key_client_with_ts(model, skip=skip)
         return k, client, wait_s
 
+    def _update_call_timestamp_unlocked(
+        self, key: str, model: str, reserved_ts: float, actual_ts: float
+    ) -> None:
+        """Phiên bản không khóa của `_update_call_timestamp` (gọi khi đã giữ `self._key_lock`)."""
+        if actual_ts <= reserved_ts:
+            return
+        for tracker in (
+            self._rpm_tracker.get(key),
+            self._model_rpm_tracker.get((key, model)),
+        ):
+            if tracker:
+                try:
+                    idx = tracker.index(reserved_ts)
+                    tracker[idx] = actual_ts
+                except ValueError:
+                    tracker.append(actual_ts)
+                tracker.sort()
+        min_interval = get_model_min_interval_s(model, self.cfg)
+        if min_interval > 0:
+            cur_allowed = self._next_allowed_ts.get((key, model), 0.0)
+            if actual_ts + min_interval > cur_allowed:
+                self._next_allowed_ts[(key, model)] = actual_ts + min_interval
+        self._save_quota_state_unlocked()
+
     def _update_call_timestamp(self, key: str, model: str, reserved_ts: float, actual_ts: float) -> None:
         """Cập nhật timestamp thực tế khi request bắt đầu chạy (tránh trôi RPM do chờ semaphore/sleep)."""
         if actual_ts <= reserved_ts:
             return
         with self._key_lock:
-            for tracker in (
-                self._rpm_tracker.get(key),
-                self._model_rpm_tracker.get((key, model)),
-            ):
-                if tracker:
-                    try:
-                        idx = tracker.index(reserved_ts)
-                        tracker[idx] = actual_ts
-                    except ValueError:
-                        tracker.append(actual_ts)
-                    tracker.sort()
-            min_interval = get_model_min_interval_s(model, self.cfg)
-            if min_interval > 0:
-                cur_allowed = self._next_allowed_ts.get((key, model), 0.0)
-                if actual_ts + min_interval > cur_allowed:
-                    self._next_allowed_ts[(key, model)] = actual_ts + min_interval
-            self._save_quota_state_unlocked()
+            self._update_call_timestamp_unlocked(key, model, reserved_ts, actual_ts)
+
+    def _other_rpm_timestamps_unlocked(
+        self, key: str, model: str, scheduled_ts: float, now: float
+    ) -> list[float]:
+        """Lấy danh sách timestamp anh em (loại đúng 1 bản sao `scheduled_ts` của luồng hiện tại) trong cửa sổ hiệu dụng."""
+        eff_window = _RPM_WINDOW_S + _RPM_WINDOW_SAFETY_S
+        cutoff = now - eff_window - 5.0
+        raw = sorted(t for t in self._model_rpm_tracker.get((key, model), []) if t > cutoff)
+        siblings: list[float] = []
+        removed_self = False
+        for ts in raw:
+            if not removed_self and abs(ts - scheduled_ts) <= 1e-9:
+                removed_self = True
+                continue
+            siblings.append(ts)
+        return siblings
+
+    def _sibling_pacing_wait_unlocked(
+        self, key: str, model: str, scheduled_ts: float, now: float
+    ) -> float:
+        """Tính thời gian phải chờ thêm dưới `_key_lock` để tôn trọng `min_interval_s` và `rpm_limit`
+        khi có slot anh em trên cùng `(key, model)` đã chạy hoặc đặt chỗ trước/tới hạn."""
+        siblings = self._other_rpm_timestamps_unlocked(key, model, scheduled_ts, now)
+        if not siblings:
+            return 0.0
+        # Chỉ xét slot anh em được đặt chỗ trước/cùng lúc với slot hiện tại hoặc đã tới hạn (<= now + 0.02),
+        # bảo đảm thứ tự tất định và tránh hai luồng nhảy cóc vô hạn qua đầu nhau.
+        blocking = [ts for ts in siblings if ts <= scheduled_ts + 1e-6 or ts <= now + 0.02]
+        if not blocking:
+            return 0.0
+        min_interval = get_model_min_interval_s(model, self.cfg)
+        rpm_limit = get_model_rpm_per_key(model, self.cfg)
+        eff_window = _RPM_WINDOW_S + _RPM_WINDOW_SAFETY_S
+        tol = min(0.02, min_interval * 0.1) if min_interval > 0 else 0.02
+        need_wait = 0.0
+        if min_interval > 0:
+            latest = blocking[-1]
+            if latest + min_interval > now + tol:
+                need_wait = max(need_wait, (latest + min_interval) - now)
+        if rpm_limit > 0:
+            recent = [ts for ts in blocking if ts > now - eff_window]
+            if len(recent) >= rpm_limit:
+                oldest_blocking = recent[len(recent) - rpm_limit]
+                if oldest_blocking + eff_window > now + 0.02:
+                    need_wait = max(need_wait, (oldest_blocking + eff_window) - now)
+        return need_wait
+
+    def _has_sibling_pacing_conflict_unlocked(
+        self, key: str, model: str, scheduled_ts: float, now_pre_call: float
+    ) -> bool:
+        """Kiểm tra ngay trước lúc gọi API xem có slot anh em nào khiến lượt gọi tại `now_pre_call`
+        vi phạm `min_interval_s` hoặc `rpm_limit` hay không (gọi trong `self._key_lock`)."""
+        siblings = self._other_rpm_timestamps_unlocked(key, model, scheduled_ts, now_pre_call)
+        if not siblings:
+            return False
+        min_interval = get_model_min_interval_s(model, self.cfg)
+        rpm_limit = get_model_rpm_per_key(model, self.cfg)
+        eff_window = _RPM_WINDOW_S + _RPM_WINDOW_SAFETY_S
+        tol = min(0.02, min_interval * 0.1) if min_interval > 0 else 0.02
+        if min_interval > 0:
+            low_bound = now_pre_call - min_interval + tol
+            high_bound = now_pre_call + 0.02
+            for ts in siblings:
+                if low_bound <= ts <= high_bound:
+                    return True
+        if rpm_limit > 0:
+            recent = [ts for ts in siblings if (now_pre_call - eff_window) < ts <= (now_pre_call + 0.02)]
+            if len(recent) >= rpm_limit:
+                return True
+        return False
 
     def _release_reserved_slot(self, key: str, model: str, reserved_ts: float) -> None:
         """Hoàn trả slot đã đặt chỗ nếu key bị đánh dấu cạn/cooldown trong lúc luồng đang ngủ chờ."""
@@ -1187,11 +2213,14 @@ class GeminiClient(BaseClient):
                 cur_allowed = self._next_allowed_ts[pair]
                 if cur_allowed <= reserved_ts + min_interval + 1e-3:
                     hist = self._model_rpm_tracker.get(pair) or []
-                    reverted = max(hist) + min_interval if hist else reserved_ts
-                    if reverted <= time.time():
+                    if not hist:
                         self._next_allowed_ts.pop(pair, None)
                     else:
-                        self._next_allowed_ts[pair] = reverted
+                        reverted = max(hist) + min_interval
+                        if reverted <= time.time():
+                            self._next_allowed_ts.pop(pair, None)
+                        else:
+                            self._next_allowed_ts[pair] = reverted
             self._save_quota_state_unlocked()
 
     def _has_available_key(self, model: str) -> bool:
@@ -1216,7 +2245,7 @@ class GeminiClient(BaseClient):
         tail = key[-4:] if key and len(key) > 6 else "***"
         return f"Key #{idx} (...{tail})"
 
-    def _gen_config(self, step: str, model_name: str = "") -> dict:
+    def _gen_config(self, step: str, model_name: str = "", *, timeout_retries: int | None = None) -> dict:
         g = self.cfg["gemini"]
         gc: dict = {}
         by_model = g.get("thinking_level_by_model") or {}
@@ -1233,6 +2262,17 @@ class GeminiClient(BaseClient):
             # (giữ flash-lite ở mức minimal mặc định trừ khi khai báo riêng trong thinking_level_by_model).
             if step_lvl and not model_name.startswith("gemini-2.") and "lite" not in (model_name or "").lower():
                 lvl = step_lvl
+        eff_to_retries = (
+            int(getattr(self._tls_timeout_retries, "value", 0) or 0)
+            if timeout_retries is None
+            else int(timeout_retries)
+        )
+        if lvl and eff_to_retries >= 1 and self.adaptive_thinking_on_timeout:
+            lvl_low = str(lvl).strip().lower()
+            if lvl_low == "high":
+                lvl = "medium"
+            elif lvl_low == "medium":
+                lvl = "low"
         if lvl and not model_name.startswith("gemini-2."):
             gc["thinking_level"] = lvl
         if g.get("max_output_tokens"):
@@ -1259,9 +2299,14 @@ class GeminiClient(BaseClient):
         return round(max(1.0, eff), 1)
 
     def _should_use_background(
-        self, eff_timeout: float | None, sdk_client, *, force_bg: bool | None = None
+        self,
+        eff_timeout: float | None,
+        sdk_client,
+        *,
+        force_bg: bool | None = None,
+        model_name: str = "",
     ) -> bool:
-        """Quyết định có dùng background=True (store=True + poll) để tránh trần 600s đồng bộ của Google hay không."""
+        """Quyết định có dùng background=True (store=True + poll) để tránh trần 600s / đứt HTTP đồng bộ hay không."""
         inter = getattr(sdk_client, "interactions", None)
         if not inter or not callable(getattr(inter, "get", None)):
             return False
@@ -1271,7 +2316,13 @@ class GeminiClient(BaseClient):
             return True
         if force_bg is not None:
             return bool(force_bg)
-        return eff_timeout is None or float(eff_timeout) >= self.background_min_timeout_s
+        if eff_timeout is None or float(eff_timeout) >= self.background_min_timeout_s:
+            return True
+        return bool(
+            model_name
+            and model_name in self.background_models
+            and float(eff_timeout) >= 60.0
+        )
 
     @staticmethod
     def _safe_cleanup_interaction(sdk_client, interaction_id: str | None, *, cancel: bool = False) -> None:
@@ -1333,6 +2384,11 @@ class GeminiClient(BaseClient):
         status = str(getattr(resp, "status", "") or "").lower()
         base_poll = max(0.01, float(self.background_poll_interval_s))
         get_transient_errs = 0
+        queued_since = time.monotonic() if status == "queued" else None
+        allow_queue_watchdog = (
+            self.background_queue_timeout_s >= 10.0
+            and (eff_timeout is None or float(eff_timeout) >= 180.0)
+        )
 
         try:
             while status in ("in_progress", "queued") and interaction_id:
@@ -1342,6 +2398,17 @@ class GeminiClient(BaseClient):
                     raise TimeoutError(
                         f"Request timed out after {eff_timeout}s waiting for background interaction."
                     )
+                if allow_queue_watchdog and status == "queued":
+                    if queued_since is None:
+                        queued_since = time.monotonic()
+                    else:
+                        queued_dur = time.monotonic() - queued_since
+                        if queued_dur >= self.background_queue_timeout_s:
+                            raise TimeoutError(
+                                f"Background interaction remained queued for {round(queued_dur, 1)}s without starting."
+                            )
+                else:
+                    queued_since = None
 
                 elapsed = time.monotonic() - t_start
                 if elapsed < 15.0:
@@ -1383,6 +2450,11 @@ class GeminiClient(BaseClient):
                     resp = sdk_client.interactions.get(id=interaction_id, timeout=float(poll_http_timeout))
                     get_transient_errs = 0
                     status = str(getattr(resp, "status", "") or "").lower()
+                    if status == "queued":
+                        if queued_since is None:
+                            queued_since = time.monotonic()
+                    else:
+                        queued_since = None
                 except Exception as get_exc:  # noqa: BLE001
                     get_low = str(get_exc).lower()
                     get_st = _status_of(get_exc)
@@ -1392,9 +2464,9 @@ class GeminiClient(BaseClient):
                         or _is_connection_error(get_exc, get_low)
                     )
                     get_transient_errs += 1
-                    if not is_get_retryable or get_transient_errs > 5:
+                    if not is_get_retryable or get_transient_errs > 10:
                         raise
-                    err_wait = min(2.0, 0.4 * get_transient_errs, base_poll if base_poll >= 0.4 else 0.1)
+                    err_wait = min(5.0, 0.5 * get_transient_errs, base_poll if base_poll >= 0.4 else 0.1)
                     if deadline_ts is not None:
                         rem = deadline_ts - time.monotonic()
                         if rem <= 0:
@@ -1466,7 +2538,7 @@ class GeminiClient(BaseClient):
         self._tls_used_background.value = False
         tls_bg = getattr(self._tls_use_background, "value", _UNSET)
         force_bg = None if tls_bg is _UNSET else bool(tls_bg)
-        if self._should_use_background(eff_timeout, client, force_bg=force_bg):
+        if self._should_use_background(eff_timeout, client, force_bg=force_bg, model_name=model_name):
             try:
                 return self._call_background(
                     client, model_name, step, system, prompt, schema, eff_timeout, get_active_cancel_event()
@@ -1552,8 +2624,13 @@ class GeminiClient(BaseClient):
         status = getattr(resp, "status", None)
         return text, usage, status
 
-    def _reserve_payload_wait(self, payload_sig: str, min_wait_s: float = 0.0) -> float:
+    def _reserve_payload_wait(
+        self, payload_sig: str, min_wait_s: float = 0.0, *, model: str | None = None
+    ) -> float:
         """Giãn nhịp tối thiểu giữa các request có nội dung giống hệt nhau để tránh vượt QPS payload trùng lặp."""
+        eff_model = model if model is not None else getattr(self._tls_payload_model, "value", None)
+        if isinstance(eff_model, object) and eff_model is _UNSET:
+            eff_model = None
         if self.backoff_max >= 2.0:
             min_gap = min(self.backoff_max, max(3.5, self.backoff_base * 1.5))
         elif self.backoff_max > 0.5:
@@ -1567,20 +2644,48 @@ class GeminiClient(BaseClient):
             if len(self._payload_next_ts) > 64:
                 cutoff = now - 120.0
                 self._payload_next_ts = {k: v for k, v in self._payload_next_ts.items() if v > cutoff}
-            p_ready = self._payload_next_ts.get(payload_sig, 0.0)
+            if len(self._payload_penalty_ts) > 64:
+                cutoff = now - 120.0
+                self._payload_penalty_ts = {k: v for k, v in self._payload_penalty_ts.items() if v > cutoff}
+            if len(self._payload_model_next_ts) > 128:
+                cutoff = now - 120.0
+                self._payload_model_next_ts = {k: v for k, v in self._payload_model_next_ts.items() if v > cutoff}
+            if len(self._payload_model_penalty_ts) > 128:
+                cutoff = now - 120.0
+                self._payload_model_penalty_ts = {k: v for k, v in self._payload_model_penalty_ts.items() if v > cutoff}
+            if eff_model:
+                pair = (payload_sig, eff_model)
+                p_ready = max(
+                    self._payload_next_ts.get(payload_sig, 0.0),
+                    self._payload_penalty_ts.get(payload_sig, 0.0),
+                    self._payload_model_next_ts.get(pair, 0.0),
+                    self._payload_model_penalty_ts.get(pair, 0.0),
+                )
+            else:
+                p_ready = max(
+                    self._payload_next_ts.get(payload_sig, 0.0),
+                    self._payload_penalty_ts.get(payload_sig, 0.0),
+                )
             earliest_start = max(now + max(0.0, min_wait_s), p_ready)
-            if min_gap > 0.0:
-                self._payload_next_ts[payload_sig] = earliest_start + min_gap
+            if min_gap > 0.0 and min_wait_s <= 0.0:
+                if eff_model:
+                    self._payload_model_next_ts[(payload_sig, eff_model)] = earliest_start + min_gap
+                else:
+                    self._payload_next_ts[payload_sig] = earliest_start + min_gap
             return max(0.0, earliest_start - now)
 
-    def _reserve_gateway_wait(self, min_wait_s: float = 0.0) -> float:
-        """Giãn nhịp toàn cục giữa các luồng và tôn trọng cooldown cổng API khi vừa gặp 429 QPS."""
+    def _reserve_gateway_wait(self, min_wait_s: float = 0.0, *, model: str | None = None) -> float:
+        """Giãn nhịp toàn cục giữa các luồng và tôn trọng cooldown cổng API/model khi vừa gặp 429 QPS."""
         if self.backoff_max <= 0.5:
             return 0.0
+        eff_model = model if model is not None else getattr(self._tls_payload_model, "value", None)
+        if eff_model is _UNSET:
+            eff_model = None
         with self._key_lock:
             now = time.time()
             base_ts = now + max(0.0, min_wait_s)
-            earliest = max(base_ts, self._global_qps_next_ts)
+            model_qps_due = self._model_qps_next_ts.get(eff_model, 0.0) if eff_model else 0.0
+            earliest = max(base_ts, self._global_qps_next_ts, model_qps_due)
             dispatch_gap = self.global_min_dispatch_interval_s if len(self._api_keys) > 1 else 0.0
             if dispatch_gap > 0.0:
                 cutoff = now - max(10.0, dispatch_gap * 2.0)
@@ -1600,8 +2705,10 @@ class GeminiClient(BaseClient):
                 earliest = t_cand
             return max(0.0, earliest - now)
 
-    def _schedule_payload_qps_backoff(self, payload_sig: str, qps_hits: int) -> float:
-        """Đặt thời gian lùi lũy thừa theo payload (kèm hạ nhiệt cổng chung) khi gặp lỗi 429 QPS."""
+    def _schedule_payload_qps_backoff(
+        self, payload_sig: str, qps_hits: int, *, model: str | None = None
+    ) -> float:
+        """Đặt thời gian lùi lũy thừa theo cặp (payload, model), kèm hạ nhiệt model & burst gate ngắn cho luồng khác."""
         if self.backoff_base <= 0:
             qps_backoff = 0.0
         elif self.backoff_max <= 0.5:
@@ -1610,20 +2717,99 @@ class GeminiClient(BaseClient):
             raw_exp = self.backoff_base * (2 ** min(max(0, qps_hits), 4))
             qps_backoff = min(self.backoff_max, raw_exp)
         else:
-            raw_exp = max(4.0, self.backoff_base * (2 ** min(max(0, qps_hits), 4)))
-            qps_backoff = min(30.0, raw_exp) + random.uniform(0.2, 1.2)
+            raw_exp = max(5.0, self.backoff_base * (2 ** min(max(0, qps_hits), 4)))
+            qps_backoff = min(35.0, raw_exp) + random.uniform(0.3, 1.2)
         if qps_backoff > 0.0:
             with self._key_lock:
                 now = time.time()
                 target = now + qps_backoff
-                if target > self._payload_next_ts.get(payload_sig, 0.0):
-                    self._payload_next_ts[payload_sig] = target
+                if model and self.backoff_max >= 2.0:
+                    pair = (payload_sig, model)
+                    if target > self._payload_model_next_ts.get(pair, 0.0):
+                        self._payload_model_next_ts[pair] = target
+                    if target > self._payload_model_penalty_ts.get(pair, 0.0):
+                        self._payload_model_penalty_ts[pair] = target
+                    brief_sig = now + min(qps_backoff, 10.0)
+                    if brief_sig > self._payload_next_ts.get(payload_sig, 0.0):
+                        self._payload_next_ts[payload_sig] = brief_sig
+                    if brief_sig > self._payload_penalty_ts.get(payload_sig, 0.0):
+                        self._payload_penalty_ts[payload_sig] = brief_sig
+                else:
+                    if target > self._payload_next_ts.get(payload_sig, 0.0):
+                        self._payload_next_ts[payload_sig] = target
+                    if target > self._payload_penalty_ts.get(payload_sig, 0.0):
+                        self._payload_penalty_ts[payload_sig] = target
                 if self.backoff_max > 0.5 and self.qps_global_cooldown_s > 0.0:
-                    global_cd = min(self.qps_global_cooldown_s, max(4.0, qps_backoff))
+                    if self.backoff_max >= 2.0:
+                        # Giữ _global_qps_next_ts ngắn (4-10s) để tránh đóng băng chéo toàn bộ các hồ sơ khác,
+                        # còn chính model vừa dính 429 QPS hạ nhiệt dài hơn (tới qps_global_cooldown_s).
+                        if self.qps_global_cooldown_s >= 5.0:
+                            global_cd = min(
+                                self.qps_global_cooldown_s,
+                                max(4.0, min(10.0, self.backoff_base * 3.0)),
+                            ) + random.uniform(0.2, 0.6)
+                        else:
+                            global_cd = self.qps_global_cooldown_s
+                        if model:
+                            model_cd = min(
+                                max(self.qps_global_cooldown_s, 15.0),
+                                max(8.0, min(self.qps_global_cooldown_s, qps_backoff)),
+                            )
+                            m_target = now + model_cd
+                            if m_target > self._model_qps_next_ts.get(model, 0.0):
+                                self._model_qps_next_ts[model] = m_target
+                    else:
+                        global_cd = min(self.qps_global_cooldown_s, max(4.0, qps_backoff))
                     g_target = now + global_cd
                     if g_target > self._global_qps_next_ts:
                         self._global_qps_next_ts = g_target
         return qps_backoff
+
+    def _touch_payload_gap_after_failure(self, payload_sig: str) -> None:
+        """Đảm bảo sau một lượt gọi lỗi (đặc biệt khi background/timeout chạy lâu làm trôi mốc đặt trước),
+        lượt thử lại kế tiếp vẫn giữ khoảng giãn nhịp tối thiểu tính từ thời điểm kết thúc lượt lỗi."""
+        if self.backoff_max < 2.0:
+            return
+        min_gap = min(self.backoff_max, max(3.5, self.backoff_base * 1.5)) + random.uniform(0.15, 0.75)
+        with self._key_lock:
+            now = time.time()
+            target = now + min_gap
+            if target > self._payload_next_ts.get(payload_sig, 0.0):
+                self._payload_next_ts[payload_sig] = target
+
+    def _differentiate_request_payload(
+        self,
+        step: str,
+        system: str,
+        prompt: str,
+        *,
+        cur_model: str,
+        key_lbl: str,
+        net_try: int,
+        attempt: int,
+        global_qps_hits: int,
+        qps_pass: int = 0,
+        log_dir: Path | None = None,
+        context: dict | None = None,
+    ) -> tuple[str, str]:
+        """Giữ nguyên sạch 100% system_instruction và prompt gốc gửi lên Gemini (không xáo trộn hoặc chèn thẻ nhân tạo)."""
+        _ = (step, cur_model, key_lbl, net_try, attempt, global_qps_hits, qps_pass, log_dir, context)
+        return (system or ""), (prompt or "")
+
+    def _is_prioritized_primary_model(self, cur_model: str, step: str | None = None) -> bool:
+        """Trả True nếu đang bật ưu tiên dùng cạn RPD model chính và `cur_model` là model đầu chuỗi của bước."""
+        if not self.prioritize_primary_model_rpd:
+            return False
+        chain = self.models_chain_for_step(step)
+        return bool(chain and cur_model == chain[0])
+
+    def _has_untried_available_key(self, model: str, tried: set[str] | None = None) -> bool:
+        """Kiểm tra còn API key nào chưa bị khóa RPD và chưa thử trong vòng hiện tại cho `model` hay không."""
+        with self._key_lock:
+            return any(
+                (k, model) not in self._exhausted and (not tried or k not in tried)
+                for k in self._api_keys
+            )
 
     def _has_non_outage_fallback_unlocked(
         self, cur_model: str, now: float, models_chain: list[str] | None = None
@@ -1655,6 +2841,34 @@ class GeminiClient(BaseClient):
                 key=lambda m: self._model_outage_until[m],
             )
             return healthy + cooling
+
+    def _compute_wait_reason_unlocked(
+        self,
+        key: str,
+        model: str,
+        payload_sig: str,
+        eff_wait_s: float,
+        rpm_wait_s: float,
+        now: float,
+    ) -> str:
+        """Phân loại nguyên nhân chờ thực tế trước khi gọi API để ghi log và hiển thị UI chính xác."""
+        if eff_wait_s < 0.5:
+            return ""
+        pair_p = max(
+            self._payload_model_penalty_ts.get((payload_sig, model), 0.0),
+            self._payload_penalty_ts.get(payload_sig, 0.0),
+        )
+        if pair_p > now + 0.25 and (pair_p - now) >= max(rpm_wait_s - 0.3, 0.25):
+            return "qps_payload"
+        qps_gate_due = max(self._global_qps_next_ts, self._model_qps_next_ts.get(model, 0.0))
+        if qps_gate_due > now + 0.25 and (qps_gate_due - now) >= max(rpm_wait_s - 0.3, 0.25):
+            return "qps_gateway"
+        if rpm_wait_s >= 0.4:
+            cd_ts = self._get_cooldown_ts_unlocked(key, model)
+            if cd_ts > now + 0.25 and (cd_ts - now) >= rpm_wait_s - 0.3:
+                return "cooldown"
+            return "rpm"
+        return "dispatch_stagger"
 
     def _raise_cancelled_log(
         self,
@@ -1699,6 +2913,9 @@ class GeminiClient(BaseClient):
         record: dict,
         log_dir: Path | None,
         log_path: Path | None,
+        *,
+        step_chain: list[str] | None = None,
+        outage_at_acquire: float = 0.0,
     ) -> tuple[str, dict, object]:
         sem = self._semaphore
         acquired_sem = False
@@ -1715,8 +2932,30 @@ class GeminiClient(BaseClient):
                     record, log_dir, log_path, t_init,
                     in_flight=False, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
                 )
-            t_call = time.time()
-            self._update_call_timestamp(cur_key, cur_model, scheduled_ts, t_call)
+            with self._key_lock:
+                self._sync_external_locks_unlocked()
+                now_pre_call = time.time()
+                cd_pre_call = self._get_cooldown_ts_unlocked(cur_key, cur_model)
+                out_pre_call = self._model_outage_until.get(cur_model, 0.0)
+                pre_call_outage = bool(
+                    self.backoff_max > 0.5
+                    and out_pre_call > outage_at_acquire
+                    and out_pre_call > now_pre_call
+                    and self._has_non_outage_fallback_unlocked(
+                        cur_model, now_pre_call, models_chain=step_chain
+                    )
+                )
+                pre_call_unusable = bool(
+                    (cur_key, cur_model) in self._exhausted
+                    or cd_pre_call > now_pre_call
+                    or self._has_sibling_pacing_conflict_unlocked(
+                        cur_key, cur_model, scheduled_ts, now_pre_call
+                    )
+                )
+                if not (pre_call_outage or pre_call_unusable):
+                    self._update_call_timestamp_unlocked(cur_key, cur_model, scheduled_ts, now_pre_call)
+            if pre_call_outage or pre_call_unusable:
+                raise _PreCallSkipped(entered_outage=pre_call_outage)
             res_box: list[tuple[str, dict, object]] = []
             exc_box: list[BaseException] = []
             used_bg_box: list[bool] = []
@@ -1806,467 +3045,1103 @@ class GeminiClient(BaseClient):
             f"{step}\0{system or ''}\0{prompt or ''}".encode("utf-8", errors="replace")
         ).hexdigest()[:24]
         step_chain = self.models_chain_for_step(step)
+        eff_qps_recovery_rounds = self.max_qps_recovery_rounds if self.backoff_max > 0.5 else 0
+        max_regional_recovery = max(0, self.max_rounds_per_model - 1) if self.max_rounds_per_model else 0
+        max_non_reg_recovery = max(6, len(step_chain) * 2)
+        qps_pass = 0
+        regional_passes_used = 0
+        non_reg_passes_used = 0
+        saw_regional_hit = False
+        storm_errors = 0
+        hit_error_cap = False
 
-        for cur_model in self._ordered_models_for_call(step):
-            check_not_cancelled(cancel_ev)
-            if not self._has_available_key(cur_model):
-                continue  # toàn bộ key đã hết RPD cho model này -> model kế tiếp
+        def _hit_storm_cap() -> bool:
+            nonlocal storm_errors, hit_error_cap
+            storm_errors += 1
+            if self.max_errors_per_call > 0 and storm_errors >= self.max_errors_per_call:
+                hit_error_cap = True
+                return True
+            return False
 
-            round_no = 1
-            tried_this_round: set[str] = set()
-            skip_model = False
-            qps_streak = 0
-            timeouts_on_model = 0
-            transient_on_model = 0
-            force_bg_next: bool | None = None
-
-            while not skip_model:
+        while True:
+            ordered_models = self._ordered_models_for_call(step)
+            saw_regional_cooldown_skip = False
+            for model_idx, cur_model in enumerate(ordered_models):
+                if hit_error_cap:
+                    break
                 check_not_cancelled(cancel_ev)
-                cur_key, cur_client, wait_s, scheduled_ts = self._acquire_paced_key_client_with_ts(
-                    cur_model, skip=tried_this_round
-                )
-                if cur_key is None:
-                    if not self._has_available_key(cur_model):
-                        break  # mọi key đã hết RPD (429) -> model kế tiếp
-                    # Đã quét hết 1 vòng pool mà chưa thành công (503 / lỗi tạm thời) -> quay lại từ đầu
-                    if self.max_rounds_per_model and round_no >= self.max_rounds_per_model:
-                        break  # tạm hạ xuống model kế tiếp cho lượt gọi này (không đánh dấu hết RPD)
-                    round_no += 1
-                    tried_this_round.clear()
-                    sleep_with_cancel(max(0.0, min(self.backoff_max, self.backoff_base)), cancel_ev)
-                    continue
+                if not self._has_available_key(cur_model):
+                    continue  # toàn bộ key đã hết RPD cho model này -> model kế tiếp
 
-                payload_wait_s = self._reserve_payload_wait(payload_sig, min_wait_s=wait_s)
-                gateway_wait_s = self._reserve_gateway_wait(min_wait_s=max(wait_s, payload_wait_s))
-                eff_wait_s = max(wait_s, payload_wait_s, gateway_wait_s)
+                round_no = 1
+                tried_this_round: set[str] = set()
+                regional_rpm_keys_this_round: set[str] = set()
+                bg_overload_keys_this_round: set[str] = set()
+                qps_keys_this_round: set[str] = set()
+                skip_model = False
+                qps_streak = 0
+                timeouts_on_model = 0
+                transient_on_model = 0
+                force_bg_next: bool | None = None
 
-                tried_this_round.add(cur_key)
-                net_try += 1
-                key_lbl = self._key_label(cur_key)
-                call_timeout = self._compute_call_timeout_s(
-                    cur_model, system, prompt, timeout_retries=timeouts_on_model
-                )
-                will_use_bg = self._should_use_background(call_timeout, cur_client, force_bg=force_bg_next)
-                call_prompt = (
-                    prompt
-                    if (global_qps_hits == 0 or self.backoff_max <= 0.5)
-                    else f"{prompt}\n\n[Phiên thử lại #{net_try} · {cur_model}]"
-                )
-                t_init = time.time()
-                record = {
-                    "step": step,
-                    "attempt": attempt,
-                    "net_try": net_try,
-                    "model": cur_model,
-                    "key_label": key_lbl,
-                    "round": round_no,
-                    "timeout_s": call_timeout,
-                    **({"background": True} if will_use_bg else {}),
-                    "started_at": datetime.now().isoformat(timespec="seconds"),
-                    "started_epoch": round(t_init, 3),
-                    "in_progress": True,
-                    "phase": "waiting_rpm" if eff_wait_s >= 0.5 else "calling_api",
-                    "wait_s": round(eff_wait_s, 1) if eff_wait_s >= 0.5 else 0,
-                    "status": "waiting" if eff_wait_s >= 0.5 else "running",
-                    "generation_config": self._gen_config(step, cur_model),
-                    "system": system,
-                    "prompt": prompt,
-                    "schema": schema,
-                }
-                log_path = write_log(log_dir, record, self._api_keys)
-
-                if eff_wait_s > 0:
+                while not skip_model:
+                    check_not_cancelled(cancel_ev)
+                    downstream_models = ordered_models[model_idx + 1:]
                     with self._key_lock:
-                        cooldown_before_wait = self._key_cooldown.get(cur_key, 0.0)
-                        outage_before_wait = self._model_outage_until.get(cur_model, 0.0)
-                    if cancel_ev is not None:
-                        if cancel_ev.wait(timeout=eff_wait_s + 0.05):
-                            self._raise_cancelled_log(
-                                record, log_dir, log_path, t_init,
-                                in_flight=False, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
+                        self._check_and_reset_cycle()
+                        now_skip_chk = time.time()
+                        should_skip_cooled = (
+                            self._should_skip_cooled_model_unlocked(
+                                cur_model, downstream_models, tried_this_round, now_skip_chk
                             )
-                    else:
-                        time.sleep(eff_wait_s + 0.05)
-                    # Trong lúc ngủ chờ, luồng khác có thể đã đánh dấu key cạn RPD, phạt cooldown mới hoặc model vào bão 503
+                            if downstream_models
+                            else False
+                        )
+                        all_regional_cooled = (
+                            False
+                            if should_skip_cooled
+                            else self._all_remaining_keys_in_regional_cooldown_unlocked(
+                                cur_model, ordered_models, model_idx, tried_this_round, now_skip_chk
+                            )
+                        )
+                        if should_skip_cooled:
+                            has_reg_reason = any(
+                                self._get_cooldown_reason_unlocked(k, cur_model) == "regional_rpm"
+                                for k in self._api_keys
+                                if (k, cur_model) not in self._exhausted
+                                and (not tried_this_round or k not in tried_this_round)
+                            )
+                            if has_reg_reason:
+                                saw_regional_cooldown_skip = True
+                        elif all_regional_cooled:
+                            saw_regional_cooldown_skip = True
+                    if should_skip_cooled or all_regional_cooled:
+                        skip_model = True
+                        break
+                    cur_key, cur_client, wait_s, scheduled_ts = self._acquire_paced_key_client_with_ts(
+                        cur_model, skip=tried_this_round
+                    )
+                    if cur_key is None:
+                        if not self._has_available_key(cur_model):
+                            break  # mọi key đã hết RPD (429) -> model kế tiếp
+                        with self._key_lock:
+                            non_exh_tried = [
+                                k for k in tried_this_round
+                                if (k, cur_model) not in self._exhausted
+                            ]
+                        all_regional_in_round = (
+                            bool(non_exh_tried)
+                            and set(non_exh_tried).issubset(regional_rpm_keys_this_round)
+                        )
+                        if all_regional_in_round:
+                            break  # toàn bộ key thử trong vòng đều gặp RPM vùng -> chuyển sang model dự phòng / vòng phục hồi
+                        all_cooled_in_round = (
+                            bool(non_exh_tried)
+                            and bool(bg_overload_keys_this_round)
+                            and set(non_exh_tried).issubset(
+                                regional_rpm_keys_this_round | bg_overload_keys_this_round | qps_keys_this_round
+                            )
+                        )
+                        if all_cooled_in_round:
+                            break  # toàn bộ key khả dụng trong vòng đều gặp 429 xử lý nền / RPM vùng / QPS -> chuyển model dự phòng ngay
+                        non_reg_tried = max(0, len(non_exh_tried) - len(regional_rpm_keys_this_round))
+                        if (
+                            self._is_prioritized_primary_model(cur_model, step)
+                            and timeouts_on_model > 0
+                            and non_reg_tried > 0
+                            and timeouts_on_model >= non_reg_tried
+                        ):
+                            break  # toàn bộ key khả dụng trong vòng đều timeout -> tạm chuyển model dự phòng cho lượt gọi này
+                        if (
+                            self._is_prioritized_primary_model(cur_model, step)
+                            and qps_streak >= 3
+                            and qps_streak >= max(1, non_reg_tried)
+                        ):
+                            break  # đã quét hết 1 vòng toàn bộ key của model chính mà vẫn bị 429 QPS -> chuyển model dự phòng / vòng phục hồi
+                        # Đã quét hết 1 vòng pool mà chưa thành công (503 / lỗi tạm thời) -> quay lại từ đầu
+                        if self.max_rounds_per_model and round_no >= self.max_rounds_per_model:
+                            break  # tạm hạ xuống model kế tiếp cho lượt gọi này (không đánh dấu hết RPD)
+                        round_no += 1
+                        tried_this_round.clear()
+                        regional_rpm_keys_this_round.clear()
+                        bg_overload_keys_this_round.clear()
+                        qps_keys_this_round.clear()
+                        sleep_with_cancel(max(0.0, min(self.backoff_max, self.backoff_base)), cancel_ev)
+                        continue
+
+                    prev_tls_pm = getattr(self._tls_payload_model, "value", _UNSET)
+                    self._tls_payload_model.value = cur_model
+                    try:
+                        payload_wait_s = self._reserve_payload_wait(payload_sig, min_wait_s=wait_s)
+                        gateway_wait_s = self._reserve_gateway_wait(min_wait_s=max(wait_s, payload_wait_s))
+                    finally:
+                        self._tls_payload_model.value = prev_tls_pm
+                    eff_wait_s = max(wait_s, payload_wait_s, gateway_wait_s)
+                    payload_reserved = wait_s <= 0.0
+
                     with self._key_lock:
-                        now_after_wait = time.time()
-                        cur_cd = self._key_cooldown.get(cur_key, 0.0)
-                        cur_outage = self._model_outage_until.get(cur_model, 0.0)
-                        entered_outage = (
-                            self.backoff_max > 0.5
-                            and cur_outage > outage_before_wait
-                            and cur_outage > now_after_wait
-                            and self._has_non_outage_fallback_unlocked(cur_model, now_after_wait, models_chain=step_chain)
-                        )
-                        became_unusable = (
+                        self._sync_external_locks_unlocked()
+                        outage_at_acquire = self._model_outage_until.get(cur_model, 0.0)
+                        now_pre_sleep = time.time()
+                        pre_sleep_cd = self._get_cooldown_ts_unlocked(cur_key, cur_model)
+                        pre_sleep_unusable = bool(
                             (cur_key, cur_model) in self._exhausted
-                            or (cur_cd > cooldown_before_wait and cur_cd > now_after_wait)
+                            or (pre_sleep_cd > scheduled_ts + 0.01 and pre_sleep_cd > now_pre_sleep)
                         )
-                    if entered_outage or became_unusable:
+                        init_wait_reason = (
+                            self._compute_wait_reason_unlocked(
+                                cur_key, cur_model, payload_sig, eff_wait_s, wait_s, now_pre_sleep
+                            )
+                            if not pre_sleep_unusable
+                            else ""
+                        )
+                    if pre_sleep_unusable:
+                        self._release_reserved_slot(cur_key, cur_model, scheduled_ts)
+                        continue
+                    if eff_wait_s > 0.0 and now_pre_sleep + eff_wait_s > scheduled_ts + 0.01:
+                        target_sched_ts = now_pre_sleep + eff_wait_s
+                        self._update_call_timestamp(cur_key, cur_model, scheduled_ts, target_sched_ts)
+                        scheduled_ts = target_sched_ts
+
+                    tried_this_round.add(cur_key)
+                    net_try += 1
+                    key_lbl = self._key_label(cur_key)
+                    call_timeout = self._compute_call_timeout_s(
+                        cur_model, system, prompt, timeout_retries=timeouts_on_model
+                    )
+                    will_use_bg = self._should_use_background(
+                        call_timeout, cur_client, force_bg=force_bg_next, model_name=cur_model
+                    )
+                    if (
+                        will_use_bg
+                        and call_timeout is not None
+                        and call_timeout >= 180.0
+                        and self.background_min_wait_s > 0.0
+                    ):
+                        bg_floor = (
+                            max(self.background_min_wait_s, 1200.0)
+                            if timeouts_on_model >= 1
+                            else self.background_min_wait_s
+                        )
+                        call_timeout = round(max(call_timeout, bg_floor), 1)
+                    t_init = time.time()
+                    record = {
+                        "step": step,
+                        "attempt": attempt,
+                        "net_try": net_try,
+                        "model": cur_model,
+                        "key_label": key_lbl,
+                        "round": round_no,
+                        "timeout_s": call_timeout,
+                        **({"background": True} if will_use_bg else {}),
+                        "started_at": datetime.now().isoformat(timespec="seconds"),
+                        "started_epoch": round(t_init, 3),
+                        "in_progress": True,
+                        "phase": "waiting_rpm" if eff_wait_s >= 0.5 else "calling_api",
+                        "wait_s": round(eff_wait_s, 1) if eff_wait_s >= 0.5 else 0,
+                        **({"wait_reason": init_wait_reason} if init_wait_reason else {}),
+                        "status": "waiting" if eff_wait_s >= 0.5 else "running",
+                        "generation_config": self._gen_config(step, cur_model, timeout_retries=timeouts_on_model),
+                        "system": system,
+                        "prompt": prompt,
+                        "schema": schema,
+                    }
+                    log_path = write_log(log_dir, record, self._api_keys)
+
+                    if eff_wait_s > 0:
+                        with self._key_lock:
+                            self._sync_external_locks_unlocked()
+                            now_before_wait = time.time()
+                            cooldown_before_wait = self._get_cooldown_ts_unlocked(cur_key, cur_model)
+                            outage_before_wait = self._model_outage_until.get(cur_model, 0.0)
+                            payload_penalty_before_wait = max(
+                                self._payload_penalty_ts.get(payload_sig, 0.0),
+                                self._payload_model_penalty_ts.get((payload_sig, cur_model), 0.0),
+                            )
+                            pre_wait_outage = bool(
+                                self.backoff_max > 0.5
+                                and outage_before_wait > outage_at_acquire
+                                and outage_before_wait > now_before_wait
+                                and self._has_non_outage_fallback_unlocked(
+                                    cur_model, now_before_wait, models_chain=step_chain
+                                )
+                            )
+                            pre_wait_unusable = bool(
+                                (cur_key, cur_model) in self._exhausted
+                                or (cooldown_before_wait > scheduled_ts + 0.01 and cooldown_before_wait > now_before_wait)
+                            )
+                        if pre_wait_outage or pre_wait_unusable:
+                            self._release_reserved_slot(cur_key, cur_model, scheduled_ts)
+                            record.update(
+                                in_progress=False,
+                                phase="done",
+                                status="skipped",
+                                action="fallback_model_outage" if pre_wait_outage else "requeue_after_wait",
+                            )
+                            write_log(log_dir, record, self._api_keys, log_path=log_path)
+                            if pre_wait_outage:
+                                skip_model = True
+                                break
+                            tried_this_round.discard(cur_key)
+                            continue
+                        total_waited_s = 0.0
+                        rem_wait_s = eff_wait_s
+                        abort_to_next_model = False
+                        abort_to_next_key = False
+                        while rem_wait_s > 0:
+                            if cancel_ev is not None:
+                                if cancel_ev.wait(timeout=rem_wait_s + 0.05):
+                                    self._raise_cancelled_log(
+                                        record, log_dir, log_path, t_init,
+                                        in_flight=False, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
+                                    )
+                            else:
+                                time.sleep(rem_wait_s + 0.05)
+                            total_waited_s += rem_wait_s
+                            # Trong lúc ngủ chờ, luồng khác có thể đã đánh dấu key cạn RPD, phạt cooldown mới,
+                            # model vào bão 503, hoặc vừa gặp 429 QPS và đẩy _global_qps_next_ts / _model_qps_next_ts ra xa hơn.
+                            with self._key_lock:
+                                self._sync_external_locks_unlocked()
+                                now_after_wait = time.time()
+                                cur_cd = self._get_cooldown_ts_unlocked(cur_key, cur_model)
+                                cur_outage = self._model_outage_until.get(cur_model, 0.0)
+                                entered_outage = (
+                                    self.backoff_max > 0.5
+                                    and cur_outage > outage_before_wait
+                                    and cur_outage > now_after_wait
+                                    and self._has_non_outage_fallback_unlocked(cur_model, now_after_wait, models_chain=step_chain)
+                                )
+                                became_unusable = (
+                                    (cur_key, cur_model) in self._exhausted
+                                    or (cur_cd > scheduled_ts + 0.01 and cur_cd > now_after_wait)
+                                )
+                                need_qps_gate_wait = 0.0
+                                need_pacing_wait = 0.0
+                                cur_payload_penalty = max(
+                                    self._payload_penalty_ts.get(payload_sig, 0.0),
+                                    self._payload_model_penalty_ts.get((payload_sig, cur_model), 0.0),
+                                )
+                                if not (entered_outage or became_unusable):
+                                    if self.backoff_max > 0.5:
+                                        qps_due = max(
+                                            self._global_qps_next_ts,
+                                            self._model_qps_next_ts.get(cur_model, 0.0),
+                                        )
+                                        if cur_payload_penalty > payload_penalty_before_wait + 0.02:
+                                            qps_due = max(qps_due, cur_payload_penalty)
+                                        if qps_due > now_after_wait + 0.02:
+                                            need_qps_gate_wait = qps_due - now_after_wait
+                                    need_pacing_wait = self._sibling_pacing_wait_unlocked(
+                                        cur_key, cur_model, scheduled_ts, now_after_wait
+                                    )
+                                aborted_qps_spiral = bool(
+                                    self.backoff_max >= 2.0
+                                    and not (entered_outage or became_unusable)
+                                    and need_qps_gate_wait > 12.0
+                                    and total_waited_s >= 10.0
+                                    and self._has_non_outage_fallback_unlocked(
+                                        cur_model, now_after_wait, models_chain=step_chain
+                                    )
+                                )
+                                if not (entered_outage or became_unusable or aborted_qps_spiral):
+                                    req_prelim_wait = max(need_qps_gate_wait, need_pacing_wait)
+                                    if req_prelim_wait > 0.0:
+                                        prelim_sched_ts = now_after_wait + req_prelim_wait
+                                        if prelim_sched_ts > scheduled_ts + 0.01:
+                                            self._update_call_timestamp_unlocked(
+                                                cur_key, cur_model, scheduled_ts, prelim_sched_ts
+                                            )
+                                            scheduled_ts = prelim_sched_ts
+                            if entered_outage or became_unusable or aborted_qps_spiral:
+                                self._release_reserved_slot(cur_key, cur_model, scheduled_ts)
+                                record.update(
+                                    in_progress=False,
+                                    phase="done",
+                                    status="skipped",
+                                    action=(
+                                        "fallback_model_outage"
+                                        if entered_outage
+                                        else ("fallback_qps_wait" if aborted_qps_spiral else "requeue_after_wait")
+                                    ),
+                                )
+                                write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                if entered_outage or aborted_qps_spiral:
+                                    abort_to_next_model = True
+                                else:
+                                    tried_this_round.discard(cur_key)
+                                    abort_to_next_key = True
+                                break
+                            if need_qps_gate_wait > 0.0 or need_pacing_wait > 0.0 or not payload_reserved:
+                                prev_tls_pm_w = getattr(self._tls_payload_model, "value", _UNSET)
+                                self._tls_payload_model.value = cur_model
+                                try:
+                                    extra_p_wait = 0.0
+                                    if not payload_reserved:
+                                        payload_reserved = True
+                                        extra_p_wait = self._reserve_payload_wait(payload_sig, min_wait_s=0.0)
+                                    req_extra_wait = max(need_qps_gate_wait, need_pacing_wait, extra_p_wait)
+                                    if req_extra_wait > 0.0:
+                                        payload_penalty_before_wait = max(payload_penalty_before_wait, cur_payload_penalty)
+                                        extra_g_wait = self._reserve_gateway_wait(min_wait_s=req_extra_wait)
+                                finally:
+                                    self._tls_payload_model.value = prev_tls_pm_w
+                                if req_extra_wait > 0.0:
+                                    rem_wait_s = max(req_extra_wait, extra_g_wait)
+                                    target_sched_ts = now_after_wait + rem_wait_s
+                                    if target_sched_ts > scheduled_ts + 0.01:
+                                        self._update_call_timestamp(cur_key, cur_model, scheduled_ts, target_sched_ts)
+                                        scheduled_ts = target_sched_ts
+                                    new_total_wait = total_waited_s + rem_wait_s
+                                    if new_total_wait >= 0.5:
+                                        with self._key_lock:
+                                            up_reason = self._compute_wait_reason_unlocked(
+                                                cur_key, cur_model, payload_sig, rem_wait_s, need_pacing_wait, now_after_wait
+                                            )
+                                        record.update(
+                                            phase="waiting_rpm",
+                                            status="waiting",
+                                            wait_s=round(new_total_wait, 1),
+                                            **({"wait_reason": up_reason} if up_reason else {}),
+                                        )
+                                        log_path = write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                    continue
+                            rem_wait_s = 0.0
+                        if abort_to_next_model:
+                            break
+                        if abort_to_next_key:
+                            continue
+
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        self._raise_cancelled_log(
+                            record, log_dir, log_path, t_init,
+                            in_flight=False, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
+                        )
+
+                    call_system, call_prompt = self._differentiate_request_payload(
+                        step,
+                        system,
+                        prompt,
+                        cur_model=cur_model,
+                        key_lbl=key_lbl,
+                        net_try=net_try,
+                        attempt=attempt,
+                        global_qps_hits=global_qps_hits,
+                        qps_pass=qps_pass,
+                        log_dir=log_dir,
+                        context=context,
+                    )
+
+                    t0 = time.time()
+                    record.update(
+                        started_at=datetime.now().isoformat(timespec="seconds"),
+                        started_epoch=round(t0, 3),
+                        in_progress=True,
+                        phase="calling_api",
+                        status="running",
+                    )
+                    log_path = write_log(log_dir, record, self._api_keys, log_path=log_path)
+
+                    used_bg = False
+                    try:
+                        prev_tls_timeout = getattr(self._tls_timeout, "value", _UNSET)
+                        prev_tls_bg = getattr(self._tls_use_background, "value", _UNSET)
+                        prev_tls_used_bg = getattr(self._tls_used_background, "value", _UNSET)
+                        prev_tls_to_retries = getattr(self._tls_timeout_retries, "value", _UNSET)
+                        prev_tls_key = getattr(self._tls_call_key, "value", _UNSET)
+                        prev_tls_hops = getattr(self._tls_api_hops, "value", _UNSET)
+                        prev_tls_ep = getattr(self._tls_hop_epochs, "value", _UNSET)
+                        self._tls_timeout.value = call_timeout
+                        self._tls_use_background.value = force_bg_next if force_bg_next is not None else _UNSET
+                        self._tls_used_background.value = False
+                        self._tls_timeout_retries.value = timeouts_on_model
+                        self._tls_call_key.value = cur_key
+                        self._tls_api_hops.value = 1
+                        self._tls_hop_epochs.value = []
+                        try:
+                            if cancel_ev is None:
+                                sem = self._semaphore
+                                with sem:
+                                    with self._key_lock:
+                                        self._sync_external_locks_unlocked()
+                                        now_pre_call = time.time()
+                                        cd_pre_call = self._get_cooldown_ts_unlocked(cur_key, cur_model)
+                                        out_pre_call = self._model_outage_until.get(cur_model, 0.0)
+                                        pre_call_outage = bool(
+                                            self.backoff_max > 0.5
+                                            and out_pre_call > outage_at_acquire
+                                            and out_pre_call > now_pre_call
+                                            and self._has_non_outage_fallback_unlocked(
+                                                cur_model, now_pre_call, models_chain=step_chain
+                                            )
+                                        )
+                                        pre_call_unusable = bool(
+                                            (cur_key, cur_model) in self._exhausted
+                                            or cd_pre_call > now_pre_call
+                                            or self._has_sibling_pacing_conflict_unlocked(
+                                                cur_key, cur_model, scheduled_ts, now_pre_call
+                                            )
+                                        )
+                                        if not (pre_call_outage or pre_call_unusable):
+                                            self._update_call_timestamp_unlocked(
+                                                cur_key, cur_model, scheduled_ts, now_pre_call
+                                            )
+                                    if pre_call_outage or pre_call_unusable:
+                                        raise _PreCallSkipped(entered_outage=pre_call_outage)
+                                    text, usage, status = self._call_once(
+                                        cur_model, step, call_system, call_prompt, schema, client=cur_client
+                                    )
+                            else:
+                                text, usage, status = self._call_once_cancellable(
+                                    cancel_ev, cur_model, step, call_system, call_prompt, schema, cur_client,
+                                    cur_key, scheduled_ts, t_init, t0, record, log_dir, log_path,
+                                    step_chain=step_chain, outage_at_acquire=outage_at_acquire,
+                                )
+                            call_hops = max(1, int(getattr(self._tls_api_hops, "value", 1) or 1))
+                            extra_hop_epochs = list(getattr(self._tls_hop_epochs, "value", []) or [])
+                        finally:
+                            used_bg = bool(getattr(self._tls_used_background, "value", False))
+                            self._tls_timeout.value = prev_tls_timeout
+                            self._tls_use_background.value = prev_tls_bg
+                            self._tls_used_background.value = prev_tls_used_bg
+                            self._tls_timeout_retries.value = prev_tls_to_retries
+                            self._tls_call_key.value = prev_tls_key
+                            self._tls_api_hops.value = prev_tls_hops
+                            self._tls_hop_epochs.value = prev_tls_ep
+                            if used_bg:
+                                record["background"] = True
+                            else:
+                                record.pop("background", None)
+                        qps_streak = 0
+                        with self._key_lock:
+                            self._idle_429_strikes.pop((cur_key, cur_model), None)
+                            self._key_zero_regional_streak.pop((cur_key, cur_model), None)
+                            self._clear_cooldown_unlocked(cur_key, model=cur_model)
+                            self._model_503_streak.pop(cur_model, None)
+                            self._model_timeout_streak.pop(cur_model, None)
+                            self._model_outage_until.pop(cur_model, None)
+                        if call_hops > 1:
+                            record["api_hops"] = call_hops
+                            record["hop_epochs"] = [round(t0, 3)] + extra_hop_epochs
+                        self._increment_rpd(cur_model, cur_key, category="ok", count=call_hops)
+                        dur = time.time() - t0
+                        record.update(
+                            in_progress=False,
+                            phase="done",
+                            duration_s=round(dur, 2),
+                            response_text=text,
+                            usage=usage,
+                            status=str(status),
+                            api_status=str(status) if status is not None else "",
+                        )
+                        if str(status or "").lower() == "incomplete" or not (text or "").strip():
+                            thought_tok = (usage or {}).get("total_thought_tokens") or 0
+                            out_tok = (usage or {}).get("total_output_tokens") or 0
+                            max_tok = (record.get("generation_config") or {}).get("max_output_tokens")
+                            if str(status or "").lower() == "incomplete" or (
+                                max_tok and (thought_tok + out_tok) >= int(max_tok)
+                            ):
+                                err_msg = (
+                                    f"Phản hồi bị cắt do chạm trần max_output_tokens={max_tok} "
+                                    f"(api_status={status}, think={thought_tok}, out={out_tok}); "
+                                    f"hãy tăng max_output_tokens hoặc giảm thinking_level"
+                                )
+                            else:
+                                err_msg = (
+                                    f"Phản hồi rỗng từ Gemini (api_status={status}, "
+                                    f"think={thought_tok}, out={out_tok})"
+                                )
+                            self._touch_payload_gap_after_failure(payload_sig)
+                            record.update(status="error", error=err_msg)
+                            write_log(log_dir, record, self._api_keys, log_path=log_path)
+                            last_exc = LLMError(err_msg)
+                            if _hit_storm_cap():
+                                skip_model = True
+                                break
+                            continue
+                        data = _parse_json(text)
+                        record["parsed_ok"] = True
+                        write_log(log_dir, record, self._api_keys, log_path=log_path)
+                        return LLMResult(data=data, text=text, usage=usage, duration_s=dur, model=cur_model)
+                    except LLMCancelledError:
+                        raise
+                    except _PreCallSkipped as skip_exc:
                         self._release_reserved_slot(cur_key, cur_model, scheduled_ts)
                         record.update(
                             in_progress=False,
                             phase="done",
                             status="skipped",
-                            action="fallback_model_outage" if entered_outage else "requeue_after_wait",
+                            action="fallback_model_outage" if skip_exc.entered_outage else "requeue_after_wait",
                         )
                         write_log(log_dir, record, self._api_keys, log_path=log_path)
-                        if entered_outage:
+                        if skip_exc.entered_outage:
+                            skip_model = True
                             break
+                        tried_this_round.discard(cur_key)
                         continue
-
-                if cancel_ev is not None and cancel_ev.is_set():
-                    self._raise_cancelled_log(
-                        record, log_dir, log_path, t_init,
-                        in_flight=False, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
-                    )
-
-                t0 = time.time()
-                record.update(
-                    started_at=datetime.now().isoformat(timespec="seconds"),
-                    started_epoch=round(t0, 3),
-                    in_progress=True,
-                    phase="calling_api",
-                    status="running",
-                )
-                log_path = write_log(log_dir, record, self._api_keys, log_path=log_path)
-
-                used_bg = False
-                try:
-                    prev_tls_timeout = getattr(self._tls_timeout, "value", _UNSET)
-                    prev_tls_bg = getattr(self._tls_use_background, "value", _UNSET)
-                    prev_tls_used_bg = getattr(self._tls_used_background, "value", _UNSET)
-                    prev_tls_key = getattr(self._tls_call_key, "value", _UNSET)
-                    prev_tls_hops = getattr(self._tls_api_hops, "value", _UNSET)
-                    prev_tls_ep = getattr(self._tls_hop_epochs, "value", _UNSET)
-                    self._tls_timeout.value = call_timeout
-                    self._tls_use_background.value = force_bg_next if force_bg_next is not None else _UNSET
-                    self._tls_used_background.value = False
-                    self._tls_call_key.value = cur_key
-                    self._tls_api_hops.value = 1
-                    self._tls_hop_epochs.value = []
-                    try:
-                        if cancel_ev is None:
-                            sem = self._semaphore
-                            with sem:
-                                t_call = time.time()
-                                self._update_call_timestamp(cur_key, cur_model, scheduled_ts, t_call)
-                                text, usage, status = self._call_once(cur_model, step, system, call_prompt, schema, client=cur_client)
-                        else:
-                            text, usage, status = self._call_once_cancellable(
-                                cancel_ev, cur_model, step, system, call_prompt, schema, cur_client,
-                                cur_key, scheduled_ts, t_init, t0, record, log_dir, log_path,
-                            )
-                        call_hops = max(1, int(getattr(self._tls_api_hops, "value", 1) or 1))
-                        extra_hop_epochs = list(getattr(self._tls_hop_epochs, "value", []) or [])
-                    finally:
-                        used_bg = bool(getattr(self._tls_used_background, "value", False))
-                        self._tls_timeout.value = prev_tls_timeout
-                        self._tls_use_background.value = prev_tls_bg
-                        self._tls_used_background.value = prev_tls_used_bg
-                        self._tls_call_key.value = prev_tls_key
-                        self._tls_api_hops.value = prev_tls_hops
-                        self._tls_hop_epochs.value = prev_tls_ep
-                        if used_bg:
-                            record["background"] = True
-                        else:
-                            record.pop("background", None)
-                    qps_streak = 0
-                    with self._key_lock:
-                        self._idle_429_strikes.pop((cur_key, cur_model), None)
-                        self._model_503_streak.pop(cur_model, None)
-                        self._model_timeout_streak.pop(cur_model, None)
-                        self._model_outage_until.pop(cur_model, None)
-                    if call_hops > 1:
-                        record["api_hops"] = call_hops
-                        record["hop_epochs"] = [round(t0, 3)] + extra_hop_epochs
-                    self._increment_rpd(cur_model, cur_key, category="ok", count=call_hops)
-                    dur = time.time() - t0
-                    record.update(
-                        in_progress=False,
-                        phase="done",
-                        duration_s=round(dur, 2),
-                        response_text=text,
-                        usage=usage,
-                        status=str(status),
-                        api_status=str(status) if status is not None else "",
-                    )
-                    if str(status or "").lower() == "incomplete" or not (text or "").strip():
-                        thought_tok = (usage or {}).get("total_thought_tokens") or 0
-                        out_tok = (usage or {}).get("total_output_tokens") or 0
-                        max_tok = (record.get("generation_config") or {}).get("max_output_tokens")
-                        if str(status or "").lower() == "incomplete" or (
-                            max_tok and (thought_tok + out_tok) >= int(max_tok)
-                        ):
-                            err_msg = (
-                                f"Phản hồi bị cắt do chạm trần max_output_tokens={max_tok} "
-                                f"(api_status={status}, think={thought_tok}, out={out_tok}); "
-                                f"hãy tăng max_output_tokens hoặc giảm thinking_level"
-                            )
-                        else:
-                            err_msg = (
-                                f"Phản hồi rỗng từ Gemini (api_status={status}, "
-                                f"think={thought_tok}, out={out_tok})"
-                            )
-                        record.update(status="error", error=err_msg)
+                    except json.JSONDecodeError as exc:
+                        qps_streak = 0
+                        self._touch_payload_gap_after_failure(payload_sig)
+                        record.update(
+                            in_progress=False,
+                            phase="done",
+                            status="error",
+                            duration_s=round(time.time() - t0, 2),
+                            error=f"JSON không hợp lệ: {exc}",
+                        )
                         write_log(log_dir, record, self._api_keys, log_path=log_path)
-                        last_exc = LLMError(err_msg)
-                        continue
-                    data = _parse_json(text)
-                    record["parsed_ok"] = True
-                    write_log(log_dir, record, self._api_keys, log_path=log_path)
-                    return LLMResult(data=data, text=text, usage=usage, duration_s=dur, model=cur_model)
-                except LLMCancelledError:
-                    raise
-                except json.JSONDecodeError as exc:
-                    qps_streak = 0
-                    record.update(
-                        in_progress=False,
-                        phase="done",
-                        status="error",
-                        duration_s=round(time.time() - t0, 2),
-                        error=f"JSON không hợp lệ: {exc}",
-                    )
-                    write_log(log_dir, record, self._api_keys, log_path=log_path)
-                    last_exc = exc
-                    continue  # thử key kế tiếp
-                except Exception as exc:  # noqa: BLE001
-                    err_str = _redact(f"{type(exc).__name__}: {exc}", self._api_keys)
-                    st_code = _status_of(exc)
-                    manual_hops_done = max(0, int(getattr(exc, "_tomtat_completed_hops", 0) or 0))
-                    exc_c_ids = _extract_continuation_ids(exc)
-                    extra_unpaced_hops = max(0, (len(exc_c_ids) - 1) - manual_hops_done) if exc_c_ids else 0
-                    if extra_unpaced_hops > 0:
-                        self._record_extra_hops(cur_key, cur_model, extra_unpaced_hops)
-                    completed_hops = max(manual_hops_done, max(0, len(exc_c_ids) - 1) if exc_c_ids else 0)
-                    if completed_hops > 0:
-                        self._increment_rpd(cur_model, cur_key, category="ok", count=completed_hops)
-                        record["completed_hops"] = completed_hops
-                        record["api_hops"] = completed_hops + 1
-                        hop_eps = getattr(exc, "_tomtat_hop_epochs", None)
-                        if isinstance(hop_eps, list) and hop_eps:
-                            record["hop_epochs"] = [round(t0, 3)] + hop_eps
-                    # Lỗi 503 (high demand), 500, 502, 504 hoặc Timeout vẫn được tính vào ước tính RPD
-                    if _error_consumes_rpd(err_str, st_code):
-                        self._increment_rpd(cur_model, cur_key, category="transient")
-                    record.update(
-                        in_progress=False,
-                        phase="done",
-                        status="error",
-                        duration_s=round(time.time() - t0, 2),
-                        error=err_str,
-                    )
-                    last_exc = exc
-                    err_lower = err_str.lower()
-                    is_quota_429 = (
-                        st_code == 429
-                        or "resource_exhausted" in err_lower
-                        or "resource has been exhausted" in err_lower
-                        or "exceeded a quota" in err_lower
-                        or "quota exceeded" in err_lower
-                        or "too_many_requests" in err_lower
-                    )
-                    if is_quota_429:
-                        if _is_payload_qps_429(err_lower):
-                            # Giới hạn QPS theo payload giống nhau trên cổng Google: KHÔNG tính strike RPD, KHÔNG khóa key
+                        last_exc = exc
+                        if _hit_storm_cap():
+                            skip_model = True
+                            break
+                        continue  # thử key kế tiếp
+                    except Exception as exc:  # noqa: BLE001
+                        err_str = _redact(f"{type(exc).__name__}: {exc}", self._api_keys)
+                        st_code = _status_of(exc)
+                        manual_hops_done = max(0, int(getattr(exc, "_tomtat_completed_hops", 0) or 0))
+                        exc_c_ids = _extract_continuation_ids(exc)
+                        extra_unpaced_hops = max(0, (len(exc_c_ids) - 1) - manual_hops_done) if exc_c_ids else 0
+                        if extra_unpaced_hops > 0:
+                            self._record_extra_hops(cur_key, cur_model, extra_unpaced_hops)
+                        completed_hops = max(manual_hops_done, max(0, len(exc_c_ids) - 1) if exc_c_ids else 0)
+                        if completed_hops > 0:
+                            self._increment_rpd(cur_model, cur_key, category="ok", count=completed_hops)
+                            record["completed_hops"] = completed_hops
+                            record["api_hops"] = completed_hops + 1
+                            hop_eps = getattr(exc, "_tomtat_hop_epochs", None)
+                            if isinstance(hop_eps, list) and hop_eps:
+                                record["hop_epochs"] = [round(t0, 3)] + hop_eps
+                        # Lỗi 503 (high demand), 500, 502, 504 hoặc Timeout vẫn được tính vào ước tính RPD
+                        if _error_consumes_rpd(err_str, st_code):
+                            self._increment_rpd(cur_model, cur_key, category="transient")
+                        record.update(
+                            in_progress=False,
+                            phase="done",
+                            status="error",
+                            duration_s=round(time.time() - t0, 2),
+                            error=err_str,
+                        )
+                        last_exc = exc
+                        err_lower = err_str.lower()
+                        is_quota_429 = (
+                            st_code == 429
+                            or "resource_exhausted" in err_lower
+                            or "resource has been exhausted" in err_lower
+                            or "exceeded a quota" in err_lower
+                            or "quota exceeded" in err_lower
+                            or "too_many_requests" in err_lower
+                        )
+                        if is_quota_429:
+                            if _is_payload_qps_429(err_lower):
+                                # Giới hạn QPS theo payload giống nhau trên cổng Google: KHÔNG tính strike RPD, KHÔNG khóa key
+                                with self._key_lock:
+                                    self._key_qps_counts[(cur_key, cur_model)] = (
+                                        self._key_qps_counts.get((cur_key, cur_model), 0) + 1
+                                    )
+                                    self._save_quota_state_unlocked()
+                                qps_streak += 1
+                                global_qps_hits += 1
+                                qps_keys_this_round.add(cur_key)
+                                self._schedule_payload_qps_backoff(payload_sig, global_qps_hits, model=cur_model)
+                                record["action"] = "backoff_payload_qps"
+                                record["qps_retry"] = qps_streak
+                                if qps_pass > 0:
+                                    record["qps_recovery_round"] = qps_pass
+                                write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                if _hit_storm_cap():
+                                    skip_model = True
+                                    break
+                                if qps_streak >= 3:
+                                    # Khi bật ưu tiên dùng hết model chính (vd gemini-4-hydrogen) và vẫn còn key chưa thử
+                                    # trong vòng này, KHÔNG nhảy xuống model thấp hơn chỉ vì 3 lần 429 QPS tạm thời;
+                                    # nhưng chặn tối đa primary_qps_cap lần/vòng (tính cả khi QPS xen kẽ nhiều lỗi nền BG429)
+                                    # để tránh quét cạn hàng chục key trong một cơn bão QPS.
+                                    primary_qps_cap = max(6, min(8, len(self._api_keys)))
+                                    combined_qps_bg = qps_streak + (len(bg_overload_keys_this_round) if len(self._api_keys) > 6 else 0)
+                                    if (
+                                        combined_qps_bg < primary_qps_cap
+                                        and self._is_prioritized_primary_model(cur_model, step)
+                                        and self._has_untried_available_key(cur_model, tried_this_round)
+                                    ):
+                                        continue
+                                    skip_model = True
+                                continue
+                            if _is_regional_rpm_429(err_lower):
+                                if _is_zero_quota_limit_token(err_lower):
+                                    # Project bị Google đặt hạn mức vùng = 0 (Warned/Restricted):
+                                    # khóa ngay toàn bộ model của key trong chu kỳ hiện tại để tránh gửi lặp vô ích.
+                                    with self._key_lock:
+                                        self._key_regional_rpm_counts[(cur_key, cur_model)] = (
+                                            self._key_regional_rpm_counts.get((cur_key, cur_model), 0) + 1
+                                        )
+                                        self._quarantine_zero_quota_key_unlocked(cur_key, cur_model, err_str)
+                                        self._save_quota_state_unlocked()
+                                    record["action"] = "mark_exhausted_rpd"
+                                    record["rate_limit_kind"] = "zero_quota_regional"
+                                    write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                    if _hit_storm_cap():
+                                        skip_model = True
+                                        break
+                                    continue
+                                # Giới hạn RPM theo vùng tạm thời ('Request limit per minute for a region', KHÔNG phải quota=0):
+                                # KHÔNG đánh dấu _exhausted và KHÔNG tăng _idle_429_strikes.
+                                # Không xóa qps_streak khi xen kẽ QPS + regional để tránh quét lặp vô hạn quá ngưỡng QPS.
+                                saw_regional_hit = True
+                                regional_rpm_keys_this_round.add(cur_key)
+                                with self._key_lock:
+                                    self._key_regional_rpm_counts[(cur_key, cur_model)] = (
+                                        self._key_regional_rpm_counts.get((cur_key, cur_model), 0) + 1
+                                    )
+                                    self._record_zero_regional_and_cooldown_unlocked(cur_key, cur_model, err_lower)
+                                    self._save_quota_state_unlocked()
+                                record["action"] = "cooldown_regional_rpm"
+                                record["rate_limit_kind"] = "regional_rpm"
+                                write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                if _hit_storm_cap():
+                                    skip_model = True
+                                    break
+                                continue
+                            if _is_transient_processing_429(err_lower):
+                                # Trong chế độ background=True, Google trả về thông điệp chung
+                                # 'RESOURCE_EXHAUSTED: There was a problem processing your request' cho cả khi
+                                # key đã hết RPD ngày (20/20) lẫn quá tải xử lý nền tạm thời.
+                                # Vì vậy phải đặt cooldown theo cặp (key, model) và đếm strike 429:
+                                # đủ 3 lần liên tiếp không thành công xen giữa sẽ khóa (key, model) trong chu kỳ ngày.
+                                # Giữ nguyên qps_streak nếu vừa xen kẽ 429 QPS để thoát xoáy QPS+BG429 đúng hạn mức.
+                                bg_overload_keys_this_round.add(cur_key)
+                                if (time.time() - t0) < 4.0:
+                                    self._touch_payload_gap_after_failure(payload_sig)
+                                with self._key_lock:
+                                    self._key_bg_429_counts[(cur_key, cur_model)] = (
+                                        self._key_bg_429_counts.get((cur_key, cur_model), 0) + 1
+                                    )
+                                    prev_strikes = self._idle_429_strikes.get((cur_key, cur_model), 0)
+                                    strikes = prev_strikes + 1
+                                    self._idle_429_strikes[(cur_key, cur_model)] = strikes
+                                    exhausted_now = strikes >= 3
+                                    if exhausted_now:
+                                        self._check_and_reset_cycle()
+                                        self._exhausted.add((cur_key, cur_model))
+                                        self._exhausted_meta[(cur_key, cur_model)] = {
+                                            "reason": "429_bg_3x",
+                                            "error": err_str[:500],
+                                            "at": datetime.now().isoformat(timespec="seconds"),
+                                        }
+                                        self._idle_429_strikes.pop((cur_key, cur_model), None)
+                                    else:
+                                        if _COOLDOWN_S > 0:
+                                            if self.backoff_max > 0.5:
+                                                cd_s = max(_COOLDOWN_S, 180.0 if strikes == 1 else 300.0)
+                                            else:
+                                                cd_s = max(_COOLDOWN_S, 65.0)
+                                        else:
+                                            cd_s = _COOLDOWN_S
+                                        self._set_cooldown(cur_key, cd_s, model=cur_model, reason="bg_overload")
+                                    self._save_quota_state_unlocked()
+                                record["action"] = "mark_exhausted_rpd" if exhausted_now else "cooldown_bg_overload"
+                                record["rate_limit_kind"] = "bg_processing_429"
+                                record["strikes_429"] = strikes
+                                write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                if _hit_storm_cap():
+                                    skip_model = True
+                                    break
+                                continue
+                            qps_streak = 0
+                            self._touch_payload_gap_after_failure(payload_sig)
+                            is_zero_quota_limit = (not _is_regional_rpm_429(err_lower)) and _is_zero_quota_limit_token(err_lower)
+                            is_explicit_daily_quota = is_zero_quota_limit or any(tok in err_lower for tok in (
+                                "per day", "per_day", "perday", "requests per day", "requestsperday",
+                                "tokensperday", "daily", "rpd", "limit: 0",
+                            ))
+                            is_explicit_rpm_quota = (not is_zero_quota_limit) and any(tok in err_lower for tok in (
+                                "per minute", "per_minute", "perminute", "requests per minute", "requestsperminute",
+                                "tokensperminute", "rpm", "tpm",
+                            ))
+                            # Với mỗi cặp (key, model), phải trả về mã 429 đủ 3 lần mới đánh dấu hết hạn mức (exhausted),
+                            # ngoại trừ trường hợp Google trả rõ 'quota_limit_value': '0' không phải RPM vùng thì loại ngay.
+                            # Nếu là lỗi RPM/TPM hoặc 429 không ghi daily (giữa môi trường thật _COOLDOWN_S>=1s) -> hạ nhiệt >= 65s để qua trọn cửa sổ 60s.
                             with self._key_lock:
-                                self._key_qps_counts[(cur_key, cur_model)] = (
-                                    self._key_qps_counts.get((cur_key, cur_model), 0) + 1
+                                cd_s = (
+                                    max(_COOLDOWN_S, 65.0)
+                                    if (
+                                        (_COOLDOWN_S > 0 and is_explicit_rpm_quota and not is_explicit_daily_quota)
+                                        or (_COOLDOWN_S >= 1.0 and not is_explicit_daily_quota)
+                                    )
+                                    else _COOLDOWN_S
                                 )
+                                cd_reason = (
+                                    "rpm" if is_explicit_rpm_quota else ("daily" if is_explicit_daily_quota else "project")
+                                )
+                                self._set_cooldown(cur_key, cd_s, model=cur_model, reason=cd_reason)
+                                prev_strikes = self._idle_429_strikes.get((cur_key, cur_model), 0)
+                                strikes = max(3, prev_strikes + 1) if is_zero_quota_limit else (prev_strikes + 1)
+                                self._idle_429_strikes[(cur_key, cur_model)] = strikes
+                                exhausted_now = strikes >= 3
+                                if exhausted_now:
+                                    self._check_and_reset_cycle()
+                                    self._exhausted.add((cur_key, cur_model))
+                                    reason_code = (
+                                        "429_daily"
+                                        if is_explicit_daily_quota
+                                        else ("429_rpm_3x" if is_explicit_rpm_quota else "429_project_3x")
+                                    )
+                                    self._exhausted_meta[(cur_key, cur_model)] = {
+                                        "reason": reason_code,
+                                        "error": err_str[:500],
+                                        "at": datetime.now().isoformat(timespec="seconds"),
+                                    }
+                                    self._idle_429_strikes.pop((cur_key, cur_model), None)
                                 self._save_quota_state_unlocked()
-                            qps_streak += 1
-                            global_qps_hits += 1
-                            self._schedule_payload_qps_backoff(payload_sig, global_qps_hits)
-                            record["action"] = "backoff_payload_qps"
-                            record["qps_retry"] = qps_streak
+                            if exhausted_now:
+                                record["action"] = "mark_exhausted_rpd"
+                            elif is_explicit_rpm_quota:
+                                record["action"] = "cooldown_rpm"
+                            elif is_explicit_daily_quota:
+                                record["action"] = "cooldown_429_strike"
+                            else:
+                                record["action"] = "cooldown_project_quota"
+                            record["strikes_429"] = strikes
                             write_log(log_dir, record, self._api_keys, log_path=log_path)
-                            if qps_streak >= 3:
+                            if _hit_storm_cap():
                                 skip_model = True
+                                break
                             continue
                         qps_streak = 0
-                        is_explicit_daily_quota = any(tok in err_lower for tok in (
-                            "per day", "per_day", "perday", "requests per day", "requestsperday",
-                            "tokensperday", "daily", "rpd", "limit: 0",
-                        ))
-                        is_explicit_rpm_quota = any(tok in err_lower for tok in (
-                            "per minute", "per_minute", "perminute", "requests per minute", "requestsperminute",
-                            "tokensperminute", "rpm", "tpm",
-                        ))
-                        # Với mỗi cặp (key, model), phải trả về mã 429 đủ 3 lần mới đánh dấu hết hạn mức (exhausted).
-                        # Nếu là lỗi RPM/TPM hoặc 429 không ghi daily (giữa môi trường thật _COOLDOWN_S>=1s) -> hạ nhiệt >= 65s để qua trọn cửa sổ 60s.
-                        with self._key_lock:
-                            cd_s = (
-                                max(_COOLDOWN_S, 65.0)
-                                if (
-                                    (_COOLDOWN_S > 0 and is_explicit_rpm_quota and not is_explicit_daily_quota)
-                                    or (_COOLDOWN_S >= 1.0 and not is_explicit_daily_quota)
-                                )
-                                else _COOLDOWN_S
-                            )
-                            self._set_cooldown(cur_key, cd_s)
-                            strikes = self._idle_429_strikes.get((cur_key, cur_model), 0) + 1
-                            self._idle_429_strikes[(cur_key, cur_model)] = strikes
-                            exhausted_now = strikes >= 3
-                            if exhausted_now:
-                                self._check_and_reset_cycle()
-                                self._exhausted.add((cur_key, cur_model))
-                                reason_code = (
-                                    "429_daily"
-                                    if is_explicit_daily_quota
-                                    else ("429_rpm_3x" if is_explicit_rpm_quota else "429_project_3x")
-                                )
-                                self._exhausted_meta[(cur_key, cur_model)] = {
-                                    "reason": reason_code,
-                                    "error": err_str[:280],
-                                    "at": datetime.now().isoformat(timespec="seconds"),
-                                }
-                                self._idle_429_strikes.pop((cur_key, cur_model), None)
-                            self._save_quota_state_unlocked()
-                        if exhausted_now:
-                            record["action"] = "mark_exhausted_rpd"
-                        elif is_explicit_rpm_quota:
-                            record["action"] = "cooldown_rpm"
-                        elif is_explicit_daily_quota:
-                            record["action"] = "cooldown_429_strike"
-                        else:
-                            record["action"] = "cooldown_project_quota"
-                        record["strikes_429"] = strikes
-                        write_log(log_dir, record, self._api_keys, log_path=log_path)
-                        continue
-                    qps_streak = 0
-                    if st_code in (401, 403) or "unauthenticated" in err_lower or "not valid" in err_lower:
-                        # Key lỗi xác thực -> loại khỏi mọi model (cả chain chung lẫn model theo bước)
-                        for m in self._all_configured_models():
-                            self._mark_exhausted(cur_key, m, reason="invalid_key", error=err_str)
-                        record["action"] = "invalid_key"
-                        write_log(log_dir, record, self._api_keys, log_path=log_path)
-                        continue
-                    if st_code == 404:
-                        record["action"] = "model_not_found"
-                        write_log(log_dir, record, self._api_keys, log_path=log_path)
-                        skip_model = True
-                        continue
-                    if _is_timeout_error(exc, err_lower, st_code):
-                        self._evict_client(cur_key)
-                        timeouts_on_model += 1
-                        dur_s = round(time.time() - t0, 2)
-                        is_server_504 = _is_server_deadline_exceeded(exc, err_lower, st_code)
-                        record["timeout_retry"] = timeouts_on_model
+                        perm_kind = _classify_permanent_key_error(err_lower, st_code)
+                        if perm_kind is not None:
+                            # Key lỗi xác thực / bị suspended -> loại khỏi mọi model & lưu disabled_keys.json vĩnh viễn qua reset 15:00 VN
+                            self._quarantine_disabled_key(cur_key, perm_kind, st_code, err_str)
+                            record["action"] = "invalid_key"
+                            record["disabled_kind"] = perm_kind
+                            write_log(log_dir, record, self._api_keys, log_path=log_path)
+                            if _hit_storm_cap():
+                                skip_model = True
+                                break
+                            continue
+                        if (time.time() - t0) < 4.0:
+                            self._touch_payload_gap_after_failure(payload_sig)
+                        if st_code == 404:
+                            record["action"] = "model_not_found"
+                            write_log(log_dir, record, self._api_keys, log_path=log_path)
+                            _hit_storm_cap()
+                            skip_model = True
+                            continue
+                        if _is_timeout_error(exc, err_lower, st_code):
+                            self._evict_client(cur_key)
+                            timeouts_on_model += 1
+                            dur_s = round(time.time() - t0, 2)
+                            is_server_504 = _is_server_deadline_exceeded(exc, err_lower, st_code)
+                            record["timeout_retry"] = timeouts_on_model
 
-                        # Nếu lỗi 504 xảy ra trên lời gọi đồng bộ ở trần ~600s hoặc đã chờ >= 480s,
-                        # chuyển ngay sang model dự phòng và hạ nhiệt model đang treo cho cả pool luồng.
-                        hit_long_wall = (dur_s >= 480.0) or (
-                            is_server_504 and (used_bg or dur_s >= 300.0 or (call_timeout is not None and call_timeout >= 540.0))
-                        )
-                        reached_retry_limit = bool(
-                            self.max_timeouts_per_model and timeouts_on_model >= self.max_timeouts_per_model
-                        )
-                        hit_timeout_outage = False
-                        if self.backoff_max > 0.5:
-                            with self._key_lock:
-                                now_to = time.time()
-                                t_streak = self._model_timeout_streak.get(cur_model, 0) + 1
-                                self._model_timeout_streak[cur_model] = t_streak
-                                should_cool = (
-                                    dur_s >= 480.0
-                                    or (
-                                        self.model_timeout_outage_threshold
-                                        and t_streak >= self.model_timeout_outage_threshold
-                                    )
+                            is_primary_priority = self._is_prioritized_primary_model(cur_model, step)
+                            untried_keys_left = self._has_untried_available_key(cur_model, tried_this_round)
+
+                            if is_primary_priority:
+                                # Ưu tiên dùng hết RPD model chính trước: KHÔNG đóng băng cả model (_model_outage_until)
+                                # và KHÔNG trượt model sau 1-2 lần timeout khi vẫn còn key khả dụng chưa thử.
+                                hit_long_wall = False
+                                reached_retry_limit = not untried_keys_left
+                                hit_timeout_outage = False
+                            else:
+                                # Chỉ xem 504 deadline_exceeded từ cổng Google là đụng tường thời gian đồng bộ;
+                                # không cắt model vì dur_s >= 480s ở timeout thường/chạy nền khi chưa đạt max_timeouts_per_model.
+                                hit_long_wall = bool(
+                                    is_server_504 and (used_bg or dur_s >= 300.0 or (call_timeout is not None and call_timeout >= 540.0))
                                 )
-                                if should_cool:
-                                    if self.model_timeout_outage_cooldown_s > 0.0:
-                                        self._model_outage_until[cur_model] = max(
-                                            self._model_outage_until.get(cur_model, 0.0),
-                                            now_to + self.model_timeout_outage_cooldown_s,
+                                reached_retry_limit = bool(
+                                    self.max_timeouts_per_model and timeouts_on_model >= self.max_timeouts_per_model
+                                )
+                                hit_timeout_outage = False
+                                if self.backoff_max > 0.5:
+                                    with self._key_lock:
+                                        now_to = time.time()
+                                        t_streak = self._model_timeout_streak.get(cur_model, 0) + 1
+                                        self._model_timeout_streak[cur_model] = t_streak
+                                        should_cool = bool(
+                                            (is_server_504 and dur_s >= 480.0)
+                                            or (
+                                                self.model_timeout_outage_threshold
+                                                and t_streak >= self.model_timeout_outage_threshold
+                                            )
                                         )
-                                    self._model_timeout_streak[cur_model] = 0
-                                    if self._has_non_outage_fallback_unlocked(
-                                        cur_model, now_to, models_chain=step_chain
-                                    ):
-                                        hit_timeout_outage = True
-                                elif (
-                                    self._model_outage_until.get(cur_model, 0.0) > now_to
-                                    and self._has_non_outage_fallback_unlocked(
-                                        cur_model, now_to, models_chain=step_chain
-                                    )
-                                ):
-                                    hit_timeout_outage = True
+                                        if should_cool:
+                                            if self.model_timeout_outage_cooldown_s > 0.0:
+                                                self._model_outage_until[cur_model] = max(
+                                                    self._model_outage_until.get(cur_model, 0.0),
+                                                    now_to + self.model_timeout_outage_cooldown_s,
+                                                )
+                                            self._model_timeout_streak[cur_model] = 0
+                                            if self._has_non_outage_fallback_unlocked(
+                                                cur_model, now_to, models_chain=step_chain
+                                            ):
+                                                hit_timeout_outage = True
+                                        elif (
+                                            self._model_outage_until.get(cur_model, 0.0) > now_to
+                                            and self._has_non_outage_fallback_unlocked(
+                                                cur_model, now_to, models_chain=step_chain
+                                            )
+                                        ):
+                                            hit_timeout_outage = True
 
-                        if hit_long_wall or reached_retry_limit or hit_timeout_outage:
-                            record["action"] = "fallback_timeout"
+                            if hit_long_wall or reached_retry_limit or hit_timeout_outage:
+                                record["action"] = "fallback_timeout"
+                                write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                _hit_storm_cap()
+                                skip_model = True
+                                continue
+                            if not used_bg and self.background_execution != "never" and (call_timeout is None or call_timeout >= 60.0):
+                                force_bg_next = True
+                            record["action"] = "next_key_timeout"
                             write_log(log_dir, record, self._api_keys, log_path=log_path)
-                            skip_model = True
+                            if _hit_storm_cap():
+                                skip_model = True
+                                break
                             continue
-                        if is_server_504 and not used_bg and self.background_execution != "never":
-                            force_bg_next = True
-                        record["action"] = "next_key_timeout"
-                        write_log(log_dir, record, self._api_keys, log_path=log_path)
-                        continue
-                    if _is_connection_error(exc, err_lower):
-                        self._evict_client(cur_key)
-                    if is_transient(exc) or st_code is None:
-                        # 503 high demand / 5xx / lỗi kết nối tạm: giãn nhịp payload, ngắt mạch khi bão 503 để bảo toàn RPD
-                        transient_on_model += 1
-                        record["transient_retry"] = transient_on_model
-                        hit_outage_breaker = False
-                        if self.backoff_max > 0.5:
-                            raw_tr = max(0.0, self.backoff_base * (1.5 ** min(max(0, transient_on_model - 1), 3)))
-                            tr_jitter = random.uniform(0.05, min(0.6, self.backoff_max * 0.25))
-                            tr_wait = min(self.backoff_max, raw_tr + tr_jitter)
-                            with self._key_lock:
-                                now_tr = time.time()
-                                if now_tr + tr_wait > self._payload_next_ts.get(payload_sig, 0.0):
-                                    self._payload_next_ts[payload_sig] = now_tr + tr_wait
-                                streak = self._model_503_streak.get(cur_model, 0) + 1
-                                self._model_503_streak[cur_model] = streak
-                                if self.model_outage_threshold and streak >= self.model_outage_threshold:
-                                    if self.model_outage_cooldown_s > 0.0:
-                                        self._model_outage_until[cur_model] = now_tr + self.model_outage_cooldown_s
-                                    self._model_503_streak[cur_model] = 0
-                                    if self._has_non_outage_fallback_unlocked(cur_model, now_tr, models_chain=step_chain):
+                        if _is_connection_error(exc, err_lower):
+                            self._evict_client(cur_key)
+                        if is_transient(exc) or st_code is None:
+                            # 503 high demand / 5xx / lỗi kết nối tạm: giãn nhịp payload, ngắt mạch khi bão 503 để bảo toàn RPD
+                            transient_on_model += 1
+                            record["transient_retry"] = transient_on_model
+                            hit_outage_breaker = False
+                            if self.backoff_max > 0.5:
+                                raw_tr = max(0.0, self.backoff_base * (1.5 ** min(max(0, transient_on_model - 1), 3)))
+                                tr_jitter = random.uniform(0.05, min(0.6, self.backoff_max * 0.25))
+                                tr_wait = min(self.backoff_max, raw_tr + tr_jitter)
+                                with self._key_lock:
+                                    now_tr = time.time()
+                                    if self.backoff_max >= 2.0:
+                                        pair_tr = (payload_sig, cur_model)
+                                        if now_tr + tr_wait > self._payload_model_next_ts.get(pair_tr, 0.0):
+                                            self._payload_model_next_ts[pair_tr] = now_tr + tr_wait
+                                    elif now_tr + tr_wait > self._payload_next_ts.get(payload_sig, 0.0):
+                                        self._payload_next_ts[payload_sig] = now_tr + tr_wait
+                                    streak = self._model_503_streak.get(cur_model, 0) + 1
+                                    self._model_503_streak[cur_model] = streak
+                                    if self.model_outage_threshold and streak >= self.model_outage_threshold:
+                                        if self.model_outage_cooldown_s > 0.0:
+                                            self._model_outage_until[cur_model] = now_tr + self.model_outage_cooldown_s
+                                        self._model_503_streak[cur_model] = 0
+                                        if self._has_non_outage_fallback_unlocked(cur_model, now_tr, models_chain=step_chain):
+                                            hit_outage_breaker = True
+                                    elif (
+                                        self._model_outage_until.get(cur_model, 0.0) > now_tr
+                                        and self._has_non_outage_fallback_unlocked(cur_model, now_tr, models_chain=step_chain)
+                                    ):
                                         hit_outage_breaker = True
-                                elif (
-                                    self._model_outage_until.get(cur_model, 0.0) > now_tr
-                                    and self._has_non_outage_fallback_unlocked(cur_model, now_tr, models_chain=step_chain)
-                                ):
-                                    hit_outage_breaker = True
-                        if hit_outage_breaker:
-                            record["action"] = "fallback_model_outage"
+                            if hit_outage_breaker:
+                                record["action"] = "fallback_model_outage"
+                                write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                _hit_storm_cap()
+                                skip_model = True
+                                continue
+                            if self.max_transient_per_model and transient_on_model >= self.max_transient_per_model:
+                                record["action"] = "fallback_transient"
+                                write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                _hit_storm_cap()
+                                skip_model = True
+                                continue
+                            record["action"] = "next_key"
                             write_log(log_dir, record, self._api_keys, log_path=log_path)
-                            skip_model = True
+                            if _hit_storm_cap():
+                                skip_model = True
+                                break
                             continue
-                        if self.max_transient_per_model and transient_on_model >= self.max_transient_per_model:
-                            record["action"] = "fallback_transient"
-                            write_log(log_dir, record, self._api_keys, log_path=log_path)
-                            skip_model = True
-                            continue
-                        record["action"] = "next_key"
+                        # Lỗi không thể thử lại (vd 400) -> sẽ lặp lại trên mọi key, chuyển sang model kế tiếp
+                        record["action"] = "next_model"
                         write_log(log_dir, record, self._api_keys, log_path=log_path)
-                        continue
-                    # Lỗi không thể thử lại (vd 400) -> sẽ lặp lại trên mọi key, chuyển sang model kế tiếp
-                    record["action"] = "next_model"
-                    write_log(log_dir, record, self._api_keys, log_path=log_path)
-                    skip_model = True
+                        _hit_storm_cap()
+                        skip_model = True
+
+            if hit_error_cap:
+                break
+
+            # Nếu kết thúc 1 vòng chuỗi model mà lỗi cuối là 429 QPS tạm thời và vẫn còn key khả dụng,
+            # không bỏ cuộc dừng file ngay mà tiếp tục vòng phục hồi QPS sau khi hạ nhiệt cổng chung.
+            can_recover_qps = (
+                qps_pass < eff_qps_recovery_rounds
+                and global_qps_hits > 0
+                and (self.backoff_max < 2.0 or global_qps_hits < 16)
+                and last_exc is not None
+                and _is_payload_qps_429(str(last_exc).lower())
+                and any(self._has_available_key(m) for m in step_chain)
+            )
+            if can_recover_qps:
+                qps_pass += 1
+                check_not_cancelled(cancel_ev)
+                if self.backoff_max >= 2.0:
+                    rec_wait = (
+                        min(max(self.qps_global_cooldown_s, 15.0), max(12.0, 12.0 * qps_pass))
+                        + random.uniform(1.0, 3.0)
+                    )
+                else:
+                    rec_wait = min(self.backoff_max, max(0.15, self.qps_global_cooldown_s))
+                with self._key_lock:
+                    now_rec = time.time()
+                    rec_target = now_rec + rec_wait
+                    g_rec_target = now_rec + min(rec_wait, 10.0) if self.backoff_max >= 2.0 else rec_target
+                    if g_rec_target > self._global_qps_next_ts:
+                        self._global_qps_next_ts = g_rec_target
+                    if rec_target > self._payload_next_ts.get(payload_sig, 0.0):
+                        self._payload_next_ts[payload_sig] = rec_target
+                    if rec_target > self._payload_penalty_ts.get(payload_sig, 0.0):
+                        self._payload_penalty_ts[payload_sig] = rec_target
+                    for m_rec_qps in step_chain:
+                        pair_q = (payload_sig, m_rec_qps)
+                        if rec_target > self._payload_model_next_ts.get(pair_q, 0.0):
+                            self._payload_model_next_ts[pair_q] = rec_target
+                        if rec_target > self._payload_model_penalty_ts.get(pair_q, 0.0):
+                            self._payload_model_penalty_ts[pair_q] = rec_target
+                sleep_with_cancel(rec_wait, cancel_ev)
+                continue
+
+            is_reg_exc = (
+                last_exc is not None
+                and _is_regional_rpm_429(str(last_exc).lower())
+                and not _is_zero_quota_limit_token(str(last_exc).lower())
+            )
+            if is_reg_exc:
+                saw_regional_hit = True
+            can_recover_regional = (
+                regional_passes_used < max_regional_recovery
+                and (is_reg_exc or saw_regional_cooldown_skip)
+                and any(self._has_available_key(m) for m in step_chain)
+            )
+            if can_recover_regional:
+                check_not_cancelled(cancel_ev)
+                with self._key_lock:
+                    now_rec = time.time()
+                    earliest_reg: float | None = None
+                    earliest_other_strike: float | None = None
+                    earliest_any: float | None = None
+                    for m_rec in step_chain:
+                        for k_rec in self._api_keys:
+                            if (k_rec, m_rec) in self._exhausted:
+                                continue
+                            rts = self._earliest_ready_ts_unlocked(k_rec, m_rec, now_rec)
+                            if earliest_any is None or rts < earliest_any:
+                                earliest_any = rts
+                            cd_ts = self._get_cooldown_ts_unlocked(k_rec, m_rec)
+                            cd_reason = self._get_cooldown_reason_unlocked(k_rec, m_rec)
+                            if cd_ts > now_rec and cd_reason == "regional_rpm":
+                                if earliest_reg is None or rts < earliest_reg:
+                                    earliest_reg = rts
+                            elif cd_ts > now_rec or self._idle_429_strikes.get((k_rec, m_rec), 0) > 0:
+                                if earliest_other_strike is None or rts < earliest_other_strike:
+                                    earliest_other_strike = rts
+
+                    wake_non_regional = (
+                        earliest_reg is not None
+                        and earliest_other_strike is not None
+                        and earliest_other_strike < earliest_reg - 1.0
+                        and non_reg_passes_used < max_non_reg_recovery
+                    )
+                    if wake_non_regional:
+                        non_reg_passes_used += 1
+                        target_ready = earliest_other_strike
+                    else:
+                        regional_passes_used += 1
+                        target_ready = earliest_reg if earliest_reg is not None else earliest_any
+                    cd_wait = (
+                        max(0.0, (target_ready - now_rec) + 0.05)
+                        if (target_ready is not None and target_ready > now_rec)
+                        else 0.0
+                    )
+                base_wait = max(0.0, min(self.backoff_max, self.backoff_base))
+                sleep_with_cancel(max(base_wait, cd_wait), cancel_ev)
+                continue
+            break
+
+        with self._key_lock:
+            now_err = time.time()
+            has_regional_cd_remaining = any(
+                (k_err, m_err) not in self._exhausted
+                and self._get_cooldown_reason_unlocked(k_err, m_err) == "regional_rpm"
+                and self._get_cooldown_ts_unlocked(k_err, m_err) > now_err
+                for m_err in step_chain
+                for k_err in self._api_keys
+            )
+            has_bg_cd_remaining = any(
+                (k_err, m_err) not in self._exhausted
+                and self._get_cooldown_reason_unlocked(k_err, m_err) == "bg_overload"
+                and self._get_cooldown_ts_unlocked(k_err, m_err) > now_err
+                for m_err in step_chain
+                for k_err in self._api_keys
+            )
+            has_any_avail = any(
+                (k_err, m_err) not in self._exhausted
+                for m_err in step_chain
+                for k_err in self._api_keys
+            )
 
         if last_exc is None:
+            if saw_regional_cooldown_skip or has_regional_cd_remaining:
+                raise LLMError(
+                    f"Gọi Gemini thất bại ở bước {step}: Mọi API key khả dụng trên các model ({', '.join(step_chain)}) "
+                    f"đều đang trong thời gian hạ nhiệt do giới hạn RPM theo vùng 'Request limit per minute for a region' "
+                    f"— đây KHÔNG phải hết RPD ngày; hãy đợi qua cửa sổ 60s hoặc dùng key/region khác."
+                )
+            if has_bg_cd_remaining:
+                raise LLMError(
+                    f"Gọi Gemini thất bại ở bước {step}: Mọi API key khả dụng trên các model ({', '.join(step_chain)}) "
+                    f"đều đang tạm hạ nhiệt sau lỗi 429 xử lý nền (nghi hết RPD hoặc quá tải nền); hãy đợi vài phút rồi thử lại hoặc kiểm tra bảng RPD."
+                )
+            if not has_any_avail:
+                with self._key_lock:
+                    reasons_in_chain = [
+                        (self._exhausted_meta.get((k_err, m_err)) or {}).get("reason")
+                        for m_err in step_chain
+                        for k_err in self._api_keys
+                    ]
+                has_manual_blk = any(r in ("manual_key", "manual_pair") for r in reasons_in_chain)
+                all_manual_or_dis = bool(reasons_in_chain) and all(
+                    r in ("manual_key", "manual_pair", "invalid_key") for r in reasons_in_chain
+                )
+                if has_manual_blk and all_manual_or_dis:
+                    raise LLMError(
+                        f"Gọi Gemini thất bại ở bước {step}: Tất cả {len(self._api_keys)} API key trên các model "
+                        f"({', '.join(step_chain)}) đều đang bị khóa thủ công hoặc vô hiệu hóa — không key nào được phép gọi Google API. "
+                        f"Hãy mở khóa trong bảng RPD nếu muốn tiếp tục."
+                    )
             raise LLMError(
                 f"Gọi Gemini thất bại ở bước {step}: Tất cả {len(self._api_keys)} API key đều đã hết RPD (429) hoặc liên tục quá tải (503) "
                 f"trên mọi model ({', '.join(step_chain)}). Vui lòng thử lại sau hoặc chờ tới 15:00 giờ VN (reset hạn mức)."
             )
         msg = _redact(f"{type(last_exc).__name__}: {last_exc}", self._api_keys)
         st = _status_of(last_exc)
+        perm_kind_final = _classify_permanent_key_error(msg.lower(), st)
         hint = ""
-        if st in (401, 403):
+        if perm_kind_final in ("suspended_sa", "suspended_project"):
+            hint = (
+                " (API key / Service account hoặc Project Google Cloud đã bị Google vô hiệu hóa/tạm ngưng; "
+                "đã tự cách ly vĩnh viễn khỏi pool — vui lòng kiểm tra AI Studio / xóa key chết khỏi api_keys.txt)"
+            )
+        elif st in (401, 403) or perm_kind_final == "invalid_key":
             hint = " (kiểm tra GEMINI_API_KEY và quyền truy cập model)"
         elif st == 402:
             hint = " (Hết số dư tiền nạp trước trên Google AI Studio; vui lòng nạp thêm tiền tại https://ai.studio/projects hoặc https://ai.google.dev/gemini-api/docs/billing#prepay)"
         elif st == 404:
             step_primary = step_chain[0] if step_chain else self.model
             hint = f" (model '{step_primary}' không tồn tại hoặc tài khoản chưa được dùng; đổi gemini.model trong config.yaml)"
-        elif st == 429:
-            if _is_payload_qps_429(msg.lower()):
+        elif (
+            st == 429
+            or _is_regional_rpm_429(msg.lower())
+            or _is_payload_qps_429(msg.lower())
+        ):
+            low_msg = msg.lower()
+            if _is_payload_qps_429(low_msg):
                 hint = " (Google đang giới hạn QPS do nội dung prompt giống nhau được gửi liên tiếp; hãy đợi vài giây rồi thử lại — RPD các key KHÔNG bị khóa)"
+            elif _is_regional_rpm_429(low_msg):
+                if _is_zero_quota_limit_token(low_msg):
+                    hint = (
+                        " (project của API key đang bị Google đặt quota vùng = 0 / nghi Warned hoặc Restricted; "
+                        "đã tự khóa key trong chu kỳ — hãy xóa key khỏi api_keys.txt hoặc kiểm tra AI Studio)"
+                    )
+                else:
+                    hint = " (Google đang giới hạn RPM theo vùng 'Request limit per minute for a region' trên các key đã thử — đây KHÔNG phải hết RPD ngày; hãy đợi qua cửa sổ 60s hoặc dùng key/region khác)"
+            elif _is_transient_processing_429(low_msg):
+                hint = " (Google trả lỗi 429 khi xử lý tác vụ chạy nền 'There was a problem processing your request' — thường do key đã hết RPD ngày hoặc hệ thống nền đang quá tải; đủ 3 lần liên tiếp key sẽ tự động khóa đến 15:00 giờ VN)"
+            elif has_any_avail and (saw_regional_cooldown_skip or has_regional_cd_remaining or saw_regional_hit):
+                hint = " (Google đang giới hạn RPM theo vùng 'Request limit per minute for a region' trên các key còn lại — đây KHÔNG phải hết RPD ngày; hãy đợi qua cửa sổ 60s hoặc dùng key/region khác)"
             else:
                 hint = " (mọi key đều đã hết RPD trên mọi model; chờ tới 15:00 giờ VN (reset hạn mức) hoặc thêm key mới)"
         elif _is_timeout_error(last_exc, msg.lower(), st):
@@ -2274,4 +4149,6 @@ class GeminiClient(BaseClient):
                 " (mọi model đã thử đều vượt quá thời gian chờ phản hồi hoặc gặp giới hạn 504 từ Google; "
                 "hãy kiểm tra kết nối mạng, giữ background_execution: auto hoặc thử lại sau khi máy chủ bớt nghẽn)"
             )
+        if hit_error_cap:
+            hint = f"{hint} (đã dừng sớm sau {storm_errors} lỗi thử lại theo giới hạn max_errors_per_call)"
         raise LLMError(f"Gọi Gemini thất bại ở bước {step}: {msg}{hint}")

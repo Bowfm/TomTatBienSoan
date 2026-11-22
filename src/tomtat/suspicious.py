@@ -3,8 +3,24 @@ from __future__ import annotations
 
 from .checks.suspicious import (
     BANK_KEYWORDS,
+    SUSPICIOUS_DECISION_INVALID,
+    SUSPICIOUS_DECISION_PENDING,
+    SUSPICIOUS_DECISION_VALID,
     VI_STOPWORDS,
     check_suspicious_document,
+    normalize_suspicious_decision,
+    resolve_suspicious_status,
+    sync_suspicious_state,
 )
 
-__all__ = ["BANK_KEYWORDS", "VI_STOPWORDS", "check_suspicious_document"]
+__all__ = [
+    "BANK_KEYWORDS",
+    "SUSPICIOUS_DECISION_INVALID",
+    "SUSPICIOUS_DECISION_PENDING",
+    "SUSPICIOUS_DECISION_VALID",
+    "VI_STOPWORDS",
+    "check_suspicious_document",
+    "normalize_suspicious_decision",
+    "resolve_suspicious_status",
+    "sync_suspicious_state",
+]

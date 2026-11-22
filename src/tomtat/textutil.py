@@ -48,7 +48,32 @@ _WIN_PATH_RE = re.compile(
     r"(?:\\(?:[^\s\\.,;)\"'”’]+(?:\.[^\s\\.,;)\"'”’]+)*|\.\.?))+(?<!\.)"
 )
 _ESCAPE_SEQ_RE = re.compile(r"\\+(?:r\\+n|n\\+r|[nrt])")
+_UNICODE_CTRL_ESC_RE = re.compile(r"\\+u(?:000[aAdD9]|00[aA]0|202[89])")
 _SOURCE_BSLASH_TOK_RE = re.compile(r"\\+[A-Za-z]+")
+_NAMED_HTML_ENTITIES: dict[str, str] = {
+    "newline": "\n",
+    "tab": " ",
+    "nbsp": " ",
+    "amp": "&",
+    "lt": "<",
+    "gt": ">",
+    "quot": '"',
+    "apos": "'",
+    "ndash": "–",
+    "mdash": "—",
+    "hellip": "…",
+    "lsquo": "‘",
+    "rsquo": "’",
+    "ldquo": "“",
+    "rdquo": "”",
+}
+_HTML_ENTITY_RE = re.compile(
+    r"&(?:#(?P<dec>\d{1,7})|#[xX](?P<hex>[0-9a-fA-F]{1,6})"
+    r"|(?P<name>newline|tab|nbsp|amp|lt|gt|quot|apos|ndash|mdash|hellip|lsquo|rsquo|ldquo|rdquo));",
+    re.IGNORECASE,
+)
+_HTML_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_SPACE_SENTINEL = "\uf8ffTOMTAT_SP\uf8ff"
 
 
 def configure(abbreviations: Iterable[str] | None = None,
@@ -97,8 +122,33 @@ def _is_real_windows_path(cand: str) -> bool:
     return False
 
 
+def _decode_html_entity(m: re.Match[str]) -> str | None:
+    """Giải mã thực thể HTML/XML an toàn (điều khiển dòng/khoảng trắng và ký tự in được)."""
+    name = m.group("name")
+    if name is not None:
+        key = name.lower()
+        if key in ("tab", "nbsp"):
+            return _SPACE_SENTINEL
+        return _NAMED_HTML_ENTITIES.get(key)
+    dec = m.group("dec")
+    hx = m.group("hex")
+    try:
+        cp = int(dec, 10) if dec is not None else int(hx, 16)
+    except (TypeError, ValueError):
+        return None
+    if cp == 13:
+        return "\r"
+    if cp in (10, 0x2028, 0x2029):
+        return "\n"
+    if cp in (9, 160):
+        return _SPACE_SENTINEL
+    if 32 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) and not (0x7F <= cp <= 0x9F):
+        return chr(cp)
+    return None
+
+
 def _mask_protected_escapes(text: str, preserve_source: str | None = None) -> tuple[str, list[str]]:
-    """Tạm ẩn đường dẫn Windows/UNC và các token backslash vốn có trong văn bản gốc."""
+    """Tạm ẩn đường dẫn Windows/UNC và các token thoát/thực thể HTML/thẻ <br> vốn có trong văn bản gốc."""
     protected: list[str] = []
 
     def _stash(val: str) -> str:
@@ -107,44 +157,104 @@ def _mask_protected_escapes(text: str, preserve_source: str | None = None) -> tu
         return f"\uf8ffTOMTAT_ESC_{idx}\uf8ff"
 
     masked = _WIN_PATH_RE.sub(lambda m: _stash(m.group(0)) if _is_real_windows_path(m.group(0)) else m.group(0), text)
-    if preserve_source and "\\" in preserve_source:
+    if preserve_source:
         src_n = nfc(preserve_source)
-        src_tokens = set(_SOURCE_BSLASH_TOK_RE.findall(src_n))
-        if src_tokens:
-            masked = _SOURCE_BSLASH_TOK_RE.sub(
-                lambda m: _stash(m.group(0)) if m.group(0) in src_tokens else m.group(0),
-                masked,
-            )
+        if "\\" in src_n:
+            src_u_tokens = {m.group(0).lower() for m in _UNICODE_CTRL_ESC_RE.finditer(src_n)}
+            if src_u_tokens:
+                masked = _UNICODE_CTRL_ESC_RE.sub(
+                    lambda m: _stash(m.group(0)) if m.group(0).lower() in src_u_tokens else m.group(0),
+                    masked,
+                )
+            src_without_u = _UNICODE_CTRL_ESC_RE.sub("", src_n)
+            src_tokens = set(_SOURCE_BSLASH_TOK_RE.findall(src_without_u))
+            if src_tokens:
+                masked = _SOURCE_BSLASH_TOK_RE.sub(
+                    lambda m: _stash(m.group(0)) if m.group(0) in src_tokens else m.group(0),
+                    masked,
+                )
+        if "&" in src_n:
+            src_entities = {m.group(0).lower() for m in _HTML_ENTITY_RE.finditer(src_n)}
+            if src_entities:
+                masked = _HTML_ENTITY_RE.sub(
+                    lambda m: _stash(m.group(0)) if m.group(0).lower() in src_entities else m.group(0),
+                    masked,
+                )
+        if "<" in src_n:
+            src_brs = {re.sub(r"\s+", "", m.group(0).lower()) for m in _HTML_BR_RE.finditer(src_n)}
+            if src_brs:
+                masked = _HTML_BR_RE.sub(
+                    lambda m: _stash(m.group(0)) if re.sub(r"\s+", "", m.group(0).lower()) in src_brs else m.group(0),
+                    masked,
+                )
     return masked, protected
 
 
 def find_literal_escapes(text: str | None, *, preserve_source: str | None = None) -> list[str]:
-    """Tìm các chuỗi thoát điều khiển viết thô (`\\n`, `\\r`, `\\t`) còn sót trong văn bản."""
+    """Tìm các chuỗi thoát điều khiển (`\\n`, `\\r`, `\\t`, `\\u000a`), thực thể HTML/XML (`&#10;`, `&amp;`...)
+    hoặc thẻ `<br>` viết thô còn sót trong văn bản."""
     s = nfc(text)
-    if "\\" not in s:
+    if "\\" not in s and "&" not in s and "<" not in s:
         return []
     masked, _ = _mask_protected_escapes(s, preserve_source=preserve_source)
     found: list[str] = []
-    for m in _ESCAPE_SEQ_RE.finditer(masked):
-        raw = m.group(0)
-        # Rút gọn nhiều dấu gạch chéo liên tiếp về dạng chuẩn dễ đọc để báo lỗi
-        norm_tok = re.sub(r"\\+", r"\\", raw)
-        if norm_tok not in found:
-            found.append(norm_tok)
+
+    def _add(tok: str) -> None:
+        if tok not in found:
+            found.append(tok)
+
+    if "\\" in masked:
+        for m in _ESCAPE_SEQ_RE.finditer(masked):
+            _add(re.sub(r"\\+", r"\\", m.group(0)))
+        for m in _UNICODE_CTRL_ESC_RE.finditer(masked):
+            _add(re.sub(r"\\+", r"\\", m.group(0)))
+    if "&" in masked:
+        for m in _HTML_ENTITY_RE.finditer(masked):
+            if _decode_html_entity(m) is not None:
+                _add(m.group(0))
+    if "<" in masked:
+        for m in _HTML_BR_RE.finditer(masked):
+            _add(m.group(0))
     return found
 
 
 def unescape_escaped_newlines(text: str | None, *, preserve_source: str | None = None) -> str:
-    """Chuyển chuỗi `\\n` / `\\r\\n` / `\\r` viết thô (do LLM double-escape trong JSON) thành xuống dòng thực."""
-    s = nfc(text).replace("\r\n", "\n").replace("\r", "\n")
-    if "\\" not in s:
+    """Chuyển chuỗi `\\n`/`\\r\\n`/`\\t`/`\\u000a`, thực thể HTML/XML (`&#10;`, `&#13;`, `&#x0A;`, `&nbsp;`, `&amp;`...)
+    và thẻ `<br>` viết thô (do LLM encode trong JSON) thành ký tự/xuống dòng thực sự."""
+    s = (
+        nfc(text)
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\u2028", "\n")
+        .replace("\u2029", "\n")
+    )
+    if "\\" not in s and "&" not in s and "<" not in s:
         s = re.sub(r"[ \t]*\n[ \t]*", "\n", s)
         s = re.sub(r"\n{3,}", "\n\n", s)
         return s.strip()
 
     masked, protected = _mask_protected_escapes(s, preserve_source=preserve_source)
-    masked = re.sub(r"\\+r\\+n|\\+n\\+r|\\+r|\\+n", "\n", masked)
-    masked = re.sub(r"[ ]*\\+t[ ]*", " ", masked)
+    if "\\" in masked:
+        masked = re.sub(r"\\+r\\+n|\\+n\\+r|\\+r|\\+n", "\n", masked)
+        masked = re.sub(r"\\+u000[dD]\\+u000[aA]|\\+u000[aAdD]|\\+u202[89]", "\n", masked)
+        masked = re.sub(r"[ ]*(?:\\+t|\\+u0009|\\+u00[aA]0)[ ]*", " ", masked)
+    if "&" in masked:
+        def _repl_entity(m: re.Match[str]) -> str:
+            decoded = _decode_html_entity(m)
+            return decoded if decoded is not None else m.group(0)
+
+        for _ in range(2):
+            if "&" not in masked:
+                break
+            nxt = _HTML_ENTITY_RE.sub(_repl_entity, masked)
+            if nxt == masked:
+                break
+            masked = nxt
+    if "<" in masked:
+        masked = _HTML_BR_RE.sub("\n", masked)
+    if _SPACE_SENTINEL in masked:
+        masked = re.sub(rf"[ ]*{re.escape(_SPACE_SENTINEL)}[ ]*", " ", masked)
+    masked = masked.replace("\r\n", "\n").replace("\r", "\n")
     for idx, orig in enumerate(protected):
         masked = masked.replace(f"\uf8ffTOMTAT_ESC_{idx}\uf8ff", orig)
     masked = re.sub(r"[ \t]*\n[ \t]*", "\n", masked)

@@ -1,5 +1,6 @@
 // Quản lý khung soạn thảo: hiển thị văn bản, chọn câu, kiểm tra cơ học, lưu nháp, chạy lại AI, duyệt xuất
 import {
+  deleteFiles,
   isApprovedStatus,
   loadFileList,
   pendingFiles,
@@ -16,16 +17,20 @@ import { isStemBusy, isStemQueued, isStemRunning, store } from "./state.js";
 import { $, api, escapeHtml, showToast, withPreservedScroll } from "./utils.js";
 
 let checkTimer = null;
+let _autoSaveSeq = 0;
 let _previewVersionHandler = null;
 let _ensureTrackingHandler = null;
 let _lastRenderedStem = null;
+let _selectFileReqSeq = 0;
 
 export const STEP_NAMES_VI = {
   inspect: "Đọc cấu trúc",
   label: "Gán nhãn",
   extract: "Trích chọn",
   extract_abstract: "Trích chọn & Biên soạn",
+  from_extract: "Từ Trích chọn → hết",
   abstract: "Biên soạn",
+  from_abstract: "Từ Biên soạn → hết",
   judge: "Chấm G-Eval",
   all: "Chạy lại cả bài",
 };
@@ -41,7 +46,9 @@ export const VERSION_SOURCE_VI = {
   "ai:label": "🤖 AI gán nhãn",
   "ai:extract": "🤖 AI trích chọn",
   "ai:extract_abstract": "🤖 AI trích chọn & biên soạn",
+  "ai:from_extract": "🤖 AI từ trích chọn → hết",
   "ai:abstract": "🤖 AI biên soạn",
+  "ai:from_abstract": "🤖 AI từ biên soạn → hết",
   "ai:judge": "🤖 AI chấm G-Eval",
   user: "👤 Lưu thủ công",
   approve: "✅ Đã duyệt",
@@ -163,8 +170,20 @@ export function computePrevRollbackTarget() {
 export async function selectFile(stem, opts = {}) {
   if (!stem) return;
   clearTimeout(checkTimer);
+  ++_autoSaveSeq;
+  const reqSeq = ++_selectFileReqSeq;
+  const prevStem = store.CURRENT_STEM;
+  if (!opts.onlyIfCurrent && !opts.silent) {
+    store.CURRENT_STEM = stem;
+    if (!opts.skipSidebarRender) {
+      syncActiveFileItem();
+    }
+  }
   try {
     const data = await api(`/api/file/${encodeURIComponent(stem)}`);
+    if (reqSeq !== _selectFileReqSeq) {
+      return;
+    }
     if (opts.onlyIfCurrent && store.CURRENT_STEM && store.CURRENT_STEM !== stem) {
       return;
     }
@@ -180,6 +199,12 @@ export async function selectFile(stem, opts = {}) {
     }
     renderEditor(data.versions || []);
   } catch (err) {
+    if (reqSeq === _selectFileReqSeq && !opts.onlyIfCurrent && !opts.silent && prevStem && prevStem !== stem) {
+      store.CURRENT_STEM = prevStem;
+      if (!opts.skipSidebarRender) {
+        syncActiveFileItem();
+      }
+    }
     if (!opts.silent) {
       showToast(err.message, true);
     }
@@ -221,21 +246,28 @@ function buildStalePromptHtml(staleSteps, staleReason, isRunning) {
   const hasJudge = staleSteps.includes("judge");
   const reasonPrefix = staleReason ? `${escapeHtml(staleReason)}. ` : "";
   const disAttr = isRunning ? "disabled" : "";
+  const styleVal = (
+    ($("sel-style") && $("sel-style").value) ||
+    ((store.CURRENT_STATE && store.CURRENT_STATE.label && store.CURRENT_STATE.label.value) || "")
+  ).trim();
 
   let question = "";
   const buttons = [];
   if (hasExt && hasAbs) {
-    question = `${reasonPrefix}Bạn có muốn AI chỉnh lại luôn <strong>Bản trích chọn</strong> và <strong>Bản biên soạn</strong> không?`;
+    question = `${reasonPrefix}Bạn có muốn AI chỉnh lại luôn <strong>Bản trích chọn</strong>, <strong>Bản biên soạn</strong> và tự chấm <strong>G-Eval</strong> không?`;
     buttons.push(
-      `<button type="button" class="btn btn-sm btn-warn-action" data-stale-rerun="extract_abstract" ${disAttr}>🤖 Chỉnh lại Bản trích chọn &amp; Bản biên soạn</button>`
+      `<button type="button" class="btn btn-sm btn-warn-action" data-stale-rerun="from_extract" ${disAttr}>🤖 Chỉnh lại từ Trích chọn → hết</button>`
     );
     buttons.push(
-      `<button type="button" class="btn btn-sm" data-stale-rerun="abstract" ${disAttr}>🤖 Chỉ chỉnh lại Bản biên soạn</button>`
+      `<button type="button" class="btn btn-sm" data-stale-rerun="from_abstract" ${disAttr}>🤖 Chỉ chỉnh lại từ Biên soạn → hết</button>`
     );
   } else if (hasAbs) {
-    question = `${reasonPrefix}Bạn có muốn AI chỉnh lại luôn <strong>Bản biên soạn</strong> không?`;
+    const basisNote = styleVal
+      ? `Vì <strong>Bản biên soạn</strong> được tổng hợp dựa trên cả phong cách <em>${escapeHtml(styleVal)}</em> và <strong>Bản trích chọn</strong>`
+      : `Vì <strong>Bản biên soạn</strong> được tổng hợp dựa trên cả <strong>Phong cách chức năng</strong> và <strong>Bản trích chọn</strong>`;
+    question = `${reasonPrefix}${basisNote}, bạn nên chỉnh lại (tự sửa bên dưới hoặc dùng AI) <strong>Bản biên soạn</strong>. Bạn có muốn AI viết lại luôn (kèm chấm G-Eval nếu đạt kiểm tra cơ học) không?`;
     buttons.push(
-      `<button type="button" class="btn btn-sm btn-warn-action" data-stale-rerun="abstract" ${disAttr}>🤖 Chỉnh lại Bản biên soạn</button>`
+      `<button type="button" class="btn btn-sm btn-warn-action" data-stale-rerun="from_abstract" ${disAttr}>🤖 Chỉnh lại từ Biên soạn → hết</button>`
     );
   } else if (hasExt) {
     question = `${reasonPrefix}Bạn có muốn AI chỉnh lại luôn <strong>Bản trích chọn</strong> không?`;
@@ -272,9 +304,122 @@ function bindStalePromptActions(container) {
   });
 }
 
+function isCurrentSuspiciousBlocked(st = store.CURRENT_STATE) {
+  return Boolean(st && st.is_suspicious && st.suspicious_decision !== "valid");
+}
+
+export function renderSuspiciousBanner() {
+  const banner = $("suspicious-review-banner");
+  if (!banner) return;
+  const st = store.CURRENT_STATE;
+  if (!st || !st.is_suspicious) {
+    banner.className = "suspicious-review-banner hidden";
+    banner.innerHTML = "";
+    return;
+  }
+  const isBusy = isStemBusy(store.CURRENT_STEM);
+  const disAttr = isBusy ? "disabled" : "";
+  const decision = st.suspicious_decision || "";
+  const reasons = Array.isArray(st.suspicious_reasons) ? st.suspicious_reasons : [];
+  const reasonsHtml = reasons.length
+    ? reasons.map((r) => `<div>• ${escapeHtml(r)}</div>`).join("")
+    : `<div>• File có dấu hiệu lỗi bất thường cần người duyệt xem xét.</div>`;
+
+  if (decision === "valid") {
+    banner.className = "suspicious-review-banner is-valid";
+    banner.innerHTML = `
+      <div class="suspicious-review-title">✅ ĐÃ XÁC NHẬN FILE HỢP LỆ — Được phép chạy AI</div>
+      <div class="suspicious-review-reasons">Cảnh báo nghi hủy ban đầu: ${escapeHtml(reasons.join(" · ") || "có dấu hiệu bất thường")}</div>
+      <div class="suspicious-review-actions">
+        <button type="button" class="btn btn-sm" data-susp-act="reset" ${disAttr}>↩ Đặt lại trạng thái chờ xem xét</button>
+      </div>
+    `;
+  } else if (decision === "invalid") {
+    banner.className = "suspicious-review-banner is-invalid";
+    banner.innerHTML = `
+      <div class="suspicious-review-title">⛔ ĐÃ ĐÁNH DẤU KHÔNG HỢP LỆ (HỦY BÀI) — Chặn chạy AI</div>
+      <div class="suspicious-review-reasons">${reasonsHtml}</div>
+      <div class="suspicious-review-actions">
+        <button type="button" class="btn btn-sm btn-susp-valid" data-susp-act="valid" ${disAttr}>✅ Đổi ý: Hợp lệ (cho chạy AI)</button>
+        <button type="button" class="btn btn-sm" data-susp-act="reset" ${disAttr}>↩ Xem xét lại</button>
+        <button type="button" class="btn btn-sm btn-danger-outline" data-susp-act="delete" ${disAttr}>🗑 Xóa file</button>
+      </div>
+    `;
+  } else {
+    banner.className = "suspicious-review-banner is-pending";
+    banner.innerHTML = `
+      <div class="suspicious-review-title">⚠️ FILE NGHI HỦY — KHÔNG CHẠY AI TỰ ĐỘNG</div>
+      <div class="suspicious-review-reasons">${reasonsHtml}</div>
+      <div>Hãy đọc nội dung văn bản gốc ở cột bên dưới, sau đó tự quyết định file này có hợp lệ để chạy AI hay không:</div>
+      <div class="suspicious-review-actions">
+        <button type="button" class="btn btn-sm btn-susp-valid-run" data-susp-act="valid-and-run" ${disAttr}>✅ Hợp lệ &amp; Chạy AI ngay</button>
+        <button type="button" class="btn btn-sm btn-susp-valid" data-susp-act="valid" ${disAttr}>✓ Xác nhận hợp lệ (để chạy sau)</button>
+        <button type="button" class="btn btn-sm btn-susp-invalid" data-susp-act="invalid" ${disAttr}>⛔ Không hợp lệ (Hủy bài)</button>
+        <button type="button" class="btn btn-sm btn-danger-outline" data-susp-act="delete" ${disAttr}>🗑 Xóa file</button>
+      </div>
+    `;
+  }
+
+  banner.querySelectorAll("button[data-susp-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.suspAct;
+      const stem = store.CURRENT_STEM;
+      if (!stem || isStemBusy(stem)) return;
+      if (act === "valid-and-run") {
+        submitSuspiciousDecision("valid", { runAfter: true });
+      } else if (act === "valid") {
+        submitSuspiciousDecision("valid");
+      } else if (act === "invalid") {
+        submitSuspiciousDecision("invalid");
+      } else if (act === "reset") {
+        submitSuspiciousDecision("");
+      } else if (act === "delete") {
+        deleteFiles("selected", [stem], `Bạn có chắc muốn xóa file nghi hủy '${stem}.docx'?`);
+      }
+    });
+  });
+}
+
+export async function submitSuspiciousDecision(decision, opts = {}) {
+  if (!store.CURRENT_STEM) return;
+  const stem = store.CURRENT_STEM;
+  if (isStemBusy(stem)) {
+    showToast(`File ${stem}.docx đang chạy AI, vui lòng đợi hoàn tất.`, true);
+    return;
+  }
+  try {
+    const data = await api(`/api/file/${encodeURIComponent(stem)}/suspicious-decision`, {
+      method: "POST",
+      body: JSON.stringify({ decision }),
+    });
+    if (store.CURRENT_STEM === stem && data.state) {
+      store.CURRENT_STATE = data.state;
+      store.CURRENT_UNITS = data.units || store.CURRENT_UNITS;
+      initSelectionsFromState();
+      renderEditor(data.versions || store.CURRENT_VERSIONS || []);
+    }
+    await loadFileList(true);
+    if (decision === "valid") {
+      if (opts.runAfter) {
+        showToast(`✓ Đã xác nhận ${stem}.docx hợp lệ — đang bắt đầu chạy AI...`);
+        await rerunStep("all");
+      } else {
+        showToast(`✓ Đã xác nhận ${stem}.docx hợp lệ — file này giờ có thể chạy AI.`);
+      }
+    } else if (decision === "invalid") {
+      showToast(`⛔ Đã đánh dấu ${stem}.docx không hợp lệ (hủy bài) — sẽ không chạy AI.`, "warn");
+    } else {
+      showToast(`Đã đặt lại ${stem}.docx về trạng thái chờ xem xét nghi hủy.`);
+    }
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
 export function renderFlagsAndStale() {
   const st = store.CURRENT_STATE;
   if (!st) return;
+  renderSuspiciousBanner();
   const staleSteps = Array.isArray(st.stale_steps) ? st.stale_steps : [];
   const staleSet = new Set(staleSteps);
   const isRunning = isStemBusy(store.CURRENT_STEM);
@@ -290,14 +435,18 @@ export function renderFlagsAndStale() {
   syncStaleCard("card-abstract", "stale-badge-abstract", "abstract");
   syncStaleCard("judge-card", "stale-badge-judge", "judge");
 
+  const staleReasonStr = String(st.stale_reason || "");
+  const isLabelReason =
+    staleReasonStr.startsWith("Nhãn phong cách") || staleReasonStr.startsWith("Đã gán nhãn phong cách");
+  const promptHtml = staleSteps.length ? buildStalePromptHtml(staleSteps, st.stale_reason, isRunning) : "";
+
   const normalFlags = [...(st.flags || [])];
   const fbox = $("flags-box");
   if (fbox) {
     if (normalFlags.length || staleSteps.length) {
       fbox.classList.remove("hidden");
       const flagsHtml = normalFlags.map((x) => `<div>• ${escapeHtml(x)}</div>`).join("");
-      const staleHtml = staleSteps.length ? buildStalePromptHtml(staleSteps, st.stale_reason, isRunning) : "";
-      fbox.innerHTML = flagsHtml + staleHtml;
+      fbox.innerHTML = flagsHtml + promptHtml;
       bindStalePromptActions(fbox);
     } else {
       fbox.classList.add("hidden");
@@ -307,13 +456,25 @@ export function renderFlagsAndStale() {
 
   const inlinePrompt = $("label-stale-prompt");
   if (inlinePrompt) {
-    if (staleSet.has("extract") || staleSet.has("abstract")) {
+    if (staleSet.has("extract") || (staleSet.has("abstract") && isLabelReason)) {
       inlinePrompt.classList.remove("hidden");
-      inlinePrompt.innerHTML = buildStalePromptHtml(staleSteps, st.stale_reason, isRunning);
+      inlinePrompt.innerHTML = promptHtml;
       bindStalePromptActions(inlinePrompt);
     } else {
       inlinePrompt.classList.add("hidden");
       inlinePrompt.innerHTML = "";
+    }
+  }
+
+  const abstractPrompt = $("abstract-stale-prompt");
+  if (abstractPrompt) {
+    if (!staleSet.has("extract") && staleSet.has("abstract") && !isLabelReason) {
+      abstractPrompt.classList.remove("hidden");
+      abstractPrompt.innerHTML = promptHtml;
+      bindStalePromptActions(abstractPrompt);
+    } else {
+      abstractPrompt.classList.add("hidden");
+      abstractPrompt.innerHTML = "";
     }
   }
 }
@@ -528,7 +689,7 @@ export async function assembleFromSelections() {
     renderDocsUnits({ preserveScroll: true });
     renderChecks(data.checks);
     syncVersionControls();
-    autoSaveSilent();
+    await autoSaveSilent();
   } catch (err) {
     showToast(err.message, true);
   }
@@ -617,10 +778,12 @@ export function renderChecks(chk) {
   }
   if ($("m-geval")) {
     const jAvg = store.CURRENT_STATE && store.CURRENT_STATE.judge && store.CURRENT_STATE.judge.average;
-    const ge = jAvg !== undefined ? jAvg : m.geval_est;
-    const suffix = jAvg !== undefined ? " (AI)" : " (tạm tính)";
-    $("m-geval").textContent = ge !== undefined ? `${Number(ge).toFixed(2)}${suffix}` : "—";
-    $("m-geval").style.color = ge !== undefined ? (ge >= 4.25 ? "#047857" : "#b91c1c") : "";
+    const hasAiJudge = typeof jAvg === "number" && !Number.isNaN(jAvg);
+    const ge = hasAiJudge ? jAvg : m.geval_est;
+    const hasGe = ge !== undefined && ge !== null && !Number.isNaN(Number(ge));
+    const suffix = hasAiJudge ? " (AI)" : " (tạm tính)";
+    $("m-geval").textContent = hasGe ? `${Number(ge).toFixed(2)}${suffix}` : "—";
+    $("m-geval").style.color = hasGe ? (Number(ge) >= 4.25 ? "#047857" : "#b91c1c") : "";
   }
 
   const sents = chk.extract_sentences || [];
@@ -638,22 +801,33 @@ export function renderChecks(chk) {
 
   const list = $("issues-list");
   list.innerHTML = "";
-  const issues = chk.issues || [];
+  const suspDec = (store.CURRENT_STATE && store.CURRENT_STATE.suspicious_decision) || m.suspicious_decision || "";
+  const isSuspConfirmedValid = suspDec === "valid";
+  const isSuspIssue = (iss) =>
+    Boolean(iss && (iss.code === "suspicious_file" || (iss.message && iss.message.includes("[CẢNH BÁO HỦY BÀI]"))));
+  const rawIssues = chk.issues || [];
+  const issues = isSuspConfirmedValid ? rawIssues.filter((iss) => !isSuspIssue(iss)) : rawIssues;
+  const showSuspBanner = Boolean(m.is_suspicious && !isSuspConfirmedValid);
 
-  if (m.is_suspicious) {
+  if (showSuspBanner) {
     const banner = document.createElement("div");
-    banner.className = "alert-suspicious";
     const reasonsStr = (m.suspicious_reasons || []).join(" · ") || "File có dấu hiệu lỗi bất thường";
-    banner.innerHTML = `⚠️ <strong>CẢNH BÁO HỦY BÀI:</strong> ${escapeHtml(reasonsStr)}. Người duyệt nên cân nhắc hủy bài này!`;
+    if (suspDec === "invalid") {
+      banner.className = "alert-suspicious";
+      banner.innerHTML = `⛔ <strong>ĐÃ ĐÁNH DẤU HỦY BÀI:</strong> ${escapeHtml(reasonsStr)}.`;
+    } else {
+      banner.className = "alert-suspicious";
+      banner.innerHTML = `⚠️ <strong>CẢNH BÁO HỦY BÀI:</strong> ${escapeHtml(reasonsStr)}. Người duyệt hãy xem kỹ nội dung trước khi quyết định!`;
+    }
     list.appendChild(banner);
   }
 
-  if (!issues.length && !m.is_suspicious) {
+  if (!issues.length && !showSuspBanner) {
     list.innerHTML = `<div class="issue-item issue-ok">✓ Không có lỗi hay cảnh báo cơ học.</div>`;
   } else {
     for (const iss of issues) {
       const div = document.createElement("div");
-      const isSusp = iss.code === "suspicious_file" || (iss.message && iss.message.includes("[CẢNH BÁO HỦY BÀI]"));
+      const isSusp = isSuspIssue(iss);
       div.className = `issue-item issue-${iss.level}${isSusp ? " issue-suspicious" : ""}`;
       div.textContent = `[${iss.level_vi}] ${iss.message}`;
       list.appendChild(div);
@@ -661,7 +835,7 @@ export function renderChecks(chk) {
   }
   const approveBtn = $("btn-approve");
   if (approveBtn) {
-    approveBtn.disabled = isStemBusy(store.CURRENT_STEM) || (chk.n_errors || 0) > 0;
+    approveBtn.disabled = isStemBusy(store.CURRENT_STEM) || (chk.n_errors || 0) > 0 || suspDec === "invalid";
   }
 }
 
@@ -815,6 +989,7 @@ export function renderVersions(versions, opts = {}) {
 export async function autoSaveSilent(opts = {}) {
   if (!store.CURRENT_STEM) return;
   if (isStemBusy(store.CURRENT_STEM)) return;
+  const seq = ++_autoSaveSeq;
   try {
     const body = {
       style: $("sel-style").value,
@@ -830,6 +1005,7 @@ export async function autoSaveSilent(opts = {}) {
       method: "POST",
       body: JSON.stringify(body),
     });
+    if (seq !== _autoSaveSeq) return;
     if (
       data &&
       data.state &&
@@ -885,6 +1061,7 @@ export async function saveDraft() {
     return;
   }
   clearTimeout(checkTimer);
+  ++_autoSaveSeq;
   const noteInput = $("version-note");
   const noteVal = noteInput ? noteInput.value.trim() : "";
   try {
@@ -937,6 +1114,8 @@ export function applyRerunOutcome(stem, step, labelVi, data) {
     } else {
       showToast(`✓ Đã chạy xong '${labelVi}' cho ${stem}.docx!`);
     }
+  } else if (data.judge_skipped_reason) {
+    showToast(`✓ Đã chạy xong '${labelVi}' cho ${stem}.docx — ⚠️ ${data.judge_skipped_reason}`, "warn");
   } else {
     showToast(`✓ Đã chạy xong '${labelVi}' cho ${stem}.docx!`);
   }
@@ -947,7 +1126,26 @@ export function syncRerunButtonsState() {
   const isQueued = isStemQueued(store.CURRENT_STEM);
   const isBusy = isRunning || isQueued;
   const isStopping = Boolean(store.CURRENT_STEM && isBusy && store.STOPPING_STEMS.has(store.CURRENT_STEM));
-  document.querySelectorAll("button[data-rerun], button[data-stale-rerun], button[data-stale-dismiss]").forEach((b) => {
+  const suspBlocked = isCurrentSuspiciousBlocked(store.CURRENT_STATE);
+  const suspInvalid = Boolean(store.CURRENT_STATE && store.CURRENT_STATE.suspicious_decision === "invalid");
+
+  document.querySelectorAll("button[data-rerun]").forEach((b) => {
+    if (b.dataset.defaultTitle === undefined) {
+      b.dataset.defaultTitle = b.title || "";
+    }
+    b.disabled = isBusy || suspBlocked;
+    if (suspBlocked) {
+      b.title = "File đang ở trạng thái Nghi hủy — hãy xem file và xác nhận 'Hợp lệ' ở khung cảnh báo phía trên trước khi chạy AI.";
+    } else if (b.dataset.defaultTitle) {
+      b.title = b.dataset.defaultTitle;
+    } else {
+      b.removeAttribute("title");
+    }
+  });
+  document.querySelectorAll("button[data-stale-rerun], button[data-stale-dismiss]").forEach((b) => {
+    b.disabled = isBusy || suspBlocked;
+  });
+  document.querySelectorAll("#suspicious-review-banner button[data-susp-act]").forEach((b) => {
     b.disabled = isBusy;
   });
   const stopFileBtn = $("btn-stop-file-ai");
@@ -959,7 +1157,7 @@ export function syncRerunButtonsState() {
   const approveBtn = $("btn-approve");
   if (approveBtn && store.CURRENT_STATE) {
     const nErr = ((store.CURRENT_STATE.checks || {}).n_errors || 0);
-    approveBtn.disabled = isBusy || nErr > 0;
+    approveBtn.disabled = isBusy || nErr > 0 || suspInvalid;
   }
   syncRunningProgressBar();
   syncVersionControls();
@@ -1054,6 +1252,40 @@ export async function rerunStep(step) {
     showToast(`File ${stem}.docx đang chạy hoặc đang chờ lượt AI, vui lòng đợi hoàn tất.`, true);
     return;
   }
+  if (step !== "inspect" && isCurrentSuspiciousBlocked(store.CURRENT_STATE)) {
+    showToast(
+      `⚠️ File ${stem}.docx đang nghi hủy và chưa được xác nhận hợp lệ. Hãy xem nội dung và chọn 'Hợp lệ' ở khung cảnh báo phía trên trước khi chạy AI!`,
+      "warn"
+    );
+    return;
+  }
+  const curStyleVal = ($("sel-style") ? $("sel-style").value : "").trim();
+  const curExtractVal = ($("txt-extract") ? $("txt-extract").value : "").trim();
+  if (step === "from_extract" && !curStyleVal) {
+    showToast(
+      "⚠️ Chưa có nhãn phong cách để chạy từ bước Trích chọn. Hãy chọn phong cách hoặc chạy AI Gán nhãn trước!",
+      "warn"
+    );
+    return;
+  }
+  if (step === "from_abstract") {
+    if (!curStyleVal) {
+      showToast(
+        "⚠️ Chưa có nhãn phong cách để chạy từ bước Biên soạn. Hãy chọn phong cách hoặc chạy AI Gán nhãn trước!",
+        "warn"
+      );
+      return;
+    }
+    if (!curExtractVal) {
+      showToast(
+        "⚠️ Chưa có Bản trích chọn để chạy từ bước Biên soạn. Hãy chọn câu hoặc chạy bước Trích chọn trước!",
+        "warn"
+      );
+      return;
+    }
+  }
+  clearTimeout(checkTimer);
+  ++_autoSaveSeq;
   const labelVi = STEP_NAMES_VI[step] || step;
 
   const chkMock = $("chk-mock");
@@ -1071,10 +1303,21 @@ export async function rerunStep(step) {
     abstract: $("txt-abstract").value,
     ignore_mismatch: true,
   };
+  if (step === "abstract" || step === "from_abstract" || step === "judge") {
+    reqPayload.selections = selectionsPayload();
+    reqPayload.custom_edited = store.CUSTOM_EDITED;
+  }
 
   const maxAllowed = Math.max(1, Number(store.ALLOWED_WORKERS || 3));
   const looksFull = store.RUNNING_STEMS.size >= maxAllowed || store.QUEUED_STEMS.size > 0;
-  const initStep = step === "all" ? "inspect" : step === "extract_abstract" ? "extract" : step;
+  const initStep =
+    step === "all"
+      ? "inspect"
+      : step === "extract_abstract" || step === "from_extract"
+        ? "extract"
+        : step === "from_abstract"
+          ? "abstract"
+          : step;
 
   store.STOPPING_STEMS.delete(stem);
   if (looksFull) {
@@ -1202,6 +1445,7 @@ export async function restoreVersion(ver = null) {
     return false;
   }
   clearTimeout(checkTimer);
+  ++_autoSaveSeq;
   const payload = { version: ver };
   if (hasUnsavedVersionChanges()) {
     payload.style = $("sel-style").value;
@@ -1243,6 +1487,7 @@ export async function approveAndExport(confirmWarnings = false) {
     return;
   }
   clearTimeout(checkTimer);
+  ++_autoSaveSeq;
   const approvedStem = store.CURRENT_STEM;
   const prevPendingStems = pendingFiles().map((r) => r.file.replace(/\.docx$/i, ""));
   const prevIdx = prevPendingStems.indexOf(approvedStem);

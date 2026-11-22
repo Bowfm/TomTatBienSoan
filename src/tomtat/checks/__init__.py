@@ -43,8 +43,14 @@ from .scoring import (
 )
 from .suspicious import (
     BANK_KEYWORDS,
+    SUSPICIOUS_DECISION_INVALID,
+    SUSPICIOUS_DECISION_PENDING,
+    SUSPICIOUS_DECISION_VALID,
     VI_STOPWORDS,
     check_suspicious_document,
+    normalize_suspicious_decision,
+    resolve_suspicious_status,
+    sync_suspicious_state,
 )
 
 __all__ = [
@@ -79,6 +85,12 @@ __all__ = [
     "quality_key",
     # Suspicious re-exports
     "check_suspicious_document",
+    "normalize_suspicious_decision",
+    "resolve_suspicious_status",
+    "sync_suspicious_state",
+    "SUSPICIOUS_DECISION_PENDING",
+    "SUSPICIOUS_DECISION_VALID",
+    "SUSPICIOUS_DECISION_INVALID",
     "BANK_KEYWORDS",
     "VI_STOPWORDS",
 ]

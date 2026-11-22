@@ -33,6 +33,27 @@ HEADERS = [
 ]
 
 
+def _step_needs_log_inference(st: dict, step: str, manual_label: bool) -> bool:
+    if step == "label" and manual_label:
+        return False
+    if step not in st:
+        return step != "judge"
+    sec = st.get(step)
+    if not isinstance(sec, dict):
+        return False
+    if sec.get("model_used"):
+        return False
+    if step == "label":
+        return bool(sec.get("value"))
+    if step == "extract":
+        return bool(sec.get("text") or sec.get("selections"))
+    if step == "abstract":
+        return bool(sec.get("text"))
+    if step == "judge":
+        return sec.get("average") is not None
+    return False
+
+
 def infer_step_models_from_logs(ws: FileWorkspace, st: dict) -> dict[str, str]:
     """Trả về tên model đã chạy của từng bước {'label': ..., 'extract': ..., 'abstract': ..., 'judge': ...}."""
     out: dict[str, str] = {}
@@ -43,9 +64,15 @@ def infer_step_models_from_logs(ws: FileWorkspace, st: dict) -> dict[str, str]:
         sec = st.get(step)
         if isinstance(sec, dict) and sec.get("model_used"):
             out[step] = str(sec["model_used"])
-    needed = 3 if manual_label else 4
-    if ws.logs_dir.exists() and len(out) < needed:
+    missing_steps = [
+        step
+        for step in ("label", "extract", "abstract", "judge")
+        if step not in out and _step_needs_log_inference(st, step, manual_label)
+    ]
+    if missing_steps and ws.logs_dir.exists():
         import json
+
+        missing_set = set(missing_steps)
         for lp in sorted(ws.logs_dir.glob("*.json"), reverse=True)[:30]:
             try:
                 d = json.loads(lp.read_text(encoding="utf-8"))
@@ -55,17 +82,29 @@ def infer_step_models_from_logs(ws: FileWorkspace, st: dict) -> dict[str, str]:
                 if step in ("label", "extract", "abstract", "judge") and step not in out:
                     if d.get("parsed_ok") and d.get("model"):
                         out[step] = str(d["model"])
+                        missing_set.discard(step)
+                        if not missing_set:
+                            break
             except Exception:  # noqa: BLE001
                 pass
     return out
 
 
 def _infer_model_from_logs(ws: FileWorkspace, st: dict) -> str:
+    manual_label = isinstance(st.get("label"), dict) and bool(st["label"].get("manual_edited"))
+    for k in ("abstract", "extract", "label"):
+        if k == "label" and manual_label:
+            continue
+        sec = st.get(k)
+        if isinstance(sec, dict) and sec.get("model_used"):
+            return str(sec["model_used"])
+    if st.get("model_used"):
+        return str(st["model_used"])
     step_map = infer_step_models_from_logs(ws, st)
     for k in ("abstract", "extract", "label"):
         if step_map.get(k):
             return step_map[k]
-    return st.get("model_used") or ""
+    return ""
 
 
 def collect_rows(cfg: dict, files: list[Path] | None = None, reverse: bool = True) -> list[dict]:
@@ -87,28 +126,34 @@ def collect_rows(cfg: dict, files: list[Path] | None = None, reverse: bool = Tru
         docx_path = known[stem]
         ws = FileWorkspace(cfg.work_dir, docx_path)
         st = ws.load_state()
-        units = ws.load_units() or {}
+        units = ws.load_units(copy_data=False) or {}
         chk = st.get("checks") or {}
         metrics = chk.get("metrics") or {}
         issues = chk.get("issues") or []
         judge = st.get("judge") or {}
 
+        # Kiểm tra file bất thường có thể bị hủy và quyết định của người duyệt
+        from .suspicious import SUSPICIOUS_DECISION_VALID, resolve_suspicious_status
+
+        susp_info = resolve_suspicious_status(st, units if units else None)
+        susp_confirmed_valid = susp_info["suspicious_decision"] == SUSPICIOUS_DECISION_VALID
+
         warn_msgs = list(st.get("flags") or [])
+        dismissed_susp_warns = 0
         for iss in issues:
+            is_susp_issue = iss.get("code") == "suspicious_file" or "[CẢNH BÁO HỦY BÀI]" in str(iss.get("message") or "")
+            if susp_confirmed_valid and is_susp_issue:
+                if iss.get("level") == "warning":
+                    dismissed_susp_warns += 1
+                continue
             if iss.get("level") in ("error", "warning"):
                 warn_msgs.append(f"[{iss.get('level_vi', '')}] {iss.get('message', '')}")
+        n_warnings = max(0, int(chk.get("n_warnings", 0) or 0) - dismissed_susp_warns)
         ratio_str = ""
         if metrics.get("ratio") is not None:
             ratio_str = f"{metrics.get('ratio_name', 'B/T')} = {metrics['ratio']:.3f}"
 
         model_used = _infer_model_from_logs(ws, st)
-
-        # Kiểm tra file bất thường có thể bị hủy
-        susp_reasons = metrics.get("suspicious_reasons")
-        if susp_reasons is None and units:
-            from .suspicious import check_suspicious_document
-            susp_reasons = check_suspicious_document(units)
-        is_susp = bool(metrics.get("is_suspicious") or susp_reasons)
 
         rows.append({
             "file": st.get("file") or docx_path.name,
@@ -126,10 +171,13 @@ def collect_rows(cfg: dict, files: list[Path] | None = None, reverse: bool = Tru
             "coverage": metrics.get("coverage", ""),
             "geval": judge.get("average", ""),
             "n_errors": chk.get("n_errors", 0),
-            "n_warnings": chk.get("n_warnings", 0),
+            "n_warnings": n_warnings,
             "warnings": " | ".join(warn_msgs),
-            "is_suspicious": is_susp,
-            "suspicious_reasons": susp_reasons or [],
+            "is_suspicious": susp_info["is_suspicious"],
+            "suspicious_reasons": susp_info["suspicious_reasons"],
+            "suspicious_decision": susp_info["suspicious_decision"],
+            "suspicious_blocked": susp_info["blocked_auto"],
+            "suspicious_needs_review": susp_info["needs_review"],
             "status": st.get("status"),
             "status_vi": STATUS_VI.get(st.get("status", ""), st.get("status", "")),
             "updated_at": st.get("updated_at", ""),
@@ -144,7 +192,12 @@ _REPORT_LOCK = threading.Lock()
 
 def write_reports(cfg: dict, out_xlsx: Path | None = None, files: list[Path] | None = None) -> tuple[Path, Path]:
     with _REPORT_LOCK:
-        xlsx_path = Path(out_xlsx) if out_xlsx else cfg.path("report")
+        if out_xlsx:
+            xlsx_path = Path(out_xlsx)
+        elif "report" in (cfg.get("paths") or {}):
+            xlsx_path = cfg.path("report")
+        else:
+            xlsx_path = cfg.output_dir / "baocao.xlsx"
         xlsx_path.parent.mkdir(parents=True, exist_ok=True)
         csv_path = xlsx_path.with_suffix(".csv")
         rows = collect_rows(cfg, files)

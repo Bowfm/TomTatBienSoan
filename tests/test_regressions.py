@@ -40,6 +40,8 @@ def test_bug_002_401_403_invalid_key_exhausts_all_models(tmp_path, monkeypatch):
     cfg["gemini"]["min_interval_s"] = 0.0
     cfg["gemini"]["backoff_base_s"] = 0.0
     cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
 
     client = GeminiClient(cfg, keys)
     client_map: dict[str, object] = {}
@@ -275,7 +277,6 @@ def _run_batch_and_measure(cfg, monkeypatch, stems, concurrency):
             state["cur"] -= 1
 
     monkeypatch.setattr(bs, "process_file", fake_process_file)
-    monkeypatch.setattr(bs, "write_reports", lambda c: None)
     mgr = bs.BatchManager(
         cfg,
         client_factory=lambda _c, force_mock=False: object(),
@@ -367,7 +368,6 @@ def test_bug_014_api_batch_start_respects_reload_and_cap(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cfg, "reload", fake_reload)
     monkeypatch.setattr(bs, "process_file", lambda *a, **kw: _time.sleep(0.05))
-    monkeypatch.setattr(bs, "write_reports", lambda c: None)
 
     app = create_app(cfg, mock=True)
     mgr = app.config["TOMTAT_BATCH_MGR"]
@@ -557,6 +557,8 @@ def test_bug_016_payload_qps_429_does_not_exhaust_keys_and_falls_back_cleanly(tm
     cfg["gemini"]["rpm_limits"] = {}
     cfg["gemini"]["backoff_base_s"] = 0.0
     cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
 
     client = GeminiClient(cfg, keys)
     client_map: dict[str, object] = {}
@@ -1464,7 +1466,7 @@ def test_bug_020_ai_rerun_note_removed_cleanly(tmp_path, monkeypatch):
     assert "ai-note" not in html
     assert "Ghi chú gửi cho AI" not in html
     assert 'id="version-note"' in html
-    for step in ("label", "extract", "abstract", "judge", "all"):
+    for step in ("all", "from_extract", "from_abstract", "judge"):
         assert f'data-rerun="{step}"' in html
 
     css = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "app.css").read_text(encoding="utf-8")
@@ -1914,6 +1916,8 @@ def test_bug_022_timeout_escalates_evicts_client_and_falls_back_across_models(tm
     cfg["gemini"]["rpm_limits"] = {}
     cfg["gemini"]["backoff_base_s"] = 0.0
     cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
     cfg["gemini"]["timeout_s"] = 180
     cfg["gemini"]["timeout_s_by_model"] = {
         "gemini-4-hydrogen": 420,
@@ -1923,6 +1927,7 @@ def test_bug_022_timeout_escalates_evicts_client_and_falls_back_across_models(tm
         "gemini-3.1-flash-lite": 180,
     }
     cfg["gemini"]["max_timeouts_per_model"] = 2
+    cfg["gemini"]["prioritize_primary_model_rpd"] = False  # test cơ chế fallback theo ngưỡng khi tắt ưu tiên cạn RPD model chính
 
     client = GeminiClient(cfg, keys)
     created_clients: list[tuple[str, object]] = []
@@ -2804,7 +2809,7 @@ def test_bug_027_three_workers_safe_and_pacing_contract(tmp_path, monkeypatch):
     vals = [int(v) for v in re.findall(r'<option value="(\d+)"', sel.group(0))]
     assert vals == [1, 2, 3]
 
-    # 2. Pool scaling với 58 keys -> khuyến nghị đúng 3 luồng, kẹp mọi mức vượt trần
+    # 2. Pool scaling với 58 keys -> khuyến nghị đúng 3 luồng (workers=3, max_workers=3), kẹp mọi mức vượt trần
     keys_58 = [f"k58_{i:02d}" for i in range(1, 59)]
     monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys_58)
     sc = get_pool_scaling(cfg, api_keys=keys_58)
@@ -3023,14 +3028,18 @@ def test_bug_027_anti_qps_stagger_shared_cooldown_and_retry_differentiation(tmp_
     class ErrQPS(Exception):
         status_code = 429
 
+    doc_a_calls = {"n": 0}
+
     def qps_then_ok(model_name, step, system, prompt, schema, client=None):
         seen_prompts.append((prompt, _time.monotonic()))
         if prompt == "doc_A":
-            qps_triggered.set()
-            raise ErrQPS(
-                "Error code: 429 - {'error': {'message': 'The query-per-second (QPS) limit for identical or "
-                "near-identical request payloads has been exceeded.', 'code': 'too_many_requests'}}"
-            )
+            doc_a_calls["n"] += 1
+            if doc_a_calls["n"] == 1:
+                qps_triggered.set()
+                raise ErrQPS(
+                    "Error code: 429 - {'error': {'message': 'The query-per-second (QPS) limit for identical or "
+                    "near-identical request payloads has been exceeded.', 'code': 'too_many_requests'}}"
+                )
         return '{"ok": true}', {}, "completed"
 
     client._dispatch_slots.clear()
@@ -3056,11 +3065,11 @@ def test_bug_027_anti_qps_stagger_shared_cooldown_and_retry_differentiation(tmp_
     t_a.join(timeout=10.0)
     t_b.join(timeout=10.0)
 
-    # doc_A lượt đầu giữ nguyên, lượt thử lại có nhãn phân biệt để thoát QPS dedup
-    a_prompts = [p for p, _ in seen_prompts if p.startswith("doc_A")]
+    # BUG-049: doc_A giữ nguyên 100% prompt sạch ở cả lượt đầu lẫn lượt thử lại (không chèn thẻ giả)
+    a_prompts = [p for p, _ in seen_prompts if p == "doc_A"]
     assert len(a_prompts) == 2
     assert a_prompts[0] == "doc_A"
-    assert "[Phiên thử lại #" in a_prompts[1]
+    assert a_prompts[1] == "doc_A"
     # doc_B phải chờ cooldown cổng chung chứ không bắn tức thì
     assert t_b_box and t_b_box[0] >= 0.12
     # Log giữ nguyên prompt sạch, không khóa key hay trừ RPD
@@ -3361,7 +3370,6 @@ def test_bug_029_single_file_rerun_waits_when_batch_full_and_never_creates_extra
         return {"skipped": False, "state": st}
 
     monkeypatch.setattr(bs, "process_file", fake_process_file)
-    monkeypatch.setattr(bs, "write_reports", lambda c: None)
     monkeypatch.setattr("tomtat.web.routes.process.make_client", lambda _c, force_mock=False: object())
 
     # FileService.process gọi thẳng pipeline.process_file -> patch cả tomtat.pipeline.process_file
@@ -3533,7 +3541,6 @@ def test_bug_029_multiple_single_reruns_and_explicit_batch_concurrency_respected
 
     monkeypatch.setattr(bs, "process_file", slow_process)
     monkeypatch.setattr(pl_mod, "process_file", slow_process)
-    monkeypatch.setattr(bs, "write_reports", lambda c: None)
     monkeypatch.setattr("tomtat.web.routes.process.make_client", lambda _c, force_mock=False: object())
 
     app = create_app(cfg, mock=True)
@@ -3673,7 +3680,6 @@ def test_bug_029_cancel_queued_rerun_and_frontend_queue_contract(tmp_path, monke
 
     monkeypatch.setattr(bs, "process_file", fake_proc)
     monkeypatch.setattr(pl_mod, "process_file", fake_proc)
-    monkeypatch.setattr(bs, "write_reports", lambda c: None)
     monkeypatch.setattr("tomtat.web.routes.process.make_client", lambda _c, force_mock=False: object())
 
     app = create_app(cfg, mock=True)
@@ -4018,6 +4024,8 @@ def test_bug_032_judge_step_model_routing_and_config_contract(tmp_path, monkeypa
     cfg["gemini"]["min_interval_s"] = 0.0
     cfg["gemini"]["backoff_base_s"] = 0.0
     cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
 
     client = GeminiClient(cfg, keys)
     assert client.models_chain_for_step("judge") == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
@@ -4495,6 +4503,7 @@ def test_bug_035_local_rpd_counter_never_exhausts_key_before_google_429_and_pers
     cfg["gemini"]["rpm_limits"] = {}
     cfg["gemini"]["backoff_base_s"] = 0.0
     cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_errors_per_call"] = 0
     cfg["gemini"]["max_rounds_per_model"] = 10
     cfg["gemini"]["max_transient_per_model"] = 0
 
@@ -4556,6 +4565,8 @@ def test_bug_035_explicit_rpm_429_uses_full_window_cooldown_and_records_exhaust_
     cfg["gemini"]["rpm_limits"] = {}
     cfg["gemini"]["backoff_base_s"] = 0.0
     cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
 
     client = GeminiClient(cfg, keys)
     client_map = {}
@@ -4746,14 +4757,14 @@ def test_bug_036_config_thinking_level_and_deadline_helpers(monkeypatch, tmp_pat
     cfg["paths"] = {"work": str(tmp_path / "work")}
     g = cfg["gemini"]
 
-    assert g["background_execution"] == "auto"
+    assert g["background_execution"] == "never"
     assert int(g["background_min_timeout_s"]) == 540
     assert float(g["background_poll_interval_s"]) > 0
     assert int(g["model_timeout_outage_threshold"]) == 2
     assert float(g["model_timeout_outage_cooldown_s"]) >= 60
     assert g["thinking_level"] == {
-        "label": "medium",
-        "extract": "medium",
+        "label": "low",
+        "extract": "low",
         "abstract": "medium",
         "judge": "low",
     }
@@ -4774,10 +4785,10 @@ def test_bug_036_config_thinking_level_and_deadline_helpers(monkeypatch, tmp_pat
     assert _is_server_deadline_exceeded(exc_read) is False
 
     client = GeminiClient(cfg, ["AIzaFakeKeyForTest036"])
-    # Chất lượng đồng đều: cả 4-hydrogen, 3.8-flash và 3.6-flash đều dùng medium ở label/extract/abstract
+    # Free Tier sạch: label/extract/judge=low (giảm latency đồng bộ), abstract=medium giữ chất lượng biên soạn
     for model_name in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"):
-        assert client._gen_config("label", model_name)["thinking_level"] == "medium"
-        assert client._gen_config("extract", model_name)["thinking_level"] == "medium"
+        assert client._gen_config("label", model_name)["thinking_level"] == "low"
+        assert client._gen_config("extract", model_name)["thinking_level"] == "low"
         assert client._gen_config("abstract", model_name)["thinking_level"] == "medium"
         assert client._gen_config("judge", model_name)["thinking_level"] == "low"
     # Flash-Lite nâng riêng abstract lên low khi fallback sâu, còn judge/label/extract vẫn giữ minimal gốc nếu không override
@@ -4810,6 +4821,7 @@ def test_bug_036_background_execution_polling_cancel_and_sync_fallback(monkeypat
     }
     cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text(encoding="utf-8"))
     cfg["paths"] = dict(cfg_app["paths"])
+    cfg["gemini"]["background_execution"] = "auto"
     cfg["gemini"]["models_chain"] = ["gemini-4-hydrogen"]
     cfg["gemini"]["min_interval_s"] = 0.0
     cfg["gemini"]["rpm_limits"] = {}
@@ -4952,9 +4964,11 @@ def test_bug_036_504_deadline_exceeded_fast_fallback_and_shared_outage_cooldown(
     monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-01-01")
     cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text(encoding="utf-8"))
     cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["background_execution"] = "auto"
     cfg["gemini"]["models_chain"] = ["gemini-4-hydrogen", "gemini-3.8-flash"]
     cfg["gemini"]["timeout_s_by_model"] = {"gemini-4-hydrogen": 600, "gemini-3.8-flash": 420}
     cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["min_interval_s_by_model"] = {}
     cfg["gemini"]["rpm_limits"] = {}
     cfg["gemini"]["backoff_min_s"] = 0.01
     cfg["gemini"]["backoff_max_s"] = 1.0  # > 0.5 để bật outage tracking dùng chung
@@ -4962,6 +4976,7 @@ def test_bug_036_504_deadline_exceeded_fast_fallback_and_shared_outage_cooldown(
     cfg["gemini"]["background_poll_interval_s"] = 0.01
     cfg["gemini"]["model_timeout_outage_threshold"] = 2
     cfg["gemini"]["model_timeout_outage_cooldown_s"] = 180
+    cfg["gemini"]["prioritize_primary_model_rpd"] = False  # test cơ chế 504 fast-fallback/outage khi tắt ưu tiên cạn RPD model chính
 
     client = GeminiClient(cfg, ["AIzaFakeKeyA", "AIzaFakeKeyB"])
 
@@ -5143,6 +5158,7 @@ def test_bug_037_paced_continuation_hops_and_probe_rpm_protection(tmp_path, monk
     cfg["gemini"]["rpm_limits"] = {"gemini-4-hydrogen": 5}
     cfg["gemini"]["backoff_base_s"] = 0.0
     cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_errors_per_call"] = 0
     cfg["gemini"]["background_execution"] = "never"
 
     client = GeminiClient(cfg, keys)
@@ -5328,18 +5344,5460 @@ def test_bug_037_qps_429_surfaced_in_rpd_details_ui_and_cli(tmp_path, monkeypatc
     assert "Project" in modals_js
 
 
+# ---------------------------------------------------------------------------
+# BUG-038: Không tự động sinh file baocao.xlsx / baocao.csv trong thư mục output/
+# ---------------------------------------------------------------------------
+
+def test_bug_038_no_automatic_baocao_files_generated_in_output(tmp_path):
+    """BUG-038: Toàn bộ luồng Web/Batch/FileService/CLI (process, export) tuyệt đối không
+    tự động tạo baocao.xlsx hay baocao.csv trong thư mục output/; chỉ lệnh `tomtat report`
+    chạy thủ công mới xuất báo cáo khi được yêu cầu tường minh."""
+    import argparse
+    import io
+    import time as _time
+    from tomtat.cli import cmd_export, cmd_process, cmd_report
+    from tomtat.llm import MockClient
+    from tomtat.services import FileService
+    from tomtat.web import create_app
+
+    cfg = load_config()
+    out_dir = tmp_path / "output"
+    inp_dir = tmp_path / "input"
+    cfg["paths"] = {
+        "input": str(inp_dir),
+        "output": str(out_dir),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(out_dir / "baocao.xlsx"),
+    }
+    cfg["judge"]["enabled"] = False
+    sample_bytes = (cfg.root / "samples" / "M54629.docx").read_bytes()
+    inp_dir.mkdir(parents=True, exist_ok=True)
+    inp_path = inp_dir / "M54629.docx"
+    inp_path.write_bytes(sample_bytes)
+
+    def _assert_no_baocao():
+        assert not (out_dir / "baocao.xlsx").exists()
+        assert not (out_dir / "baocao.csv").exists()
+
+    # 1. FileService: process, save_draft, approve_and_export, restore_draft, export_batch, delete_files
+    svc = FileService(cfg)
+    client = MockClient(cfg)
+    res = svc.process(inp_path, client, force=True)
+    assert res["state"]["status"] == "da_co_nhap"
+    _assert_no_baocao()
+
+    svc.save_draft(
+        stem="M54629",
+        style=res["state"]["label"]["value"],
+        extract=res["state"]["extract"]["text"],
+        abstract=res["state"]["abstract"]["text"],
+        note="Mốc 1",
+        create_version=True,
+    )
+    _assert_no_baocao()
+
+    appr = svc.approve_and_export(
+        stem="M54629",
+        style=res["state"]["label"]["value"],
+        extract=res["state"]["extract"]["text"],
+        abstract=res["state"]["abstract"]["text"] + " (sửa thêm)",
+        confirmed_warnings=True,
+    )
+    assert appr["ok"] is True
+    assert (out_dir / "M54629.docx").exists()
+    _assert_no_baocao()
+
+    svc.restore_draft("M54629", version=1)
+    _assert_no_baocao()
+
+    svc.export_batch(["M54629"], include_drafts=True)
+    assert (out_dir / "M54629.docx").exists()
+    _assert_no_baocao()
+
+    svc.delete_files(["M54629"])
+    _assert_no_baocao()
+
+    # 2. Web API: /api/upload, /api/batch/start, /api/process-batch, /api/file/<stem>/rerun
+    app = create_app(cfg, mock=True)
+    tc = app.test_client()
+
+    r_up = tc.post(
+        "/api/upload",
+        data={"files": (io.BytesIO(sample_bytes), "M54629.docx"), "run_now": "true", "mock": "true"},
+        content_type="multipart/form-data",
+    )
+    assert r_up.status_code == 200 and r_up.get_json()["ok"] is True
+    _assert_no_baocao()
+
+    r_batch = tc.post("/api/batch/start", json={"stems": ["M54629"], "concurrency": 1, "mock": True})
+    assert r_batch.status_code == 200 and r_batch.get_json()["ok"] is True
+    deadline = _time.time() + 10.0
+    while _time.time() < deadline:
+        if not tc.get("/api/batch/status").get_json()["active"]:
+            break
+        _time.sleep(0.05)
+    _assert_no_baocao()
+
+    r_pb = tc.post("/api/process-batch", json={"stems": ["M54629"], "force": True, "mock": True})
+    assert r_pb.status_code == 200 and r_pb.get_json()["ok"] is True
+    _assert_no_baocao()
+
+    r_rr = tc.post("/api/file/M54629/rerun", json={"step": "abstract", "mock": True})
+    assert r_rr.status_code == 200 and r_rr.get_json()["ok"] is True
+    _assert_no_baocao()
+
+    # 3. CLI process & export cũng không tự động tạo baocao.*
+    rc_proc = cmd_process(
+        argparse.Namespace(
+            target=str(inp_dir),
+            only=None,
+            force=True,
+            mock=True,
+            workers=1,
+            ignore_mismatch=False,
+        ),
+        cfg,
+    )
+    assert rc_proc == 0
+    _assert_no_baocao()
+
+    rc_exp = cmd_export(argparse.Namespace(targets=None, include_drafts=True), cfg)
+    assert rc_exp == 0
+    assert (out_dir / "M54629.docx").exists()
+    _assert_no_baocao()
+
+    # 4. Chỉ khi chạy thủ công `tomtat report` mới xuất báo cáo (kể cả khi bỏ paths.report)
+    cfg["paths"].pop("report", None)
+    rc_rep = cmd_report(argparse.Namespace(out=None), cfg)
+    assert rc_rep == 0
+    assert (out_dir / "baocao.xlsx").exists()
+    assert (out_dir / "baocao.csv").exists()
 
 
+# ---------------------------------------------------------------------------
+# BUG-039: Chống xoáy chết 429 QPS đa luồng, đa dạng hóa tiền tố/giữa/cuối payload,
+#          khóa ngay key có quota_limit_value='0' và vòng phục hồi QPS toàn chuỗi
+# ---------------------------------------------------------------------------
+
+def test_bug_039_waking_threads_recheck_global_qps_cooldown_and_restagger_dispatch(tmp_path, monkeypatch):
+    """BUG-039: Khi luồng 1 thức dậy gọi API và gặp 429 QPS (đẩy _global_qps_next_ts ra xa),
+    các luồng 2, 3 đang ngủ trong eff_wait_s khi thức dậy bắt buộc phải kiểm tra lại _global_qps_next_ts,
+    đặt lại slot giãn nhịp qua _reserve_gateway_wait và chờ hết thời gian hạ nhiệt thay vì bắn bồi
+    vào cổng Google đang phạt QPS; đồng thời _touch_payload_gap_after_failure giữ khoảng cách sau lượt lỗi chậm."""
+    import threading
+    import time as _time
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-01-01")
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = [f"key_b39_{i:02d}" for i in range(1, 7)]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 0.08
+    cfg["gemini"]["backoff_max_s"] = 1.0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.07
+    cfg["gemini"]["qps_global_cooldown_s"] = 0.32
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    # 1. _touch_payload_gap_after_failure đẩy _payload_next_ts tính từ thời điểm kết thúc lượt lỗi
+    cfg_prod = load_config()
+    cfg_prod["paths"] = {"work": str(tmp_path / "work_prod")}
+    client_prod = GeminiClient(cfg_prod, keys)
+    sig_demo = "demo_payload_sig"
+    client_prod._payload_next_ts[sig_demo] = _time.time() - 5.0  # mô phỏng lượt gọi background chạy lâu đã trôi qua mốc cũ
+    t_before_touch = _time.time()
+    client_prod._touch_payload_gap_after_failure(sig_demo)
+    assert client_prod._payload_next_ts[sig_demo] >= t_before_touch + 3.5
+
+    # 2. Mô phỏng 3 luồng cùng đặt chỗ và đi ngủ; luồng đầu tiên thức dậy gặp 429 QPS ->
+    #    2 luồng đang ngủ dở khi tỉnh dậy phải nhận biết _global_qps_next_ts mới và tự giãn nhịp chờ tiếp
+    call_events: list[tuple[str, float, int]] = []
+    ev_lock = threading.Lock()
+    qps_hit_at: list[float] = []
+
+    class ErrQPS(Exception):
+        status_code = 429
+
+    def simulated_call(model_name, step, system, prompt, schema, client=None):
+        now_m = _time.monotonic()
+        with ev_lock:
+            idx = len(call_events) + 1
+            tag = "W0" if "DOC_0" in prompt else ("W1" if "DOC_1" in prompt else "W2")
+            call_events.append((tag, now_m, idx))
+            if idx == 1:
+                qps_hit_at.append(now_m)
+                raise ErrQPS(
+                    "Error code: 429 - {'error': {'message': 'The query-per-second (QPS) limit for identical or "
+                    "near-identical request payloads has been exceeded.', 'code': 'too_many_requests'}}"
+                )
+        return '{"ok": true}', {}, "completed"
+
+    monkeypatch.setattr(client, "_call_once", simulated_call)
+
+    barrier = threading.Barrier(3)
+    results: list[str] = []
+
+    def _worker(w_idx: int):
+        barrier.wait()
+        if w_idx > 0:
+            # Đảm bảo W1, W2 đặt chỗ ngay sau W0 và đang nằm ngủ trong while rem_wait_s > 0 khi W0 chạm 429 QPS
+            _time.sleep(0.01 * w_idx)
+        res = client.generate_json(
+            step="label",
+            system="sys",
+            prompt=f"DOC_{w_idx}",
+            schema={},
+            log_dir=tmp_path / "work" / f"S8721{w_idx}" / "logs",
+        )
+        results.append(res.model)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+
+    assert len(results) == 3
+    assert len(qps_hit_at) == 1
+    t_qps = qps_hit_at[0]
+    after_qps_times = sorted(t for _tag, t, idx in call_events if idx > 1)
+    assert len(after_qps_times) == 3
+    # Không luồng nào đang ngủ được phép bắn bồi ngay 0.07s sau khi W0 bị 429 QPS; tất cả phải đợi qua qps_global_cooldown_s
+    assert after_qps_times[0] - t_qps >= 0.25
+    # Và khi hết hạn QPS cooldown, các luồng thức dậy cũng phải được tái giãn nhịp cách nhau >= global_min_dispatch_interval_s
+    assert after_qps_times[1] - after_qps_times[0] >= 0.05
+    assert after_qps_times[2] - after_qps_times[1] >= 0.05
 
 
+def test_bug_039_multi_point_payload_differentiation_and_clean_logs(tmp_path, monkeypatch):
+    """BUG-039 -> cập nhật BUG-049: Payload gửi lên Gemini (system_instruction & prompt) phải giữ nguyên sạch 100%,
+    không chèn tiền tố/hậu tố giả hay đảo thứ tự section/ví dụ bộ nhớ, đồng thời bản log JSON trên đĩa giữ nguyên sạch."""
+    import json
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-01-01")
+    keys = ["key_diff_01", "key_diff_02"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    client = GeminiClient(cfg, keys)
+
+    raw_system = "Bạn là chuyên gia biên tập tiếng Việt.\n" + ("Quy tắc hệ thống chuẩn. " * 20)
+    raw_prompt_base = (
+        "# NHIỆM VỤ: PHÂN LOẠI PHONG CÁCH VĂN BẢN\n"
+        "Hướng dẫn phân loại chi tiết cho toàn bộ các hồ sơ.\n\n"
+        "## KINH NGHIỆM RÚT RA TỪ CÁC BÀI NGƯỜI DUYỆT ĐÃ CHỐT TRƯỚC ĐÂY\n"
+        "- Bài M10001: Ví dụ mẫu số 1 về phong cách hành chính.\n"
+        "- Bài M10002: Ví dụ mẫu số 2 về phong cách báo chí - công luận.\n"
+        "- Bài M10003: Ví dụ mẫu số 3 về phong cách chính luận.\n"
+        "- Bài M10004: Ví dụ mẫu số 4 về phong cách khoa học.\n\n"
+        "## DỮ LIỆU ĐẦU VÀO\n"
+    )
+    prompt_f1 = raw_prompt_base + ("Nội dung văn bản hồ sơ S87212 cần phân loại. " * 15)
+    prompt_f2 = raw_prompt_base + ("Nội dung văn bản hồ sơ S87217 cần phân loại. " * 15)
+    assert len(prompt_f1) >= 600
+
+    # 1. Các lần gọi không bị chèn thẻ giả hay biến đổi nội dung giữa các hồ sơ
+    sys1, prm1 = client._differentiate_request_payload(
+        "label",
+        raw_system,
+        prompt_f1,
+        cur_model="gemini-4-hydrogen",
+        key_lbl="Key #1 (...f_01)",
+        net_try=1,
+        attempt=1,
+        global_qps_hits=0,
+        qps_pass=0,
+        log_dir=tmp_path / "work" / "S87212" / "logs",
+    )
+    sys2, prm2 = client._differentiate_request_payload(
+        "label",
+        raw_system,
+        prompt_f2,
+        cur_model="gemini-4-hydrogen",
+        key_lbl="Key #2 (...f_02)",
+        net_try=1,
+        attempt=1,
+        global_qps_hits=0,
+        qps_pass=0,
+        log_dir=tmp_path / "work" / "S87217" / "logs",
+    )
+    assert sys1 == raw_system and sys2 == raw_system
+    assert prm1 == prompt_f1 and prm2 == prompt_f2
+
+    # 2. Khi retry cũng giữ nguyên prompt sạch, không xoay ví dụ hay chèn thẻ phiên thử lại
+    _sys1_retry, prm1_retry = client._differentiate_request_payload(
+        "label",
+        raw_system,
+        prompt_f1,
+        cur_model="gemini-4-hydrogen",
+        key_lbl="Key #2 (...f_02)",
+        net_try=2,
+        attempt=1,
+        global_qps_hits=0,
+        qps_pass=0,
+        log_dir=tmp_path / "work" / "S87212" / "logs",
+    )
+    assert _sys1_retry == raw_system
+    assert prm1_retry == prompt_f1
+
+    # 3. Khi gọi qua generate_json, cả _call_once lẫn log JSON đều giữ nguyên prompt/system gốc sạch
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    client_run = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client_run, "_get_or_create_client", lambda k: object())
+    sent_calls: list[tuple[str, str]] = []
+
+    class Err503(Exception):
+        status_code = 503
+
+    def fail_503_then_ok(model_name, step, system, prompt, schema, client=None):
+        sent_calls.append((system, prompt))
+        if len(sent_calls) == 1:
+            raise Err503("503 Service Unavailable")
+        return '{"label": "hành chính"}', {}, "completed"
+
+    monkeypatch.setattr(client_run, "_call_once", fail_503_then_ok)
+    monkeypatch.setattr(client_run, "_touch_payload_gap_after_failure", lambda sig: None)
+    client_run.backoff_base = 0.01
+    client_run.backoff_max = 0.6
+
+    log_dir = tmp_path / "work" / "S87212" / "logs"
+    res = client_run.generate_json(
+        step="label",
+        system=raw_system,
+        prompt=prompt_f1,
+        schema={},
+        log_dir=log_dir,
+        attempt=1,
+    )
+    assert res.data == {"label": "hành chính"}
+    assert len(sent_calls) == 2
+    assert sent_calls[0] == (raw_system, prompt_f1)
+    assert sent_calls[1] == (raw_system, prompt_f1)
+
+    logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir.glob("*.json"))]
+    assert len(logs) == 2
+    assert logs[0]["system"] == raw_system
+    assert logs[0]["prompt"] == prompt_f1
+    assert logs[1]["system"] == raw_system
+    assert logs[1]["prompt"] == prompt_f1
 
 
+def test_bug_039_zero_quota_limit_immediate_exhaustion_and_qps_recovery_rounds(tmp_path, monkeypatch):
+    """BUG-039:
+    1. Khi Google trả 429 không phải RPM vùng kèm `'quota_limit_value': '0'` (project/model bị khóa
+       hạn mức = 0), phải đánh dấu hết RPD ngay ở lượt đầu tiên (strikes=3, reason='429_daily')
+       thay vì bắn lặp lại qua hàng chục key chết. (Lưu ý: trường hợp 'Request limit per minute
+       for a region' / ApiRequestsPerMinutePerProjectPerRegion được xử lý riêng theo BUG-040 là
+       cooldown RPM theo vùng, không khóa RPD ngày.)
+    2. Khi cả chuỗi model đều bị 429 QPS ở vòng đầu nhưng các key vẫn còn RPD, generate_json phải thực hiện
+       vòng phục hồi QPS (max_qps_recovery_rounds) và hoàn tất bước xử lý thay vì làm gãy file."""
+    import json
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-01-01")
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = ["key_zero_17", "key_good_30"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["models_chain"] = ["gemini-4-hydrogen", "gemini-3.8-flash"]
+    cfg["gemini"]["model"] = "gemini-4-hydrogen"
+    cfg["gemini"]["fallback_models"] = ["gemini-3.8-flash"]
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 0.02
+    cfg["gemini"]["backoff_max_s"] = 0.8
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["qps_global_cooldown_s"] = 0.05
+    cfg["gemini"]["max_qps_recovery_rounds"] = 2
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    class Err429(Exception):
+        status_code = 429
+
+    zero_quota_msg = (
+        "RateLimitError: Error code: 429 - {'error': {'message': \"Quota exceeded for quota metric "
+        "'Generate content requests per project' of service 'generativelanguage.googleapis.com' for "
+        "consumer 'project_number:1089143949236'.\", 'code': 'rate_limit_exceeded', 'details': [{'@type': "
+        "'type.googleapis.com/google.rpc.ErrorInfo', 'metadata': {'quota_limit_value': '0', 'quota_limit': "
+        "'GenerateRequestsPerProjectPerModel'}}]}}"
+    )
+
+    # Phần 1: Key #1 trả về quota_limit_value='0' -> khóa ngay ở lần thử đầu tiên (không chờ 3 strikes)
+    tried_keys: list[str] = []
+
+    def zero_then_good(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        tried_keys.append(cur_k)
+        if cur_k == "key_zero_17":
+            raise Err429(zero_quota_msg)
+        return '{"ok": "from_good_key"}', {}, "completed"
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", zero_then_good)
+    log_dir_z = tmp_path / "work" / "Z01" / "logs"
+    res_z = client.generate_json(step="label", system="sys", prompt="test_zero", schema={}, log_dir=log_dir_z)
+    assert res_z.data == {"ok": "from_good_key"}
+    assert tried_keys == ["key_zero_17", "key_good_30"]
+    assert ("key_zero_17", "gemini-4-hydrogen") in client._exhausted
+    assert client._exhausted_meta[("key_zero_17", "gemini-4-hydrogen")]["reason"] == "429_daily"
+    z_logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir_z.glob("*.json"))]
+    assert z_logs[0]["action"] == "mark_exhausted_rpd"
+    assert z_logs[0]["strikes_429"] == 3
+
+    # Phần 2: Khi toàn bộ chuỗi model đều bị 429 QPS ở vòng đầu (2 model x 3 = 6 lần khi tắt prioritize_primary_model_rpd),
+    #         vòng phục hồi QPS (qps_pass=1) tự đợi hạ nhiệt cổng và thử lại thành công mà không làm gãy file
+    client.unlock_quota()
+    client.prioritize_primary_model_rpd = False
+    qps_calls: list[str] = []
+    qps_msg = (
+        "RateLimitError: Error code: 429 - {'error': {'message': 'The query-per-second (QPS) limit for identical "
+        "or near-identical request payloads has been exceeded. See https://ai.dev/rate-limit to manage your rate "
+        "limits.', 'code': 'too_many_requests'}}"
+    )
+
+    def storm_qps_then_recover(model_name, step, system, prompt, schema, client=None):
+        qps_calls.append(model_name)
+        # Cả 2 model trong chuỗi đều dính 3 lần 429 QPS ở qps_pass=0 (tổng 6 lần)
+        if len(qps_calls) <= 6:
+            raise Err429(qps_msg)
+        return '{"recovered": true}', {}, "completed"
+
+    monkeypatch.setattr(client, "_call_once", storm_qps_then_recover)
+    log_dir_rec = tmp_path / "work" / "REC01" / "logs"
+    res_rec = client.generate_json(
+        step="label",
+        system="sys",
+        prompt="doc_recover",
+        schema={},
+        log_dir=log_dir_rec,
+    )
+    assert res_rec.data == {"recovered": True}
+    assert res_rec.model == "gemini-4-hydrogen"
+    assert len(qps_calls) == 7
+    assert len(client._exhausted) == 0
+    rec_logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir_rec.glob("*.json"))]
+    assert len(rec_logs) == 7
+    assert all(lg["action"] == "backoff_payload_qps" for lg in rec_logs[:6])
+    assert rec_logs[6]["status"] == "completed"
 
 
+# ---------------------------------------------------------------------------
+# BUG-040: Không khóa oan RPD ngày khi gặp lỗi 429 'Request limit per minute for a region',
+#          tự phục hồi quota_exhausted.json và phân biệt rõ trong log / RPD status
+# ---------------------------------------------------------------------------
+
+_REGIONAL_RPM_429_WITH_ZERO = (
+    "RateLimitError: Error code: 429 - [{'error': {'code': 429, 'message': \"Quota exceeded for quota "
+    "metric 'API requests' and limit 'Request limit per minute for a region' of service "
+    "'generativelanguage.googleapis.com' for consumer 'project_number:880657865496'.\", "
+    "'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.ErrorInfo', "
+    "'reason': 'RATE_LIMIT_EXCEEDED', 'domain': 'googleapis.com', 'metadata': {"
+    "'quota_metric': 'generativelanguage.googleapis.com/api_requests', "
+    "'quota_unit': '1/min/{project}/{region}', 'quota_limit_value': '0', "
+    "'consumer': 'projects/880657865496', "
+    "'quota_limit': 'ApiRequestsPerMinutePerProjectPerRegion', 'quota_location': 'asia-east1', "
+    "'service': 'generativelanguage.googleapis.com'}}]}}"
+)
+
+_REGIONAL_RPM_429_NO_ZERO = (
+    "RateLimitError: Error code: 429 - {'error': {'message': \"Quota exceeded for quota metric "
+    "'API requests' and limit 'Request limit per minute for a region' of service "
+    "'generativelanguage.googleapis.com'.\", 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': "
+    "'type.googleapis.com/google.rpc.ErrorInfo', 'metadata': {'quota_limit': "
+    "'ApiRequestsPerMinutePerProjectPerRegion', 'quota_unit': '1/min/{project}/{region}'}}]}}"
+)
 
 
+def test_bug_040_regional_per_minute_429_does_not_exhaust_keys_across_models(tmp_path, monkeypatch):
+    """BUG-040 (R1): Lỗi 429 'Request limit per minute for a region' (cả khi có lẫn không có
+    `'quota_limit_value': '0'`) trên `gemini-4-hydrogen` và toàn bộ model fallback KHÔNG bao giờ được
+    tính strike hay khóa RPD ngày; phải đặt cooldown, đếm riêng và xoay vòng sang key/model khỏe."""
+    from types import SimpleNamespace
+    from tomtat.llm.base import _is_regional_rpm_429
+
+    # Kiểm tra bộ phân loại _is_regional_rpm_429
+    assert _is_regional_rpm_429(_REGIONAL_RPM_429_WITH_ZERO.lower()) is True
+    assert _is_regional_rpm_429(_REGIONAL_RPM_429_NO_ZERO.lower()) is True
+    assert _is_regional_rpm_429("quota exceeded for quota metric 'generaterequestsperminuteperprojectpermodel'") is False
+    assert _is_regional_rpm_429("429 rpm") is False
+    assert _is_regional_rpm_429("request limit per minute for a region (requests per day)") is False
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-01-01")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 0.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = ["AIzaRegTestKey_0001", "AIzaRegTestKey_0002", "AIzaRegTestKey_0003"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    all_models = [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    cfg["gemini"]["model"] = all_models[0]
+    cfg["gemini"]["fallback_models"] = all_models[1:]
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    class Err429(Exception):
+        status_code = 429
+
+    # 1. Key #1 (0 RPD used) gặp regional RPM 429 (không phải quota_limit_value='0') >= 4 lần trên mỗi model -> vẫn KHÔNG bị khóa RPD
+    outcomes: dict[tuple[str, str], str] = {}
+
+    def fake_call_once(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        act = outcomes.get((model_name, cur_k), "ok")
+        if act in ("reg_zero", "reg_no_zero"):
+            raise Err429(_REGIONAL_RPM_429_NO_ZERO)
+        return '{"ok": true}', {}, "completed"
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", fake_call_once)
+
+    for m_idx, target_m in enumerate(all_models):
+        outcomes.clear()
+        for prev_m in all_models[:m_idx]:
+            for k in keys:
+                outcomes[(prev_m, k)] = "reg_no_zero"
+        outcomes[(target_m, keys[0])] = "reg_no_zero"
+        for _ in range(4):
+            client._model_cursor[target_m] = 0
+            res = client.generate_json(step="label", system="sys", prompt=f"p_{m_idx}", schema={})
+            assert res.model == target_m
+            assert res.data == {"ok": True}
+
+    for m in all_models:
+        assert (keys[0], m) not in client._exhausted
+        assert (keys[0], m) not in client._exhausted_meta
+        assert client._idle_429_strikes.get((keys[0], m), 0) == 0
+        assert client._key_regional_rpm_counts.get((keys[0], m), 0) >= 4
+
+    # 2. Khi toàn bộ key trên gemini-4-hydrogen gặp regional RPM 429 trong 1 vòng -> xoay ngay sang fallback model
+    calls_rot: list[tuple[str, str]] = []
+
+    def rot_call_once(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        calls_rot.append((model_name, cur_k))
+        if model_name == "gemini-4-hydrogen":
+            raise Err429(_REGIONAL_RPM_429_NO_ZERO)
+        return '{"ok": "fallback"}', {}, "completed"
+
+    client.unlock_quota()
+    monkeypatch.setattr(client, "_call_once", rot_call_once)
+    res_rot = client.generate_json(step="label", system="sys", prompt="rot", schema={})
+    assert res_rot.model == "gemini-3.8-flash"
+    assert res_rot.data == {"ok": "fallback"}
+    # Chỉ thử đúng 1 vòng (3 key) trên gemini-4-hydrogen rồi chuyển sang 3.8-flash (không lặp 3 vòng vô ích)
+    h_calls = [c for c in calls_rot if c[0] == "gemini-4-hydrogen"]
+    assert len(h_calls) == len(keys)
+    assert len(client._exhausted) == 0
+
+    # 3. Khi mọi model tạm thời dính regional RPM 429 ở vòng 0 rồi hết ở vòng phục hồi -> vẫn thành công
+    pass_calls = {"n": 0}
+
+    def transient_all_models_regional(model_name, step, system, prompt, schema, client=None):
+        pass_calls["n"] += 1
+        # Pass 0: toàn bộ 5 model x 3 key = 15 lần đầu đều trả regional RPM 429
+        if pass_calls["n"] <= len(all_models) * len(keys):
+            raise Err429(_REGIONAL_RPM_429_NO_ZERO)
+        return '{"ok": "recovered_after_round"}', {}, "completed"
+
+    client.unlock_quota()
+    monkeypatch.setattr(client, "_call_once", transient_all_models_regional)
+    res_rec = client.generate_json(step="label", system="sys", prompt="rec", schema={})
+    assert res_rec.data == {"ok": "recovered_after_round"}
+    assert len(client._exhausted) == 0
+
+    # 4. Kiểm tra cooldown >= 65s và probe_key_model khi _COOLDOWN_S = 30.0 (lỗi RPM vùng không chứa quota=0)
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    client.unlock_quota()
+
+    class ProbeInteractions:
+        def create(self, **kwargs):
+            raise Err429(_REGIONAL_RPM_429_NO_ZERO)
+
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: SimpleNamespace(interactions=ProbeInteractions()))
+    t_before = __import__("time").time()
+    probe_res = client.probe_key_model(keys[0], "gemini-4-hydrogen")
+    assert probe_res["outcome"] == "rate_limited_regional_rpm"
+    assert probe_res["unlocked"] is False
+    assert (keys[0], "gemini-4-hydrogen") not in client._exhausted
+    assert client._key_cooldown.get(keys[0], 0.0) - t_before >= 60.0
 
 
+def test_bug_040_preserves_401_403_and_genuine_daily_rpd_exhaustion(tmp_path, monkeypatch):
+    """BUG-040 (R1 AC2): Không phá vỡ xử lý 401/403 (khóa toàn bộ model) và 429 RPD ngày thật."""
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-01-01")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 0.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = [
+        "AIzaMixedKey_Reg_0001",
+        "AIzaMixedKey_Auth0002",
+        "AIzaMixedKey_Day_0003",
+        "AIzaMixedKey_Good0004",
+    ]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    class FakeHttpErr(Exception):
+        def __init__(self, code, msg):
+            super().__init__(msg)
+            self.status_code = code
+
+    def mixed_call(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client, "_tls_call_key", None)
+        k_val = getattr(client_ref, "_tls_call_key").value
+        if k_val == keys[0]:
+            raise FakeHttpErr(429, _REGIONAL_RPM_429_NO_ZERO)
+        if k_val == keys[1]:
+            raise FakeHttpErr(403, "PERMISSION_DENIED: API key not valid")
+        if k_val == keys[2]:
+            raise FakeHttpErr(
+                429,
+                "Rate limit exceeded for model gemini-4-hydrogen (limit: 20 requests per day on Free Tier).",
+            )
+        return '{"ok": "good"}', {}, "completed"
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", mixed_call)
+
+    for _ in range(3):
+        client._model_cursor["gemini-4-hydrogen"] = 0
+        res = client.generate_json(step="label", system="sys", prompt="p_mix", schema={})
+        assert res.data == {"ok": "good"}
+
+    # Key 0 (regional RPM): không bị khóa
+    assert (keys[0], "gemini-4-hydrogen") not in client._exhausted
+    # Key 1 (401/403): khóa toàn bộ mọi model
+    for m in client._all_configured_models():
+        assert (keys[1], m) in client._exhausted
+        assert client._exhausted_meta[(keys[1], m)]["reason"] == "invalid_key"
+    # Key 2 (daily RPD thật): khóa riêng trên gemini-4-hydrogen với reason='429_daily'
+    assert (keys[2], "gemini-4-hydrogen") in client._exhausted
+    assert client._exhausted_meta[(keys[2], "gemini-4-hydrogen")]["reason"] == "429_daily"
+    assert (keys[2], "gemini-3.8-flash") not in client._exhausted
 
 
+def test_bug_040_persisted_quota_state_recovers_false_regional_429_locks_only(tmp_path, monkeypatch):
+    """BUG-040 (R2): Khi nạp lại `quota_exhausted.json` (cả schema_version=2 lẫn schema_version=1),
+    tự động mở khóa các cặp bị khóa oan (và strikes_429) do 'Request limit per minute for a region',
+    đồng thời giữ nguyên khóa đối với 401/403, RPD ngày thật và 429 RPM không phải theo vùng."""
+    import json
+    from tomtat.llm import get_key_rpd_details, get_rpd_status
 
+    cycle_date = "2026-11-21"
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: cycle_date)
+    keys = [
+        "AIzaRecKey_RegRpm_0001",
+        "AIzaRecKey_RegZer_0002",
+        "AIzaRecKey_Daily__0003",
+        "AIzaRecKey_Rpm3x__0004",
+        "AIzaRecKey_Auth___0005",
+    ]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    work_dir = tmp_path / "work"
+    cfg["paths"] = {"work": str(work_dir)}
+    logs_dir = work_dir / "S87168" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    def write_log_file(fn, model, key_idx, tail, action, err):
+        (logs_dir / fn).write_text(
+            json.dumps({
+                "model": model,
+                "key_label": f"Key #{key_idx} (...{tail})",
+                "action": action,
+                "error": err,
+                "in_progress": False,
+                "phase": "done",
+                "started_at": f"{cycle_date}T16:23:00",
+            }),
+            encoding="utf-8",
+        )
+
+    # Log thực tế: Key #1 & #2 gặp Request limit per minute for a region (có quota_limit_value='0')
+    write_log_file(
+        "20261121-162301-000001_label_1_t1.json",
+        "gemini-4-hydrogen", 1, "0001", "mark_exhausted_rpd", _REGIONAL_RPM_429_WITH_ZERO,
+    )
+    write_log_file(
+        "20261121-162302-000002_label_1_t2.json",
+        "gemini-4-hydrogen", 2, "0002", "mark_exhausted_rpd", _REGIONAL_RPM_429_WITH_ZERO,
+    )
+    write_log_file(
+        "20261121-162303-000003_label_1_t3.json",
+        "gemini-3.8-flash", 1, "0001", "cooldown_rpm", _REGIONAL_RPM_429_WITH_ZERO,
+    )
+    # Key #3 có log hết RPD thật + strike không phải theo vùng trên 3.8-flash
+    write_log_file(
+        "20261121-162304-000004_label_1_t4.json",
+        "gemini-4-hydrogen", 3, "0003", "mark_exhausted_rpd",
+        "RateLimitError: Rate limit exceeded (limit: 20 requests per day on Free Tier).",
+    )
+    write_log_file(
+        "20261121-162305-000005_label_1_t5.json",
+        "gemini-3.8-flash", 3, "0003", "cooldown_rpm",
+        "Quota exceeded for quota metric 'GenerateRequestsPerMinutePerProjectPerModel'",
+    )
+
+    # Giả lập lỗi bị cắt ở ký tự 280 giống hệt work/quota_exhausted.json thực tế
+    truncated_reg_err = _REGIONAL_RPM_429_WITH_ZERO[:280]
+    quota_file = work_dir / "quota_exhausted.json"
+    quota_file.write_text(
+        json.dumps({
+            "date": cycle_date,
+            "schema_version": 2,
+            "exhausted": [
+                {"key": keys[0], "model": "gemini-4-hydrogen"},
+                {"key": keys[1], "model": "gemini-4-hydrogen"},
+                {"key": keys[2], "model": "gemini-4-hydrogen"},
+                {"key": keys[3], "model": "gemini-4-hydrogen"},
+                {"key": keys[4], "model": "gemini-4-hydrogen"},
+            ],
+            "exhausted_meta": [
+                {"key": keys[0], "model": "gemini-4-hydrogen", "reason": "429_rpm_3x", "error": truncated_reg_err, "at": f"{cycle_date}T16:23:01"},
+                {"key": keys[1], "model": "gemini-4-hydrogen", "reason": "429_daily", "error": truncated_reg_err, "at": f"{cycle_date}T16:23:02"},
+                {"key": keys[2], "model": "gemini-4-hydrogen", "reason": "429_daily", "error": "limit: 20 requests per day", "at": f"{cycle_date}T16:23:04"},
+                {"key": keys[3], "model": "gemini-4-hydrogen", "reason": "429_rpm_3x", "error": "429 rpm", "at": f"{cycle_date}T16:23:05"},
+                {"key": keys[4], "model": "gemini-4-hydrogen", "reason": "invalid_key", "error": "401 unauthenticated", "at": f"{cycle_date}T16:23:06"},
+            ],
+            "strikes_429": [
+                {"key": keys[0], "model": "gemini-3.8-flash", "count": 2},
+                {"key": keys[2], "model": "gemini-3.8-flash", "count": 2},
+            ],
+            "rpd_counts": {"gemini-4-hydrogen": 0},
+        }),
+        encoding="utf-8",
+    )
+
+    rpd_map = {x["model"]: x for x in get_rpd_status(cfg, api_keys=keys)}
+    # Key #1 và #2 phải được mở khóa tự động; chỉ còn Key #3 (daily), #4 (non-regional rpm), #5 (invalid_key)
+    assert rpd_map["gemini-4-hydrogen"]["exhausted_keys"] == 3
+    assert rpd_map["gemini-4-hydrogen"]["available_keys"] == 2
+
+    saved = json.loads(quota_file.read_text(encoding="utf-8"))
+    assert saved["schema_version"] == 2
+    saved_pairs = {(it["key"], it["model"]) for it in saved["exhausted"]}
+    assert (keys[0], "gemini-4-hydrogen") not in saved_pairs
+    assert (keys[1], "gemini-4-hydrogen") not in saved_pairs
+    assert (keys[2], "gemini-4-hydrogen") in saved_pairs
+    assert (keys[3], "gemini-4-hydrogen") in saved_pairs
+    assert (keys[4], "gemini-4-hydrogen") in saved_pairs
+    saved_strikes = {(it["key"], it["model"]): it["count"] for it in saved.get("strikes_429") or []}
+    assert (keys[0], "gemini-3.8-flash") not in saved_strikes
+    assert saved_strikes.get((keys[2], "gemini-3.8-flash")) == 2
+
+    # Nạp lại bằng GeminiClient cũng phải thấy trạng thái đã phục hồi tương tự
+    quota_file.write_text(
+        json.dumps({
+            "date": cycle_date,
+            "schema_version": 1,
+            "exhausted": [
+                {"key": keys[0], "model": "gemini-4-hydrogen"},
+                {"key": keys[2], "model": "gemini-4-hydrogen"},
+            ],
+            "rpd_counts": {},
+        }),
+        encoding="utf-8",
+    )
+    client = GeminiClient(cfg, keys)
+    assert (keys[0], "gemini-4-hydrogen") not in client._exhausted
+    assert (keys[2], "gemini-4-hydrogen") in client._exhausted
+    details = get_key_rpd_details(cfg, api_keys=keys, live_client=client)
+    assert details["keys"][0]["models"]["gemini-4-hydrogen"]["exhausted"] is False
+    assert details["keys"][2]["models"]["gemini-4-hydrogen"]["exhausted"] is True
+
+
+def test_bug_040_logs_rpd_status_api_cli_and_ui_distinguish_regional_per_minute_429(tmp_path, monkeypatch, capsys):
+    """BUG-040 (R3): Log gọi API, FileService.get_file_logs, get_rpd_status, get_key_rpd_details,
+    /api/rpd, /api/rpd/keys, CLI `tomtat rpd`, thông báo LLMError và Web UI phải phân biệt rõ
+    429 RPM theo vùng với hết RPD ngày."""
+    import json
+    import pytest
+    from tomtat import cli
+    from tomtat.llm import LLMError, get_key_rpd_details, get_rpd_status
+    from tomtat.services import FileService
+    from tomtat.web import create_app
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-01-01")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = ["AIzaUiRegKey_AAAA", "AIzaUiRegKey_BBBB"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    class Err429(Exception):
+        status_code = 429
+
+    def call_reg_then_ok(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        if cur_k == keys[0]:
+            raise Err429(_REGIONAL_RPM_429_NO_ZERO)
+        return '{"ok": true}', {}, "completed"
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", call_reg_then_ok)
+
+    log_dir = tmp_path / "work" / "R40" / "logs"
+    res = client.generate_json(step="label", system="sys", prompt="p_r3", schema={}, log_dir=log_dir, attempt=1)
+    assert res.data == {"ok": True}
+
+    # 1. File log JSON & FileService.get_file_logs
+    raw_logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir.glob("*.json"))]
+    assert raw_logs[0]["action"] == "cooldown_regional_rpm"
+    assert raw_logs[0]["rate_limit_kind"] == "regional_rpm"
+    assert "strikes_429" not in raw_logs[0]
+
+    svc = FileService(cfg)
+    svc_logs = svc.get_file_logs("R40")["logs"]
+    reg_log = next(lg for lg in svc_logs if lg["action"] == "cooldown_regional_rpm")
+    assert reg_log["rate_limit_kind"] == "regional_rpm"
+
+    # 2. get_rpd_status & get_key_rpd_details
+    rpd_list = {x["model"]: x for x in get_rpd_status(cfg, api_keys=keys)}
+    h_stat = rpd_list["gemini-4-hydrogen"]
+    assert h_stat["regional_rpm_429_used"] == 1
+    assert h_stat["exhausted_keys"] == 0
+    assert h_stat["available_keys"] == 2
+
+    details = get_key_rpd_details(cfg, api_keys=keys, live_client=client)
+    m_h = next(m for m in details["models"] if m["model"] == "gemini-4-hydrogen")
+    assert m_h["regional_rpm_429_used"] == 1
+    assert m_h["exhausted_keys"] == 0
+    assert m_h["available_keys"] == 2
+    cell0 = details["keys"][0]["models"]["gemini-4-hydrogen"]
+    assert cell0["status"] == "cooldown_regional_rpm"
+    assert cell0["exhausted"] is False
+    assert cell0["regional_rpm_429_count"] == 1
+    assert "RPM vùng" in cell0["status_vi"]
+
+    # 3. Web API (/api/rpd & /api/rpd/keys)
+    app = create_app(cfg, mock=True)
+    tc = app.test_client()
+    api_rpd = tc.get("/api/rpd").get_json()
+    api_h = next(x for x in api_rpd["rpd_status"] if x["model"] == "gemini-4-hydrogen")
+    assert api_h["regional_rpm_429_used"] == 1
+    assert api_h["exhausted_keys"] == 0
+
+    api_keys_res = tc.get("/api/rpd/keys").get_json()
+    assert api_keys_res["keys"][0]["models"]["gemini-4-hydrogen"]["status"] == "cooldown_regional_rpm"
+    assert api_keys_res["keys"][0]["models"]["gemini-4-hydrogen"]["regional_rpm_429_count"] == 1
+
+    # 4. CLI `tomtat rpd`
+    monkeypatch.setattr("tomtat.config.load_config", lambda *a, **kw: cfg)
+    rc = cli.main(["rpd"])
+    assert rc == 0
+    cli_out = capsys.readouterr().out
+    assert "RPM_vùng=1" in cli_out
+    assert "RPM vùng" in cli_out
+
+    # 5. LLMError hint khi mọi key đều gặp regional RPM 429
+    # (Lưu ý: route /api/rpd phía trên gọi cfg.reload() nạp lại config.yaml thật vào cfg,
+    # nên cần đặt lại thông số mock pacing 0s trên client trước bước này.)
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 0.0)
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+    client.sync_config(cfg)
+    client.unlock_quota()
+    monkeypatch.setattr(
+        client, "_call_once", lambda *a, **kw: (_ for _ in ()).throw(Err429(_REGIONAL_RPM_429_NO_ZERO))
+    )
+    with pytest.raises(LLMError) as exc_info:
+        client.generate_json(step="label", system="sys", prompt="all_reg", schema={})
+    assert "Request limit per minute for a region" in str(exc_info.value)
+    assert "KHÔNG phải hết RPD" in str(exc_info.value)
+    assert "mọi key đều đã hết RPD" not in str(exc_info.value)
+
+    # 6. Hợp đồng UI tĩnh (modals.js, sidebar.js, app.css)
+    static_dir = PROJECT_ROOT / "src" / "tomtat" / "web" / "static"
+    modals_js = (static_dir / "modules" / "modals.js").read_text(encoding="utf-8")
+    sidebar_js = (static_dir / "modules" / "sidebar.js").read_text(encoding="utf-8")
+    app_css = (static_dir / "app.css").read_text(encoding="utf-8")
+    assert "cooldown_regional_rpm" in modals_js
+    assert "regional_rpm_429_count" in modals_js
+    assert "GIỚI HẠN RPM VÙNG" in modals_js
+    assert "429 (Strike / QPS / RPM vùng)" in modals_js
+    assert "regional_rpm_429_used" in sidebar_js
+    assert ".rpd-st-cooldown_regional_rpm" in app_css
+
+
+def test_bug_040_per_pair_cooldown_fast_fallback_skip_and_recovery_under_prod_cooldown(tmp_path, monkeypatch):
+    """BUG-040 (Iter 2): Với `_COOLDOWN_S = 30.0` như môi trường thật:
+    1. Lỗi 429 RPM theo vùng trên `gemini-4-hydrogen` chỉ đặt cooldown theo từng `(key, model)`, xoay ngay (`0s` sleep) sang `gemini-3.8-flash`.
+    2. Lượt gọi kế tiếp khi các key còn lại của `gemini-4-hydrogen` vẫn đang trong 65s cooldown nhưng `gemini-3.8-flash` sẵn sàng phải bỏ qua `gemini-4-hydrogen` ngay (`0s` sleep).
+    3. Nếu cả chuỗi 5 model cùng chạm RPM vùng, mỗi vòng phục hồi chỉ chờ đúng 1 lần theo mốc sẵn sàng sớm nhất toàn chuỗi (không lặp 5 × 65s).
+    4. `get_key_rpd_details` báo `cooldown_regional_rpm` đúng từng `(key, model)` (không lan sang `3.8-flash`), lý do cooldown tường minh (`"rpm"`) không bị log cũ đè (`Edge 2B`), `unlock_quota_on_disk` dọn sạch `pair_cooldown`, và `_is_regional_rpm_429` dùng ranh giới từ `\\brpd\\b`.
+    """
+    import json
+    from types import SimpleNamespace
+    import pytest
+    from tomtat.llm import LLMError, get_key_rpd_details, unlock_quota_on_disk
+    from tomtat.llm.base import _is_regional_rpm_429
+
+    # Ranh giới từ \brpd\b: token chứa chữ 'rpd' bên trong không chặn nhận diện regional RPM, nhưng từ 'rpd' độc lập vẫn chặn
+    assert _is_regional_rpm_429("request limit per minute for a region (trace: corpdemo)") is True
+    assert _is_regional_rpm_429("request limit per minute for a region (429 rpd)") is False
+
+    vclock = {"t": 1_700_000_000.0}
+    sleep_log: list[float] = []
+    fake_time = SimpleNamespace(
+        time=lambda: vclock["t"],
+        monotonic=lambda: vclock["t"],
+        sleep=lambda s: (
+            sleep_log.append(float(s)),
+            vclock.__setitem__("t", vclock["t"] + max(0.0, float(s))),
+        ),
+    )
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = ["AIzaProdCdKey_0001", "AIzaProdCdKey_0002", "AIzaProdCdKey_0003"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    all_models = [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    cfg["gemini"]["model"] = all_models[0]
+    cfg["gemini"]["fallback_models"] = all_models[1:]
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 1.0
+    cfg["gemini"]["backoff_max_s"] = 3.0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    class Err429(Exception):
+        status_code = 429
+
+    calls: list[tuple[str, str]] = []
+
+    def call_h_reg_38_ok(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        calls.append((model_name, cur_k))
+        if model_name == "gemini-4-hydrogen":
+            raise Err429(_REGIONAL_RPM_429_NO_ZERO)
+        return '{"ok": "fast_fallback"}', {}, "completed"
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", call_h_reg_38_ok)
+
+    # 1. Lần gọi 1: toàn bộ 3 key trên gemini-4-hydrogen dính regional RPM 429 dưới _COOLDOWN_S=30.0
+    # -> phải xoay ngay sang gemini-3.8-flash (không bị kẹt cooldown 65s; chỉ có độ trễ anti-QPS ~3s nếu có)
+    log_dir = tmp_path / "work" / "P40" / "logs"
+    t_start = vclock["t"]
+    res1 = client.generate_json(step="label", system="sys", prompt="p1", schema={}, log_dir=log_dir, attempt=1)
+    assert res1.model == "gemini-3.8-flash"
+    assert res1.data == {"ok": "fast_fallback"}
+    assert all(s < 5.0 for s in sleep_log)
+    assert (vclock["t"] - t_start) < 15.0
+    assert [m for m, _ in calls] == ["gemini-4-hydrogen"] * 3 + ["gemini-3.8-flash"]
+
+    # Kiểm tra cooldown chỉ gắn trên (key, gemini-4-hydrogen), KHÔNG lan sang gemini-3.8-flash
+    details_live = get_key_rpd_details(cfg, api_keys=keys, live_client=client)
+    assert details_live["keys"][0]["models"]["gemini-4-hydrogen"]["status"] == "cooldown_regional_rpm"
+    assert details_live["keys"][0]["models"]["gemini-4-hydrogen"]["cooldown_remaining_s"] >= 50
+    assert details_live["keys"][0]["models"]["gemini-3.8-flash"]["status"] == "available"
+    assert details_live["keys"][0]["models"]["gemini-3.8-flash"]["cooldown_remaining_s"] == 0
+
+    details_disk = get_key_rpd_details(cfg, api_keys=keys, live_client=None)
+    assert details_disk["keys"][0]["models"]["gemini-4-hydrogen"]["status"] == "cooldown_regional_rpm"
+    assert details_disk["keys"][0]["models"]["gemini-3.8-flash"]["status"] == "available"
+    assert details_disk["keys"][0]["models"]["gemini-3.8-flash"]["cooldown_remaining_s"] == 0
+
+    # 2. Lần gọi 2 (t = +2s, khi gemini-4-hydrogen vẫn còn cooldown và 1 key đã hết RPD thật):
+    # phải bỏ qua gemini-4-hydrogen NGAY LẬP TỨC (0 lần gọi hydrogen, 0s sleep) sang gemini-3.8-flash
+    vclock["t"] += 2.0
+    client._mark_exhausted(keys[0], "gemini-4-hydrogen", reason="429_daily", error="limit: 20 requests per day")
+    calls.clear()
+    sleep_log.clear()
+    res2 = client.generate_json(step="label", system="sys", prompt="p2", schema={})
+    assert res2.model == "gemini-3.8-flash"
+    assert sleep_log == []
+    assert all(m == "gemini-3.8-flash" for m, _ in calls)
+
+    # Kiểm tra unlock_quota_on_disk dọn đúng pair_cooldown cho cặp chỉ định mà giữ cặp khác
+    removed = unlock_quota_on_disk(cfg, api_keys=keys, key=keys[1], model="gemini-4-hydrogen")
+    assert removed >= 1
+    saved_after_unlock = json.loads((tmp_path / "work" / "quota_exhausted.json").read_text(encoding="utf-8"))
+    remaining_cd_pairs = {(it["key"], it["model"]) for it in saved_after_unlock.get("pair_cooldown") or []}
+    assert (keys[1], "gemini-4-hydrogen") not in remaining_cd_pairs
+    assert (keys[2], "gemini-4-hydrogen") in remaining_cd_pairs
+
+    # 3. Khi mọi model trong chuỗi đều chạm regional RPM 429 ở vòng 0 rồi phục hồi ở vòng 1:
+    # chỉ chờ 1 chu kỳ phục hồi thay vì kẹt 65s × 5 model
+    client.unlock_quota()
+    calls.clear()
+    sleep_log.clear()
+    pass_counter = {"n": 0}
+
+    def all_models_reg_then_recover(model_name, step, system, prompt, schema, client=None):
+        pass_counter["n"] += 1
+        if pass_counter["n"] <= len(all_models) * len(keys):
+            raise Err429(_REGIONAL_RPM_429_NO_ZERO)
+        return '{"ok": "recovered_cleanly"}', {}, "completed"
+
+    monkeypatch.setattr(client, "_call_once", all_models_reg_then_recover)
+    t_rec_start = vclock["t"]
+    res3 = client.generate_json(step="label", system="sys", prompt="p3", schema={})
+    assert res3.data == {"ok": "recovered_cleanly"}
+    assert (vclock["t"] - t_rec_start) < 80.0
+
+    # Nếu tất cả 5 model vĩnh viễn trả regional RPM 429 suốt 3 vòng -> chỉ chờ 2 chu kỳ phục hồi và dừng sạch sau 45 lượt gọi
+    client.unlock_quota()
+    sleep_log.clear()
+    perm_calls = {"n": 0}
+
+    def perm_regional(model_name, step, system, prompt, schema, client=None):
+        perm_calls["n"] += 1
+        raise Err429(_REGIONAL_RPM_429_NO_ZERO)
+
+    monkeypatch.setattr(client, "_call_once", perm_regional)
+    t_perm_start = vclock["t"]
+    with pytest.raises(LLMError):
+        client.generate_json(step="label", system="sys", prompt="p_perm", schema={})
+    assert perm_calls["n"] == len(all_models) * len(keys) * 3
+    assert (vclock["t"] - t_perm_start) < 210.0
+
+    # Cô lập thuần cooldown (backoff_max_s=0.0, vẫn giữ _COOLDOWN_S=30.0):
+    # - xoay fallback 0s sleep
+    # - phục hồi toàn chuỗi đúng 1 lần sleep ~65s; thất bại cả 3 vòng đúng 2 lần sleep ~65s
+    cfg_pure = load_config()
+    cfg_pure["paths"] = {"work": str(tmp_path / "work_pure")}
+    cfg_pure["gemini"]["model"] = all_models[0]
+    cfg_pure["gemini"]["fallback_models"] = all_models[1:]
+    cfg_pure["gemini"]["min_interval_s"] = 0.0
+    cfg_pure["gemini"]["rpm_limits"] = {}
+    cfg_pure["gemini"]["backoff_base_s"] = 0.0
+    cfg_pure["gemini"]["backoff_max_s"] = 0.0
+    cfg_pure["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg_pure["gemini"]["max_rounds_per_model"] = 3
+    cfg_pure["gemini"]["max_errors_per_call"] = 0
+    client_pure = GeminiClient(cfg_pure, keys)
+    monkeypatch.setattr(client_pure, "_get_or_create_client", lambda k: object())
+    client_ref = client_pure
+
+    sleep_log.clear()
+    monkeypatch.setattr(client_pure, "_call_once", call_h_reg_38_ok)
+    assert client_pure.generate_json(step="label", system="sys", prompt="pure1", schema={}).model == "gemini-3.8-flash"
+    assert sleep_log == []
+    assert client_pure.generate_json(step="label", system="sys", prompt="pure2", schema={}).model == "gemini-3.8-flash"
+    assert sleep_log == []
+
+    client_pure.unlock_quota()
+    sleep_log.clear()
+    pass_counter["n"] = 0
+    monkeypatch.setattr(client_pure, "_call_once", all_models_reg_then_recover)
+    assert client_pure.generate_json(step="label", system="sys", prompt="pure3", schema={}).data == {"ok": "recovered_cleanly"}
+    assert len([s for s in sleep_log if s >= 60.0]) == 1
+
+    client_pure.unlock_quota()
+    sleep_log.clear()
+    monkeypatch.setattr(client_pure, "_call_once", perm_regional)
+    with pytest.raises(LLMError):
+        client_pure.generate_json(step="label", system="sys", prompt="pure_perm", schema={})
+    assert len([s for s in sleep_log if s >= 60.0]) == 2
+
+    # 4. Edge 2B: Log cũ ghi cooldown_regional_rpm trên gemini-4-hydrogen nhưng cooldown hiện tại có reason="rpm"
+    # -> get_key_rpd_details phải hiển thị status="cooldown" (không bị log cũ đè thành cooldown_regional_rpm)
+    client.unlock_quota()
+    with client._key_lock:
+        client._set_cooldown(keys[0], 65.0, model="gemini-4-hydrogen", reason="rpm")
+        client._save_quota_state_unlocked()
+    edge_details = get_key_rpd_details(cfg, api_keys=keys, live_client=client)
+    assert edge_details["keys"][0]["models"]["gemini-4-hydrogen"]["status"] == "cooldown"
+    assert edge_details["keys"][0]["models"]["gemini-3.8-flash"]["status"] == "available"
+    edge_details_disk = get_key_rpd_details(cfg, api_keys=keys, live_client=None)
+    assert edge_details_disk["keys"][0]["models"]["gemini-4-hydrogen"]["status"] == "cooldown"
+
+
+def test_bug_040_toctou_cooldown_bypass_never_calls_during_active_cooldown(tmp_path, monkeypatch):
+    """BUG-040 (Iter 3 - TOCTOU): Nếu luồng khác đặt cooldown trên (cur_key, cur_model)
+    giữa `_acquire_paced_key_client_with_ts` và lúc kiểm tra trước/sau khi ngủ chờ (kể cả khi `eff_wait_s == 0`
+    hoặc `eff_wait_s == 13.0`), `generate_json` TUYỆT ĐỐI KHÔNG được ngủ dư rồi gọi `_call_once` khi cooldown vẫn còn."""
+    from types import SimpleNamespace
+
+    vclock = {"t": 1_700_000_000.0}
+    sleep_log: list[float] = []
+    fake_time = SimpleNamespace(
+        time=lambda: vclock["t"],
+        monotonic=lambda: vclock["t"],
+        sleep=lambda s: (
+            sleep_log.append(float(s)),
+            vclock.__setitem__("t", vclock["t"] + max(0.0, float(s))),
+        ),
+    )
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 5)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 5)
+
+    keys = ["AIzaToctou_0001", "AIzaToctou_0002"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["model"] = "gemini-4-hydrogen"
+    cfg["gemini"]["fallback_models"] = ["gemini-3.8-flash"]
+    cfg["gemini"]["min_interval_s"] = 13.0
+    cfg["gemini"]["min_interval_s_by_model"] = {"gemini-4-hydrogen": 13.0, "gemini-3.8-flash": 13.0}
+    cfg["gemini"]["rpm_limits"] = {"gemini-4-hydrogen": 5, "gemini-3.8-flash": 5}
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+
+    # Kịch bản A: TOCTOU ngay trước vòng ngủ `eff_wait_s == 13.0` (đã có slot RPM 13s trên keys[0], luồng khác đặt cooldown 65s)
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+    client._record_request(keys[0], "gemini-4-hydrogen", count_rpd=False)
+    client._model_cursor["gemini-4-hydrogen"] = 0
+    # Đánh dấu keys[1] hết trên hydrogen để _acquire chọn keys[0] với wait_s=13.0
+    client._mark_exhausted(keys[1], "gemini-4-hydrogen", reason="429_daily", error="daily")
+
+    orig_reserve_payload = client._reserve_payload_wait
+    injected = {"done": False}
+
+    def inject_cooldown_before_sleep(payload_sig, min_wait_s=0.0):
+        res = orig_reserve_payload(payload_sig, min_wait_s=min_wait_s)
+        if not injected["done"]:
+            injected["done"] = True
+            with client._key_lock:
+                client._set_cooldown(keys[0], 65.0, model="gemini-4-hydrogen", reason="regional_rpm")
+        return res
+
+    monkeypatch.setattr(client, "_reserve_payload_wait", inject_cooldown_before_sleep)
+
+    called_with_cd: list[tuple[str, str, float]] = []
+
+    def spy_call_once(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        with client_ref._key_lock:
+            cd_rem = client_ref._get_cooldown_ts_unlocked(cur_k, model_name) - vclock["t"]
+        called_with_cd.append((model_name, cur_k, cd_rem))
+        return '{"ok": "fallback_38"}', {}, "completed"
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", spy_call_once)
+    res_a = client.generate_json(step="label", system="sys", prompt="p_toctou_a", schema={})
+    assert res_a.model == "gemini-3.8-flash"
+    # Không ngủ 13s vô ích trên hydrogen và tuyệt đối không gọi hydrogen trong cooldown
+    assert sleep_log == []
+    assert all(m == "gemini-3.8-flash" and cd <= 0.0 for m, _, cd in called_with_cd)
+
+    # Kịch bản B: TOCTOU xảy ra trong lúc đang ngủ chờ 13s (giả lập qua fake_time.sleep)
+    client_b = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client_b, "_get_or_create_client", lambda k: object())
+    client_b._record_request(keys[0], "gemini-4-hydrogen", count_rpd=False)
+    client_b._mark_exhausted(keys[1], "gemini-4-hydrogen", reason="429_daily", error="daily")
+    client_b._model_cursor["gemini-4-hydrogen"] = 0
+
+    sleep_inject = {"done": False}
+    called_b: list[tuple[str, str, float]] = []
+
+    def sleep_and_cool(s):
+        sleep_log.append(float(s))
+        if not sleep_inject["done"]:
+            sleep_inject["done"] = True
+            with client_b._key_lock:
+                client_b._set_cooldown(keys[0], 65.0, model="gemini-4-hydrogen", reason="regional_rpm")
+        vclock["t"] += max(0.0, float(s))
+
+    monkeypatch.setattr(fake_time, "sleep", sleep_and_cool)
+
+    def spy_call_once_b(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_b, "_tls_call_key").value
+        with client_b._key_lock:
+            cd_rem = client_b._get_cooldown_ts_unlocked(cur_k, model_name) - vclock["t"]
+        called_b.append((model_name, cur_k, cd_rem))
+        return '{"ok": "fallback_b"}', {}, "completed"
+
+    monkeypatch.setattr(client_b, "_call_once", spy_call_once_b)
+    sleep_log.clear()
+    res_b = client_b.generate_json(step="label", system="sys", prompt="p_toctou_b", schema={})
+    assert res_b.model == "gemini-3.8-flash"
+    assert all(m == "gemini-3.8-flash" and cd <= 0.0 for m, _, cd in called_b)
+
+    # Kịch bản C: TOCTOU khi eff_wait_s == 0 (luồng khác đặt cooldown đúng lúc write_log trước khi vào _call_once)
+    client_c = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client_c, "_get_or_create_client", lambda k: object())
+    client_c._mark_exhausted(keys[1], "gemini-4-hydrogen", reason="429_daily", error="daily")
+    client_c._model_cursor["gemini-4-hydrogen"] = 0
+
+    import tomtat.llm.gemini as _gem_mod
+    orig_write_log = _gem_mod.write_log
+    log_inject = {"done": False}
+
+    def write_log_and_cool(*args, **kwargs):
+        res_p = orig_write_log(*args, **kwargs)
+        if not log_inject["done"]:
+            log_inject["done"] = True
+            with client_c._key_lock:
+                client_c._set_cooldown(keys[0], 65.0, model="gemini-4-hydrogen", reason="regional_rpm")
+        return res_p
+
+    monkeypatch.setattr(_gem_mod, "write_log", write_log_and_cool)
+    called_c: list[tuple[str, str, float]] = []
+
+    def spy_call_once_c(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_c, "_tls_call_key").value
+        with client_c._key_lock:
+            cd_rem = client_c._get_cooldown_ts_unlocked(cur_k, model_name) - vclock["t"]
+        called_c.append((model_name, cur_k, cd_rem))
+        return '{"ok": "fallback_c"}', {}, "completed"
+
+    monkeypatch.setattr(client_c, "_call_once", spy_call_once_c)
+    res_c = client_c.generate_json(step="label", system="sys", prompt="p_toctou_c", schema={})
+    assert res_c.model == "gemini-3.8-flash"
+    assert all(m == "gemini-3.8-flash" and cd <= 0.0 for m, _, cd in called_c)
+
+
+def test_bug_040_concurrent_workers_permanent_regional_429_bounded_recovery(tmp_path, monkeypatch):
+    """BUG-040 (Iter 3 - Concurrency): Với workers=3, _COOLDOWN_S=30.0, min_interval_s=13.0
+    và lỗi 429 RPM vùng vĩnh viễn trên cả 5 model:
+    1) Tổng thời gian ảo qua 3 vòng phục hồi của cả 3 luồng phải bị chặn cận (< 210s, không phình lên ~533s).
+    2) Tuyệt đối không có bất kỳ lượt gọi `_call_once` nào diễn ra khi `(key, model)` đang còn cooldown > 0."""
+    import heapq
+    import threading
+    from types import SimpleNamespace
+    from tomtat.llm import LLMError
+
+    class ConcurrentVirtualClock:
+        def __init__(self, start_t: float = 1_700_000_000.0):
+            self._t = start_t
+            self._cond = threading.Condition()
+            self._waiters: list[tuple[float, int, threading.Event]] = []
+            self._seq = 0
+            self._active = 0
+
+        def enter_worker(self):
+            with self._cond:
+                self._active += 1
+
+        def exit_worker(self):
+            with self._cond:
+                self._active = max(0, self._active - 1)
+                self._advance_if_ready_unlocked()
+                self._cond.notify_all()
+
+        def time(self) -> float:
+            with self._cond:
+                return self._t
+
+        def monotonic(self) -> float:
+            return self.time()
+
+        def _advance_if_ready_unlocked(self):
+            if self._waiters and len(self._waiters) >= max(1, self._active):
+                next_t, _, _ = self._waiters[0]
+                if next_t > self._t:
+                    self._t = next_t
+                while self._waiters and self._waiters[0][0] <= self._t + 1e-9:
+                    _, _, ev = heapq.heappop(self._waiters)
+                    ev.set()
+
+        def sleep(self, s: float):
+            dur = max(0.0, float(s))
+            if dur <= 0.0:
+                return
+            ev = threading.Event()
+            with self._cond:
+                wake_at = self._t + dur
+                self._seq += 1
+                heapq.heappush(self._waiters, (wake_at, self._seq, ev))
+                self._advance_if_ready_unlocked()
+                self._cond.notify_all()
+            while not ev.is_set():
+                with self._cond:
+                    self._advance_if_ready_unlocked()
+                    if not ev.is_set() and self._waiters:
+                        # Đợi tất cả worker đang hoạt động chạm sleep (hoặc thoát) rồi mới tiến đồng hồ ảo
+                        self._cond.wait(timeout=0.05)
+                        if not ev.is_set() and self._waiters and len(self._waiters) >= max(1, self._active):
+                            self._advance_if_ready_unlocked()
+
+    clock = ConcurrentVirtualClock()
+    fake_time = SimpleNamespace(time=clock.time, monotonic=clock.monotonic, sleep=clock.sleep)
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 5 if "lite" not in m else 15)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 5 if "lite" not in m else 15)
+
+    keys = ["AIzaConcKey_0001", "AIzaConcKey_0002", "AIzaConcKey_0003"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    all_models = [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    cfg["gemini"]["model"] = all_models[0]
+    cfg["gemini"]["fallback_models"] = all_models[1:]
+    cfg["gemini"]["min_interval_s"] = 13.0
+    cfg["gemini"]["min_interval_s_by_model"] = {m: 13.0 for m in all_models}
+    cfg["gemini"]["rpm_limits"] = {m: (5 if "lite" not in m else 15) for m in all_models}
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    class Err429(Exception):
+        status_code = 429
+
+    violations: list[tuple[str, str, float]] = []
+    v_lock = threading.Lock()
+
+    def perm_regional_checked(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        with client_ref._key_lock:
+            now_t = clock.time()
+            cd_ts = client_ref._get_cooldown_ts_unlocked(cur_k, model_name)
+        if cd_ts > now_t + 1e-6:
+            with v_lock:
+                violations.append((model_name, cur_k, cd_ts - now_t))
+        raise Err429(_REGIONAL_RPM_429_NO_ZERO)
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", perm_regional_checked)
+
+    errors: list[BaseException] = []
+    t_start = clock.time()
+    barrier = threading.Barrier(3)
+
+    def _run_worker(idx: int):
+        clock.enter_worker()
+        try:
+            barrier.wait(timeout=5.0)
+            try:
+                client.generate_json(step="label", system="sys", prompt=f"p_4f_{idx}", schema={})
+            except Exception as exc:
+                with v_lock:
+                    errors.append(exc)
+        finally:
+            clock.exit_worker()
+
+    threads = [threading.Thread(target=_run_worker, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive()
+
+    elapsed_s = clock.time() - t_start
+    assert len(errors) == 3
+    assert all(isinstance(e, LLMError) for e in errors)
+    assert all("Request limit per minute for a region" in str(e) for e in errors)
+    assert violations == []
+    assert elapsed_s < 210.0
+
+
+def test_bug_040_last_model_mixed_exhaustion_and_regional_rpm_no_extra_sleep(tmp_path, monkeypatch):
+    """BUG-040 (Iter 3 - Edge): Khi 1 key bị khóa (401 hoặc 429_daily) trên model cuối cùng trong cùng vòng
+    với các key còn lại gặp regional_rpm 429, `all_regional_in_round` vẫn phải nhận diện đúng các key chưa cạn RPD
+    để không ngủ thêm 1 chu kỳ 65s dư thừa (chỉ đúng 2 lần ngủ cho 3 vòng)."""
+    from types import SimpleNamespace
+    import pytest
+    from tomtat.llm import LLMError
+
+    vclock = {"t": 1_700_000_000.0}
+    sleep_log: list[float] = []
+    fake_time = SimpleNamespace(
+        time=lambda: vclock["t"],
+        monotonic=lambda: vclock["t"],
+        sleep=lambda s: (
+            sleep_log.append(float(s)),
+            vclock.__setitem__("t", vclock["t"] + max(0.0, float(s))),
+        ),
+    )
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = ["AIzaProbeB_0001", "AIzaProbeB_0002", "AIzaProbeB_0003"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    all_models = [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["model"] = all_models[0]
+    cfg["gemini"]["fallback_models"] = all_models[1:]
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["min_interval_s_by_model"] = {}
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    class FakeHttpErr(Exception):
+        def __init__(self, code, msg):
+            super().__init__(msg)
+            self.status_code = code
+
+    def mixed_last_model_call(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        if model_name == "gemini-3.1-flash-lite" and cur_k == keys[0]:
+            raise FakeHttpErr(401, "UNAUTHENTICATED: API key not valid")
+        raise FakeHttpErr(429, _REGIONAL_RPM_429_NO_ZERO)
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", mixed_last_model_call)
+
+    t0 = vclock["t"]
+    with pytest.raises(LLMError):
+        client.generate_json(step="label", system="sys", prompt="p_probe_b", schema={})
+    dt = vclock["t"] - t0
+    long_sleeps = [s for s in sleep_log if s >= 60.0]
+    assert len(long_sleeps) == 2
+    assert dt < 140.0
+
+
+def test_bug_040_mixed_daily_exhaustion_and_regional_rpm_recovery_and_hint(tmp_path, monkeypatch):
+    """BUG-040 (Iter 5 - Probe B2 / B2b): Khi 1 key gặp 429_daily (cooldown 30s) cùng lúc các key khác
+    đang cooldown regional_rpm (65s):
+    1) Nhánh chờ strike non-regional (0s/30s) KHÔNG được tiêu tốn `regional_passes_used` trước khi key
+       regional_rpm kịp hết 65s cooldown và được thử lại (`Probe B2`: phục hồi ở t >= 65s).
+    2) Với `max_rounds_per_model=3`, các key regional_rpm vẫn phải được đủ 3 vòng thử (`t=0, ~65s, ~130s`)
+       ngay cả khi key khác gặp 429_daily trên model cuối (`Probe B2b`: phục hồi ở t >= 130s).
+    3) Nếu dừng lỗi khi vẫn còn key khả dụng đang cooldown regional_rpm (dù `last_exc` tình cờ là 429_daily),
+       `LLMError` tuyệt đối không được báo nhầm `'mọi key đều đã hết RPD'`."""
+    from types import SimpleNamespace
+    import pytest
+    from tomtat.llm import LLMError
+
+    vclock = {"t": 1_700_000_000.0}
+    sleep_log: list[float] = []
+    fake_time = SimpleNamespace(
+        time=lambda: vclock["t"],
+        monotonic=lambda: vclock["t"],
+        sleep=lambda s: (
+            sleep_log.append(float(s)),
+            vclock.__setitem__("t", vclock["t"] + max(0.0, float(s))),
+        ),
+    )
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 5 if "lite" not in m else 15)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 5 if "lite" not in m else 15)
+
+    keys = ["AIzaProbeB2_0001", "AIzaProbeB2_0002", "AIzaProbeB2_0003"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    all_models = [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+
+    def _make_cfg(work_name: str, rounds: int = 3):
+        c = load_config()
+        c["paths"] = {"work": str(tmp_path / work_name)}
+        c["gemini"]["model"] = all_models[0]
+        c["gemini"]["fallback_models"] = all_models[1:]
+        c["gemini"]["min_interval_s"] = 13.0
+        c["gemini"]["min_interval_s_by_model"] = {m: 13.0 for m in all_models}
+        c["gemini"]["rpm_limits"] = {m: (5 if "lite" not in m else 15) for m in all_models}
+        c["gemini"]["backoff_base_s"] = 0.0
+        c["gemini"]["backoff_max_s"] = 0.0
+        c["gemini"]["global_min_dispatch_interval_s"] = 0.0
+        c["gemini"]["max_rounds_per_model"] = rounds
+        c["gemini"]["max_errors_per_call"] = 0
+        return c
+
+    class FakeHttpErr(Exception):
+        def __init__(self, code, msg):
+            super().__init__(msg)
+            self.status_code = code
+
+    daily_msg = "Rate limit exceeded (limit: 20 requests per day on Free Tier)."
+
+    # 1. Probe B2: K1 = 429_daily trên cả 5 model, K2/K3 = regional_rpm đến t0 + 65.0s rồi thành công
+    client_b2 = GeminiClient(_make_cfg("work_b2"), keys)
+    monkeypatch.setattr(client_b2, "_get_or_create_client", lambda k: object())
+    t0 = vclock["t"]
+
+    def call_b2(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_b2, "_tls_call_key").value
+        if cur_k == keys[0]:
+            raise FakeHttpErr(429, daily_msg)
+        if vclock["t"] < t0 + 65.0:
+            raise FakeHttpErr(429, _REGIONAL_RPM_429_NO_ZERO)
+        return '{"ok": "b2_recovered"}', {}, "completed"
+
+    monkeypatch.setattr(client_b2, "_call_once", call_b2)
+    res_b2 = client_b2.generate_json(step="label", system="sys", prompt="p_b2", schema={})
+    assert res_b2.data == {"ok": "b2_recovered"}
+    assert (vclock["t"] - t0) >= 65.0
+    assert (keys[1], "gemini-4-hydrogen") not in client_b2._exhausted
+    assert (keys[2], "gemini-4-hydrogen") not in client_b2._exhausted
+
+    # 2. Probe B2b: K1 = 429_daily chỉ trên model cuối (3.1-flash-lite); các cặp còn lại regional_rpm đến t0 + 120.0s
+    sleep_log.clear()
+    client_b2b = GeminiClient(_make_cfg("work_b2b"), keys)
+    monkeypatch.setattr(client_b2b, "_get_or_create_client", lambda k: object())
+    t1 = vclock["t"]
+
+    def call_b2b(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_b2b, "_tls_call_key").value
+        if cur_k == keys[0] and model_name == "gemini-3.1-flash-lite":
+            raise FakeHttpErr(429, daily_msg)
+        if vclock["t"] < t1 + 120.0:
+            raise FakeHttpErr(429, _REGIONAL_RPM_429_NO_ZERO)
+        return '{"ok": "b2b_recovered"}', {}, "completed"
+
+    monkeypatch.setattr(client_b2b, "_call_once", call_b2b)
+    res_b2b = client_b2b.generate_json(step="label", system="sys", prompt="p_b2b", schema={})
+    assert res_b2b.data == {"ok": "b2b_recovered"}
+    assert (vclock["t"] - t1) >= 130.0
+
+    # 3. Nếu last_exc là 429_daily ở key cuối nhưng các key khác vẫn còn khả dụng trong cooldown regional_rpm -> không báo hết RPD
+    client_hint = GeminiClient(_make_cfg("work_hint", rounds=1), keys)
+    monkeypatch.setattr(client_hint, "_get_or_create_client", lambda k: object())
+
+    def call_last_daily_with_reg(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_hint, "_tls_call_key").value
+        if cur_k == keys[2] and model_name == "gemini-3.1-flash-lite":
+            raise FakeHttpErr(429, daily_msg)
+        raise FakeHttpErr(429, _REGIONAL_RPM_429_NO_ZERO)
+
+    monkeypatch.setattr(client_hint, "_call_once", call_last_daily_with_reg)
+    with pytest.raises(LLMError) as exc_info:
+        client_hint.generate_json(step="label", system="sys", prompt="p_hint", schema={})
+    assert "mọi key đều đã hết RPD" not in str(exc_info.value)
+    assert "Request limit per minute for a region" in str(exc_info.value)
+
+
+def test_bug_040_concurrent_workers_identical_payload_backoff_no_wait_amplification(tmp_path, monkeypatch):
+    """BUG-040 (Iter 5 - 4f_backoff3_same): Với workers=3 dùng chung payload giống hệt nhau
+    (backoff_max_s=3.0, min_interval_s=13.0, _COOLDOWN_S=30.0) và lỗi regional_rpm vĩnh viễn trên 5 model:
+    - Tổng thời gian ảo phải bị chặn gọn (< 220s, không khuếch đại lên ~437s / >180 sleeps do need_qps_gate_wait).
+    - Không có bất kỳ lượt gọi `_call_once` nào diễn ra trong lúc `(key, model)` đang cooldown."""
+    import heapq
+    import threading
+    from types import SimpleNamespace
+    from tomtat.llm import LLMError
+
+    class ConcurrentVirtualClock:
+        def __init__(self, start_t: float = 1_700_000_000.0):
+            self._t = start_t
+            self._cond = threading.Condition()
+            self._waiters: list[tuple[float, int, threading.Event]] = []
+            self._seq = 0
+            self._active = 0
+            self.sleep_count = 0
+
+        def enter_worker(self):
+            with self._cond:
+                self._active += 1
+
+        def exit_worker(self):
+            with self._cond:
+                self._active = max(0, self._active - 1)
+                self._advance_if_ready_unlocked()
+                self._cond.notify_all()
+
+        def time(self) -> float:
+            with self._cond:
+                return self._t
+
+        def monotonic(self) -> float:
+            return self.time()
+
+        def _advance_if_ready_unlocked(self):
+            if self._waiters and len(self._waiters) >= max(1, self._active):
+                next_t, _, _ = self._waiters[0]
+                if next_t > self._t:
+                    self._t = next_t
+                while self._waiters and self._waiters[0][0] <= self._t + 1e-9:
+                    _, _, ev = heapq.heappop(self._waiters)
+                    ev.set()
+
+        def sleep(self, s: float):
+            dur = max(0.0, float(s))
+            with self._cond:
+                self.sleep_count += 1
+            if dur <= 0.0:
+                return
+            ev = threading.Event()
+            with self._cond:
+                wake_at = self._t + dur
+                self._seq += 1
+                heapq.heappush(self._waiters, (wake_at, self._seq, ev))
+                self._advance_if_ready_unlocked()
+                self._cond.notify_all()
+            while not ev.is_set():
+                with self._cond:
+                    self._advance_if_ready_unlocked()
+                    if not ev.is_set() and self._waiters:
+                        self._cond.wait(timeout=0.05)
+                        if not ev.is_set() and self._waiters and len(self._waiters) >= max(1, self._active):
+                            self._advance_if_ready_unlocked()
+
+    clock = ConcurrentVirtualClock()
+    fake_time = SimpleNamespace(time=clock.time, monotonic=clock.monotonic, sleep=clock.sleep)
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 5 if "lite" not in m else 15)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 5 if "lite" not in m else 15)
+
+    keys = ["AIzaSameKey_0001", "AIzaSameKey_0002", "AIzaSameKey_0003"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    all_models = [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["model"] = all_models[0]
+    cfg["gemini"]["fallback_models"] = all_models[1:]
+    cfg["gemini"]["min_interval_s"] = 13.0
+    cfg["gemini"]["min_interval_s_by_model"] = {m: 13.0 for m in all_models}
+    cfg["gemini"]["rpm_limits"] = {m: (5 if "lite" not in m else 15) for m in all_models}
+    cfg["gemini"]["backoff_base_s"] = 1.0
+    cfg["gemini"]["backoff_max_s"] = 3.0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    class Err429(Exception):
+        status_code = 429
+
+    violations: list[tuple[str, str, float]] = []
+    calls_made: list[tuple[str, str]] = []
+    v_lock = threading.Lock()
+
+    def perm_regional_checked(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        with client_ref._key_lock:
+            now_t = clock.time()
+            cd_ts = client_ref._get_cooldown_ts_unlocked(cur_k, model_name)
+        with v_lock:
+            calls_made.append((model_name, cur_k))
+            if cd_ts > now_t + 1e-6:
+                violations.append((model_name, cur_k, cd_ts - now_t))
+        raise Err429(_REGIONAL_RPM_429_NO_ZERO)
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", perm_regional_checked)
+
+    errors: list[BaseException] = []
+    t_start = clock.time()
+    barrier = threading.Barrier(3)
+
+    def _run_worker():
+        clock.enter_worker()
+        try:
+            barrier.wait(timeout=5.0)
+            try:
+                client.generate_json(step="label", system="sys", prompt="same_prompt", schema={})
+            except Exception as exc:
+                with v_lock:
+                    errors.append(exc)
+        finally:
+            clock.exit_worker()
+
+    threads = [threading.Thread(target=_run_worker) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive()
+
+    elapsed_s = clock.time() - t_start
+    assert len(errors) == 3
+    assert all(isinstance(e, LLMError) for e in errors)
+    assert all("Request limit per minute for a region" in str(e) for e in errors)
+    assert violations == []
+    assert len(client._exhausted) == 0
+    assert len(calls_made) == len(all_models) * len(keys) * 3
+    assert clock.sleep_count < 100
+    assert elapsed_s < 220.0
+
+
+def test_bug_014_040_concurrent_workers_qps_backoff_preserves_min_interval_and_rpm(tmp_path, monkeypatch):
+    """BUG-014 / BUG-040: Khi 3 luồng song song gặp 429 payload_qps (khiến need_qps_gate_wait đẩy
+    scheduled_ts của luồng A về sau khi luồng B đã tiền đặt chỗ trên cùng (key, model)):
+    1) Cả cấu hình production (distinct prompts) lẫn identical prompts đều có 0 cặp gọi
+       trên cùng (key, model) cách nhau < min_interval_s - 0.05 và <= rpm_limit trong 60s
+       (cả nhánh đồng bộ lẫn _call_once_cancellable).
+    2) Ngay cả khi eff_wait_s == 0 dưới tranh chấp semaphore, pre_call_unusable phải chặn gọi vi phạm.
+    3) _release_reserved_slot khi hist rỗng không được bỏ sót timestamp tương lai trong _next_allowed_ts."""
+    import heapq
+    import random
+    import threading
+    from types import SimpleNamespace
+    from tomtat.llm import bind_cancel_event
+
+    class ConcurrentVirtualClock:
+        def __init__(self, start_t: float = 1_700_000_000.0):
+            self._t = start_t
+            self._cond = threading.Condition()
+            self._waiters: list[tuple[float, int, threading.Event]] = []
+            self._seq = 0
+            self._active = 0
+
+        def enter_worker(self):
+            with self._cond:
+                self._active += 1
+
+        def exit_worker(self):
+            with self._cond:
+                self._active = max(0, self._active - 1)
+                self._advance_if_ready_unlocked()
+                self._cond.notify_all()
+
+        def time(self) -> float:
+            with self._cond:
+                return self._t
+
+        def monotonic(self) -> float:
+            return self.time()
+
+        def _advance_if_ready_unlocked(self):
+            if self._waiters and len(self._waiters) >= max(1, self._active):
+                next_t, _, _ = self._waiters[0]
+                if next_t > self._t:
+                    self._t = next_t
+                while self._waiters and self._waiters[0][0] <= self._t + 1e-9:
+                    _, _, ev = heapq.heappop(self._waiters)
+                    ev.set()
+
+        def sleep(self, s: float):
+            dur = max(0.0, float(s))
+            if dur <= 0.0:
+                return
+            ev = threading.Event()
+            with self._cond:
+                wake_at = self._t + dur
+                self._seq += 1
+                heapq.heappush(self._waiters, (wake_at, self._seq, ev))
+                self._advance_if_ready_unlocked()
+                self._cond.notify_all()
+            while not ev.is_set():
+                with self._cond:
+                    self._advance_if_ready_unlocked()
+                    if not ev.is_set() and self._waiters:
+                        self._cond.wait(timeout=0.05)
+                        if not ev.is_set() and self._waiters and len(self._waiters) >= max(1, self._active):
+                            self._advance_if_ready_unlocked()
+
+    class VirtualCancelEvent:
+        def __init__(self, clk: ConcurrentVirtualClock):
+            self._clk = clk
+            self._set = False
+
+        def is_set(self) -> bool:
+            return self._set
+
+        def wait(self, timeout: float | None = None) -> bool:
+            if self._set:
+                return True
+            if timeout is not None and timeout > 0:
+                self._clk.sleep(timeout)
+            return self._set
+
+    class FakeHttpErr(Exception):
+        def __init__(self, status_code: int, msg: str):
+            super().__init__(msg)
+            self.status_code = status_code
+
+    keys = ["AIzaPacingKey_0001", "AIzaPacingKey_0002", "AIzaPacingKey_0003"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 5)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 5)
+
+    def _run_concurrent_trial(trial_id: str, seed: int, distinct_prompts: bool, prod_cfg: bool, use_cancel: bool):
+        random.seed(seed)
+        clock = ConcurrentVirtualClock()
+        fake_time = SimpleNamespace(time=clock.time, monotonic=clock.monotonic, sleep=clock.sleep)
+        monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+        monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+
+        cfg = load_config()
+        cfg["paths"] = {"work": str(tmp_path / f"work_{trial_id}_{seed}")}
+        cfg["gemini"]["model"] = "gemini-4-hydrogen"
+        cfg["gemini"]["fallback_models"] = ["gemini-3.8-flash"]
+        cfg["gemini"]["min_interval_s"] = 13.0
+        cfg["gemini"]["min_interval_s_by_model"] = {"gemini-4-hydrogen": 13.0, "gemini-3.8-flash": 13.0}
+        cfg["gemini"]["rpm_limits"] = {"gemini-4-hydrogen": 5, "gemini-3.8-flash": 5}
+        cfg["gemini"]["prioritize_primary_model_rpd"] = True
+        if prod_cfg:
+            cfg["gemini"]["qps_global_cooldown_s"] = 20.0
+            cfg["gemini"]["global_min_dispatch_interval_s"] = 2.5
+            cfg["gemini"]["backoff_base_s"] = 2.0
+            cfg["gemini"]["backoff_max_s"] = 10.0
+        else:
+            cfg["gemini"]["qps_global_cooldown_s"] = 10.0
+            cfg["gemini"]["global_min_dispatch_interval_s"] = 1.5
+            cfg["gemini"]["backoff_base_s"] = 1.5
+            cfg["gemini"]["backoff_max_s"] = 6.0
+
+        client = GeminiClient(cfg, keys)
+        monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+        call_lock = threading.Lock()
+        calls: list[tuple[str, str, float]] = []
+        counter = [0]
+
+        def fake_call_once(model_name, step, system, prompt, schema, client=None):
+            cur_k = getattr(client_ref, "_tls_call_key").value
+            t_rel = clock.time() - 1_700_000_000.0
+            with call_lock:
+                counter[0] += 1
+                n = counter[0]
+                calls.append((cur_k, model_name, t_rel))
+            if n <= 2 and model_name == "gemini-4-hydrogen":
+                raise FakeHttpErr(
+                    429,
+                    "Error code: 429 - {'error': {'message': 'The query-per-second (QPS) limit for identical or near-identical request payloads has been exceeded.'}}",
+                )
+            return '{"ok": true}', {}, "completed"
+
+        client_ref = client
+        monkeypatch.setattr(client, "_call_once", fake_call_once)
+
+        barrier = threading.Barrier(3)
+        errs: list[BaseException] = []
+        cancel_ev = VirtualCancelEvent(clock) if use_cancel else None
+
+        def _worker(idx: int):
+            clock.enter_worker()
+            try:
+                barrier.wait(timeout=5.0)
+                prm = f"distinct_doc_{idx}" if distinct_prompts else "same_doc_prompt"
+                if cancel_ev is not None:
+                    with bind_cancel_event(cancel_ev):
+                        client.generate_json(step="label", system="sys", prompt=prm, schema={})
+                else:
+                    client.generate_json(step="label", system="sys", prompt=prm, schema={})
+            except BaseException as exc:  # noqa: BLE001
+                errs.append(exc)
+            finally:
+                clock.exit_worker()
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive()
+
+        assert errs == [], f"{trial_id} seed={seed} failed: {errs}"
+        by_pair: dict[tuple[str, str], list[float]] = {}
+        for k, m, t_rel in calls:
+            by_pair.setdefault((k, m), []).append(t_rel)
+        for pair, tlist in by_pair.items():
+            tlist.sort()
+            for a, b in zip(tlist, tlist[1:]):
+                assert (b - a) >= 13.0 - 0.05, (
+                    f"{trial_id} seed={seed} {pair} violated min_interval_s: {a:.3f} -> {b:.3f} ({b - a:.3f}s)"
+                )
+            for idx, t_s in enumerate(tlist):
+                in_60 = [x for x in tlist[idx:] if x - t_s < 60.0]
+                assert len(in_60) <= 5, f"{trial_id} seed={seed} {pair} exceeded rpm_limit: {in_60}"
+
+    for s in range(6):
+        _run_concurrent_trial("prod_distinct", s, distinct_prompts=True, prod_cfg=True, use_cancel=False)
+        _run_concurrent_trial("same_prompt", s, distinct_prompts=False, prod_cfg=False, use_cancel=False)
+    for s in range(2):
+        _run_concurrent_trial("cancellable_distinct", s, distinct_prompts=True, prod_cfg=True, use_cancel=True)
+
+    # Kiểm tra pre_call_unusable (khi có xung đột sibling trên (key, model) lúc vào semaphore)
+    # và _release_reserved_slot khi hist rỗng không bỏ sót timestamp tương lai trong _next_allowed_ts.
+    now_t = 1_700_005_000.0
+    fake_static = SimpleNamespace(time=lambda: now_t, monotonic=lambda: now_t, sleep=lambda s: None)
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_static)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_static)
+
+    cfg_edge = load_config()
+    cfg_edge["paths"] = {"work": str(tmp_path / "work_edge")}
+    cfg_edge["gemini"]["min_interval_s"] = 13.0
+    cfg_edge["gemini"]["min_interval_s_by_model"] = {"gemini-4-hydrogen": 13.0}
+    cfg_edge["gemini"]["rpm_limits"] = {"gemini-4-hydrogen": 5}
+    client_edge = GeminiClient(cfg_edge, keys[:1])
+    monkeypatch.setattr(client_edge, "_get_or_create_client", lambda k: object())
+
+    k0 = keys[0]
+    m0 = "gemini-4-hydrogen"
+    # Giả lập luồng A vừa cập nhật timestamp tại now_t - 2.0 (trong vùng vi phạm 13.0s)
+    client_edge._model_rpm_tracker[(k0, m0)] = [now_t - 2.0, now_t]
+    with client_edge._key_lock:
+        assert client_edge._has_sibling_pacing_conflict_unlocked(k0, m0, now_t, now_t) is True
+
+    # Giả lập đặt chỗ trên cặp chưa từng gọi (hist rỗng sau khi hủy), scheduled_ts bị đẩy +20s -> release phải xóa _next_allowed_ts
+    client_edge._model_rpm_tracker[(k0, m0)] = [now_t + 20.0]
+    client_edge._rpm_tracker[k0] = [now_t + 20.0]
+    client_edge._next_allowed_ts[(k0, m0)] = now_t + 33.0
+    client_edge._release_reserved_slot(k0, m0, now_t + 20.0)
+    assert (k0, m0) not in client_edge._next_allowed_ts
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUG-041: 1 timeout trên Hydrogen nhảy ngay sang 3.8-flash + lỗi timeout đồng bộ/cắt nền 600s + 429 chạy nền
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_bug_041_hydrogen_timeout_rotates_all_keys_before_fallback_and_never_bans_primary(tmp_path, monkeypatch):
+    """BUG-041: Với cấu hình mặc định (prioritize_primary_model_rpd=True):
+    1) Timeout 600s (>480s) trên 1-2 key gemini-4-hydrogen KHÔNG được fallback ngay sang gemini-3.8-flash
+       và KHÔNG được đưa gemini-4-hydrogen vào _model_outage_until, mà phải xoay qua key Hydrogen khác.
+    2) Adaptive thinking_level tự hạ medium -> low khi thử lại sau timeout cùng model.
+    3) Chỉ khi TẤT CẢ key Hydrogen khả dụng trong vòng đều timeout mới tạm fallback cho lượt gọi đó.
+    """
+    import json
+    from types import SimpleNamespace
+    from tomtat.llm.gemini import GeminiClient
+
+    vclock = {"t": 1_700_100_000.0}
+    fake_time = SimpleNamespace(
+        time=lambda: vclock["t"],
+        monotonic=lambda: vclock["t"],
+        sleep=lambda s: vclock.__setitem__("t", vclock["t"] + max(0.0, float(s))),
+    )
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = [f"AIzaHydKey_{i:04d}" for i in range(1, 5)]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["min_interval_s_by_model"] = {}
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["backoff_base_s"] = 0.01
+    cfg["gemini"]["backoff_max_s"] = 1.0  # > 0.5 để kích hoạt kiểm tra outage/adaptive nếu có
+    cfg["gemini"]["prioritize_primary_model_rpd"] = True
+
+    assert cfg["gemini"]["prioritize_primary_model_rpd"] is True
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    seen_h_keys: list[tuple[str, str, str | None]] = []
+
+    def rotate_timeout_then_ok(model_name, step, system, prompt, schema, client_obj=None, *, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        tlvl = client_ref._gen_config(step, model_name).get("thinking_level")
+        seen_h_keys.append((model_name, cur_k, tlvl))
+        # Key #1 & Key #2 trên gemini-4-hydrogen timeout ở 605s (>480s); Key #3 thành công!
+        if model_name == "gemini-4-hydrogen" and cur_k in (keys[0], keys[1]):
+            vclock["t"] += 605.0
+            raise TimeoutError("Request timed out after 600.0s waiting for background interaction.")
+        return '{"ok": "hydrogen_survived"}', {}, "completed"
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", rotate_timeout_then_ok)
+
+    log_dir = tmp_path / "work" / "H41" / "logs"
+    res = client.generate_json(step="abstract", system="sys", prompt="p_h1", schema={}, log_dir=log_dir, attempt=1)
+    assert res.model == "gemini-4-hydrogen"
+    assert res.data == {"ok": "hydrogen_survived"}
+    assert [m for m, _, _ in seen_h_keys] == ["gemini-4-hydrogen"] * 3
+    assert [k for _, k, _ in seen_h_keys] == keys[:3]
+    # Lượt 1 ở bước abstract giữ thinking_level=medium; các lượt retry sau timeout hạ xuống low
+    assert [tl for _, _, tl in seen_h_keys] == ["medium", "low", "low"]
+    # Tuyệt đối không đưa gemini-4-hydrogen vào outage cooldown sau timeout
+    assert client._model_outage_until.get("gemini-4-hydrogen", 0.0) == 0.0
+
+    logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir.glob("*.json"))]
+    assert [lg.get("action") for lg in logs[:2]] == ["next_key_timeout", "next_key_timeout"]
+    assert logs[0]["generation_config"].get("thinking_level") == "medium"
+    assert logs[2]["generation_config"].get("thinking_level") == "low"
+
+    # Kể cả server trả 504 trên 1 key Hydrogen, vẫn xoay sang key Hydrogen khác trước
+    seen_504: list[tuple[str, str]] = []
+
+    class Err504(Exception):
+        status_code = 504
+
+    def one_504_then_ok(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        seen_504.append((model_name, cur_k))
+        if model_name == "gemini-4-hydrogen" and len(seen_504) == 1:
+            vclock["t"] += 590.0
+            raise Err504("504 Deadline expired before operation could complete.")
+        return '{"ok": "hydrogen_after_504"}', {}, "completed"
+
+    monkeypatch.setattr(client, "_call_once", one_504_then_ok)
+    res_504 = client.generate_json(step="label", system="sys", prompt="p_h2", schema={})
+    assert res_504.model == "gemini-4-hydrogen"
+    assert len(seen_504) == 2
+
+    # Khi TẤT CẢ 4 key khả dụng của gemini-4-hydrogen cùng timeout ở vòng 1 -> mới trượt sang gemini-3.8-flash cho lượt đó
+    seen_all_fail: list[str] = []
+
+    def all_h_timeout_38_ok(model_name, step, system, prompt, schema, client=None):
+        seen_all_fail.append(model_name)
+        if model_name == "gemini-4-hydrogen":
+            vclock["t"] += 605.0
+            raise TimeoutError("Request timed out after 600.0s waiting for background interaction.")
+        return '{"ok": "fallback_38"}', {}, "completed"
+
+    monkeypatch.setattr(client, "_call_once", all_h_timeout_38_ok)
+    res_fb = client.generate_json(step="label", system="sys", prompt="p_h3", schema={})
+    assert res_fb.model == "gemini-3.8-flash"
+    assert seen_all_fail.count("gemini-4-hydrogen") == len(keys)
+    assert client._model_outage_until.get("gemini-4-hydrogen", 0.0) == 0.0
+
+
+def test_bug_041_38_flash_and_hydrogen_background_wait_ceiling_and_queued_watchdog(tmp_path, monkeypatch):
+    """BUG-041:
+    1) gemini-3.8-flash nằm trong background_models -> chạy background=True ngay từ lượt 1 với trần 900s (tránh APITimeoutError 420s đồng bộ) và đồng bộ FileService.get_file_logs.
+    2) Tác vụ nền chậm tới 720s (vượt mốc 600s cũ) + tối đa 10 lỗi poll tạm vẫn hoàn tất sạch.
+    3) Nếu job nền kẹt ở trạng thái 'queued' >= 300s (background_queue_timeout_s) -> ngắt sớm, cancel+delete và đổi key.
+    4) Timeout nhỏ (< 60s) trong test không bị ép thành 900s hay chạy nền ngoài ý muốn.
+    """
+    import copy
+    import json
+    from types import SimpleNamespace
+    from tomtat.llm.gemini import GeminiClient
+    from tomtat.services import FileService
+
+    vclock = {"t": 1_700_200_000.0}
+    fake_time = SimpleNamespace(
+        time=lambda: vclock["t"],
+        monotonic=lambda: vclock["t"],
+        sleep=lambda s: vclock.__setitem__("t", vclock["t"] + max(0.0, float(s))),
+    )
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = ["AIzaBgKey_0001", "AIzaBgKey_0002"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["min_interval_s_by_model"] = {}
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["background_execution"] = "auto"
+    cfg["gemini"]["background_models"] = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
+    assert "gemini-3.8-flash" in cfg["gemini"]["background_models"]
+    assert cfg["gemini"]["background_min_wait_s"] == 900
+    assert cfg["gemini"]["background_queue_timeout_s"] == 300
+
+    # Cho gemini-3.8-flash lên đầu chuỗi để test lượt 1 trên 3.8-flash
+    cfg_38 = copy.deepcopy(cfg)
+    cfg_38["gemini"]["model"] = "gemini-3.8-flash"
+    cfg_38["gemini"]["fallback_models"] = ["gemini-3.6-flash"]
+    client_38 = GeminiClient(cfg_38, keys)
+
+    cancelled_ids: list[str] = []
+    deleted_ids: list[str] = []
+    poll_state = {"calls": 0, "transient_left": 7}
+
+    class Fake38BgClient:
+        def create(self, **kw):
+            assert kw.get("background") is True
+            assert kw.get("store") is True
+            poll_state["start"] = vclock["t"]
+            return SimpleNamespace(id="inter-38-slow", status="in_progress")
+
+        def get(self, *, id, timeout=None):
+            poll_state["calls"] += 1
+            if poll_state["transient_left"] > 0:
+                poll_state["transient_left"] -= 1
+                raise TimeoutError("brief poll timeout")
+            vclock["t"] += 120.0
+            if vclock["t"] - poll_state["start"] >= 720.0:
+                return SimpleNamespace(id=id, status="completed", output_text='{"ok": "38_720s"}', usage=None)
+            return SimpleNamespace(id=id, status="in_progress")
+
+        def cancel(self, *, id, timeout=None):
+            cancelled_ids.append(id)
+
+        def delete(self, *, id, timeout=None):
+            deleted_ids.append(id)
+
+    monkeypatch.setattr(client_38, "_get_or_create_client", lambda k: SimpleNamespace(interactions=Fake38BgClient()))
+    log_dir = tmp_path / "work" / "S38" / "logs"
+    res38 = client_38.generate_json(step="label", system="sys", prompt="p_38", schema={}, log_dir=log_dir, attempt=1)
+    assert res38.data == {"ok": "38_720s"}
+    raw38 = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir.glob("*.json"))]
+    assert raw38[0]["background"] is True
+    assert raw38[0]["timeout_s"] == 900.0
+
+    # FileService không được đánh dấu stale khi log 900s đang chạy ở giây 650
+    (log_dir / "active_650s.json").write_text(
+        json.dumps({
+            "step": "label", "attempt": 1, "model": "gemini-3.8-flash",
+            "background": True, "timeout_s": 900.0, "in_progress": True,
+            "phase": "calling_api", "started_epoch": __import__("time").time() - 650.0,
+        }),
+        encoding="utf-8",
+    )
+    svc = FileService(cfg_38)
+    act_entry = next(lg for lg in svc.get_file_logs("S38")["logs"] if lg["filename"] == "active_650s.json")
+    assert act_entry["in_progress"] is True
+
+    # Test watchdog kẹt 'queued' trên gemini-4-hydrogen: ngắt sớm sau 300s, cancel+delete và xoay sang key 2 (hoàn tất ở 720s)
+    client_h = GeminiClient(cfg, keys)
+    create_seq: list[str] = []
+
+    class FakeQueuedThenOk:
+        def create(self, **kw):
+            cur_k = getattr(client_h, "_tls_call_key").value
+            create_seq.append(cur_k)
+            iid = f"inter-{len(create_seq)}"
+            poll_state[iid] = vclock["t"]
+            st0 = "queued" if len(create_seq) == 1 else "in_progress"
+            return SimpleNamespace(id=iid, status=st0)
+
+        def get(self, *, id, timeout=None):
+            if id == "inter-1":
+                vclock["t"] += 160.0
+                return SimpleNamespace(id=id, status="queued")
+            vclock["t"] += 150.0
+            if vclock["t"] - poll_state[id] >= 720.0:
+                return SimpleNamespace(id=id, status="completed", output_text='{"ok": "h_720s"}', usage=None)
+            return SimpleNamespace(id=id, status="in_progress")
+
+        def cancel(self, *, id, timeout=None):
+            cancelled_ids.append(id)
+
+        def delete(self, *, id, timeout=None):
+            deleted_ids.append(id)
+
+    monkeypatch.setattr(client_h, "_get_or_create_client", lambda k: SimpleNamespace(interactions=FakeQueuedThenOk()))
+    res_h = client_h.generate_json(step="abstract", system="sys", prompt="p_h_q", schema={})
+    assert res_h.data == {"ok": "h_720s"}
+    assert len(create_seq) == 2
+    assert "inter-1" in cancelled_ids and "inter-1" in deleted_ids
+
+    # Timeout nhỏ (< 60s) trong test không bị ép background hay nới thành 900s
+    fake_sync_inter = SimpleNamespace(create=lambda **kw: None, get=lambda **kw: None)
+    assert client_38._should_use_background(15.0, SimpleNamespace(interactions=fake_sync_inter), model_name="gemini-3.8-flash") is False
+
+
+def test_bug_041_transient_background_processing_429_does_not_lock_keys_or_strikes(tmp_path, monkeypatch):
+    """BUG-041 (cập nhật chủ đích theo BUG-045): Lỗi chạy nền
+    `_BackgroundInteractionError: 429 RESOURCE_EXHAUSTED: There was a problem processing your request`
+    phải được phân loại qua `_is_transient_processing_429`:
+    1) Ở 1–2 lần đầu KHÔNG khóa vĩnh viễn ngay (đặt cooldown theo cặp (key, model) và ghi `cooldown_bg_overload`
+       với `rate_limit_kind='bg_processing_429'`), và một lượt thành công xen giữa sẽ xóa sạch strikes_429.
+    2) Chỉ khi chạm đủ 3 lần liên tiếp mới khóa `(key, model)` sang `429_bg_3x` (xem chi tiết ở `test_bug_045_*`),
+       và `_heal_regional_rpm_exhausted_items` mặc định không tự mở khóa các mục `429_bg_3x` / `bg_processing_429`.
+    3) modals.js vẫn hiển thị nhãn `bg_processing_429` / `QUÁ TẢI XỬ LÝ NỀN` và phân biệt rõ khi đã khóa RPD (`mark_exhausted_rpd`).
+    """
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from tomtat.llm import get_key_rpd_details
+    from tomtat.llm.base import _heal_regional_rpm_exhausted_items, _is_transient_processing_429
+    from tomtat.llm.gemini import GeminiClient
+
+    bg_err_msg = "RESOURCE_EXHAUSTED: There was a problem processing your request. You will only be charged for tokens successfully generated."
+    assert _is_transient_processing_429(bg_err_msg.lower()) is True
+    assert _is_transient_processing_429("Quota exceeded: 20 requests per day") is False
+    assert _is_transient_processing_429("quota_limit_value: 0") is False
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 0.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = ["AIzaBg429_0001", "AIzaBg429_0002", "AIzaBg429_0003"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["min_interval_s_by_model"] = {}
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["background_execution"] = "auto"
+    cfg["gemini"]["background_models"] = ["gemini-4-hydrogen"]
+
+    client = GeminiClient(cfg, keys)
+    attempts_by_key: dict[str, int] = {}
+    force_ok_keys: set[str] = set()
+
+    class FakeBgOverloadClient:
+        def create(self, **kw):
+            cur_k = getattr(client, "_tls_call_key").value
+            attempts_by_key[cur_k] = attempts_by_key.get(cur_k, 0) + 1
+            if cur_k in (keys[0], keys[1]) and cur_k not in force_ok_keys:
+                return SimpleNamespace(id=f"bg-fail-{cur_k}", status="in_progress")
+            return SimpleNamespace(id="bg-ok", status="completed", output_text='{"ok": true}', usage=None)
+
+        def get(self, *, id, timeout=None):
+            return SimpleNamespace(
+                id=id,
+                status="failed",
+                errors=[{"code": "RESOURCE_EXHAUSTED", "message": "There was a problem processing your request. You will only be charged for tokens successfully generated."}],
+            )
+
+        def cancel(self, *, id, timeout=None):
+            pass
+
+        def delete(self, *, id, timeout=None):
+            pass
+
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: SimpleNamespace(interactions=FakeBgOverloadClient()))
+    log_dir = tmp_path / "work" / "BG429" / "logs"
+
+    # 1-2 lần lỗi bg_429 trên key[0], key[1] chưa khóa RPD ngay (chỉ strike 1, 2)
+    for run_i in range(2):
+        client._model_cursor["gemini-4-hydrogen"] = 0
+        res = client.generate_json(step="label", system="sys", prompt=f"p_{run_i}", schema={}, log_dir=log_dir, attempt=1)
+        assert res.model == "gemini-4-hydrogen"
+        assert res.data == {"ok": True}
+
+    assert (keys[0], "gemini-4-hydrogen") not in client._exhausted
+    assert (keys[1], "gemini-4-hydrogen") not in client._exhausted
+    assert client._idle_429_strikes.get((keys[0], "gemini-4-hydrogen")) == 2
+    assert client._idle_429_strikes.get((keys[1], "gemini-4-hydrogen")) == 2
+
+    # Khi key[0] gọi thành công ở lượt kế tiếp -> reset strikes về 0
+    force_ok_keys.add(keys[0])
+    client._model_cursor["gemini-4-hydrogen"] = 0
+    res_ok = client.generate_json(step="label", system="sys", prompt="p_recover", schema={}, log_dir=log_dir, attempt=1)
+    assert res_ok.data == {"ok": True}
+    assert (keys[0], "gemini-4-hydrogen") not in client._idle_429_strikes
+
+    logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir.glob("*.json"))]
+    assert any(lg.get("action") == "cooldown_bg_overload" and lg.get("rate_limit_kind") == "bg_processing_429" for lg in logs)
+    assert not any(lg.get("action") == "mark_exhausted_rpd" for lg in logs)
+
+    # Mặc định (BUG-045), các mục 429_bg_3x / 429_project_3x bị khóa do bg_processing_429 KHÔNG tự bị mở khóa oan
+    qfile = tmp_path / "work" / "quota_exhausted.json"
+    qfile.write_text(json.dumps({
+        "date": "2026-11-21",
+        "schema_version": 2,
+        "exhausted": [
+            {"key": keys[0], "model": "gemini-4-hydrogen"},
+            {"key": keys[1], "model": "gemini-4-hydrogen"},
+            {"key": keys[2], "model": "gemini-4-hydrogen"},
+        ],
+        "exhausted_meta": [
+            {"key": keys[0], "model": "gemini-4-hydrogen", "reason": "429_bg_3x", "error": bg_err_msg, "at": "2026-11-21T16:00:00"},
+            {"key": keys[1], "model": "gemini-4-hydrogen", "reason": "429_daily", "error": "20 requests per day exceeded", "at": "2026-11-21T16:00:00"},
+            {"key": keys[2], "model": "gemini-4-hydrogen", "reason": "invalid_key", "error": "API key not valid", "at": "2026-11-21T16:00:00"},
+        ],
+        "strikes_429": [
+            {"key": keys[0], "model": "gemini-3.8-flash", "count": 2},
+        ],
+    }), encoding="utf-8")
+
+    (log_dir / "20261121-160000-000001_label_1_t1.json").write_text(json.dumps({
+        "step": "label", "attempt": 1, "model": "gemini-3.8-flash",
+        "key_label": "Key #1 (...0001)", "action": "cooldown_bg_overload",
+        "error": f"_BackgroundInteractionError: {bg_err_msg}", "in_progress": False,
+    }), encoding="utf-8")
+
+    reloaded = GeminiClient(cfg, keys)
+    assert (keys[0], "gemini-4-hydrogen") in reloaded._exhausted
+    assert (keys[1], "gemini-4-hydrogen") in reloaded._exhausted
+    assert (keys[2], "gemini-4-hydrogen") in reloaded._exhausted
+    assert reloaded._idle_429_strikes.get((keys[0], "gemini-3.8-flash")) == 2
+
+    det = get_key_rpd_details(cfg, api_keys=keys, live_client=None)
+    assert det["keys"][0]["models"]["gemini-4-hydrogen"]["exhausted"] is True
+    assert det["keys"][0]["models"]["gemini-4-hydrogen"]["reason_code"] == "429_bg_3x"
+    assert det["keys"][1]["models"]["gemini-4-hydrogen"]["exhausted"] is True
+
+    # Hàm trợ giúp _heal_regional_rpm_exhausted_items khi bật tường minh include_transient_processing=True vẫn hoạt động có kiểm soát
+    healed_exh, _, _, changed_opt = _heal_regional_rpm_exhausted_items(
+        tmp_path / "work", "2026-11-21",
+        [{"key": keys[0], "model": "gemini-4-hydrogen"}],
+        {(keys[0], "gemini-4-hydrogen"): {"reason": "429_bg_3x", "error": bg_err_msg, "at": ""}},
+        {},
+        api_keys=keys,
+        include_transient_processing=True,
+    )
+    assert changed_opt is True
+    assert healed_exh == []
+
+    modals_js = (Path(__file__).resolve().parents[1] / "src" / "tomtat" / "web" / "static" / "modules" / "modals.js").read_text(encoding="utf-8")
+    assert "bg_processing_429" in modals_js
+    assert "QUÁ TẢI XỬ LÝ NỀN" in modals_js
+
+
+def test_bug_041_retry_payload_differentiation_and_sync_fallback_bg_upgrade(tmp_path, monkeypatch):
+    """BUG-041:
+    1) Khi retry trên prompt dài sau 429 QPS, _differentiate_request_payload biến đổi đa tầng cả system lẫn neo đầu VĂN BẢN.
+    2) Nếu một model không nằm trong background_models chạy đồng bộ (used_bg=False) gặp APITimeoutError,
+       lượt thử kế tiếp tự bật force_bg_next=True chuyển sang background=True thay vì tiếp tục kẹt đồng bộ.
+    """
+    from types import SimpleNamespace
+    from google.genai._gaos.lib.compat_errors import APITimeoutError
+    from tomtat.llm.gemini import GeminiClient
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = ["AIzaSyncBg_0001", "AIzaSyncBg_0002"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["min_interval_s_by_model"] = {}
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["backoff_base_s"] = 0.01
+    cfg["gemini"]["backoff_max_s"] = 1.0
+    cfg["gemini"]["background_execution"] = "auto"
+    cfg["gemini"]["background_models"] = []  # Ép lượt 1 chạy đồng bộ trên 3.8-flash (420s < 540s)
+    cfg["gemini"]["model"] = "gemini-3.8-flash"
+    cfg["gemini"]["fallback_models"] = ["gemini-3.6-flash"]
+
+    client = GeminiClient(cfg, keys)
+    long_prm = (
+        "Tiêu đề kiểm thử\n"
+        + ("Nội dung quy tắc dài để vượt ngưỡng 500 ký tự " * 14)
+        + "\n## DỮ LIỆU ĐẦU VÀO\n=== VĂN BẢN 1 ===\nĐây là đoạn văn bản gốc số 1."
+    )
+    csys, cprm = client._differentiate_request_payload(
+        "label", "Hệ thống gốc", long_prm,
+        cur_model="gemini-4-hydrogen", key_lbl="Key #2 (...0002)",
+        net_try=2, attempt=1, global_qps_hits=1, qps_pass=1,
+    )
+    assert csys == "Hệ thống gốc"
+    assert cprm == long_prm
+
+    bg_flags: list[bool] = []
+
+    class FakeSyncTimeoutThenBgOk:
+        def create(self, **kw):
+            is_bg = bool(kw.get("background", False))
+            bg_flags.append(is_bg)
+            if not is_bg:
+                raise APITimeoutError(request=None)
+            return SimpleNamespace(id="bg-upgraded", status="completed", output_text='{"ok": "bg_upgraded"}', usage=None)
+
+        def get(self, *, id, timeout=None):
+            return SimpleNamespace(id=id, status="completed", output_text='{"ok": "bg_upgraded"}', usage=None)
+
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: SimpleNamespace(interactions=FakeSyncTimeoutThenBgOk()))
+    res = client.generate_json(step="label", system="sys", prompt="p_sync_upgrade", schema={})
+    assert res.data == {"ok": "bg_upgraded"}
+    assert bg_flags == [False, True]
+
+
+def test_bug_042_restart_server_cleans_orphaned_running_logs_and_current_step(tmp_path):
+    """BUG-042: Khi chạy lại `khoi_dong.bat` mở web server mới trong lúc web cũ đang chạy dở AI
+    trên một số file (ví dụ `S87550`), sau đó bấm Chạy AI cho các file khác (`S87469`, `S87471`, `S87501`):
+    1) Các file từng chạy ở web cũ nhưng hiện KHÔNG nằm trong `running_stems` của server mới tuyệt đối không được
+       hiển thị là `in_progress=True` hoặc còn `current_step` ("Đang chạy trực tiếp") trong `/api/file/<stem>/logs`,
+       `/api/files`, và `/api/file/<stem>`, kể cả khi `elapsed` (vd 462s) vẫn nhỏ hơn `timeout_s` (567s/900s).
+    2) Bản ghi log mồ côi và `state["current_step"]` trên ổ đĩa phải được tự động đóng (`in_progress=False`,
+       `status="error"`, `current_step=None`), trong khi các luồng đang chạy thật ở server mới vẫn giữ nguyên
+       `in_progress=True` và `current_step`.
+    3) Frontend `modals.js` chỉ hiển thị trạng thái `isThisRunning` ("Đang chạy trực tiếp") và log `in_progress`
+       khi file đang xem thực sự nằm trong `runningSet` của server hiện tại.
+    """
+    import json
+    from pathlib import Path
+    import time
+    from tomtat.services import FileService
+    from tomtat.state import read_json
+    from tomtat.web import create_app
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    sample_bytes = (cfg.root / "samples" / "M54629.docx").read_bytes()
+    (tmp_path / "input").mkdir(parents=True, exist_ok=True)
+    for s in ("S87550", "S87453", "S87469"):
+        (tmp_path / "input" / f"{s}.docx").write_bytes(sample_bytes)
+
+    svc = FileService(cfg)
+    now = time.time()
+    server_boot_ts = now - 55.0  # Server mới khởi động 55s trước
+
+    # 1. Giả lập S87550 đang chạy dở bước extract ở web cũ (462s trước, timeout_s=567s -> chưa vượt stale_after_s)
+    ws_old = svc.get_workspace("S87550")
+    st_old = ws_old.load_state()
+    st_old["status"] = "da_co_nhap"
+    st_old["current_step"] = "extract"
+    ws_old.save_state(st_old)
+    ws_old.logs_dir.mkdir(parents=True, exist_ok=True)
+    old_log_path = ws_old.logs_dir / "20261121-175910-239661_extract_3_t13.json"
+    old_log_path.write_text(
+        json.dumps({
+            "step": "extract",
+            "attempt": 3,
+            "net_try": 13,
+            "model": "gemini-3.8-flash",
+            "key_label": "Key #11 (...SHvw)",
+            "timeout_s": 567.0,
+            "background": True,
+            "started_at": "2026-11-21T17:59:14",
+            "started_epoch": now - 462.1,
+            "in_progress": True,
+            "phase": "calling_api",
+            "wait_s": 4.1,
+            "status": "running",
+        }),
+        encoding="utf-8",
+    )
+
+    # 2. Giả lập S87453 cũng bị kẹt từ web cũ (còn chưa tới lượt chạy ở server mới)
+    ws_old2 = svc.get_workspace("S87453")
+    st_old2 = ws_old2.load_state()
+    st_old2["status"] = "chua_xu_ly"
+    st_old2["current_step"] = "extract"
+    ws_old2.save_state(st_old2)
+    ws_old2.logs_dir.mkdir(parents=True, exist_ok=True)
+    old_log2_path = ws_old2.logs_dir / "20261121-180017-826194_extract_1_t1.json"
+    old_log2_path.write_text(
+        json.dumps({
+            "step": "extract",
+            "attempt": 1,
+            "net_try": 1,
+            "model": "gemini-4-hydrogen",
+            "key_label": "Key #5 (...abcd)",
+            "timeout_s": 900.0,
+            "background": True,
+            "started_at": "2026-11-21T18:00:17",
+            "started_epoch": now - 390.0,
+            "in_progress": True,
+            "phase": "calling_api",
+            "wait_s": 0,
+            "status": "running",
+        }),
+        encoding="utf-8",
+    )
+
+    # 3. Giả lập S87469 đang chạy thật trong server mới (started_epoch > server_boot_ts và nằm trong running_stems)
+    ws_live = svc.get_workspace("S87469")
+    st_live = ws_live.load_state()
+    st_live["status"] = "chua_xu_ly"
+    st_live["current_step"] = "abstract"
+    ws_live.save_state(st_live)
+    ws_live.logs_dir.mkdir(parents=True, exist_ok=True)
+    live_log_path = ws_live.logs_dir / "20261121-180615-000001_abstract_1_t1.json"
+    live_log_path.write_text(
+        json.dumps({
+            "step": "abstract",
+            "attempt": 1,
+            "net_try": 1,
+            "model": "gemini-4-hydrogen",
+            "key_label": "Key #2 (...live)",
+            "timeout_s": 900.0,
+            "background": True,
+            "started_at": "2026-11-21T18:06:15",
+            "started_epoch": now - 25.0,
+            "in_progress": True,
+            "phase": "calling_api",
+            "wait_s": 0,
+            "status": "running",
+        }),
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg, mock=True)
+    app.config["TOMTAT_STARTED_EPOCH"] = server_boot_ts
+    app.config["TOMTAT_BATCH_MGR"].running_stems.add("S87469")
+    tc = app.test_client()
+
+    # Gọi /api/file/S87550/logs: tuyệt đối không được báo đang chạy dù elapsed (462.1s) < timeout (567s)
+    r_old_logs = tc.get("/api/file/S87550/logs").get_json()
+    assert "S87550" not in r_old_logs["running_stems"]
+    assert "S87469" in r_old_logs["running_stems"]
+    assert r_old_logs["current_step"] == ""
+    assert len(r_old_logs["logs"]) == 1
+    assert r_old_logs["logs"][0]["in_progress"] is False
+    assert "Quá thời gian chờ hoặc tiến trình cũ đã kết thúc" in r_old_logs["logs"][0]["error"]
+
+    # Trên ổ đĩa, cả S87550 và S87453 đều đã được tự động dọn sạch in_progress=False và current_step=None
+    assert read_json(old_log_path)["in_progress"] is False
+    assert read_json(old_log2_path)["in_progress"] is False
+    assert ws_old.load_state().get("current_step") is None
+    assert ws_old2.load_state().get("current_step") is None
+
+    # /api/files và /api/file/S87550 không còn trả về current_step cũ
+    r_files = tc.get("/api/files").get_json()
+    by_file = {row["file"]: row for row in r_files["files"]}
+    assert by_file["S87550.docx"]["current_step"] == ""
+    assert by_file["S87453.docx"]["current_step"] == ""
+    assert by_file["S87469.docx"]["current_step"] == "abstract"
+
+    r_detail = tc.get("/api/file/S87550").get_json()
+    assert r_detail["state"].get("current_step") is None
+
+    # Trong khi đó, S87469 đang chạy thật trong server mới vẫn giữ nguyên in_progress=True và current_step="abstract"
+    r_live_logs = tc.get("/api/file/S87469/logs").get_json()
+    assert r_live_logs["current_step"] == "abstract"
+    assert r_live_logs["logs"][0]["in_progress"] is True
+    assert r_live_logs["logs"][0]["error"] == ""
+    assert read_json(live_log_path)["in_progress"] is True
+
+    # Kiểm tra hợp đồng frontend modals.js: chỉ gắn current_step / isThisRunning khi file nằm trong runningSet
+    modals_js = (
+        Path(__file__).resolve().parents[1] / "src" / "tomtat" / "web" / "static" / "modules" / "modals.js"
+    ).read_text(encoding="utf-8")
+    assert "if (data.current_step && LOG_VIEW_STEM && runningSet.has(LOG_VIEW_STEM))" in modals_js
+    assert "const isThisRunning = hasServerRunningList" in modals_js
+    assert "if (lg && lg.in_progress && !isThisRunning)" in modals_js
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUG-043: Không trượt từ gemini-4-hydrogen xuống model thấp hơn sau 3 lần 429 QPS khi còn key Hydrogen
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_bug_043_primary_model_does_not_fallback_after_three_qps_errors_while_keys_remain(tmp_path, monkeypatch):
+    """BUG-043: Khi prioritize_primary_model_rpd=True (mặc định), gặp >= 3 lần lỗi 429 QPS liên tiếp
+    trên model chính (gemini-4-hydrogen) KHÔNG được bỏ Hydrogen nhảy xuống gemini-3.8-flash ở lượt #4
+    chừng nào vẫn còn API key khả dụng chưa thử trên gemini-4-hydrogen."""
+    import json
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 0.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = [f"AIzaHydQps_{i:04d}" for i in range(1, 7)]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["min_interval_s_by_model"] = {}
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["prioritize_primary_model_rpd"] = True
+    assert cfg["gemini"]["prioritize_primary_model_rpd"] is True
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    class Err429Qps(Exception):
+        status_code = 429
+
+    qps_msg = (
+        "Error code: 429 - {'error': {'message': 'The query-per-second (QPS) limit for identical "
+        "or near-identical request payloads has been exceeded. See https://ai.dev/rate-limit to manage "
+        "your rate limits.', 'code': 'too_many_requests'}}"
+    )
+    calls: list[tuple[str, str]] = []
+
+    def four_qps_then_ok_on_hydrogen(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        calls.append((model_name, cur_k))
+        # 4 lượt đầu tiên (vượt ngưỡng 3 lần cũ) đều gặp 429 QPS; lượt thứ 5 thành công ngay trên Hydrogen!
+        if len(calls) <= 4:
+            raise Err429Qps(qps_msg)
+        return '{"ok": "stayed_on_hydrogen"}', {}, "completed"
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", four_qps_then_ok_on_hydrogen)
+
+    log_dir = tmp_path / "work" / "S_QPS43" / "logs"
+    res = client.generate_json(
+        step="abstract", system="sys", prompt="p_qps_stay_hydrogen", schema={}, log_dir=log_dir, attempt=1
+    )
+    assert res.model == "gemini-4-hydrogen"
+    assert res.data == {"ok": "stayed_on_hydrogen"}
+    # Cả 5 lượt gọi (4 lần QPS + 1 lần OK) đều phải giữ trên gemini-4-hydrogen, tuyệt đối không nhảy sang 3.8-flash ở lượt #4
+    assert [m for m, _ in calls] == ["gemini-4-hydrogen"] * 5
+    assert [k for _, k in calls] == keys[:5]
+    assert len(client._exhausted) == 0
+
+    logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir.glob("*.json"))]
+    assert len(logs) == 5
+    assert all(lg["model"] == "gemini-4-hydrogen" for lg in logs)
+    assert [lg.get("qps_retry") for lg in logs[:4]] == [1, 2, 3, 4]
+    assert logs[4]["status"] == "completed"
+
+    # Nếu đã thử hết toàn bộ 6 key của gemini-4-hydrogen trong vòng 1 mà cả 6 key đều bị 429 QPS,
+    # thì mới chuyển sang model dự phòng kế tiếp (không lặp lại thêm 2 vòng x 6 = 12 lần QPS vô ích trên Hydrogen)
+    calls.clear()
+
+    def all_six_hydrogen_qps_then_38_ok(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        calls.append((model_name, cur_k))
+        if model_name == "gemini-4-hydrogen":
+            raise Err429Qps(qps_msg)
+        return '{"ok": "fallback_after_full_hydrogen_round"}', {}, "completed"
+
+    monkeypatch.setattr(client, "_call_once", all_six_hydrogen_qps_then_38_ok)
+    res_fb = client.generate_json(step="abstract", system="sys", prompt="p_qps_full_round", schema={}, attempt=1)
+    assert res_fb.model == "gemini-3.8-flash"
+    assert [m for m, _ in calls] == ["gemini-4-hydrogen"] * len(keys) + ["gemini-3.8-flash"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUG-044: Ấn chuyển file (/api/file/<stem>) bị chậm ~2 giây do quét lại toàn bộ log JSON không cache
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_bug_044_file_selection_fast_without_redundant_log_scans(tmp_path, monkeypatch):
+    """BUG-044: Khi ấn chọn một file (/api/file/<stem>) trong lúc work/*/logs/*.json có nhiều bản ghi
+    và quota_exhausted.json có mục exhausted/strikes_429:
+    1. _heal_regional_rpm_exhausted_items và _reconcile_rpd_details_from_logs phải dùng chung cache
+       _get_cached_cycle_log_records (không đọc/parse lại hàng trăm file log JSON trên mỗi lần bấm file).
+    2. api_get_file dùng mgr.get_active_stems() (không gọi mgr.status() gây trùng lặp get_rpd_status 2 lần).
+    3. infer_step_models_from_logs không quét 30 file log khi judge=None và các bước đã có model_used.
+    4. Thời gian phản hồi GET /api/file/<stem> khi cache đã ấm phải < 150ms ngay cả khi có hàng trăm log.
+    """
+    import json
+    import time as _time
+    from tomtat.llm import get_rpd_status
+    from tomtat.report import _infer_model_from_logs, infer_step_models_from_logs
+    from tomtat.state import FileWorkspace, write_json_atomic
+    from tomtat.web import create_app
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    keys = [f"AIzaFastSelectKey_{i:04d}" for i in range(1, 15)]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg, inp = _setup_version_test_env(tmp_path, monkeypatch)
+    sample_bytes = inp.read_bytes()
+    for idx in range(1, 6):
+        (tmp_path / "input" / f"S8750{idx}.docx").write_bytes(sample_bytes)
+
+    # Tạo 300 file log đã hoàn tất trong chu kỳ hiện tại + quota_exhausted.json có exhausted & strikes_429
+    for idx in range(300):
+        stem_dir = tmp_path / "work" / f"S8750{(idx % 5) + 1}"
+        ws_i = FileWorkspace(cfg.work_dir, tmp_path / "input" / f"{stem_dir.name}.docx")
+        ws_i.ensure_dirs()
+        lp = ws_i.logs_dir / f"20261121-160000-{idx:04d}_abstract_try1.json"
+        lp.write_text(
+            json.dumps({
+                "started_at": "2026-11-21T16:00:00",
+                "started_epoch": 1763715600.0 + idx,
+                "step": "abstract",
+                "attempt": 1,
+                "net_try": 1,
+                "model": "gemini-4-hydrogen",
+                "key_label": f"Key #{(idx % len(keys)) + 1} (...{keys[idx % len(keys)][-4:]})",
+                "in_progress": False,
+                "phase": "done",
+                "status": "completed",
+                "parsed_ok": True,
+                "duration_s": 12.3,
+            }),
+            encoding="utf-8",
+        )
+
+    for idx in range(1, 6):
+        stem = f"S8750{idx}"
+        ws_s = FileWorkspace(cfg.work_dir, tmp_path / "input" / f"{stem}.docx")
+        st_s = ws_s.load_state()
+        st_s["status"] = "da_co_nhap"
+        st_s["model_used"] = "gemini-4-hydrogen"
+        st_s["label"] = {"value": "khoa học", "confidence": "cao", "model_used": "gemini-4-hydrogen"}
+        st_s["extract"] = {"text": "Câu 1.", "words": 2, "selections": {"1": [1]}, "model_used": "gemini-4-hydrogen"}
+        st_s["abstract"] = {"text": "Tóm tắt.", "words": 2, "model_used": "gemini-4-hydrogen"}
+        st_s["judge"] = None
+        ws_s.save_state(st_s)
+
+    quota_path = cfg.work_dir / "quota_exhausted.json"
+    write_json_atomic(
+        quota_path,
+        {
+            "date": "2026-11-21",
+            "schema_version": 2,
+            "exhausted": [{"key": keys[0], "model": "gemini-4-hydrogen"}],
+            "exhausted_meta": [
+                {
+                    "key": keys[0],
+                    "model": "gemini-4-hydrogen",
+                    "reason": "429_daily",
+                    "error": "Quota exceeded for GenerateRequestsPerDayPerProjectPerModel",
+                    "at": "2026-11-21T16:10:00",
+                }
+            ],
+            "strikes_429": [{"key": keys[1], "model": "gemini-4-hydrogen", "count": 1}],
+            "rpd_counts": {"gemini-4-hydrogen": 300},
+        },
+    )
+
+    app = create_app(cfg, mock=True)
+    tc = app.test_client()
+
+    # Lần gọi đầu tiên làm ấm cache log và inspect_file
+    for idx in range(1, 6):
+        r_warm = tc.get(f"/api/file/S8750{idx}")
+        assert r_warm.status_code == 200
+    _ = get_rpd_status(cfg, api_keys=keys)
+
+    # Kiểm tra infer_step_models_from_logs không đọc lại file log khi judge=None và 3 bước đã có model_used
+    ws_1 = FileWorkspace(cfg.work_dir, tmp_path / "input" / "S87501.docx")
+    st_1 = ws_1.load_state()
+    assert infer_step_models_from_logs(ws_1, st_1) == {
+        "label": "gemini-4-hydrogen",
+        "extract": "gemini-4-hydrogen",
+        "abstract": "gemini-4-hydrogen",
+    }
+    assert _infer_model_from_logs(ws_1, st_1) == "gemini-4-hydrogen"
+
+    # Khi cache đã ấm: cấm json.load mở lại bất kỳ file log nào trong work/*/logs/*.json khi bấm chuyển file
+    import builtins
+    real_open = builtins.open
+    log_reads: list[str] = []
+
+    def tracking_open(file, *args, **kwargs):
+        p_str = str(file).replace("\\", "/")
+        if "/logs/" in p_str and p_str.endswith(".json"):
+            log_reads.append(p_str)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+
+    t0 = _time.perf_counter()
+    for idx in range(1, 6):
+        resp = tc.get(f"/api/file/S8750{idx}")
+        assert resp.status_code == 200
+        payload = resp.get_json()
+        assert payload["state"]["stem"] == f"S8750{idx}"
+        assert payload["rpd_status"][0]["used"] == 300
+    elapsed_ms = (_time.perf_counter() - t0) * 1000.0 / 5.0
+
+    assert log_reads == [], f"Ấn chuyển file không được đọc lại file log đã cache: {log_reads[:5]}"
+    assert elapsed_ms < 150.0, f"GET /api/file/<stem> quá chậm ({elapsed_ms:.1f}ms > 150ms)"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUG-045: _BackgroundInteractionError 429 ('There was a problem processing your request')
+# xảy ra khi key đã hết RPD ở chế độ background=True nhưng tool không đặt cooldown/không khóa RPD
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_bug_045_bg_processing_429_cools_down_and_exhausts_after_three_strikes(tmp_path, monkeypatch):
+    """BUG-045: Khi Google trả `_BackgroundInteractionError: 429 RESOURCE_EXHAUSTED: There was a problem processing your request`:
+    1) Strike 1 & 2 đặt cooldown theo (key, model) (`>= 180s`, `>= 300s`, reason='bg_overload'),
+       ghi `cooldown_bg_overload`, KHÔNG lặp lại Round 2/3 trong cùng lượt gọi (`all_cooled_in_round`),
+       và các lượt gọi kế tiếp trong lúc cooldown phải bỏ qua model đó trong 0s (0 API calls).
+    2) Đủ 3 lần liên tiếp (không thành công xen giữa) phải khóa `(key, model)` sang `_exhausted`
+       với `reason='429_bg_3x'`, `action='mark_exhausted_rpd'`, giữ nguyên sau khi khởi tạo lại `GeminiClient`
+       (không bị `_heal_regional_rpm_exhausted_items` mở khóa oan), nhưng không khóa nhầm model khác.
+    3) Một lượt thành công xen giữa trước strike 3 sẽ xóa sạch `strikes_429` và cooldown.
+    """
+    import json
+    from types import SimpleNamespace
+    from tomtat.llm.gemini import GeminiClient
+
+    vclock = {"t": 1_700_300_000.0}
+    sleep_log: list[float] = []
+    fake_time = SimpleNamespace(
+        time=lambda: vclock["t"],
+        monotonic=lambda: vclock["t"],
+        sleep=lambda s: (
+            sleep_log.append(float(s)),
+            vclock.__setitem__("t", vclock["t"] + max(0.0, float(s))),
+        ),
+    )
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = ["AIzaBg45_0001", "AIzaBg45_0002", "AIzaBg45_0003"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["model"] = "gemini-4-hydrogen"
+    cfg["gemini"]["fallback_models"] = ["gemini-3.8-flash", "gemini-3.6-flash"]
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["min_interval_s_by_model"] = {}
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["backoff_base_s"] = 1.0
+    cfg["gemini"]["backoff_max_s"] = 10.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["background_execution"] = "auto"
+    cfg["gemini"]["background_models"] = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
+    cfg["gemini"]["background_poll_interval_s"] = 0.01
+
+    client = GeminiClient(cfg, keys)
+    active_client_box = [client]
+    calls: list[tuple[str, str]] = []
+    mode_by_pair: dict[tuple[str, str], str] = {}
+    fail_ts: dict[tuple[str, str], float] = {}
+
+    class FakeBgAndFallbackClient:
+        def create(self, **kw):
+            cur_k = getattr(active_client_box[0], "_tls_call_key").value
+            m = kw.get("model", "")
+            calls.append((m, cur_k))
+            act = mode_by_pair.get((m, cur_k))
+            if act is None:
+                act = "bg_429" if m == "gemini-4-hydrogen" else "ok"
+            if act == "reg_rpm":
+                class ErrReg429(Exception):
+                    status_code = 429
+                raise ErrReg429(_REGIONAL_RPM_429_WITH_ZERO)
+            if act == "bg_429":
+                return SimpleNamespace(id=f"bg45|{m}|{cur_k}", status="in_progress")
+            return SimpleNamespace(id="ok-id", status="completed", output_text='{"ok": true}', usage=None)
+
+        def get(self, *, id, timeout=None):
+            _, m, cur_k = id.split("|", 2)
+            fail_ts[(m, cur_k)] = vclock["t"]
+            return SimpleNamespace(
+                id=id,
+                status="failed",
+                errors=[{
+                    "code": "RESOURCE_EXHAUSTED",
+                    "message": "There was a problem processing your request. You will only be charged for tokens successfully generated.",
+                }],
+            )
+
+        def cancel(self, *, id, timeout=None):
+            pass
+
+        def delete(self, *, id, timeout=None):
+            pass
+
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: SimpleNamespace(interactions=FakeBgAndFallbackClient()))
+    log_dir = tmp_path / "work" / "BG45" / "logs"
+
+    # Pass 1: Cả 3 key Hydrogen bị bg_429 -> chỉ thử đúng 1 vòng (3 lần, KHÔNG lặp 3x3=9 lần), chuyển ngay sang 3.8-flash
+    r1 = client.generate_json(step="abstract", system="sys", prompt="p1", schema={}, log_dir=log_dir, attempt=1)
+    assert r1.model == "gemini-3.8-flash"
+    assert [m for m, _ in calls] == ["gemini-4-hydrogen"] * 3 + ["gemini-3.8-flash"]
+    for k in keys:
+        assert (k, "gemini-4-hydrogen") not in client._exhausted
+        assert client._idle_429_strikes[(k, "gemini-4-hydrogen")] == 1
+        assert abs((client._pair_cooldown[(k, "gemini-4-hydrogen")] - fail_ts[("gemini-4-hydrogen", k)]) - 180.0) < 0.05
+        assert client._pair_cooldown_reason[(k, "gemini-4-hydrogen")] == "bg_overload"
+
+    # Trong thời gian cooldown (t + 5s): file kế tiếp phải bỏ qua Hydrogen trong 0s (0 lần gọi Hydrogen)
+    vclock["t"] += 5.0
+    calls.clear()
+    sleep_log.clear()
+    r_skip1 = client.generate_json(step="abstract", system="sys", prompt="p_skip1", schema={}, log_dir=log_dir, attempt=1)
+    assert r_skip1.model == "gemini-3.8-flash"
+    assert [m for m, _ in calls] == ["gemini-3.8-flash"]
+    assert sleep_log == []
+
+    # Pass 2 (sau hết cooldown 180s): thử lại 1 vòng Hydrogen -> strike 2, cooldown == 300s
+    vclock["t"] += 190.0
+    calls.clear()
+    r2 = client.generate_json(step="abstract", system="sys", prompt="p2", schema={}, log_dir=log_dir, attempt=1)
+    assert r2.model == "gemini-3.8-flash"
+    assert [m for m, _ in calls] == ["gemini-4-hydrogen"] * 3 + ["gemini-3.8-flash"]
+    for k in keys:
+        assert (k, "gemini-4-hydrogen") not in client._exhausted
+        assert client._idle_429_strikes[(k, "gemini-4-hydrogen")] == 2
+        assert abs((client._pair_cooldown[(k, "gemini-4-hydrogen")] - fail_ts[("gemini-4-hydrogen", k)]) - 300.0) < 0.05
+
+    # Trong cooldown 300s (t + 200s): vẫn bỏ qua Hydrogen tức thì (0 lần gọi Hydrogen)
+    vclock["t"] += 200.0
+    calls.clear()
+    r_skip2 = client.generate_json(step="abstract", system="sys", prompt="p_skip2", schema={}, log_dir=log_dir, attempt=1)
+    assert r_skip2.model == "gemini-3.8-flash"
+    assert [m for m, _ in calls] == ["gemini-3.8-flash"]
+
+    # Pass 3 (sau hết cooldown 300s): strike 3 -> khóa vĩnh viễn trong chu kỳ ngày (429_bg_3x)
+    vclock["t"] += 120.0
+    calls.clear()
+    r3 = client.generate_json(step="abstract", system="sys", prompt="p3", schema={}, log_dir=log_dir, attempt=1)
+    assert r3.model == "gemini-3.8-flash"
+    assert [m for m, _ in calls] == ["gemini-4-hydrogen"] * 3 + ["gemini-3.8-flash"]
+    for k in keys:
+        assert (k, "gemini-4-hydrogen") in client._exhausted
+        assert client._exhausted_meta[(k, "gemini-4-hydrogen")]["reason"] == "429_bg_3x"
+        assert (k, "gemini-4-hydrogen") not in client._idle_429_strikes
+        assert (k, "gemini-3.8-flash") not in client._exhausted
+
+    # Khởi tạo lại GeminiClient mới (nạp quota_exhausted.json): vẫn khóa 429_bg_3x, gọi tiếp không bao giờ chạm Hydrogen nữa
+    vclock["t"] += 3600.0
+    reloaded = GeminiClient(cfg, keys)
+    active_client_box[0] = reloaded
+    monkeypatch.setattr(reloaded, "_get_or_create_client", lambda k: SimpleNamespace(interactions=FakeBgAndFallbackClient()))
+    for k in keys:
+        assert (k, "gemini-4-hydrogen") in reloaded._exhausted
+        assert reloaded._exhausted_meta[(k, "gemini-4-hydrogen")]["reason"] == "429_bg_3x"
+    calls.clear()
+    r4 = reloaded.generate_json(step="abstract", system="sys", prompt="p4", schema={}, log_dir=log_dir, attempt=1)
+    assert r4.model == "gemini-3.8-flash"
+    assert [m for m, _ in calls] == ["gemini-3.8-flash"]
+
+    # Kiểm tra log ghi đủ cooldown_bg_overload (1/3, 2/3) và mark_exhausted_rpd (3/3)
+    logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir.glob("*.json"))]
+    bg_logs = [lg for lg in logs if lg.get("rate_limit_kind") == "bg_processing_429"]
+    assert any(lg.get("action") == "cooldown_bg_overload" and lg.get("strikes_429") == 1 for lg in bg_logs)
+    assert any(lg.get("action") == "cooldown_bg_overload" and lg.get("strikes_429") == 2 for lg in bg_logs)
+    assert any(lg.get("action") == "mark_exhausted_rpd" and lg.get("strikes_429") == 3 for lg in bg_logs)
+
+    # Kiểm tra vòng hỗn hợp (1 key regional_rpm + 2 key bg_429) -> dừng sau Round 1 & hồi phục khi thành công trước strike 3
+    reloaded.unlock_quota()
+    calls.clear()
+    mode_by_pair[("gemini-4-hydrogen", keys[0])] = "reg_rpm"
+    mode_by_pair[("gemini-4-hydrogen", keys[1])] = "bg_429"
+    mode_by_pair[("gemini-4-hydrogen", keys[2])] = "bg_429"
+    r_mix = reloaded.generate_json(step="abstract", system="sys", prompt="p_mix", schema={})
+    assert r_mix.model == "gemini-3.8-flash"
+    assert len([c for c in calls if c[0] == "gemini-4-hydrogen"]) == 3
+    assert reloaded._idle_429_strikes.get((keys[0], "gemini-4-hydrogen"), 0) == 0
+    assert reloaded._idle_429_strikes[(keys[1], "gemini-4-hydrogen")] == 1
+
+    # Cho key[1] thành công sau strike 1 -> reset strike về 0
+    vclock["t"] += 200.0
+    mode_by_pair[("gemini-4-hydrogen", keys[1])] = "ok"
+    reloaded._model_cursor["gemini-4-hydrogen"] = 1
+    r_rec = reloaded.generate_json(step="abstract", system="sys", prompt="p_rec", schema={})
+    assert r_rec.model == "gemini-4-hydrogen"
+    assert (keys[1], "gemini-4-hydrogen") not in reloaded._idle_429_strikes
+    assert (keys[1], "gemini-4-hydrogen") not in reloaded._pair_cooldown
+
+
+def test_bug_045_bg_processing_429_ui_cli_rpd_details_and_unlock_contract(tmp_path, monkeypatch, capsys):
+    """BUG-045: Kiểm tra hợp đồng hiển thị/thống kê bg_processing_429 trên get_rpd_status, get_key_rpd_details,
+    FileService.get_file_logs, CLI `tomtat rpd`, probe_key_model (429_probe), unlock_quota(), modals.js và app.css."""
+    import argparse
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from tomtat.cli import cmd_rpd
+    from tomtat.config import Config
+    from tomtat.llm import get_key_rpd_details, get_rpd_status
+    from tomtat.llm.gemini import GeminiClient
+    from tomtat.services import FileService
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = ["AIzaBgUi45_0001", "AIzaBgUi45_0002"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg_dict = load_config()
+    cfg_dict["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg_dict.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    cfg = Config(cfg_dict)
+    cfg.root = cfg_dict.root
+    (tmp_path / "input").mkdir(parents=True, exist_ok=True)
+    sample_bytes = (cfg.root / "samples" / "M54629.docx").read_bytes()
+    (tmp_path / "input" / "BG45UI.docx").write_bytes(sample_bytes)
+
+    client = GeminiClient(cfg, keys)
+    with client._key_lock:
+        client._key_bg_429_counts[(keys[0], "gemini-4-hydrogen")] = 3
+        client._mark_exhausted(
+            keys[0], "gemini-4-hydrogen",
+            reason="429_bg_3x",
+            error="_BackgroundInteractionError: Error code: 429 - RESOURCE_EXHAUSTED: There was a problem processing your request.",
+        )
+        client._key_bg_429_counts[(keys[1], "gemini-4-hydrogen")] = 1
+        client._idle_429_strikes[(keys[1], "gemini-4-hydrogen")] = 1
+        client._set_cooldown(keys[1], 180.0, model="gemini-4-hydrogen", reason="bg_overload")
+        client._save_quota_state_unlocked()
+
+    logs_dir = tmp_path / "work" / "BG45UI" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "20261121-200001-000001_abstract_1_t1.json").write_text(
+        json.dumps({
+            "started_at": "2026-11-21T20:00:01",
+            "started_epoch": 1763730001.0,
+            "step": "abstract",
+            "attempt": 1,
+            "net_try": 1,
+            "model": "gemini-4-hydrogen",
+            "key_label": "Key #2 (...0002)",
+            "action": "cooldown_bg_overload",
+            "strikes_429": 1,
+            "in_progress": False,
+            "status": "error",
+            "duration_s": 11.2,
+            "error": "_BackgroundInteractionError: Error code: 429 - There was a problem processing your request.",
+        }),
+        encoding="utf-8",
+    )
+    (logs_dir / "20261121-200002-000002_abstract_1_t2.json").write_text(
+        json.dumps({
+            "started_at": "2026-11-21T20:00:02",
+            "started_epoch": 1763730002.0,
+            "step": "abstract",
+            "attempt": 1,
+            "net_try": 2,
+            "model": "gemini-4-hydrogen",
+            "key_label": "Key #1 (...0001)",
+            "action": "mark_exhausted_rpd",
+            "rate_limit_kind": "bg_processing_429",
+            "strikes_429": 3,
+            "in_progress": False,
+            "status": "error",
+            "duration_s": 10.8,
+            "error": "_BackgroundInteractionError: Error code: 429 - There was a problem processing your request.",
+        }),
+        encoding="utf-8",
+    )
+
+    rpd_st = {x["model"]: x for x in get_rpd_status(cfg, api_keys=keys)}
+    assert rpd_st["gemini-4-hydrogen"]["bg_429_used"] == 2
+    assert rpd_st["gemini-4-hydrogen"]["exhausted_keys"] == 1
+
+    det = get_key_rpd_details(cfg, api_keys=keys, live_client=client)
+    c0 = det["keys"][0]["models"]["gemini-4-hydrogen"]
+    c1 = det["keys"][1]["models"]["gemini-4-hydrogen"]
+    assert c0["status"] == "exhausted"
+    assert c0["reason_code"] == "429_bg_3x"
+    assert "429 xử lý nền" in c0["reason_vi"]
+    assert c0["bg_429_count"] == 3
+    assert c1["status"] == "cooldown_bg_overload"
+    assert "429 nền" in c1["status_vi"]
+    assert c1["bg_429_count"] == 1
+
+    # FileService trả đủ rate_limit_kind & strikes_429
+    svc = FileService(cfg)
+    f_logs = svc.get_file_logs("BG45UI")["logs"]
+    assert f_logs[0]["action"] == "mark_exhausted_rpd"
+    assert f_logs[0]["rate_limit_kind"] == "bg_processing_429"
+    assert f_logs[0]["strikes_429"] == 3
+    assert f_logs[1]["action"] == "cooldown_bg_overload"
+    assert f_logs[1]["rate_limit_kind"] == "bg_processing_429"
+    assert f_logs[1]["strikes_429"] == 1
+
+    # CLI `tomtat rpd --exhausted-only` hiển thị cả 429_nền và cooldown_bg_overload
+    cmd_rpd(argparse.Namespace(unlock=False, model="gemini-4-hydrogen", exhausted_only=True), cfg)
+    out = capsys.readouterr().out
+    assert "429_nền=" in out
+    assert "Key #1 (...0001)" in out
+    assert "Key #2 (...0002)" in out
+
+    # unlock_quota() không tham số phải dọn sạch cả _pair_cooldown & _pair_cooldown_reason
+    assert client.unlock_quota() >= 1
+    assert not client._pair_cooldown
+    assert not client._pair_cooldown_reason
+    assert not client._exhausted
+
+    # probe_key_model nhận 429 tổng quát không phải RPM/QPS -> đánh dấu 429_probe đồng bộ với outcome='exhausted_rpd'
+    class ErrGeneric429(Exception):
+        status_code = 429
+
+    monkeypatch.setattr(
+        client,
+        "_get_or_create_client",
+        lambda k: SimpleNamespace(interactions=SimpleNamespace(create=lambda **kw: (_ for _ in ()).throw(ErrGeneric429("RESOURCE_EXHAUSTED")))),
+    )
+    pr = client.probe_key_model(keys[0], "gemini-4-hydrogen")
+    assert pr["outcome"] == "exhausted_rpd"
+    assert (keys[0], "gemini-4-hydrogen") in client._exhausted
+    assert client._exhausted_meta[(keys[0], "gemini-4-hydrogen")]["reason"] == "429_probe"
+
+    # Kiểm tra hợp đồng modals.js và app.css
+    modals_js = (Path(__file__).resolve().parents[1] / "src" / "tomtat" / "web" / "static" / "modules" / "modals.js").read_text(encoding="utf-8")
+    app_css = (Path(__file__).resolve().parents[1] / "src" / "tomtat" / "web" / "static" / "app.css").read_text(encoding="utf-8")
+    assert 'lg.action === "mark_exhausted_rpd"' in modals_js
+    assert "3/3 lỗi 429 xử lý nền" in modals_js
+    assert "cooldown_bg_overload" in modals_js
+    assert "bg_429_count" in modals_js
+    assert ".rpd-st-cooldown_bg_overload" in app_css
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUG-046: Cách ly vĩnh viễn API key bị Google khóa/suspended (401 ACCOUNT_STATE_INVALID /
+#          403 CONSUMER_SUSPENDED), giảm nhịp/chặn lặp 429 QPS và zero-quota vùng,
+#          bỏ nhãn key/nonce khỏi prompt gửi Google
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_bug_046_suspended_keys_persist_across_cycle_reset_and_bulk_unlock(tmp_path, monkeypatch):
+    """BUG-046:
+    1) Key gặp 401 ACCOUNT_STATE_INVALID hoặc 403 CONSUMER_SUSPENDED bị khóa ngay mọi model,
+       ghi vào work/disabled_keys.json, KHÔNG tính RPD, và phân loại rõ disabled_kind.
+    2) Mở khóa hàng loạt (unlock_quota() / unlock_quota_on_disk()) VÀ chuyển sang chu kỳ mới
+       sau 15:00 VN (cycle_date đổi) KHÔNG tự mở khóa các key đã bị vô hiệu hóa/suspended.
+    3) Nếu người dùng kháng nghị thành công và probe_key_model trả 200 OK, key tự động được
+       gỡ khỏi disabled_keys.json và mở khóa trở lại.
+    """
+    import json
+    from types import SimpleNamespace
+    from tomtat.config import load_config
+    from tomtat.llm import GeminiClient, get_key_rpd_details, get_rpd_status, unlock_quota_on_disk
+    from tomtat.llm.base import _error_consumes_rpd
+
+    cur_cycle = {"date": "2026-11-21"}
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: cur_cycle["date"])
+
+    keys = [
+        "AIzaBug46_DeadSA_0001",
+        "AIzaBug46_SuspPj_0002",
+        "AIzaBug46_Daily_0003",
+        "AIzaBug46_Good_0004",
+    ]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+    sa_err_msg = (
+        "Error code: 401 - [{'error': {'code': 401, "
+        "'message': 'The bound service account is deleted or disabled. "
+        "The service account bound to the API key must be active.', "
+        "'status': 'UNAUTHENTICATED', 'details': [{'reason': 'ACCOUNT_STATE_INVALID'}]}}] "
+    )
+    proj_err_msg = (
+        "Error code: 403 - [{'error': {'code': 403, "
+        "'message': 'Project has been suspended.', 'status': 'PERMISSION_DENIED', "
+        "'details': [{'reason': 'CONSUMER_SUSPENDED'}]}}]"
+    )
+    assert _error_consumes_rpd(sa_err_msg) is False
+    assert _error_consumes_rpd(proj_err_msg) is False
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    class ErrAuth(Exception):
+        def __init__(self, code: int, msg: str):
+            super().__init__(msg)
+            self.status_code = code
+
+    def call_with_dead_key(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        if cur_k == keys[0]:
+            raise ErrAuth(401, sa_err_msg)
+        return '{"ok": "good"}', {}, "completed"
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", call_with_dead_key)
+    res = client.generate_json(step="label", system="sys", prompt="p_46", schema={}, attempt=1)
+    assert res.data == {"ok": "good"}
+
+    dis_file = tmp_path / "work" / "disabled_keys.json"
+    assert dis_file.exists()
+    dis_data = json.loads(dis_file.read_text(encoding="utf-8"))
+    assert len(dis_data["disabled"]) == 1
+    assert dis_data["disabled"][0]["key"] == keys[0]
+    assert dis_data["disabled"][0]["kind"] == "suspended_sa"
+    for m in client._all_configured_models():
+        assert (keys[0], m) in client._exhausted
+        assert client._exhausted_meta[(keys[0], m)]["reason"] == "invalid_key"
+        assert client._exhausted_meta[(keys[0], m)]["disabled_kind"] == "suspended_sa"
+
+    # probe_key_model gặp 403 CONSUMER_SUSPENDED -> cách ly vĩnh viễn với kind='suspended_project'
+    probe_behavior = {"mode": "suspended_proj"}
+
+    def fake_probe_create(**kwargs):
+        if probe_behavior["mode"] == "suspended_proj":
+            raise ErrAuth(403, proj_err_msg)
+        return SimpleNamespace(
+            status="completed",
+            outputs=[SimpleNamespace(type="text", text='{"ok": true}')],
+            usage=None,
+            id="probe_ok",
+            previous_interaction_id=None,
+        )
+
+    monkeypatch.setattr(
+        client,
+        "_get_or_create_client",
+        lambda k: SimpleNamespace(interactions=SimpleNamespace(create=fake_probe_create)),
+    )
+    pr_susp = client.probe_key_model(keys[1], "gemini-4-hydrogen")
+    assert pr_susp["outcome"] == "invalid_key"
+    assert pr_susp["disabled_kind"] == "suspended_project"
+    for m in client._all_configured_models():
+        assert (keys[1], m) in client._exhausted
+
+    # Key thứ 3 bị hết RPD ngày thông thường
+    client._mark_exhausted(keys[2], "gemini-4-hydrogen", reason="429_daily", error="20 requests per day")
+
+    # Mở khóa hàng loạt trên RAM và trên đĩa: Key #3 được mở, Key #1 & #2 VẪN bị cách ly!
+    client.unlock_quota()
+    assert (keys[2], "gemini-4-hydrogen") not in client._exhausted
+    for m in client._all_configured_models():
+        assert (keys[0], m) in client._exhausted
+        assert (keys[1], m) in client._exhausted
+
+    client._mark_exhausted(keys[2], "gemini-4-hydrogen", reason="429_daily", error="20 requests per day")
+    unlock_quota_on_disk(cfg, api_keys=keys)
+    det_after_bulk = get_key_rpd_details(cfg, api_keys=keys)
+    assert det_after_bulk["disabled_keys_count"] == 2
+    assert det_after_bulk["active_key_count"] == 2
+    assert det_after_bulk["keys"][2]["models"]["gemini-4-hydrogen"]["exhausted"] is False
+    assert det_after_bulk["keys"][0]["models"]["gemini-4-hydrogen"]["status"] == "invalid_key"
+    assert det_after_bulk["keys"][1]["models"]["gemini-4-hydrogen"]["status"] == "invalid_key"
+
+    # Chuyển sang chu kỳ 15:00 VN ngày hôm sau ("2026-11-22"):
+    # quota_exhausted.json bị xóa/reset, nhưng Keys #1 & #2 VẪN tự động khóa ở cả Client lẫn RPD status!
+    cur_cycle["date"] = "2026-11-22"
+    client._check_and_reset_cycle()
+    assert (keys[2], "gemini-4-hydrogen") not in client._exhausted
+    for m in client._all_configured_models():
+        assert (keys[0], m) in client._exhausted
+        assert (keys[1], m) in client._exhausted
+
+    reloaded = GeminiClient(cfg, keys)
+    for m in reloaded._all_configured_models():
+        assert (keys[0], m) in reloaded._exhausted
+        assert (keys[1], m) in reloaded._exhausted
+    st_next = get_rpd_status(cfg, api_keys=keys)
+    assert st_next[0]["disabled_keys_count"] == 2
+    assert st_next[0]["active_key_count"] == 2
+    assert st_next[0]["available_keys"] == 2
+
+    # Khi kháng nghị thành công & probe_key_model trả 200 OK -> gỡ khỏi disabled_keys.json
+    monkeypatch.setattr(
+        reloaded,
+        "_get_or_create_client",
+        lambda k: SimpleNamespace(interactions=SimpleNamespace(create=fake_probe_create)),
+    )
+    probe_behavior["mode"] = "ok"
+    pr_ok = reloaded.probe_key_model(keys[0], "gemini-4-hydrogen")
+    assert pr_ok["outcome"] == "available"
+    assert pr_ok["unlocked"] is True
+    for m in reloaded._all_configured_models():
+        assert (keys[0], m) not in reloaded._exhausted
+        assert (keys[1], m) in reloaded._exhausted
+    dis_after_heal = json.loads(dis_file.read_text(encoding="utf-8"))
+    assert [it["key"] for it in dis_after_heal["disabled"]] == [keys[1]]
+
+
+def test_bug_046_zero_quota_regional_backoff_escalates_and_spreads_without_exhausting(tmp_path, monkeypatch):
+    """BUG-046:
+    1) Với project bị cấp quota_limit_value='0' theo vùng (như Key #17..#29), 3 lần đầu giữ
+       cooldown 65s (bảo toàn invariant BUG-040), từ lần thứ 4 liên tiếp không OK tự leo thang
+       900s -> 3600s -> 7200s và tự lan sang các model khác của cùng key khi >= 3 model bị.
+    2) TUYỆT ĐỐI không thêm cặp (key, model) đó vào _exhausted hay _idle_429_strikes.
+    3) get_key_rpd_details nhận diện zero_quota_suspected từ log thực tế (OK=0 + >=3 lỗi limit=0).
+    """
+    import json
+    import time as _time
+    from tomtat.config import load_config
+    from tomtat.llm import GeminiClient, get_key_rpd_details
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+
+    keys = [
+        "AIzaBug46_ZeroReg_0017",
+        "AIzaBug46_Normal_0018",
+    ]
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    cfg["gemini"]["backoff_base_s"] = 2.0
+    cfg["gemini"]["backoff_max_s"] = 30.0
+
+    client = GeminiClient(cfg, keys)
+    low_err = _REGIONAL_RPM_429_WITH_ZERO.lower()
+    k0 = keys[0]
+
+    with client._key_lock:
+        cds = [client._record_zero_regional_and_cooldown_unlocked(k0, "gemini-4-hydrogen", low_err) for _ in range(6)]
+        assert cds[:3] == [65.0, 65.0, 65.0]
+        assert cds[3] == 900.0
+        assert cds[4] == 3600.0
+        assert cds[5] == 7200.0
+        # Khi >= 3 model trên cùng key chạm streak >= 4, tự giãn hạ nhiệt cho các model còn lại trên key đó
+        for _ in range(4):
+            client._record_zero_regional_and_cooldown_unlocked(k0, "gemini-3.8-flash", low_err)
+            client._record_zero_regional_and_cooldown_unlocked(k0, "gemini-3.6-flash", low_err)
+        now = _time.time()
+        assert client._pair_cooldown.get((k0, "gemini-3.5-flash-lite"), 0.0) - now > 3000.0
+        assert client._pair_cooldown_reason.get((k0, "gemini-3.5-flash-lite")) == "regional_rpm"
+        client._save_quota_state_unlocked()
+
+    assert not client._exhausted
+    assert not client._idle_429_strikes
+
+    # Phải bền qua khởi động lại cùng chu kỳ
+    reloaded = GeminiClient(cfg, keys)
+    assert reloaded._key_zero_regional_streak[(k0, "gemini-4-hydrogen")] == 6
+
+    # Kiểm tra log detection cho get_key_rpd_details (trường hợp log có quota_limit_value='0' nằm sau ký tự thứ 280)
+    log_dir = tmp_path / "work" / "S_Z46" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(1, 4):
+        (log_dir / f"20261121-16000{i}-00000{i}_label_1_t1.json").write_text(
+            json.dumps({
+                "started_at": f"2026-11-21T16:00:0{i}",
+                "step": "label",
+                "attempt": 1,
+                "model": "gemini-4-hydrogen",
+                "key_label": "Key #1 (...0017)",
+                "action": "cooldown_regional_rpm",
+                "rate_limit_kind": "regional_rpm",
+                "error": _REGIONAL_RPM_429_WITH_ZERO,
+                "in_progress": False,
+            }),
+            encoding="utf-8",
+        )
+    det = get_key_rpd_details(cfg, api_keys=keys, live_client=reloaded)
+    assert det["zero_quota_suspected_count"] == 1
+    assert det["zero_quota_keys"][0]["key_label"] == "Key #1 (...0017)"
+    assert det["keys"][0]["zero_quota_suspected"] is True
+    assert det["keys"][0]["models"]["gemini-4-hydrogen"]["zero_quota_suspected"] is True
+
+
+def test_bug_046_clean_payload_diff_qps_cap_and_ui_cli_contract(tmp_path, monkeypatch, capsys):
+    """BUG-046:
+    1) _differentiate_request_payload KHÔNG được nhúng nhãn khóa (`khóa=Key #...`), `vòng_qps=`
+       hay nonce kiểu timestamp ngẫu nhiên vào system/prompt gửi Google.
+    2) Với pool lớn (> 8 key), 429 QPS trên model chính chỉ thử tối đa 8 key/vòng trước khi hạ nhiệt
+       / chuyển model thay vì quét cạn toàn bộ 58 key trong 1 cơn bão QPS.
+    3) Kiểm tra config.yaml, UI (modals.js / sidebar.js) và CLI `tomtat rpd` hiển thị cảnh báo
+       key bị khóa/suspended + zero-quota vùng, bỏ qua key invalid_key khi Test hàng loạt.
+    """
+    import argparse
+    import yaml
+    from tomtat import cli
+    from tomtat.config import load_config
+    from tomtat.llm import GeminiClient
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    keys = [f"AIzaBug46_Pool_{i:04d}" for i in range(1, 13)]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+    client.backoff_max = 10.0
+    client.prioritize_primary_model_rpd = True
+
+    long_prompt = (
+        "Hãy xử lý hồ sơ.\n"
+        + ("Nội dung nền chi tiết. " * 30)
+        + "\n## DỮ LIỆU ĐẦU VÀO\n=== VĂN BẢN 1 ===\nNội dung bài báo."
+    )
+    sys_out, prm_out = client._differentiate_request_payload(
+        "abstract",
+        "System prompt cố định",
+        long_prompt,
+        cur_model="gemini-4-hydrogen",
+        key_lbl="Key #49 (...1c4g)",
+        net_try=2,
+        attempt=1,
+        global_qps_hits=1,
+        qps_pass=1,
+        log_dir=tmp_path / "work" / "S87500" / "logs",
+    )
+    for forbidden in ("khóa=", "Key #49", "1c4g", "vòng_qps=", "qps=1", "hồ_sơ=S87500"):
+        assert forbidden not in sys_out
+        assert forbidden not in prm_out
+    assert sys_out == "System prompt cố định"
+    assert prm_out == long_prompt
+    client.backoff_max = 0.0
+
+    # Pool 12 key bị 429 QPS trên gemini-4-hydrogen -> dừng quét model chính ở <= 8 key rồi sang 3.8-flash
+    class Err429Qps(Exception):
+        status_code = 429
+
+    qps_msg = "Error code: 429 - The query-per-second (QPS) limit for identical or near-identical request payloads has been exceeded."
+    calls: list[str] = []
+
+    def qps_storm_on_hydrogen(model_name, step, system, prompt, schema, client=None):
+        calls.append(model_name)
+        if model_name == "gemini-4-hydrogen":
+            raise Err429Qps(qps_msg)
+        return '{"ok": "fallback_capped"}', {}, "completed"
+
+    monkeypatch.setattr(client, "_call_once", qps_storm_on_hydrogen)
+    res = client.generate_json(step="abstract", system="sys", prompt="p_storm_46", schema={}, attempt=1)
+    assert res.model == "gemini-3.8-flash"
+    assert calls.count("gemini-4-hydrogen") == 8
+
+    # Kiểm tra config.yaml pacing (BUG-051: giữ 3 workers song song + lưu lượng sạch Free Tier)
+    raw_cfg = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    assert raw_cfg["workers"] == 3
+    assert raw_cfg["max_workers"] == 3
+    assert raw_cfg["gemini"]["global_min_dispatch_interval_s"] >= 1.0
+    assert raw_cfg["gemini"]["qps_global_cooldown_s"] >= 15
+    assert raw_cfg["gemini"]["max_qps_recovery_rounds"] <= 2
+
+    # Kiểm tra UI & CLI contract
+    modals_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "modals.js").read_text(encoding="utf-8")
+    sidebar_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "sidebar.js").read_text(encoding="utf-8")
+    assert 'cell.status !== "invalid_key"' in modals_js or 'c.status !== "invalid_key"' in modals_js
+    assert "disabled_keys" in modals_js
+    assert "zero_quota_suspected" in modals_js
+    assert 'lg.action === "invalid_key"' in modals_js
+    assert "disabled_keys_count" in sidebar_js
+
+    client._quarantine_disabled_key(keys[0], "suspended_sa", 401, "ACCOUNT_STATE_INVALID")
+    cli.cmd_rpd(argparse.Namespace(unlock=False, model=None, exhausted_only=True), cfg)
+    out = capsys.readouterr().out
+    assert "Bị khóa/suspended: 1" in out
+    assert "đã cách ly qua reset 15:00 VN" in out
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUG-047: File nghi hủy không được chạy AI tự động; người dùng tự xem và quyết định
+#          hợp lệ hay hủy bài trước khi chạy
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_bug_047_suspicious_files_blocked_from_auto_run_until_user_decides_valid(
+    tmp_path, monkeypatch, make_docx, capsys
+):
+    """BUG-047:
+    1) Upload với run_now=true bỏ qua file nghi hủy nhưng vẫn chạy bình thường file hợp lệ.
+    2) Batch (/api/batch/start, /api/process-batch), rerun (/api/file/<stem>/rerun),
+       process_file (kể cả restart=True), và CLI `tomtat process` tuyệt đối KHÔNG chạy AI
+       cho file nghi hủy khi suspicious_decision != 'valid' (kể cả file mới chưa inspect sẵn).
+    3) Đánh dấu 'invalid' (hủy bài) vẫn chặn mọi luồng chạy AI.
+    4) Sau khi người dùng xem và xác nhận 'valid' (/api/file/<stem>/suspicious-decision),
+       file được phép chạy cả qua batch lẫn rerun (restart=True không làm mất quyết định 'valid').
+    5) Upload ghi đè (overwrite=true) reset lại suspicious_decision về chờ xem xét.
+    """
+    import argparse
+    import time as _time
+    from pathlib import Path
+    from tomtat.cli import cmd_process
+    from tomtat.llm import MockClient
+    from tomtat.pipeline import process_file
+    from tomtat.state import FileWorkspace
+    from tomtat.web import create_app
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    cfg["judge"]["enabled"] = False
+    (tmp_path / "input").mkdir(parents=True, exist_ok=True)
+
+    # Tạo 1 file nghi hủy (URL dump >= 5 link nhưng đủ dài để sau khi duyệt valid vẫn chạy MockClient mượt)
+    susp_sents = [
+        f"Tài liệu tham khảo trực tuyến số {i} phục vụ kiểm tra dữ liệu tại đường dẫn https://example.com/item/{i} trong hệ thống lưu trữ."
+        for i in range(1, 9)
+    ]
+    susp_src = make_docx(
+        tmp_path / "S90001_src.docx",
+        ["", " ".join(susp_sents), "AI ext", "AI abs"],
+    )
+    susp_bytes = susp_src.read_bytes()
+
+    # File hợp lệ từ samples/M54629.docx
+    good_bytes = (cfg.root / "samples" / "M54629.docx").read_bytes()
+
+    # File nghi hủy thả thẳng vào input/ (chưa inspect trước)
+    raw_susp_inp = make_docx(
+        tmp_path / "input" / "S90003.docx",
+        ["", "Nội dung quá ngắn cần hủy bài.", "AI ext", "AI abs"],
+    )
+
+    app = create_app(cfg, mock=True)
+    tc = app.test_client()
+
+    # 1. Upload cả 2 file với run_now=true: M90002 chạy ngay, S90001 bị giữ lại chờ duyệt!
+    r_up = tc.post(
+        "/api/upload",
+        data={
+            "files": [
+                (io.BytesIO(susp_bytes), "S90001.docx"),
+                (io.BytesIO(good_bytes), "M90002.docx"),
+            ],
+            "run_now": "true",
+            "mock": "true",
+        },
+        content_type="multipart/form-data",
+    )
+    assert r_up.status_code == 200
+    up_json = r_up.get_json()
+    assert up_json["ok"] is True
+    assert "S90001" in up_json["suspicious_stems"]
+    assert "S90001" in up_json["skipped_suspicious"]
+    assert "M90002" not in up_json["suspicious_stems"]
+
+    d_good = tc.get("/api/file/M90002").get_json()
+    d_susp = tc.get("/api/file/S90001").get_json()
+    assert d_good["state"]["status"] == "da_co_nhap"
+    assert d_susp["state"]["status"] == "chua_xu_ly"
+    assert d_susp["state"]["is_suspicious"] is True
+    assert d_susp["state"]["suspicious_decision"] == ""
+    assert d_susp["state"]["label"]["value"] == ""
+    assert not (tmp_path / "work" / "S90001" / "logs").exists() or not list(
+        (tmp_path / "work" / "S90001" / "logs").glob("*.json")
+    )
+
+    # /api/files phản ánh đúng cờ nghi hủy và quyền chạy
+    rows_by_file = {r["file"]: r for r in tc.get("/api/files").get_json()["files"]}
+    assert rows_by_file["S90001.docx"]["is_suspicious"] is True
+    assert rows_by_file["S90001.docx"]["suspicious_decision"] == ""
+    assert rows_by_file["S90001.docx"]["suspicious_blocked"] is True
+    assert rows_by_file["S90001.docx"]["suspicious_needs_review"] is True
+    assert rows_by_file["M90002.docx"]["suspicious_blocked"] is False
+
+    # 2. Chặn tuyệt đối qua /api/batch/start, /api/process-batch, /api/file/<stem>/rerun, process_file, CLI
+    r_b_only = tc.post("/api/batch/start", json={"stems": ["S90001"], "mock": True})
+    b_only_json = r_b_only.get_json()
+    assert b_only_json["ok"] is False
+    assert b_only_json["all_suspicious_blocked"] is True
+    assert "S90001" in b_only_json["skipped_suspicious"]
+
+    # Batch gồm S90001 (đã inspect) + S90003 (chưa inspect trước) -> đều không chạy AI
+    class SpyMockClient(MockClient):
+        def __init__(self, cfg_):
+            super().__init__(cfg_)
+            self.calls: list[str] = []
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            self.calls.append(step)
+            return super().generate_json(step, system, prompt, schema, log_dir=log_dir, attempt=attempt, context=context)
+
+    spy = SpyMockClient(cfg)
+    mgr = app.config["TOMTAT_BATCH_MGR"]
+    orig_factory = mgr._client_factory
+    mgr._client_factory = lambda _c, force_mock=False: spy
+
+    r_b_raw = tc.post("/api/batch/start", json={"stems": ["S90001", "S90003"], "concurrency": 1, "mock": True})
+    assert r_b_raw.get_json()["ok"] is True
+    deadline = _time.time() + 5.0
+    while _time.time() < deadline:
+        bst = tc.get("/api/batch/status").get_json()
+        if not bst["active"]:
+            break
+        _time.sleep(0.03)
+    assert bst["done_count"] == 0
+    assert bst["err_count"] == 0
+    assert set(bst["skipped_suspicious"]) == {"S90001", "S90003"}
+    assert spy.calls == [], f"Không được gọi AI cho file nghi hủy: {spy.calls}"
+
+    r_pb = tc.post("/api/process-batch", json={"stems": ["S90001", "S90003"], "force": True, "mock": True}).get_json()
+    assert r_pb["ran"] == []
+    assert set(r_pb["skipped_suspicious"]) == {"S90001.docx", "S90003.docx"}
+    assert spy.calls == []
+
+    r_rr_block = tc.post("/api/file/S90001/rerun", json={"step": "all", "mock": True})
+    assert r_rr_block.status_code == 400
+    assert r_rr_block.get_json()["suspicious_blocked"] is True
+
+    # process_file với skip_suspicious=True (kể cả restart=True) không được gọi AI và không xóa dữ liệu hiện có
+    ws_s1 = FileWorkspace(cfg.work_dir, tmp_path / "input" / "S90001.docx")
+    st_before = ws_s1.load_state()
+    st_before["label"]["value"] = "khoa học"
+    ws_s1.save_state(st_before)
+    res_pf = process_file(
+        tmp_path / "input" / "S90001.docx",
+        cfg,
+        spy,
+        force=True,
+        restart=True,
+        skip_suspicious=True,
+    )
+    assert res_pf["skipped"] is True
+    assert res_pf["suspicious_blocked"] is True
+    assert spy.calls == []
+    assert ws_s1.load_state()["label"]["value"] == "khoa học"
+
+    # CLI `tomtat process` bỏ qua file nghi hủy nếu không có --allow-suspicious
+    rc_cli = cmd_process(
+        argparse.Namespace(
+            target=str(raw_susp_inp),
+            only=None,
+            force=True,
+            mock=True,
+            workers=1,
+            ignore_mismatch=False,
+        ),
+        cfg,
+    )
+    assert rc_cli == 0
+    cli_out = capsys.readouterr().out
+    assert "BỎ QUA TỰ ĐỘNG (NGHI HỦY" in cli_out
+
+    # 3. Đánh dấu 'invalid' (hủy bài) -> tiếp tục chặn
+    r_inv = tc.post("/api/file/S90001/suspicious-decision", json={"decision": "invalid"})
+    assert r_inv.status_code == 200
+    assert r_inv.get_json()["suspicious_decision"] == "invalid"
+    assert tc.post("/api/file/S90001/rerun", json={"step": "all", "mock": True}).status_code == 400
+    assert tc.post("/api/batch/start", json={"stems": ["S90001"], "mock": True}).get_json()["ok"] is False
+
+    # 4. Người dùng xem xong và xác nhận 'valid' -> được phép chạy qua batch và rerun (kể cả restart=True)
+    mgr._client_factory = orig_factory
+    r_val = tc.post("/api/file/S90001/suspicious-decision", json={"decision": "valid"})
+    assert r_val.status_code == 200
+    val_json = r_val.get_json()
+    assert val_json["suspicious_decision"] == "valid"
+    assert val_json["state"]["suspicious_decision"] == "valid"
+
+    rows_after_val = {r["file"]: r for r in tc.get("/api/files").get_json()["files"]}
+    assert rows_after_val["S90001.docx"]["suspicious_blocked"] is False
+    assert rows_after_val["S90001.docx"]["suspicious_needs_review"] is False
+
+    r_b_ok = tc.post("/api/batch/start", json={"stems": ["S90001"], "concurrency": 1, "mock": True})
+    assert r_b_ok.get_json()["ok"] is True
+    deadline = _time.time() + 6.0
+    while _time.time() < deadline:
+        bst2 = tc.get("/api/batch/status").get_json()
+        if not bst2["active"]:
+            break
+        _time.sleep(0.03)
+    assert bst2["done_count"] == 1
+    assert "S90001" in bst2["completed"]
+
+    r_rr_ok = tc.post("/api/file/S90001/rerun", json={"step": "all", "mock": True})
+    assert r_rr_ok.status_code == 200
+    assert r_rr_ok.get_json()["state"]["suspicious_decision"] == "valid"
+    assert r_rr_ok.get_json()["state"]["abstract"]["words"] > 0
+
+    # 5. Upload ghi đè (overwrite=true) phải reset lại quyết định về chờ xem xét
+    r_reup = tc.post(
+        "/api/upload",
+        data={
+            "files": (io.BytesIO(susp_bytes), "S90001.docx"),
+            "run_now": "true",
+            "overwrite": "true",
+            "mock": "true",
+        },
+        content_type="multipart/form-data",
+    )
+    assert r_reup.status_code == 200
+    reup_json = r_reup.get_json()
+    assert "S90001" in reup_json["suspicious_stems"]
+    assert "S90001" in reup_json["skipped_suspicious"]
+    d_reset = tc.get("/api/file/S90001").get_json()
+    assert d_reset["state"]["suspicious_decision"] == ""
+    assert d_reset["state"]["status"] == "chua_xu_ly"
+
+    # Giá trị quyết định sai -> 400
+    r_bad_dec = tc.post("/api/file/S90001/suspicious-decision", json={"decision": "bogus"})
+    assert r_bad_dec.status_code == 400
+
+
+def test_bug_047_frontend_suspicious_manual_review_contract():
+    """BUG-047: Kiểm tra hợp đồng giao diện (HTML/CSS/JS) và hành vi lọc/gating file nghi hủy trên frontend."""
+    import shutil
+    import subprocess
+
+    static_dir = PROJECT_ROOT / "src" / "tomtat" / "web" / "static"
+    html = (PROJECT_ROOT / "src" / "tomtat" / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    css = (static_dir / "app.css").read_text(encoding="utf-8")
+    sidebar_js = (static_dir / "modules" / "sidebar.js").read_text(encoding="utf-8")
+    batch_js = (static_dir / "modules" / "batch.js").read_text(encoding="utf-8")
+    editor_js = (static_dir / "modules" / "editor.js").read_text(encoding="utf-8")
+
+    for token in ("suspicious-review-banner", "cnt-suspicious-wrap", "__suspicious_pending__", "__suspicious_invalid__"):
+        assert token in html, f"Thiếu {token} trong index.html"
+    for cls in (".suspicious-review-banner", ".badge-suspicious-valid", ".badge-suspicious-invalid", ".st-suspicious-pending", ".st-suspicious-invalid"):
+        assert cls in css, f"Thiếu {cls} trong app.css"
+    assert "export function isRowSuspiciousBlocked" in sidebar_js
+    assert "isRowSuspiciousBlocked" in batch_js
+    assert "skipped_suspicious" in batch_js
+    assert "renderSuspiciousBanner" in editor_js
+    assert "submitSuspiciousDecision" in editor_js
+    assert "/suspicious-decision" in editor_js
+    assert "valid-and-run" in editor_js
+    assert "isCurrentSuspiciousBlocked" in editor_js
+
+    node_exe = shutil.which("node")
+    if not node_exe:
+        return
+
+    modules_dir = (static_dir / "modules").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+
+const elems = new Map([
+  ["filter-status", {{ value: "" }}],
+]);
+globalThis.document = {{
+  getElementById: (id) => elems.get(id) || null,
+  querySelectorAll: () => [],
+  activeElement: null,
+}};
+globalThis.window = {{}};
+
+const {{ store }} = await import("{modules_dir}/state.js");
+const {{ isRowSuspiciousBlocked, pendingFiles }} = await import("{modules_dir}/sidebar.js");
+
+store.FILES = [
+  {{ file: "S1.docx", status: "chua_xu_ly", is_suspicious: true, suspicious_decision: "" }},
+  {{ file: "S2.docx", status: "chua_xu_ly", is_suspicious: true, suspicious_decision: "valid" }},
+  {{ file: "S3.docx", status: "chua_xu_ly", is_suspicious: true, suspicious_decision: "invalid" }},
+  {{ file: "S4.docx", status: "chua_xu_ly", is_suspicious: false, suspicious_decision: "" }},
+];
+
+assert.equal(isRowSuspiciousBlocked(store.FILES[0]), true);
+assert.equal(isRowSuspiciousBlocked(store.FILES[1]), false);
+assert.equal(isRowSuspiciousBlocked(store.FILES[2]), true);
+assert.equal(isRowSuspiciousBlocked(store.FILES[3]), false);
+
+elems.get("filter-status").value = "__suspicious_pending__";
+assert.deepEqual(pendingFiles().map((r) => r.file), ["S1.docx"]);
+
+elems.get("filter-status").value = "__suspicious_invalid__";
+assert.deepEqual(pendingFiles().map((r) => r.file), ["S3.docx"]);
+"""
+    proc = subprocess.run(
+        [node_exe, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"Node test thất bại:\n{proc.stderr}\n{proc.stdout}"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUG-048: Khắc phục chờ ~1 phút rồi gọi lại lỗi liên hoàn (xoáy 429 QPS toàn cục,
+#          cạn streak QPS giả, key quota_limit_value=0 sau restart, nhãn chờ UI,
+#          và genai.Client() block _key_lock ăn mòn cửa sổ min_interval_s)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_bug_048_isolated_model_payload_qps_no_cross_file_freeze_and_anti_spiral(tmp_path, monkeypatch):
+    """BUG-048 (1):
+    1) _schedule_payload_qps_backoff không đóng băng chéo toàn bộ hồ sơ/model 30-90s trên _global_qps_next_ts,
+       cách ly QPS backoff theo cặp (payload_sig, model) để fallback sang 3.8-flash không kế thừa chờ của Hydrogen.
+    2) bg_processing_429 và regional_rpm xen kẽ KHÔNG xóa qps_streak về 0, tránh kẹt vô hạn trên Hydrogen qua cap QPS.
+    3) Anti-spiral trong while rem_wait_s > 0: nếu luồng đã chờ >= 10s mà QPS gate tiếp tục bị đẩy > 12s
+       và còn model dự phòng sẵn sàng -> hủy chờ (fallback_qps_wait) và chuyển model ngay thay vì cộng dồn ~1 phút+.
+    4) Ghi log wait_reason chính xác (qps_payload / qps_gateway / dispatch_stagger / cooldown / rpm) và bỏ qua
+       _touch_payload_gap_after_failure sau lỗi bg_processing_429 chậm (>= 4s).
+    """
+    import json
+    from types import SimpleNamespace
+    from tomtat.config import load_config
+    from tomtat.llm import GeminiClient
+
+    vclock = {"t": 1_700_500_000.0}
+    sleep_log: list[float] = []
+    fake_time = SimpleNamespace(
+        time=lambda: vclock["t"],
+        monotonic=lambda: vclock["t"],
+        sleep=lambda s: (
+            sleep_log.append(float(s)),
+            vclock.__setitem__("t", vclock["t"] + max(0.0, float(s))),
+        ),
+    )
+    monkeypatch.setattr("tomtat.llm.gemini.time", fake_time)
+    monkeypatch.setattr("tomtat.llm.base.time", fake_time)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-22")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    keys = [f"AIzaBug48Qps_{i:04d}" for i in range(1, 15)]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["model"] = "gemini-4-hydrogen"
+    cfg["gemini"]["fallback_models"] = ["gemini-3.8-flash"]
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 1.5
+    cfg["gemini"]["qps_global_cooldown_s"] = 15.0
+    cfg["gemini"]["backoff_base_s"] = 2.0
+    cfg["gemini"]["backoff_max_s"] = 10.0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    # 1. QPS backoff cách ly theo (payload, model) và không đẩy _global_qps_next_ts lên 30-90s
+    qps_cd = client._schedule_payload_qps_backoff("sig_docA", 4, model="gemini-4-hydrogen")
+    assert 15.0 <= qps_cd <= 36.5
+    assert client._global_qps_next_ts - vclock["t"] <= 11.0
+    assert client._reserve_payload_wait("sig_docA", model="gemini-4-hydrogen") >= 14.0
+    assert client._reserve_payload_wait("sig_docA", model="gemini-3.8-flash") <= 10.0
+
+    # 2. Xen kẽ 429 QPS + bg_processing_429 + regional_rpm vẫn giữ qps_streak -> dừng quét Hydrogen ở 8 QPS hits
+    client._global_qps_next_ts = 0.0
+    client._model_qps_next_ts.clear()
+    client._payload_next_ts.clear()
+    client._payload_penalty_ts.clear()
+    client._payload_model_next_ts.clear()
+    client._payload_model_penalty_ts.clear()
+
+    class Err429(Exception):
+        status_code = 429
+
+    calls: list[tuple[str, str]] = []
+
+    def mixed_qps_and_bg(model_name, step, system, prompt, schema, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        calls.append((model_name, cur_k))
+        if model_name == "gemini-4-hydrogen":
+            idx = keys.index(cur_k)
+            if idx % 3 == 1:
+                vclock["t"] += 11.0  # mô phỏng bg_overload chậm > 4s
+                raise Err429("RESOURCE_EXHAUSTED: There was a problem processing your request.")
+            if idx % 3 == 2:
+                raise Err429(_REGIONAL_RPM_429_WITH_ZERO)
+            raise Err429("The query-per-second (QPS) limit for identical or near-identical request payloads has been exceeded.")
+        return '{"ok": "fallback_38"}', {}, "completed"
+
+    client_ref = client
+    touch_calls: list[float] = []
+    orig_touch = client._touch_payload_gap_after_failure
+    monkeypatch.setattr(
+        client,
+        "_touch_payload_gap_after_failure",
+        lambda sig: (touch_calls.append(vclock["t"]), orig_touch(sig)),
+    )
+    monkeypatch.setattr(client, "_call_once", mixed_qps_and_bg)
+    log_dir = tmp_path / "work" / "S48A" / "logs"
+    res = client.generate_json(step="abstract", system="sys", prompt="p_48a", schema={}, log_dir=log_dir, attempt=1)
+    assert res.model == "gemini-3.8-flash"
+    # Mỗi lần lặp idx%3==0 dính QPS; trước BUG-048 bg/regional xóa qps_streak về 0 nên phải quét hết 14 key/nhiều vòng!
+    assert len([c for c in calls if c[0] == "gemini-4-hydrogen"]) < len(keys)
+    # Slow bg_processing_429 (>= 4s) KHÔNG gọi _touch_payload_gap_after_failure
+    assert touch_calls == []
+
+    # Kiểm tra log có wait_reason hợp lệ
+    logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir.glob("*.json"))]
+    waited_logs = [lg for lg in logs if (lg.get("wait_s") or 0) >= 0.5]
+    assert waited_logs
+    for wlg in waited_logs:
+        assert wlg.get("wait_reason") in ("qps_payload", "qps_gateway", "dispatch_stagger", "cooldown", "rpm")
+
+    # 3. Anti-spiral trong while rem_wait_s > 0: thức dậy sau >=10s thấy gate tiếp tục >12s -> chuyển model ngay
+    client2 = GeminiClient(cfg, keys[:4])
+    monkeypatch.setattr(client2, "_get_or_create_client", lambda k: object())
+    sig_spiral = "manual_sig"
+    client2._model_qps_next_ts["gemini-4-hydrogen"] = vclock["t"] + 11.0
+    spiral_calls: list[str] = []
+
+    def push_qps_while_sleeping(model_name, step, system, prompt, schema, client=None):
+        spiral_calls.append(model_name)
+        return '{"ok": "no_spiral"}', {}, "completed"
+
+    orig_sleep = fake_time.sleep
+    pushed = [False]
+
+    def sleep_and_push_gate(s):
+        orig_sleep(s)
+        if not pushed[0] and s >= 10.0:
+            pushed[0] = True
+            # Mô phỏng luồng khác dính 429 QPS trong lúc ta đang ngủ, đẩy gate của Hydrogen ra xa thêm 25s
+            client2._model_qps_next_ts["gemini-4-hydrogen"] = vclock["t"] + 25.0
+
+    fake_time.sleep = sleep_and_push_gate
+    monkeypatch.setattr(client2, "_call_once", push_qps_while_sleeping)
+    res_sp = client2.generate_json(step="abstract", system="sys", prompt=sig_spiral, schema={}, log_dir=tmp_path / "work" / "S48S" / "logs")
+    assert res_sp.model == "gemini-3.8-flash"
+    assert spiral_calls == ["gemini-3.8-flash"]
+    sp_logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((tmp_path / "work" / "S48S" / "logs").glob("*.json"))]
+    assert any(lg.get("action") == "fallback_qps_wait" for lg in sp_logs)
+
+
+def test_bug_048_zero_regional_startup_hydration_key_prioritization_and_client_lock_speed(tmp_path, monkeypatch):
+    """BUG-048 (2):
+    1) Sau restart server, _load_exhausted tự khôi phục _key_zero_regional_streak từ log regional_rpm_429 (OK=0)
+       và đặt cooldown leo thang nếu lượt cuối còn hiệu lực; _acquire_paced_key_client_with_ts ưu tiên key khỏe
+       trước các key nghi quota_limit_value=0 dù con trỏ đứng ngay đầu nhóm key lỗi.
+    2) Khởi tạo genai.Client() chậm (0.15s) diễn ra ngoài _key_lock và tự cập nhật scheduled_ts để không
+       ăn vào cửa sổ min_interval_s của lượt kế tiếp.
+    3) _differentiate_request_payload xử lý đúng cấu trúc prompt thật (~11k tiền tố): xoay ### Mẫu chuẩn,
+       nguyên tắc và hoán đổi section reference ở lượt retry mà vẫn giữ log gốc sạch.
+    4) FileService.get_file_logs truyền wait_reason ra UI và modals.js render đúng nhãn chờ.
+    """
+    import json
+    import shutil
+    import subprocess
+    import time as _time
+    from datetime import datetime as _dt
+    from tomtat.config import load_config
+    from tomtat.llm import GeminiClient
+    from tomtat.services import FileService
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-21")
+    keys = ["AIzaBug48_ZeroReg_0001", "AIzaBug48_Healthy_0002"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    (tmp_path / "input").mkdir(parents=True, exist_ok=True)
+    sample_bytes = (cfg.root / "samples" / "M54629.docx").read_bytes()
+    (tmp_path / "input" / "S48Z.docx").write_bytes(sample_bytes)
+
+    # Tạo 4 log zero_regional gần đây (OK=0) cho Key #1 trong chu kỳ (15:00 2026-11-21 -> 15:00 2026-11-22), chưa lưu quota_exhausted.json
+    logs_dir = tmp_path / "work" / "S48Z" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    now_ep = _time.time()
+    for i in range(1, 5):
+        ep = now_ep - (120 - i * 10)
+        iso = _dt.fromtimestamp(ep).isoformat(timespec="seconds")
+        (logs_dir / f"20261121-16000{i}-00000{i}_abstract_1_t{i}.json").write_text(
+            json.dumps({
+                "started_at": iso,
+                "started_epoch": ep,
+                "step": "abstract",
+                "attempt": 1,
+                "model": "gemini-4-hydrogen",
+                "key_label": "Key #1 (...0001)",
+                "action": "cooldown_regional_rpm",
+                "rate_limit_kind": "regional_rpm",
+                "status": "error",
+                "error": _REGIONAL_RPM_429_WITH_ZERO,
+                "in_progress": False,
+            }),
+            encoding="utf-8",
+        )
+    # 1 log đang chờ với wait_reason (dùng model 3.8-flash để không chiếm cửa sổ 13s RPM của Key #2 trên Hydrogen)
+    (logs_dir / "20261121-160500-000001_abstract_1_t5.json").write_text(
+        json.dumps({
+            "started_at": _dt.fromtimestamp(now_ep).isoformat(timespec="seconds"),
+            "started_epoch": now_ep,
+            "step": "abstract",
+            "attempt": 1,
+            "model": "gemini-3.8-flash",
+            "key_label": "Key #2 (...0002)",
+            "phase": "waiting_rpm",
+            "wait_s": 8.2,
+            "wait_reason": "qps_gateway",
+            "status": "waiting",
+            "in_progress": True,
+        }),
+        encoding="utf-8",
+    )
+
+    # Clear log RPD cache trước khi khởi tạo client mới
+    from tomtat.llm import base as _llm_base
+    with _llm_base._LOG_RPD_CACHE_LOCK:
+        _llm_base._LOG_RPD_CACHE.clear()
+
+    restarted = GeminiClient(cfg, keys)
+    assert restarted._key_zero_regional_streak[(keys[0], "gemini-4-hydrogen")] >= 4
+    assert restarted._pair_cooldown.get((keys[0], "gemini-4-hydrogen"), 0.0) > _time.time()
+
+    # Kể cả khi cooldown của Key #1 vừa hết & cursor ở 0, vẫn phải chọn Key #2 (khỏe) trước!
+    with restarted._key_lock:
+        restarted._clear_cooldown_unlocked(keys[0], model="gemini-4-hydrogen")
+        restarted._model_cursor["gemini-4-hydrogen"] = 0
+
+    class SlowGenai:
+        def Client(self, **kw):
+            # Bảo đảm _key_lock KHÔNG bị giữ khi khởi tạo genai.Client()
+            assert restarted._key_lock.acquire(blocking=False) is True
+            restarted._key_lock.release()
+            _time.sleep(0.15)
+            return object()
+
+    restarted._genai = SlowGenai()
+    k_pick1, _, w_pick1, _ = restarted._acquire_paced_key_client_with_ts("gemini-4-hydrogen")
+    assert k_pick1 == keys[1]
+    assert w_pick1 == 0.0
+
+    # Sau khi _get_or_create_client mất 0.15s, lượt gọi tiếp trên cùng key khỏe #2 vẫn giữ đủ min_interval_s (~13.0s)
+    k_pick2, _, w_pick2, _ = restarted._acquire_paced_key_client_with_ts(
+        "gemini-4-hydrogen", skip={keys[0]}
+    )
+    assert k_pick2 == keys[1]
+    assert w_pick2 >= 12.85
+
+    # Kiểm tra _differentiate_request_payload với prompt cấu trúc thật
+    real_like_prompt = (
+        "# NHIỆM VỤ: BƯỚC 3 - BIÊN SOẠN BẢN TÓM TẮT\n"
+        "## THÔNG SỐ VÀ GIỚI HẠN ĐỘ DÀI\nCần <= 70%.\n"
+        "## NGUYÊN TẮC CỐT LÕI KHI BIÊN SOẠN\n"
+        "- Nguyên tắc số 1 về độ chính xác.\n"
+        "- Nguyên tắc số 2 về văn phong.\n"
+        "- Nguyên tắc số 3 về số liệu.\n"
+        "## BÀI MẪU CHUẨN ĐÃ ĐƯỢC DUYỆT\n"
+        "### Mẫu chuẩn #1 (Bài A)\nNội dung mẫu 1.\n"
+        "### Mẫu chuẩn #2 (Bài B)\nNội dung mẫu 2.\n"
+        "## BẢN TRÍCH CHỌN ĐÃ CHỌN\nTrích chọn quan trọng " + ("dữ liệu ".__mul__(30)) + "\n"
+        "## TOÀN BỘ VĂN BẢN GỐC\n=== VĂN BẢN 1 ===\nNội dung gốc."
+    )
+    s_try1, p_try1 = restarted._differentiate_request_payload(
+        "abstract", "sys", real_like_prompt, cur_model="gemini-4-hydrogen",
+        key_lbl="Key #2", net_try=1, attempt=1, global_qps_hits=0,
+        log_dir=tmp_path / "work" / "S48Z" / "logs",
+    )
+    s_try2, p_try2 = restarted._differentiate_request_payload(
+        "abstract", "sys", real_like_prompt, cur_model="gemini-4-hydrogen",
+        key_lbl="Key #2", net_try=2, attempt=1, global_qps_hits=1,
+        log_dir=tmp_path / "work" / "S48Z" / "logs",
+    )
+    assert s_try1 == "sys" and s_try2 == "sys"
+    assert p_try1 == real_like_prompt
+    assert p_try2 == real_like_prompt
+
+    # FileService trả wait_reason & modals.js format đúng nhãn chờ
+    svc = FileService(cfg)
+    flogs = svc.get_file_logs("S48Z", is_running=True)["logs"]
+    w_item = next(x for x in flogs if x.get("phase") == "waiting_rpm")
+    assert w_item["wait_reason"] == "qps_gateway"
+
+    node_exe = shutil.which("node")
+    if node_exe:
+        modals_uri = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "modals.js").as_uri()
+        js_code = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "modals.js").read_text(encoding="utf-8")
+        assert "formatWaitLogLabels" in js_code
+        assert "hạ nhiệt 429 QPS" in js_code
+        assert "giãn nhịp luồng" in js_code
+
+
+# ---------------------------------------------------------------------------
+# Tính năng: Tự chỉnh sửa (thêm/bớt) bản trích chọn -> gợi ý sửa bản biên soạn
+# ---------------------------------------------------------------------------
+
+def test_manual_extract_edit_suggests_abstract_update_and_preserves_through_workflow(tmp_path, monkeypatch):
+    """Khi người dùng tự chỉnh sửa (thêm/bớt/đổi nội dung) bản trích chọn:
+    - Tự đánh dấu stale_steps=['abstract'] (hoặc ['abstract', 'judge'] nếu đã chấm G-Eval) với lý do nêu rõ thay đổi số từ.
+    - Cập nhật cộng dồn số từ theo mốc trước đợt sửa; hoàn tác về bản sạch gốc tự xóa stale.
+    - Lưu version chỉ sửa trích chọn vẫn giữ nhắc nhở cho biên soạn; sửa tay biên soạn + lưu version hoặc dismiss_stale hoặc rerun step='abstract' (dùng cả phong cách lẫn trích chọn mới) sẽ gỡ stale.
+    - Chỉ sửa biên soạn (không đổi chữ trích chọn) hoặc sửa trích chọn khi chưa có biên soạn thì không báo stale oan."""
+    from tomtat.llm import MockClient
+    from tomtat.pipeline import process_file
+    from tomtat.state import FileWorkspace
+    from tomtat.textutil import count_words
+    from tomtat.web import create_app
+
+    cfg, inp = _setup_version_test_env(tmp_path, monkeypatch)
+    client = MockClient(cfg)
+
+    # 0. File chưa có bản biên soạn -> sửa trích chọn không được đánh dấu stale oan
+    process_file(inp, cfg, client, only_step="inspect")
+    app = create_app(cfg, mock=True)
+    tc = app.test_client()
+    r_no_abs = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": "khoa học",
+            "extract": "Văn bản nghiên cứu thử nghiệm ban đầu.",
+            "abstract": "",
+            "auto_save": True,
+        },
+    )
+    assert r_no_abs.status_code == 200
+    assert r_no_abs.get_json()["state"]["stale_steps"] == []
+
+    # 1. Chạy đủ pipeline để có bản sạch hoàn chỉnh (v002)
+    out_full = process_file(inp, cfg, client, force=True, restart=True)
+    ws = FileWorkspace(cfg.work_dir, inp)
+    st0 = ws.load_state()
+    orig_style = st0["label"]["value"]
+    orig_ext = st0["extract"]["text"]
+    orig_ext_words = count_words(orig_ext)
+    orig_abs = st0["abstract"]["text"]
+    assert st0["stale_steps"] == []
+
+    # 2. Chỉ sửa bản biên soạn (kể cả gửi kèm selections khác) khi extract không đổi -> KHÔNG báo stale trích chọn
+    r_only_abs = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": orig_style,
+            "extract": orig_ext,
+            "abstract": orig_abs,
+            "selections": {"1": [1]},
+            "auto_save": True,
+        },
+    )
+    assert r_only_abs.status_code == 200
+    assert r_only_abs.get_json()["state"]["stale_steps"] == []
+
+    # 3. Thêm nội dung vào bản trích chọn (auto_save=True) -> báo stale ['abstract'] + nêu rõ thêm từ
+    added_ext = f"{orig_ext} Bổ sung thêm năm từ mới."
+    added_words = count_words(added_ext)
+    diff_add = added_words - orig_ext_words
+    assert diff_add > 0
+    r_add = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": orig_style,
+            "extract": added_ext,
+            "abstract": orig_abs,
+            "auto_save": True,
+        },
+    )
+    assert r_add.status_code == 200
+    d_add = r_add.get_json()
+    assert d_add["state"]["stale_steps"] == ["abstract"]
+    assert f"thêm {diff_add} từ" in (d_add["state"]["stale_reason"] or "")
+    assert f"{orig_ext_words} → {added_words} từ" in (d_add["state"]["stale_reason"] or "")
+
+    # 4. Sửa bớt nội dung xuống ít hơn bản gốc -> vẫn neo theo mốc orig_ext_words và đổi sang 'bớt ... từ'
+    ext_tokens = orig_ext.split()
+    assert len(ext_tokens) > 8
+    short_ext = " ".join(ext_tokens[:-5])
+    short_words = count_words(short_ext)
+    diff_cut = orig_ext_words - short_words
+    assert diff_cut > 0
+    r_cut = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": orig_style,
+            "extract": short_ext,
+            "abstract": orig_abs,
+            "auto_save": True,
+        },
+    )
+    assert r_cut.status_code == 200
+    d_cut = r_cut.get_json()
+    assert d_cut["state"]["stale_steps"] == ["abstract"]
+    assert f"bớt {diff_cut} từ" in (d_cut["state"]["stale_reason"] or "")
+    assert f"{orig_ext_words} → {short_words} từ" in (d_cut["state"]["stale_reason"] or "")
+
+    # 5. Đổi chữ nhưng giữ nguyên số từ so với orig_ext -> vẫn báo stale ['abstract']
+    same_len_tokens = list(ext_tokens)
+    same_len_tokens[0] = "Thayđổi" if same_len_tokens[0] != "Thayđổi" else "Khácbiệt"
+    same_len_ext = " ".join(same_len_tokens)
+    assert count_words(same_len_ext) == orig_ext_words
+    r_same_w = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": orig_style,
+            "extract": same_len_ext,
+            "abstract": orig_abs,
+            "auto_save": True,
+        },
+    )
+    assert r_same_w.status_code == 200
+    d_same_w = r_same_w.get_json()
+    assert d_same_w["state"]["stale_steps"] == ["abstract"]
+    assert "giữ nguyên" in (d_same_w["state"]["stale_reason"] or "")
+
+    # 6. Hoàn tác trích chọn về đúng bản sạch gốc -> tự xóa stale_steps & stale_reason
+    r_rev = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": orig_style,
+            "extract": orig_ext,
+            "abstract": orig_abs,
+            "auto_save": True,
+        },
+    )
+    assert r_rev.status_code == 200
+    assert r_rev.get_json()["state"]["stale_steps"] == []
+    assert r_rev.get_json()["state"]["stale_reason"] is None
+
+    # 7. Khi có sẵn judge + lưu version ngay sau khi sửa trích chọn (không sửa biên soạn) -> giữ stale ['abstract', 'judge']
+    st_j = ws.load_state()
+    st_j["judge"] = {"average": 4.5, "relevance": 4.5, "coherence": 4.5, "consistency": 4.5, "fluency": 4.5}
+    ws.save_state(st_j)
+    ws.save_draft_version(st_j, source="user", note="Mốc có judge")
+
+    r_save_ext = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": orig_style,
+            "extract": added_ext,
+            "abstract": orig_abs,
+            "auto_save": False,
+        },
+    )
+    assert r_save_ext.status_code == 200
+    assert r_save_ext.get_json()["state"]["stale_steps"] == ["abstract", "judge"]
+
+    # 8. Bấm 'Giữ nguyên (không sửa)' -> xóa sạch stale
+    r_dismiss = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": orig_style,
+            "extract": added_ext,
+            "abstract": orig_abs,
+            "auto_save": True,
+            "dismiss_stale": True,
+        },
+    )
+    assert r_dismiss.status_code == 200
+    assert r_dismiss.get_json()["state"]["stale_steps"] == []
+    assert r_dismiss.get_json()["state"]["stale_reason"] is None
+
+    # 9. Sửa trích chọn lại rồi tự sửa tay biên soạn + Lưu version -> gỡ 'abstract', giữ 'judge' với lý do mới
+    r_reedit = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": orig_style,
+            "extract": short_ext,
+            "abstract": orig_abs,
+            "auto_save": True,
+        },
+    )
+    assert r_reedit.get_json()["state"]["stale_steps"] == ["abstract", "judge"]
+
+    edited_abs = " ".join(orig_abs.split()[:-2]).rstrip(".,;:") + "."
+    r_save_abs = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": orig_style,
+            "extract": short_ext,
+            "abstract": edited_abs,
+            "auto_save": False,
+        },
+    )
+    assert r_save_abs.status_code == 200
+    d_save_abs = r_save_abs.get_json()
+    assert d_save_abs["state"]["stale_steps"] == ["judge"]
+    assert "Bản biên soạn" in (d_save_abs["state"]["stale_reason"] or "")
+
+    # 10. Đổi phong cách + sửa trích chọn, sau đó hoàn tác phong cách về gốc -> vẫn giữ gợi ý sửa biên soạn vì trích chọn đã đổi
+    alt_style = "chính luận" if orig_style != "chính luận" else "khoa học"
+    ws.save_draft_version(ws.load_state(), source="user", note="Clean before style+ext")
+    st_clean = ws.load_state()
+    st_clean["stale_steps"] = []
+    st_clean["stale_reason"] = None
+    st_clean["judge"] = None
+    ws.save_state(st_clean)
+    ws.save_draft_version(st_clean, source="user", note="Clean v_base")
+
+    r_sc = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": alt_style,
+            "extract": short_ext,
+            "abstract": edited_abs,
+            "auto_save": True,
+        },
+    )
+    assert r_sc.get_json()["state"]["stale_steps"] == ["extract", "abstract"]
+    r_ec = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": alt_style,
+            "extract": orig_ext,
+            "abstract": edited_abs,
+            "auto_save": True,
+        },
+    )
+    assert r_ec.get_json()["state"]["stale_steps"] == ["extract", "abstract"]
+    r_srev = tc.post(
+        "/api/file/M54629/save",
+        json={
+            "style": orig_style,
+            "extract": orig_ext,
+            "abstract": edited_abs,
+            "auto_save": True,
+        },
+    )
+    assert r_srev.get_json()["state"]["stale_steps"] == ["abstract"]
+    assert "Bản trích chọn vừa được chỉnh sửa" in (r_srev.get_json()["state"]["stale_reason"] or "")
+
+    # 11. Bấm AI chỉnh lại Bản biên soạn (step='abstract') -> dùng cả phong cách hiện tại & trích chọn mới, đồng bộ selections và xóa stale
+    import copy
+
+    captured_contexts = []
+
+    class SpyAbstractClient(MockClient):
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            captured_contexts.append((step, copy.deepcopy(kwargs.get("context") or {})))
+            return super().generate_json(step, system, prompt, schema, **kwargs)
+
+    spy = SpyAbstractClient(cfg)
+    monkeypatch.setattr("tomtat.web.routes.process.make_client", lambda c, force_mock=False: spy)
+    r_rerun = tc.post(
+        "/api/file/M54629/rerun",
+        json={
+            "step": "abstract",
+            "style": alt_style,
+            "extract": added_ext,
+            "selections": {"1": [1, 2]},
+            "custom_edited": True,
+            "mock": True,
+            "ignore_mismatch": True,
+        },
+    )
+    assert r_rerun.status_code == 200
+    d_rerun = r_rerun.get_json()
+    assert d_rerun["ok"] is True
+    assert d_rerun["state"]["stale_steps"] == []
+    assert d_rerun["state"]["stale_reason"] is None
+    assert d_rerun["state"]["extract"]["text"] == added_ext
+    assert d_rerun["state"]["extract"]["selections"] == {"1": [1, 2]}
+    assert d_rerun["state"]["extract"]["custom_edited"] is True
+    assert any(
+        step == "abstract" and ctx.get("style") == alt_style and ctx.get("extract") == added_ext
+        for step, ctx in captured_contexts
+    )
+
+
+def test_manual_extract_edit_frontend_abstract_suggestion_contract():
+    """Kiểm tra hợp đồng HTML/CSS/JS và hành vi DOM khi tự chỉnh sửa bản trích chọn gợi ý sửa bản biên soạn."""
+    import shutil
+    import subprocess
+    import textwrap
+
+    web_dir = PROJECT_ROOT / "src" / "tomtat" / "web"
+    html = (web_dir / "templates" / "index.html").read_text(encoding="utf-8")
+    css = (web_dir / "static" / "app.css").read_text(encoding="utf-8")
+    editor_js = (web_dir / "static" / "modules" / "editor.js").read_text(encoding="utf-8")
+
+    assert 'id="abstract-stale-prompt"' in html
+    assert "#abstract-stale-prompt.stale-inline-prompt" in css
+    assert "abstract-stale-prompt" in editor_js
+    assert "await autoSaveSilent();" in editor_js
+    assert "Phong cách chức năng" in editor_js and "Bản trích chọn" in editor_js
+
+    node_exe = shutil.which("node")
+    if not node_exe:
+        return
+
+    modules_dir = (web_dir / "static" / "modules").resolve().as_uri()
+    script = textwrap.dedent(f"""\
+    import assert from "node:assert/strict";
+
+    function makeClassList(el) {{
+      return {{
+        _set: new Set(),
+        add(...xs) {{ xs.forEach((x) => this._set.add(x)); }},
+        remove(...xs) {{ xs.forEach((x) => this._set.delete(x)); }},
+        toggle(x, force) {{
+          if (force === undefined) {{
+            if (this._set.has(x)) this._set.delete(x);
+            else this._set.add(x);
+          }} else if (force) this._set.add(x);
+          else this._set.delete(x);
+        }},
+        contains(x) {{ return this._set.has(x); }},
+      }};
+    }}
+
+    function makeEl(id = "") {{
+      const el = {{
+        id, value: "", textContent: "", innerHTML: "", disabled: false,
+        dataset: {{}}, style: {{}},
+        addEventListener() {{}},
+        removeAttribute() {{}},
+        querySelectorAll() {{ return []; }},
+      }};
+      el.classList = makeClassList(el);
+      return el;
+    }}
+
+    const els = new Map();
+    for (const id of [
+      "suspicious-review-banner", "card-extract", "stale-badge-extract",
+      "card-abstract", "stale-badge-abstract", "judge-card", "stale-badge-judge",
+      "flags-box", "label-stale-prompt", "abstract-stale-prompt", "sel-style",
+      "txt-extract", "txt-abstract", "btn-approve", "btn-save", "btn-rollback-prev",
+      "cur-version-badge", "version-dirty-badge", "versions-count", "versions-count-btn",
+      "btn-stop-file-ai", "cur-status", "batch-progress", "btn-stop-batch", "btn-run-pending"
+    ]) {{
+      els.set(id, makeEl(id));
+    }}
+    els.get("label-stale-prompt").classList.add("hidden");
+    els.get("abstract-stale-prompt").classList.add("hidden");
+
+    globalThis.document = {{
+      getElementById: (id) => els.get(id) || null,
+      createElement: () => makeEl(),
+      querySelectorAll: () => [],
+      activeElement: null,
+    }};
+    globalThis.window = {{ confirm: () => true }};
+
+    const {{ store }} = await import("{modules_dir}/state.js");
+    const {{ renderFlagsAndStale }} = await import("{modules_dir}/editor.js");
+
+    // 1. Khi chỉnh sửa bản trích chọn -> hiện gợi ý ngay trên #abstract-stale-prompt & #flags-box, ẩn #label-stale-prompt
+    els.get("sel-style").value = "khoa học";
+    store.CURRENT_STEM = "M54629";
+    store.CURRENT_STATE = {{
+      stem: "M54629",
+      label: {{ value: "khoa học" }},
+      flags: [],
+      stale_steps: ["abstract"],
+      stale_reason: "Bản trích chọn vừa được chỉnh sửa (thêm 12 từ: 100 → 112 từ)",
+    }};
+    renderFlagsAndStale();
+
+    assert.equal(els.get("card-abstract").classList.contains("card-stale"), true);
+    assert.equal(els.get("card-extract").classList.contains("card-stale"), false);
+    assert.equal(els.get("stale-badge-abstract").classList.contains("hidden"), false);
+    assert.equal(els.get("label-stale-prompt").classList.contains("hidden"), true);
+    assert.equal(els.get("abstract-stale-prompt").classList.contains("hidden"), false);
+    assert.equal(els.get("flags-box").classList.contains("hidden"), false);
+    const absHtml = els.get("abstract-stale-prompt").innerHTML;
+    assert.ok(absHtml.includes('data-stale-rerun="from_abstract"'));
+    assert.ok(absHtml.includes('data-stale-dismiss="1"'));
+    assert.ok(absHtml.includes("khoa học"));
+    assert.ok(absHtml.includes("Bản trích chọn"));
+
+    // 2. Khi đổi nhãn phong cách -> hiện #label-stale-prompt (nút nối tiếp from_extract / from_abstract), ẩn #abstract-stale-prompt
+    store.CURRENT_STATE.stale_steps = ["extract", "abstract"];
+    store.CURRENT_STATE.stale_reason = "Nhãn phong cách đã thay đổi từ 'khoa học' sang 'chính luận'";
+    renderFlagsAndStale();
+    assert.equal(els.get("label-stale-prompt").classList.contains("hidden"), false);
+    assert.equal(els.get("abstract-stale-prompt").classList.contains("hidden"), true);
+    const lbHtml = els.get("label-stale-prompt").innerHTML;
+    assert.ok(lbHtml.includes('data-stale-rerun="from_extract"'));
+    assert.ok(lbHtml.includes('data-stale-rerun="from_abstract"'));
+    """)
+
+    res = subprocess.run(
+        [node_exe, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    assert res.returncode == 0, f"Node test failed:\n{res.stderr}\n{res.stdout}"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUG-051: Tự tay khóa API key / cặp (key, model) thủ công, tuyệt đối không gọi
+#          hoặc Test khi người dùng thấy AI Studio sắp chạm/đạt RPD
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_bug_051_manual_key_lock_blocks_calls_persists_reset_and_bulk_unlock(tmp_path, monkeypatch):
+    """BUG-051:
+    1) Khóa cả key (mặc định vĩnh viễn qua reset 15:00 VN) ngăn hoàn toàn generate_json gọi key đó trên mọi model.
+    2) Khóa cả bộ key -> dừng sạch với LLMError báo khóa thủ công, 0 request gửi đi.
+    3) Khóa theo cặp (key, model) mặc định theo chu kỳ hôm nay: chỉ chặn model đó, tự mở khi sang chu kỳ mới;
+       cặp đặt permanent=True vẫn giữ qua chu kỳ mới.
+    4) Mở khóa 429 hàng loạt (unlock_quota() và unlock_quota_on_disk()) giữ nguyên khóa thủ công; chỉ mở khi
+       chỉ định đích danh (toàn key không xuyên qua khóa cả key bởi mở 1 model lẻ) hoặc include_manual=True.
+    """
+    import pytest
+    from tomtat.llm import GeminiClient, LLMError, unlock_quota_on_disk
+    from tomtat.llm import base as llm_base
+    from tomtat.llm import gemini as gemini_mod
+
+    monkeypatch.setattr(gemini_mod, "_COOLDOWN_S", 0.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    k1 = "AIzaManualLockTestKey0001_AAAA"
+    k2 = "AIzaManualLockTestKey0002_BBBB"
+    k3 = "AIzaManualLockTestKey0003_CCCC"
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: [k1, k2, k3])
+
+    cur_cycle = ["2026-11-22"]
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: cur_cycle[0])
+    monkeypatch.setattr(gemini_mod, "_get_quota_cycle_date", lambda: cur_cycle[0])
+
+    cfg = {
+        "paths": {"work": str(tmp_path / "work")},
+        "gemini": {
+            "model": "gemini-4-hydrogen",
+            "fallback_models": ["gemini-3.8-flash", "gemini-3.5-flash"],
+            "min_interval_s": 0.0,
+            "min_interval_s_by_model": {},
+            "rpm_limits": {},
+            "global_min_dispatch_interval_s": 0.0,
+            "backoff_base_s": 0.0,
+            "backoff_max_s": 0.0,
+            "retry_attempts": 1,
+        },
+    }
+    client = GeminiClient(cfg, [k1, k2, k3])
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    called: list[tuple[str, str]] = []
+
+    def fake_call_once(model_name, step, system, prompt, schema, client=None):
+        used_k = gemini_mod_client_key()
+        called.append((used_k, model_name))
+        return '{"ok": true}', {}, "completed"
+
+    def gemini_mod_client_key():
+        return getattr(client._tls_call_key, "value", "")
+
+    monkeypatch.setattr(client, "_call_once", fake_call_once)
+
+    # 1. Khóa thủ công toàn bộ k1 -> không bao giờ gọi k1 trên mọi model
+    n_locked = client.lock_quota(k1, note="AI Studio chạm 100% RPD")
+    assert n_locked >= 3
+    for i in range(6):
+        client.generate_json(step="extract", system="s", prompt=f"p{i}", schema={}, attempt=1)
+    assert called
+    assert all(k != k1 for k, _ in called)
+
+    # Khóa theo cặp (k2, gemini-4-hydrogen) -> k2 không được gọi trên hydrogen, nhưng gọi được trên model khác nếu cần
+    client.lock_quota(k2, "gemini-4-hydrogen")
+    called.clear()
+    for i in range(4):
+        client.generate_json(step="extract", system="s", prompt=f"m{i}", schema={}, attempt=1)
+    assert all(k == k3 and m == "gemini-4-hydrogen" for k, m in called)
+
+    # Đánh dấu k3 hết 429 thật -> fallback sang 3.8-flash phải bỏ qua k1 (khóa cả key) và được gọi k2 trên 3.8-flash!
+    client._mark_exhausted(k3, "gemini-4-hydrogen", reason="429_daily")
+    called.clear()
+    res = client.generate_json(step="extract", system="s", prompt="fb1", schema={}, attempt=1)
+    assert res.model == "gemini-3.8-flash"
+    assert all(k != k1 for k, _ in called)
+
+    # 2. Mở khóa hàng loạt 429 (unlock_quota) phải mở k3, KHÔNG được gỡ khóa thủ công của k1 hay (k2, hydrogen)
+    unlocked_bulk = client.unlock_quota()
+    assert unlocked_bulk >= 1
+    assert (k3, "gemini-4-hydrogen") not in client._exhausted
+    for m_chk in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"):
+        assert (k1, m_chk) in client._exhausted
+    assert (k2, "gemini-4-hydrogen") in client._exhausted
+
+    # Không cho mở xuyên khóa cả key của k1 bằng lệnh mở 1 model đơn lẻ
+    client.unlock_quota(key=k1, model="gemini-4-hydrogen")
+    assert (k1, "gemini-4-hydrogen") in client._exhausted
+
+    # 3. Giả lập khởi động lại process trong cùng chu kỳ -> toàn bộ khóa thủ công được khôi phục nguyên vẹn
+    restarted = GeminiClient(cfg, [k1, k2, k3])
+    monkeypatch.setattr(restarted, "_get_or_create_client", lambda k: object())
+    monkeypatch.setattr(restarted, "_call_once", fake_call_once)
+    for m_chk in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"):
+        assert (k1, m_chk) in restarted._exhausted
+    assert (k2, "gemini-4-hydrogen") in restarted._exhausted
+
+    # _heal_regional_rpm_exhausted_items không bao giờ tự hồi phục manual_key / manual_pair
+    cur_items = [{"key": k, "model": m} for (k, m) in restarted._exhausted]
+    healed_items, _, _, _ = llm_base._heal_regional_rpm_exhausted_items(
+        tmp_path / "work", cur_cycle[0], cur_items, dict(restarted._exhausted_meta), {}
+    )
+    assert {(x["key"], x["model"]) for x in healed_items} >= {
+        (k1, "gemini-4-hydrogen"),
+        (k1, "gemini-3.8-flash"),
+        (k2, "gemini-4-hydrogen"),
+    }
+
+    # Test thêm 1 cặp (k2, gemini-3.5-flash) với permanent=True -> phải sống sót qua reset 15:00 VN
+    restarted.lock_quota(k2, "gemini-3.5-flash", permanent=True, note="Khóa hẳn model 3.5 trên key 2")
+    unlock_quota_on_disk(cfg, api_keys=[k1, k2, k3])
+    restarted2 = GeminiClient(cfg, [k1, k2, k3])
+    monkeypatch.setattr(restarted2, "_get_or_create_client", lambda k: object())
+    assert (k1, "gemini-4-hydrogen") in restarted2._exhausted
+    assert (k2, "gemini-4-hydrogen") in restarted2._exhausted
+    assert (k2, "gemini-3.5-flash") in restarted2._exhausted
+
+    # 4. Sang chu kỳ ngày mới (sau 15:00 VN):
+    # - Khóa cả key k1 (mặc định permanent) VẪN GIỮ KHÓA
+    # - Khóa theo cặp permanent=True (k2, gemini-3.5-flash) VẪN GIỮ KHÓA
+    # - Khóa theo cặp hôm nay (k2, gemini-4-hydrogen) TỰ MỞ
+    cur_cycle[0] = "2026-11-23"
+    with restarted2._key_lock:
+        restarted2._check_and_reset_cycle()
+    for m_chk in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"):
+        assert (k1, m_chk) in restarted2._exhausted
+    assert (k2, "gemini-4-hydrogen") not in restarted2._exhausted
+    assert (k2, "gemini-3.5-flash") in restarted2._exhausted
+
+    # Khóa cả k2 và k3 -> 100% key bị khóa thủ công -> gọi generate_json báo lỗi ngay với 0 API calls
+    restarted2.lock_quota(k2)
+    restarted2.lock_quota(k3)
+    zero_calls: list[str] = []
+
+    def must_not_call(*args, **kwargs):
+        zero_calls.append("CALLED")
+        return "{}", {}, "completed"
+
+    monkeypatch.setattr(restarted2, "_call_once", must_not_call)
+    with pytest.raises(LLMError) as exc_info:
+        restarted2.generate_json(step="extract", system="s", prompt="blocked_all", schema={}, attempt=1)
+    assert zero_calls == []
+    assert "khóa thủ công" in str(exc_info.value).lower()
+
+    # Mở khóa đích danh k2 và mở tất cả manual qua include_manual=True
+    assert restarted2.unlock_quota(key=k2) >= 1
+    assert (k2, "gemini-4-hydrogen") not in restarted2._exhausted
+    assert (k2, "gemini-3.5-flash") not in restarted2._exhausted
+    assert (k1, "gemini-4-hydrogen") in restarted2._exhausted
+    assert restarted2.unlock_quota(include_manual=True) >= 1
+    assert not restarted2._exhausted
+
+
+def test_bug_051_probe_refusal_external_sync_api_cli_and_ui_contract(
+    tmp_path, monkeypatch, capsys
+):
+    """BUG-051:
+    1) probe_key_model trên key/cặp đã khóa thủ công phải từ chối ngay (`outcome == 'manual_locked'`) với 0 request SDK.
+    2) Khóa thủ công ghi trên đĩa bởi tiến trình ngoài (CLI / lock_quota_on_disk) được GeminiClient đang chạy
+       đồng bộ nóng và chặn gọi ngay, giữ nguyên chỉ số `Key #idx` trong api_keys.txt (gồm comment inline).
+    3) Web API (`/api/rpd/lock`, `/api/rpd/unlock`, `/api/rpd/keys`, `/api/rpd`) & CLI (`tomtat rpd --lock`)
+       hoạt động đồng nhất và tuyệt đối không lộ API key thô.
+    4) Kiểm tra JS/CSS contract & DOM test cho `modals.js` và `sidebar.js`.
+    """
+    import argparse
+    import shutil
+    import subprocess
+    import textwrap
+    from tomtat import cli, config as cfg_mod
+    from tomtat.config import load_config
+    from tomtat.llm import GeminiClient, get_key_rpd_details, get_rpd_status, lock_quota_on_disk
+    from tomtat.llm import gemini as gemini_mod
+    from tomtat.llm.base import _safe_key_id
+    from tomtat.services import batch_service
+    from tomtat.web import create_app
+
+    monkeypatch.setattr(gemini_mod, "_COOLDOWN_S", 0.0)
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-22")
+    monkeypatch.setattr(gemini_mod, "_get_quota_cycle_date", lambda: "2026-11-22")
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    k1 = "AIzaTestApiKeyOne_0001_ZZZZ"
+    k2 = "AIzaTestApiKeyTwo_0002_YYYY"
+    keys_file = tmp_path / "api_keys.txt"
+    keys_file.write_text(f"{k1}  # key 1 AI Studio\n{k2}\n", encoding="utf-8-sig")
+    parsed_keys = cfg_mod.get_api_keys(root=tmp_path)
+    assert parsed_keys == [k1, k2]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: [k1, k2])
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["min_interval_s_by_model"] = {}
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["backoff_base_s"] = 0.0
+    cfg["gemini"]["backoff_max_s"] = 0.0
+    (tmp_path / "input").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "work").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(batch_service, "_CACHED_CLIENT", None)
+
+    client = GeminiClient(cfg, [k1, k2])
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: client._clients.get(k) or object())
+    sdk_calls: list[tuple[str, str]] = []
+
+    class _FakeInteractions:
+        def create(self, **kwargs):
+            sdk_calls.append((kwargs.get("model", ""), "probe"))
+            return object()
+
+    client._clients[k1] = type("FakeSdkClient", (), {"interactions": _FakeInteractions()})()
+
+    # 1. Khóa ngoài qua lock_quota_on_disk -> live client tự phát hiện & probe từ chối không gọi SDK
+    lock_quota_on_disk(cfg, api_keys=[k1, k2], key=k1, note="Chặn từ CLI")
+    probe_res = client.probe_key_model(k1, "gemini-4-hydrogen")
+    assert probe_res["outcome"] == "manual_locked"
+    assert probe_res["unlocked"] is False
+    assert sdk_calls == []
+    assert k1 not in probe_res["message"]
+
+    # Gọi generate_json trên live client -> tự sync từ đĩa, bỏ qua k1 và chỉ gọi k2
+    gen_keys: list[str] = []
+
+    def _capture_call_once(m, st, sy, pr, sc, client=None):
+        gen_keys.append(getattr(live_client_ref._tls_call_key, "value", ""))
+        return '{"ok": true}', {}, "completed"
+
+    live_client_ref = client
+    monkeypatch.setattr(client, "_call_once", _capture_call_once)
+    client.generate_json(step="extract", system="s", prompt="ext1", schema={}, attempt=1)
+    assert gen_keys == [k2]
+
+    # 2. Kiểm tra Web API /api/rpd/lock, /api/rpd/keys, /api/rpd, /api/rpd/probe, /api/rpd/unlock
+    monkeypatch.setattr(batch_service, "_CACHED_CLIENT", client)
+    monkeypatch.setattr(batch_service, "_CACHED_KEYS", [k1, k2])
+    app = create_app(cfg)
+    tc = app.test_client()
+
+    # Mở khóa trước để test toàn bộ luồng từ Web API
+    res_un_all = tc.post("/api/rpd/unlock", json={"include_manual": True})
+    assert res_un_all.status_code == 200
+    assert res_un_all.get_json()["details"]["manual_locked_keys_count"] == 0
+
+    k1_id = _safe_key_id(k1)
+    k2_id = _safe_key_id(k2)
+    res_lock = tc.post("/api/rpd/lock", json={"key_id": k1_id, "note": "AI Studio đạt RPD"})
+    assert res_lock.status_code == 200
+    body_lock = res_lock.get_json()
+    assert body_lock["ok"] is True
+    assert body_lock["scope"] == "key"
+    assert body_lock["details"]["manual_locked_keys_count"] == 1
+    assert body_lock["details"]["active_key_count"] == 1
+    raw_txt = res_lock.get_data(as_text=True)
+    assert k1 not in raw_txt and k2 not in raw_txt
+
+    # Khóa cặp (k2, gemini-3.8-flash)
+    res_lock_pair = tc.post(
+        "/api/rpd/lock",
+        json={"key_id": k2_id, "model": "gemini-3.8-flash", "permanent": False},
+    )
+    assert res_lock_pair.status_code == 200
+    det = res_lock_pair.get_json()["details"]
+    assert det["manual_locked_keys_count"] == 1
+    assert det["manual_locked_pairs_count"] == 1
+    # Số thứ tự Key #1 và Key #2 vẫn nguyên vẹn
+    assert [r["index"] for r in det["keys"]] == [1, 2]
+    row1, row2 = det["keys"]
+    assert row1["manual_locked"] is True
+    assert row1["models"]["gemini-4-hydrogen"]["status"] == "manual_locked"
+    assert row1["models"]["gemini-4-hydrogen"]["manual_lock_scope"] == "key"
+    assert row2["manual_locked"] is False
+    assert row2["models"]["gemini-3.8-flash"]["status"] == "manual_locked"
+    assert row2["models"]["gemini-3.8-flash"]["manual_lock_scope"] == "pair"
+    assert row2["models"]["gemini-4-hydrogen"]["status"] == "available"
+
+    # /api/rpd báo manual_locked_keys_count cho sidebar.js
+    rpd_bar = tc.get("/api/rpd").get_json()["rpd_status"]
+    assert rpd_bar[0]["manual_locked_keys_count"] == 1
+
+    # /api/rpd/probe trên key đang khóa thủ công -> trả manual_locked với 0 request SDK
+    res_probe = tc.post("/api/rpd/probe", json={"key_id": k1_id, "model": "gemini-4-hydrogen"})
+    assert res_probe.status_code == 200
+    assert res_probe.get_json()["outcome"] == "manual_locked"
+    assert sdk_calls == []
+
+    # Bulk /api/rpd/unlock {} KHÔNG được gỡ khóa thủ công
+    res_bulk = tc.post("/api/rpd/unlock", json={})
+    assert res_bulk.status_code == 200
+    assert res_bulk.get_json()["details"]["manual_locked_keys_count"] == 1
+    assert res_bulk.get_json()["details"]["manual_locked_pairs_count"] == 1
+
+    # 3. Kiểm tra CLI `tomtat rpd` hiển thị, mở khóa & khóa bằng số thứ tự Key #
+    cli.cmd_rpd(argparse.Namespace(unlock=False, lock=False, key="", model="", exhausted_only=True), cfg)
+    out = capsys.readouterr().out
+    assert "KHÓA THỦ CÔNG" in out
+    assert "Key #1" in out
+
+    rc_unlock = cli.cmd_rpd(
+        argparse.Namespace(unlock=True, lock=False, key="1", model="", exhausted_only=False, include_manual=False),
+        cfg,
+    )
+    assert rc_unlock == 0
+    assert get_key_rpd_details(cfg)["manual_locked_keys_count"] == 0
+
+    rc_lock = cli.cmd_rpd(
+        argparse.Namespace(
+            unlock=False, lock=True, key="#2", model="gemini-4-hydrogen",
+            permanent=False, today_only=True, note="Khóa qua CLI", exhausted_only=False,
+        ),
+        cfg,
+    )
+    assert rc_lock == 0
+    assert get_key_rpd_details(cfg)["manual_locked_pairs_count"] == 2  # k2@3.8 + k2@4-hydrogen
+
+    cli.cmd_rpd(
+        argparse.Namespace(unlock=True, lock=False, key="", model="", exhausted_only=False, include_manual=True),
+        cfg,
+    )
+    assert get_rpd_status(cfg)[0]["manual_locked_keys_count"] == 0
+    assert get_key_rpd_details(cfg)["manual_locked_pairs_count"] == 0
+
+    # 4. Kiểm tra UI contract & Node DOM render cho modals.js / sidebar.js / app.css
+    node_exe = shutil.which("node")
+    assert node_exe
+    modules_dir = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules").resolve().as_uri()
+    app_css = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "app.css").read_text(encoding="utf-8")
+    modals_js_src = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "modals.js").read_text(encoding="utf-8")
+    sidebar_js_src = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "sidebar.js").read_text(encoding="utf-8")
+
+    assert ".rpd-st-manual_locked" in app_css
+    assert "/api/rpd/lock" in modals_js_src
+    assert 'c.status !== "invalid_key"' in modals_js_src
+    assert 'c.status !== "manual_locked"' in modals_js_src
+    assert "btn-rpd-unlock-manual-all" in modals_js_src
+    assert "manual_locked_keys_count" in sidebar_js_src
+
+    node_script = textwrap.dedent(f"""
+    import assert from "node:assert/strict";
+
+    const makeEl = () => ({{
+      innerHTML: "",
+      textContent: "",
+      title: "",
+      value: "",
+      dataset: {{}},
+      scrollTop: 0,
+      selectionStart: 0,
+      children: [],
+      classList: {{
+        add() {{}},
+        remove() {{}},
+        toggle() {{}},
+        contains() {{ return false; }},
+      }},
+      setAttribute() {{}},
+      appendChild(ch) {{ this.children.push(ch); }},
+      addEventListener() {{}},
+      querySelector() {{ return null; }},
+      querySelectorAll() {{ return []; }},
+      setSelectionRange() {{}},
+      focus() {{}},
+    }});
+    const els = new Map([
+      ["rpd-models-list", makeEl()],
+      ["preview-modal", makeEl()],
+      ["preview-modal-title", makeEl()],
+      ["preview-modal-body", makeEl()],
+    ]);
+    globalThis.document = {{
+      getElementById: (id) => els.get(id) || null,
+      createElement: () => makeEl(),
+      querySelector: () => makeEl(),
+      querySelectorAll: () => [],
+    }};
+    globalThis.window = {{ confirm: () => true }};
+    globalThis.fetch = async (url) => ({{
+      ok: true,
+      headers: {{ get: () => "application/json" }},
+      json: async () => ({{
+        cycle_date: "2026-11-22",
+        next_reset_local: "15:00 giờ VN",
+        key_count: 2,
+        active_key_count: 1,
+        disabled_keys: [],
+        manual_locked_keys: [{{ index: 1, key_id: "k_1_AAAA", key_label: "Key #1 (...AAAA)" }}],
+        manual_locked_pairs: [],
+        zero_quota_keys: [],
+        rpd_status: [{{ model: "gemini-4-hydrogen", used: 5, ok_used: 5, transient_used: 0, limit: 40, rpd_per_key: 20, key_count: 2, exhausted_keys: 1, manual_locked_keys_count: 1, available_keys: 1 }}],
+        models: [{{ model: "gemini-4-hydrogen", used: 5, ok_used: 5, transient_used: 0, limit: 40, rpd_per_key: 20, available_keys: 1, qps_429_used: 0, regional_rpm_429_used: 0, bg_429_used: 0 }}],
+        keys: [
+          {{
+            index: 1, key_id: "k_1_AAAA", key_tail: "AAAA", key_label: "Key #1 (...AAAA)",
+            disabled: false, manual_locked: true, manual_lock_permanent: true,
+            total_ok_used: 0, total_used: 0, total_qps_429: 0, total_regional_rpm_429: 0, total_bg_429: 0,
+            models: {{
+              "gemini-4-hydrogen": {{ status: "manual_locked", status_vi: "Khóa tay (cả key)", exhausted: true, manual_locked: true, manual_lock_scope: "key", rpd_limit: 20, used: 0, ok_used: 0, transient_used: 0, strikes_429: 0, qps_429_count: 0, regional_rpm_429_count: 0, bg_429_count: 0 }},
+            }},
+          }},
+          {{
+            index: 2, key_id: "k_2_BBBB", key_tail: "BBBB", key_label: "Key #2 (...BBBB)",
+            disabled: false, manual_locked: false, manual_lock_permanent: false,
+            total_ok_used: 5, total_used: 5, total_qps_429: 0, total_regional_rpm_429: 0, total_bg_429: 0,
+            models: {{
+              "gemini-4-hydrogen": {{ status: "available", status_vi: "Còn RPD", exhausted: false, manual_locked: false, manual_lock_scope: "", rpd_limit: 20, used: 5, ok_used: 5, transient_used: 0, strikes_429: 0, qps_429_count: 0, regional_rpm_429_count: 0, bg_429_count: 0 }},
+            }},
+          }},
+        ],
+      }}),
+    }});
+
+    const {{ renderRpdStatus }} = await import("{modules_dir}/sidebar.js");
+    const {{ openRpdModal }} = await import("{modules_dir}/modals.js");
+
+    renderRpdStatus([{{ model: "gemini-4-hydrogen", used: 5, ok_used: 5, transient_used: 0, limit: 40, rpd_per_key: 20, key_count: 2, exhausted_keys: 1, manual_locked_keys_count: 1, available_keys: 1 }}]);
+    assert.ok(els.get("rpd-models-list").children[0].title.includes("Khóa thủ công: 1"));
+
+    await openRpdModal("gemini-4-hydrogen");
+    const modalHtml = els.get("preview-modal-body").innerHTML;
+    assert.ok(modalHtml.includes("btn-rpd-unlock-manual-all"));
+    assert.ok(modalHtml.includes('data-unlock-key-all="k_1_AAAA"'));
+    assert.ok(modalHtml.includes('data-lock-key="k_2_BBBB"'));
+    assert.ok(!modalHtml.includes("btn-rpd-probe-exh")); // Khóa thủ công không nằm trong danh sách bulk Test
+    assert.ok(!modalHtml.includes("btn-rpd-unlock-bulk")); // Khóa thủ công không nằm trong danh sách bulk Mở 429
+    """)
+    res = subprocess.run(
+        [node_exe, "--input-type=module", "-e", node_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    assert res.returncode == 0, f"Node test failed:\n{res.stderr}\n{res.stdout}"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUG-052: Làm sạch lưu lượng Free Tier (tắt payload differentiation / background
+#          polling / ép RPD model chính), khóa ngay 429 quota_limit_value=0 vùng,
+#          dừng sớm theo RPD OK cục bộ & giới hạn max_errors_per_call (giữ workers=3)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_bug_052_clean_traffic_no_prompt_mutation_zero_quota_quarantine_and_caps(tmp_path, monkeypatch):
+    """BUG-052:
+    1) config.yaml mặc định lưu lượng sạch Free Tier (workers=3, max_workers=3,
+       payload_differentiation=false, stop_at_local_ok_rpd=true, max_errors_per_call=20,
+       prioritize_primary_model_rpd=false, background_execution='never', background_models=[],
+       max_rounds_per_model=2, global_min_dispatch_interval_s>=3.0) và api_keys.txt sạch.
+    2) _differentiate_request_payload không bao giờ chèn thẻ giả, xoay ví dụ hay đảo section.
+    3) 429 regional RPM kèm 'quota_limit_value': '0' khóa ngay toàn bộ model của key
+       với reason='429_zero_quota' (cả generate_json & probe_key_model), bền qua reload,
+       và đồng bộ qua FileService + modals.js + get_key_rpd_details.
+    4) stop_at_local_ok_rpd dừng gọi (key, model) ngay khi đạt đủ RPD OK (reason='local_ok_rpd'),
+       bền qua reload, không bị lỗi 503 kích hoạt nhầm.
+    5) max_errors_per_call chặn bão request lỗi liên tiếp trong một lần gọi bước.
+    """
+    import json
+    from types import SimpleNamespace
+    import pytest
+    import yaml
+    from tomtat.config import get_api_keys, load_config
+    from tomtat.llm import GeminiClient, LLMError, get_key_rpd_details
+    from tomtat.services import FileService
+
+    monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-11-22")
+    monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 30.0)
+    monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
+    monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
+
+    # 1. Hợp đồng config.yaml & api_keys.txt
+    raw_cfg = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    g_raw = raw_cfg["gemini"]
+    assert raw_cfg["workers"] == 3
+    assert raw_cfg["max_workers"] == 3
+    assert g_raw["payload_differentiation"] is False
+    assert g_raw["stop_at_local_ok_rpd"] is True
+    assert g_raw["max_errors_per_call"] == 20
+    assert g_raw["prioritize_primary_model_rpd"] is False
+    assert g_raw["background_execution"] == "never"
+    assert g_raw["background_models"] == []
+    assert g_raw["max_rounds_per_model"] == 2
+    assert float(g_raw["global_min_dispatch_interval_s"]) >= 3.0
+    assert g_raw["thinking_level"] == {"label": "low", "extract": "low", "abstract": "medium", "judge": "low"}
+
+    real_keys_file = PROJECT_ROOT / "api_keys.txt"
+    if real_keys_file.exists():
+        real_keys = get_api_keys(PROJECT_ROOT)
+        assert len(real_keys) >= 1
+        assert len(real_keys) == len(set(real_keys))
+
+    keys = ["AIzaBug50_Zero_0001", "AIzaBug50_Good_0002", "AIzaBug50_Extra_0003"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    cfg["gemini"]["min_interval_s"] = 0.0
+    cfg["gemini"]["min_interval_s_by_model"] = {}
+    cfg["gemini"]["rpm_limits"] = {}
+    cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["backoff_base_s"] = 0.01
+    cfg["gemini"]["backoff_max_s"] = 1.0
+
+    client = GeminiClient(cfg, keys)
+    monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
+
+    # 2. Không đột biến prompt hay xoay section dù prompt >= 600 ký tự & đang retry QPS
+    long_p = (
+        "# BƯỚC 3\n"
+        "## KINH NGHIỆM RÚT RA TỪ CÁC BÀI NGƯỜI DUYỆT ĐÃ CHỐT TRƯỚC ĐÂY\n"
+        "- Bài A: Mẫu 1\n- Bài B: Mẫu 2\n"
+        "## BÀI MẪU CHUẨN\n### Mẫu chuẩn 1\nVăn mẫu\n"
+        "## BẢN TRÍCH CHỌN\n" + ("Câu trích dài. " * 40)
+    )
+    sys_clean, prm_clean = client._differentiate_request_payload(
+        "abstract",
+        "System ổn định",
+        long_p,
+        cur_model="gemini-4-hydrogen",
+        key_lbl="Key #1",
+        net_try=3,
+        attempt=2,
+        global_qps_hits=2,
+        qps_pass=1,
+        log_dir=tmp_path / "work" / "S50" / "logs",
+    )
+    assert sys_clean == "System ổn định"
+    assert prm_clean == long_p
+
+    # 3. 429 regional RPM kèm quota_limit_value='0' khóa ngay toàn bộ model với reason='429_zero_quota'
+    class Err429(Exception):
+        status_code = 429
+
+    tried_zero: list[str] = []
+
+    def call_zero_reg_then_ok(model_name, step, system, prompt, schema, client_obj=None, *, client=None):
+        cur_k = getattr(client_ref, "_tls_call_key").value
+        tried_zero.append(cur_k)
+        if cur_k == keys[0]:
+            raise Err429(_REGIONAL_RPM_429_WITH_ZERO)
+        return '{"ok": "key2_clean"}', {}, "completed"
+
+    client_ref = client
+    monkeypatch.setattr(client, "_call_once", call_zero_reg_then_ok)
+    log_dir_50 = tmp_path / "work" / "S50_ZERO" / "logs"
+    res_z = client.generate_json(step="label", system="sys", prompt="p50_zero", schema={}, log_dir=log_dir_50, attempt=1)
+    assert res_z.data == {"ok": "key2_clean"}
+    assert tried_zero == [keys[0], keys[1]]
+    for m_all in client._all_configured_models():
+        assert (keys[0], m_all) in client._exhausted
+        assert client._exhausted_meta[(keys[0], m_all)]["reason"] == "429_zero_quota"
+
+    raw_logs_z = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir_50.glob("*.json"))]
+    assert raw_logs_z[0]["action"] == "mark_exhausted_rpd"
+    assert raw_logs_z[0]["rate_limit_kind"] == "zero_quota_regional"
+
+    svc = FileService(cfg)
+    svc_logs = svc.get_file_logs("S50_ZERO")["logs"]
+    zero_log = next(lg for lg in svc_logs if lg["action"] == "mark_exhausted_rpd")
+    assert zero_log["rate_limit_kind"] == "zero_quota_regional"
+
+    modals_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "modals.js").read_text(encoding="utf-8")
+    assert "zero_quota_regional" in modals_js
+
+    # Reload từ đĩa không tự mở khóa 429_zero_quota
+    reloaded = GeminiClient(cfg, keys)
+    for m_all in reloaded._all_configured_models():
+        assert (keys[0], m_all) in reloaded._exhausted
+        assert reloaded._exhausted_meta[(keys[0], m_all)]["reason"] == "429_zero_quota"
+
+    det = get_key_rpd_details(cfg, api_keys=keys, live_client=reloaded)
+    assert det["keys"][0]["zero_quota_suspected"] is True
+    assert det["keys"][0]["models"]["gemini-4-hydrogen"]["status"] == "exhausted"
+    assert det["keys"][0]["models"]["gemini-4-hydrogen"]["status_vi"] == "Quota vùng = 0 (Warned)"
+
+    # probe_key_model gặp quota_limit_value='0' cũng tự khóa toàn bộ model
+    class ProbeZeroClient:
+        def create(self, **kw):
+            raise Err429(_REGIONAL_RPM_429_WITH_ZERO)
+
+    reloaded.unlock_quota()
+    monkeypatch.setattr(reloaded, "_get_or_create_client", lambda k: SimpleNamespace(interactions=ProbeZeroClient()))
+    pr = reloaded.probe_key_model(keys[0], "gemini-4-hydrogen")
+    assert pr["outcome"] == "exhausted_rpd"
+    assert pr["unlocked"] is False
+    for m_all in reloaded._all_configured_models():
+        assert (keys[0], m_all) in reloaded._exhausted
+        assert reloaded._exhausted_meta[(keys[0], m_all)]["reason"] == "429_zero_quota"
+
+    # 4. stop_at_local_ok_rpd: đủ 2 lần OK trên keys[0] -> khóa local_ok_rpd, bền qua reload, lỗi 503 không kích hoạt
+    cfg_rpd = load_config()
+    cfg_rpd["paths"] = {"work": str(tmp_path / "work_local_rpd")}
+    cfg_rpd["gemini"]["models_chain"] = ["gemini-4-hydrogen"]
+    cfg_rpd["gemini"]["model"] = "gemini-4-hydrogen"
+    cfg_rpd["gemini"]["fallback_models"] = []
+    cfg_rpd["gemini"]["min_interval_s"] = 0.0
+    cfg_rpd["gemini"]["min_interval_s_by_model"] = {}
+    cfg_rpd["gemini"]["rpm_limits"] = {}
+    cfg_rpd["gemini"]["rpd_limits"] = {"gemini-4-hydrogen": 2}
+    cfg_rpd["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg_rpd["gemini"]["backoff_base_s"] = 0.0
+    cfg_rpd["gemini"]["backoff_max_s"] = 0.0
+    cfg_rpd["gemini"]["stop_at_local_ok_rpd"] = True
+
+    keys_2 = ["AIzaBug50_OkCap_A", "AIzaBug50_OkCap_B"]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys_2)
+    c_rpd = GeminiClient(cfg_rpd, keys_2)
+    monkeypatch.setattr(c_rpd, "_get_or_create_client", lambda k: object())
+
+    class Err503(Exception):
+        status_code = 503
+
+    calls_ok_cap: list[str] = []
+
+    def fail_then_ok(model_name, step, system, prompt, schema, client_obj=None, *, client=None):
+        cur_k = getattr(c_rpd, "_tls_call_key").value
+        calls_ok_cap.append(cur_k)
+        # Gọi 503 trên A ở lượt 1 để chứng minh lỗi transient không tính vào local_ok_rpd
+        if len(calls_ok_cap) == 1:
+            raise Err503("503 overloaded")
+        return '{"ok": true}', {}, "completed"
+
+    monkeypatch.setattr(c_rpd, "_call_once", fail_then_ok)
+    c_rpd._increment_rpd("gemini-4-hydrogen", keys_2[0], category="transient", count=5)
+    assert (keys_2[0], "gemini-4-hydrogen") not in c_rpd._exhausted
+
+    # Đưa cursor về keys_2[0] và gọi 2 lượt OK thành công trên keys_2[0]
+    c_rpd._model_cursor["gemini-4-hydrogen"] = 1
+    c_rpd.generate_json(step="label", system="s", prompt="p1", schema={})
+    c_rpd._model_cursor["gemini-4-hydrogen"] = 0
+    c_rpd.generate_json(step="label", system="s", prompt="p2", schema={})
+    assert (keys_2[0], "gemini-4-hydrogen") in c_rpd._exhausted
+    assert c_rpd._exhausted_meta[(keys_2[0], "gemini-4-hydrogen")]["reason"] == "local_ok_rpd"
+
+    # Reload vẫn giữ khóa local_ok_rpd; lượt OK kế tiếp đi thẳng sang keys_2[1] (không bắn lên keys_2[0])
+    c_rpd_re = GeminiClient(cfg_rpd, keys_2)
+    assert (keys_2[0], "gemini-4-hydrogen") in c_rpd_re._exhausted
+    assert c_rpd_re._exhausted_meta[(keys_2[0], "gemini-4-hydrogen")]["reason"] == "local_ok_rpd"
+    next_calls: list[str] = []
+    monkeypatch.setattr(c_rpd_re, "_get_or_create_client", lambda k: object())
+    monkeypatch.setattr(
+        c_rpd_re,
+        "_call_once",
+        lambda m, st, sy, pr, sc, client=None: (
+            next_calls.append(getattr(c_rpd_re, "_tls_call_key").value),
+            '{"ok": "used_key_b"}',
+            {},
+            "completed",
+        )[1:],
+    )
+    c_rpd_re._model_cursor["gemini-4-hydrogen"] = 0
+    res_b = c_rpd_re.generate_json(step="label", system="s", prompt="p3", schema={})
+    assert res_b.data == {"ok": "used_key_b"}
+    assert next_calls == [keys_2[1]]
+
+    # 5. max_errors_per_call chặn bão request lỗi ở đúng ngưỡng cấu hình
+    keys_storm = [f"AIzaBug50_Storm_{i}" for i in range(6)]
+    monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys_storm)
+    cfg_cap = load_config()
+    cfg_cap["paths"] = {"work": str(tmp_path / "work_storm_cap")}
+    cfg_cap["gemini"]["models_chain"] = ["gemini-4-hydrogen", "gemini-3.8-flash"]
+    cfg_cap["gemini"]["model"] = "gemini-4-hydrogen"
+    cfg_cap["gemini"]["fallback_models"] = ["gemini-3.8-flash"]
+    cfg_cap["gemini"]["min_interval_s"] = 0.0
+    cfg_cap["gemini"]["min_interval_s_by_model"] = {}
+    cfg_cap["gemini"]["rpm_limits"] = {}
+    cfg_cap["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg_cap["gemini"]["backoff_base_s"] = 0.0
+    cfg_cap["gemini"]["backoff_max_s"] = 0.0
+    cfg_cap["gemini"]["max_transient_per_model"] = 10
+    cfg_cap["gemini"]["max_errors_per_call"] = 4
+
+    c_cap = GeminiClient(cfg_cap, keys_storm)
+    monkeypatch.setattr(c_cap, "_get_or_create_client", lambda k: object())
+    storm_count = {"n": 0}
+
+    def always_503(*a, **kw):
+        storm_count["n"] += 1
+        raise Err503("503 Service Unavailable")
+
+    monkeypatch.setattr(c_cap, "_call_once", always_503)
+    with pytest.raises(LLMError) as exc_cap:
+        c_cap.generate_json(step="label", system="s", prompt="p_storm", schema={})
+    assert storm_count["n"] == 4
+    assert "max_errors_per_call" in str(exc_cap.value)
+
+
+# ---------------------------------------------------------------------------
+# BUG-053: Thực thể HTML/XML (`&#10;`, `&#13;`, `&#x0A;`, `&nbsp;`...) và thẻ `<br>` trong bản biên soạn (`S87118`)
+# ---------------------------------------------------------------------------
+
+def test_bug_053_unescape_and_detect_html_entities_br_and_unicode_escapes():
+    """BUG-053: find_literal_escapes, unescape_escaped_newlines và clean_abstract_text phải phát hiện và làm sạch
+    thực thể HTML/XML (`&#10;`, `&#13;&#10;`, `&#x0A;`, `&amp;#10;`, `&nbsp;`, `&lt;`, `&gt;`, `&amp;`, `&quot;`),
+    thẻ `<br>`/`<br/>` và mã thoát Unicode (`\\u000a`, `\\u000d`) ở cả đơn/đa văn bản, đồng thời bảo toàn văn bản
+    thường (`R&D`, `Apgar < 3`) và các thực thể vốn có trong văn bản gốc."""
+    from tomtat.checks import clean_abstract_text, clean_multi_doc_abstract
+    from tomtat.textutil import find_literal_escapes, unescape_escaped_newlines
+
+    # 1. Trường hợp thực tế S87118: LLM xuất `&#10;` và `&#10;&#10;` thay cho xuống dòng
+    raw_s87118 = (
+        "Chẩn đoán ngạt và hướng xử trí:&#10;"
+        "- Dựa vào chỉ số Apgar: Apgar < 3 điểm cần hồi sức ngay.&#10;"
+        "- Dựa vào lâm sàng: tuân thủ ABCD.&#10;&#10;"
+        "Một số thao tác hồi sức ngạt:&#10;"
+        "- Làm thông đường thở."
+    )
+    assert find_literal_escapes(raw_s87118) == ["&#10;"]
+    cleaned_s = clean_abstract_text(raw_s87118, n_docs=1)
+    assert "&#10;" not in cleaned_s
+    assert cleaned_s == (
+        "Chẩn đoán ngạt và hướng xử trí:\n"
+        "- Dựa vào chỉ số Apgar: Apgar < 3 điểm cần hồi sức ngay.\n"
+        "- Dựa vào lâm sàng: tuân thủ ABCD.\n\n"
+        "Một số thao tác hồi sức ngạt:\n"
+        "- Làm thông đường thở."
+    )
+    assert find_literal_escapes(cleaned_s) == []
+
+    # 2. Hỗ trợ CRLF entity (`&#13;&#10;` -> 1 dòng mới, không nhân đôi), hex (`&#x0A;`),
+    # double-encoded (`&amp;#10;`), `<br/>`, `&nbsp;`, `&lt;`, `&gt;`, `&quot;`, `\u000a`
+    mixed = (
+        "Mục 1:&#13;&#10;"
+        "- Ý A &lt; 3 &amp; &gt; 1&#x0A;"
+        "- Ý B &nbsp; &quot;chuẩn&quot;&amp;#10;"
+        "Mục 2:<br />- Ý C" + r"\u000a" + "- Ý D"
+    )
+    found_mixed = set(find_literal_escapes(mixed))
+    assert {"&#13;", "&#10;", "&lt;", "&amp;", "&gt;", "&#x0A;", "&nbsp;", "&quot;", "<br />", r"\u000a"} <= found_mixed
+    cleaned_mixed = unescape_escaped_newlines(mixed)
+    assert cleaned_mixed == (
+        "Mục 1:\n"
+        "- Ý A < 3 & > 1\n"
+        '- Ý B "chuẩn"\n'
+        "Mục 2:\n"
+        "- Ý C\n"
+        "- Ý D"
+    )
+    assert find_literal_escapes(cleaned_mixed) == []
+
+    # 3. Đa văn bản dùng `&#10;` / `<br>` kèm từ dẫn dắt cấm dùng
+    raw_multi = "Bài một phân tích chỉ số Apgar.&#10;Trong chia sẻ khác, bài hai nêu phác đồ hồi sức.<br/>Đoạn ba."
+    cleaned_multi = clean_multi_doc_abstract(raw_multi, n_docs=2)
+    assert "&#10;" not in cleaned_multi and "<br" not in cleaned_multi
+    assert "Trong chia sẻ khác" not in cleaned_multi
+    assert cleaned_multi == "Bài một phân tích chỉ số Apgar.\n\nBài hai nêu phác đồ hồi sức.\n\nĐoạn ba."
+
+    # 4. Không báo nhầm văn bản tiếng Việt thường có `&`, `<`, `>`, `;`
+    normal_vn = "Ngân sách R&D tăng > 15% và Apgar < 3 điểm; công ty AT&T; chi phí A & B giảm."
+    assert find_literal_escapes(normal_vn) == []
+    assert unescape_escaped_newlines(normal_vn) == normal_vn
+
+    # 5. Bảo toàn thực thể/thẻ vốn xuất hiện nguyên văn trong văn bản gốc (`preserve_source`)
+    src_xml = "Tài liệu hướng dẫn XML mô tả thực thể &#10;, &amp; và thẻ <br/> cùng mã \\u000a."
+    abs_xml = "XML dùng thực thể &#10;, &amp; và thẻ <br/> cùng mã \\u000a.&#x0A;Dòng mới do LLM tự mã hóa."
+    assert find_literal_escapes(abs_xml, preserve_source=src_xml) == ["&#x0A;"]
+    cleaned_xml = unescape_escaped_newlines(abs_xml, preserve_source=src_xml)
+    assert "&#10;" in cleaned_xml and "&amp;" in cleaned_xml and "<br/>" in cleaned_xml and r"\u000a" in cleaned_xml
+    assert "&#x0A;" not in cleaned_xml
+    assert cleaned_xml.endswith("\nDòng mới do LLM tự mã hóa.")
+
+
+def test_bug_053_checks_pipeline_and_prompt_block_html_entity_newlines(tmp_path, make_docx):
+    """BUG-053:
+    1) run_checks phải báo ERROR `literal_escape` và chặn approve/export nếu bản biên soạn còn `&#10;` / `<br>`.
+    2) Pipeline (step_abstract) phải tự làm sạch `&#10;` thành xuống dòng thực và xuất .docx thành nhiều đoạn sạch.
+    3) process_file(..., restart=False) phải phát hiện state cũ còn `&#10;` là không hợp lệ và tự sửa lại.
+    4) Prompt (abstract.md, judge.md) và ABSTRACT_SCHEMA phải nghiêm cấm rõ `&#10;` và `<br>`.
+    """
+    from tomtat.checks import run_checks
+    from tomtat.docx_io import load_table, row_text
+    from tomtat.llm import MockClient
+    from tomtat.pipeline import process_file
+    from tomtat.prompts import ABSTRACT_SCHEMA
+    from tomtat.services.file_service import FileService
+    from tomtat.state import FileWorkspace
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+
+    (tmp_path / "input").mkdir(parents=True, exist_ok=True)
+    sents = [
+        f"Hồi sức ngạt sau sinh lần thứ {i} dựa vào chỉ số Apgar và nguyên tắc ABCD để xử trí kịp thời."
+        for i in range(1, 13)
+    ]
+    inp = make_docx(
+        tmp_path / "input" / "S87118.docx",
+        ["", " ".join(sents), "AI extract", "AI abstract"],
+    )
+
+    class HtmlEntityNewlineMockClient(MockClient):
+        def _mock_label(self, ctx, attempt):
+            return {
+                "label": "khoa học",
+                "per_doc": [{"doc": 1, "label": "khoa học", "reason": "Y khoa"}],
+                "confidence": "cao",
+                "reason": "Khoa học y khoa",
+            }
+
+        def _mock_abstract(self, ctx, attempt):
+            return {
+                "abstract": (
+                    "Chẩn đoán ngạt và hướng xử trí:&#10;"
+                    "- Hồi sức ngạt sau sinh lần thứ 1 dựa vào chỉ số Apgar và nguyên tắc ABCD.&#10;&#10;"
+                    "Thao tác hồi sức:&#10;"
+                    "- Hồi sức ngạt sau sinh lần thứ 2 để xử trí kịp thời."
+                ),
+                "note": "Trả về có chủ đích &#10; để kiểm thử tự làm sạch.",
+            }
+
+    svc = FileService(cfg)
+    _, _, units = svc.inspect_file(inp)
+    ext_sample = " ".join(u["text"] for u in units["docs"][0]["units"][:4])
+    bad_abs = (
+        "Chẩn đoán ngạt và hướng xử trí:&#10;"
+        "- Hồi sức ngạt sau sinh lần thứ 1 dựa vào chỉ số Apgar và nguyên tắc ABCD."
+    )
+
+    # 1. run_checks báo ERROR literal_escape khi còn `&#10;`
+    chk_bad = run_checks(units, "khoa học", ext_sample, bad_abs, cfg)
+    assert any(i.code == "literal_escape" and i.level == "error" for i in chk_bad.errors)
+
+    # 2. Pipeline tự làm sạch `&#10;` -> xuống dòng thật, không lỗi, xuất .docx thành nhiều đoạn sạch
+    out = process_file(inp, cfg, HtmlEntityNewlineMockClient(cfg), force=True, restart=True)
+    st = out["state"]
+    assert st["checks"]["ok"] is True
+    assert "&#10;" not in st["abstract"]["text"]
+    assert "\n\n" in st["abstract"]["text"]
+
+    app_res = svc.approve_and_export(
+        "S87118",
+        style=st["label"]["value"],
+        extract=st["extract"]["text"],
+        abstract=st["abstract"]["text"],
+        confirmed_warnings=True,
+    )
+    assert app_res["ok"] is True
+    out_docx = tmp_path / "output" / "S87118.docx"
+    _, _, rows = load_table(out_docx)
+    assert "&#10;" not in row_text(rows[-1])
+    assert len([ln for ln in rows[-1] if ln.strip()]) == 4
+
+    # Cố ý lưu nháp còn `&#10;` -> approve_and_export bắt buộc chặn
+    svc.save_draft("S87118", st["label"]["value"], st["extract"]["text"], bad_abs)
+    blocked = svc.approve_and_export(
+        "S87118",
+        style=st["label"]["value"],
+        extract=st["extract"]["text"],
+        abstract=bad_abs,
+        confirmed_warnings=True,
+    )
+    assert blocked["ok"] is False
+    assert any(i["code"] == "literal_escape" for i in blocked["checks"]["issues"])
+
+    # 3. State cũ trên đĩa còn dính `&#10;` -> process_file(..., restart=False) phải phát hiện lỗi và sửa lại
+    ws = FileWorkspace(cfg.work_dir, inp)
+    st_dirty = ws.load_state()
+    st_dirty["abstract"]["text"] = bad_abs
+    st_dirty["status"] = "da_co_nhap"
+    ws.save_state(st_dirty)
+    resumed = process_file(inp, cfg, HtmlEntityNewlineMockClient(cfg), force=True, restart=False)
+    assert "&#10;" not in resumed["state"]["abstract"]["text"]
+    assert resumed["state"]["checks"]["ok"] is True
+
+    # 4. Hợp đồng prompt & schema cấm thực thể HTML/XML và thẻ <br>
+    abs_prompt = (PROJECT_ROOT / "prompts" / "abstract.md").read_text(encoding="utf-8")
+    judge_prompt = (PROJECT_ROOT / "prompts" / "judge.md").read_text(encoding="utf-8")
+    assert "&#10;" in abs_prompt and "<br>" in abs_prompt
+    assert "&#10;" in judge_prompt and "<br>" in judge_prompt
+    assert "&#10;" in ABSTRACT_SCHEMA["properties"]["abstract"]["description"]
+
+# Ghi chú: Các bộ test từ BUG-054 trở về sau được tách sang tests/test_regressions_054_plus.py
+# để giữ file này dưới ngưỡng 512 KB (tránh bị cắt đuôi ở diff preview).

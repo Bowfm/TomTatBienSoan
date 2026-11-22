@@ -10,6 +10,7 @@ import re
 import threading
 import time
 
+from .checks.suspicious import normalize_suspicious_decision
 from .models import AbstractStep, ExtractStep, FileState, JudgeStep, LabelStep, UnitsData
 from .textutil import nfc
 
@@ -35,6 +36,8 @@ DONE_STATUSES = {STATUS_DRAFT, STATUS_APPROVED, STATUS_EXPORTED}
 
 
 _STATE_IO_LOCK = threading.RLock()
+_UNITS_MEM_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+_UNSET = object()
 
 
 def now_iso() -> str:
@@ -191,6 +194,10 @@ class FileWorkspace:
             "checks": None,
             "current_version": 0,
             "output_path": None,
+            "is_suspicious": False,
+            "suspicious_reasons": [],
+            "suspicious_decision": "",
+            "suspicious_decided_at": None,
         }
 
     def load_state(self) -> FileState:
@@ -200,6 +207,7 @@ class FileWorkspace:
         base = self.default_state()
         base.update(st)
         base["status_vi"] = STATUS_VI.get(base["status"], base["status"])
+        base["suspicious_decision"] = normalize_suspicious_decision(base.get("suspicious_decision"))
         return base
 
     def save_state(self, st: FileState) -> FileState:
@@ -209,12 +217,41 @@ class FileWorkspace:
         write_json_atomic(self.state_path, st)
         return st
 
-    def load_units(self) -> UnitsData | None:
-        return read_json(self.units_path)
+    def load_units(self, *, copy_data: bool = True) -> UnitsData | None:
+        try:
+            st_info = self.units_path.stat()
+        except OSError:
+            return None
+        cache_key = str(self.units_path)
+        sig = (st_info.st_mtime_ns, st_info.st_size)
+        with _STATE_IO_LOCK:
+            cached = _UNITS_MEM_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1]) if copy_data else cached[1]
+        data = read_json(self.units_path)
+        if isinstance(data, dict):
+            with _STATE_IO_LOCK:
+                if len(_UNITS_MEM_CACHE) > 256:
+                    _UNITS_MEM_CACHE.clear()
+                _UNITS_MEM_CACHE[cache_key] = (sig, copy.deepcopy(data))
+                return data if copy_data else _UNITS_MEM_CACHE[cache_key][1]
+        return data
 
     def save_units(self, units_data: UnitsData) -> None:
         self.ensure_dirs()
         write_json_atomic(self.units_path, units_data)
+        try:
+            st_info = self.units_path.stat()
+            with _STATE_IO_LOCK:
+                if len(_UNITS_MEM_CACHE) > 256:
+                    _UNITS_MEM_CACHE.clear()
+                _UNITS_MEM_CACHE[str(self.units_path)] = (
+                    (st_info.st_mtime_ns, st_info.st_size),
+                    copy.deepcopy(units_data),
+                )
+        except OSError:
+            with _STATE_IO_LOCK:
+                _UNITS_MEM_CACHE.pop(str(self.units_path), None)
 
     def _iter_version_files(self) -> list[tuple[int, Path]]:
         if not self.drafts_dir.exists():
@@ -344,18 +381,20 @@ class FileWorkspace:
                 return d
         return None
 
-    def differs_from_latest_version(self, st: dict) -> bool:
+    def differs_from_latest_version(self, st: dict, *, latest: dict | None = _UNSET) -> bool:
         """Trả về True nếu state hiện có nội dung biên tập khác với version lưu gần nhất."""
         if not has_draft_content(st):
             return False
-        latest = self.latest_draft_version()
+        if latest is _UNSET:
+            latest = self.latest_draft_version()
         if latest is None:
             return True
         return version_content_signature(st) != version_content_signature(latest)
 
-    def find_previous_version(self, st: dict) -> dict | None:
+    def find_previous_version(self, st: dict, *, versions: list[dict] | None = None) -> dict | None:
         """Tìm version đích phù hợp nhất khi người dùng bấm 'Rollback về version trước'."""
-        versions = self.list_draft_versions()
+        if versions is None:
+            versions = self.list_draft_versions()
         if not versions:
             return None
         cur_sig = version_content_signature(st)

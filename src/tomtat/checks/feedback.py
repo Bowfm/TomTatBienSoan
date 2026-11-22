@@ -2,16 +2,32 @@
 from __future__ import annotations
 
 from .. import STYLES
-from .suspicious import check_suspicious_document
+from .suspicious import (
+    SUSPICIOUS_DECISION_VALID,
+    check_suspicious_document,
+    normalize_suspicious_decision,
+)
 from ..textutil import nfc
 from .abstract_checks import check_abstract
 from .core import ERROR, WARNING, CheckResult
 from .extract_checks import check_extract
 
 
-def run_checks(data: dict, style: str | None, extract: str | None, abstract: str | None,
-               cfg: dict) -> CheckResult:
-    """Kiểm tra toàn bộ. style/extract/abstract có thể rỗng (kiểm tra từng phần)."""
+def run_checks(
+    data: dict,
+    style: str | None,
+    extract: str | None,
+    abstract: str | None,
+    cfg: dict,
+    *,
+    suspicious_decision: str | None = None,
+) -> CheckResult:
+    """Kiểm tra toàn bộ. style/extract/abstract có thể rỗng (kiểm tra từng phần).
+
+    Nếu người duyệt đã xác nhận file nghi hủy là hợp lệ (`suspicious_decision == 'valid'`),
+    vẫn giữ metadata `is_suspicious`/`suspicious_reasons` nhưng KHÔNG phát sinh cảnh báo
+    `suspicious_file` (`[CẢNH BÁO HỦY BÀI]`) nữa.
+    """
     res = CheckResult()
     style = nfc(style or "").strip()
     extract = nfc(extract or "")
@@ -19,14 +35,18 @@ def run_checks(data: dict, style: str | None, extract: str | None, abstract: str
 
     # Kiểm tra file bất thường có thể bị hủy
     suspicious_reasons = check_suspicious_document(data)
+    susp_dec = normalize_suspicious_decision(suspicious_decision)
     if suspicious_reasons:
         res.metrics["is_suspicious"] = True
         res.metrics["suspicious_reasons"] = suspicious_reasons
-        for reason in suspicious_reasons:
-            res.add(WARNING, "suspicious_file", f"[CẢNH BÁO HỦY BÀI] {reason}", "extract")
+        res.metrics["suspicious_decision"] = susp_dec
+        if susp_dec != SUSPICIOUS_DECISION_VALID:
+            for reason in suspicious_reasons:
+                res.add(WARNING, "suspicious_file", f"[CẢNH BÁO HỦY BÀI] {reason}", "extract")
     else:
         res.metrics["is_suspicious"] = False
         res.metrics["suspicious_reasons"] = []
+        res.metrics["suspicious_decision"] = ""
 
     if not style:
         res.add(ERROR, "label_missing", "Chưa có nhãn phong cách chức năng.", "label")

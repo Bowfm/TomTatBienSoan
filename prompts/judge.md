@@ -18,7 +18,7 @@ KHÔNG mặc định cho điểm cao (4.5–5.0) nếu chưa rà soát từng c�
    - **QUY TẮC RIÊNG CHO ĐA VĂN BẢN ({{ docs | length }} văn bản độc lập)**: Mỗi đoạn tóm tắt ứng với một văn bản gốc độc lập, bắt buộc tách nhau bằng 1 dòng trống và **TUYỆT ĐỐI KHÔNG** dùng từ nối hoặc câu dẫn dắt giữa các đoạn (cấm: *"Trong chia sẻ khác"*, *"Bên cạnh đó"*, *"Ngoài ra"*, *"Mặt khác"*, *"Văn bản 2..."*). KHÔNG được trừ điểm `coherence` vì các đoạn độc lập không nối với nhau; ngược lại, phải **trừ điểm nếu xuất hiện từ nối dẫn dắt**.
    {% endif %}
 4. **Bước 4 — Soát Độ trôi chảy & Định dạng (`fluency`)**:
-   Kiểm tra chính tả, ngữ pháp, dấu câu nhất quán, không dùng Markdown (`#`, `**`, `*`), không có chuỗi `\n` viết thô, tuân thủ quy tắc tiêu đề/bullet/ngôi kể của phong cách **{{ style }}**.
+   Kiểm tra chính tả, ngữ pháp, dấu câu nhất quán, không dùng Markdown (`#`, `**`, `*`), không có chuỗi `\n` viết thô hay thực thể/thẻ HTML (`&#10;`, `&#13;`, `<br>`, `&amp;`...), tuân thủ quy tắc tiêu đề/bullet/ngôi kể của phong cách **{{ style }}**.
 
 ## THANG ĐIỂM NEO RÕ TỪNG MỨC (1.0 – 5.0, BƯỚC 0.5)
 - **5.0 (Xuất sắc tuyệt đối)**: Không phát hiện bất kỳ lỗi nào ở tiêu chí đó (nếu `issues` có lỗi thuộc tiêu chí nào, điểm tiêu chí đó **không được là 5.0**).
@@ -43,11 +43,16 @@ KHÔNG mặc định cho điểm cao (4.5–5.0) nếu chưa rà soát từng c�
 {{ query }}
 {% endif %}
 
-## BẢN TRÍCH CHỌN
-{{ extract }}
-
 ## BẢN BIÊN SOẠN CẦN CHẤM ({{ abstract_words }} từ)
 {{ abstract }}
 
+{% if merged_source %}
+## VĂN BẢN GỐC KÈM ĐÁNH DẤU BẢN TRÍCH CHỌN (Các phần trong `【...】` là Bản trích chọn)
+{{ merged_source }}
+{% else %}
+## BẢN TRÍCH CHỌN
+{{ extract }}
+
 ## VĂN BẢN GỐC
 {{ source_text }}
+{% endif %}

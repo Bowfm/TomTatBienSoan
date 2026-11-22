@@ -3,13 +3,26 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+import re
 import shutil
 import threading
 
-from ..checks import run_checks
+from ..checks import (
+    SUSPICIOUS_DECISION_INVALID,
+    SUSPICIOUS_DECISION_PENDING,
+    SUSPICIOUS_DECISION_VALID,
+    run_checks,
+    sync_suspicious_state,
+)
 from ..config import Config
 from ..docx_io import DocxError, fill_docx
 from ..llm import DEFAULT_TIMEOUT_S, get_model_timeout_s
+from ..llm.base import (
+    _is_payload_qps_429,
+    _is_regional_rpm_429,
+    _is_transient_processing_429,
+    _is_zero_quota_limit_token,
+)
 from ..memory import load_memory, record_approved_sample
 from ..models import FileState, UnitsData
 from ..pipeline import Pipeline, _mark_stale_after, finalize_status, process_file, step_inspect, sync_manual_label_metadata
@@ -22,11 +35,42 @@ from ..state import (
     FileWorkspace,
     _normalize_selections_sig,
     discover_docx_files,
+    now_iso,
     read_json,
+    write_json_atomic,
 )
 from ..textutil import count_words, nfc
 from ..units import assemble_extract, compute_budget, normalize_selections
 from .batch_service import resolve_files
+
+_EXTRACT_STALE_PREFIX = "Bản trích chọn vừa được chỉnh sửa"
+_EXTRACT_BASE_WORDS_RE = re.compile(r"(?::\s*(\d+)\s*→\s*\d+\s*từ|giữ nguyên\s+(\d+)\s*từ)")
+
+
+def _extract_stale_base_words(prev_reason: str, fallback_words: int) -> int:
+    """Lấy lại số từ trích chọn gốc trước đợt chỉnh sửa hiện tại để báo biến động cộng dồn chính xác."""
+    if prev_reason.startswith(_EXTRACT_STALE_PREFIX):
+        m = _EXTRACT_BASE_WORDS_RE.search(prev_reason)
+        if m:
+            raw = m.group(1) or m.group(2)
+            if raw is not None:
+                try:
+                    return int(raw)
+                except ValueError:
+                    pass
+    return fallback_words
+
+
+def _format_manual_extract_stale_reason(base_words: int, new_words: int) -> str:
+    """Tạo lý do gợi ý chỉnh sửa bản biên soạn khi người dùng tự thêm hoặc bớt bản trích chọn."""
+    if base_words <= 0:
+        return f"{_EXTRACT_STALE_PREFIX} ({new_words} từ)"
+    diff = new_words - base_words
+    if diff > 0:
+        return f"{_EXTRACT_STALE_PREFIX} (thêm {diff} từ: {base_words} → {new_words} từ)"
+    if diff < 0:
+        return f"{_EXTRACT_STALE_PREFIX} (bớt {-diff} từ: {base_words} → {new_words} từ)"
+    return f"{_EXTRACT_STALE_PREFIX} (thay đổi nội dung, giữ nguyên {new_words} từ)"
 
 
 class FileService:
@@ -39,6 +83,25 @@ class FileService:
         """Lấy bản đồ {stem: docx_path} cho tất cả các file trong hệ thống."""
         return resolve_files(self.cfg)
 
+    def resolve_file(self, stem: str) -> Path:
+        """Lấy nhanh đường dẫn file .docx của một stem cụ thể (ưu tiên kiểm tra trực tiếp O(1))."""
+        if not stem or stem.startswith("~$"):
+            raise FileNotFoundError(f"Không tìm thấy file '{stem}'.")
+        direct = self.cfg.input_dir / f"{stem}.docx"
+        if direct.is_file():
+            return direct
+        work_state = self.cfg.work_dir / stem / "state.json"
+        if work_state.is_file():
+            ws = FileWorkspace(self.cfg.work_dir, self.cfg.work_dir / stem / f"{stem}.docx")
+            st = ws.load_state()
+            src = Path(st.get("source_path") or direct)
+            if src.is_file():
+                return src
+        files_map = self.resolve_files()
+        if stem in files_map:
+            return files_map[stem]
+        raise FileNotFoundError(f"Không tìm thấy file '{stem}'.")
+
     def discover_files(self, target_dir: Path | None = None) -> list[Path]:
         """Tìm các file .docx trong thư mục chỉ định hoặc input_dir."""
         target = target_dir or self.cfg.input_dir
@@ -48,8 +111,10 @@ class FileService:
         """Lấy FileWorkspace cho một file hoặc stem."""
         if isinstance(docx_path_or_stem, Path):
             return FileWorkspace(self.cfg.work_dir, docx_path_or_stem)
-        files = self.resolve_files()
-        path = files.get(docx_path_or_stem) or (self.cfg.input_dir / f"{docx_path_or_stem}.docx")
+        try:
+            path = self.resolve_file(str(docx_path_or_stem))
+        except FileNotFoundError:
+            path = self.cfg.input_dir / f"{docx_path_or_stem}.docx"
         return FileWorkspace(self.cfg.work_dir, path)
 
     def inspect_file(
@@ -65,6 +130,8 @@ class FileService:
         units = None if (force or reset) else ws.load_units()
         if units is None and docx_path.exists():
             units = step_inspect(ws, self.cfg, st)
+        elif units is not None:
+            sync_suspicious_state(st, units)
         if units and "total_words" in (units.get("budget") or {}):
             units["budget"] = compute_budget(units["budget"]["total_words"], self.cfg)
         return ws, st, units
@@ -78,6 +145,8 @@ class FileService:
         ignore_mismatch: bool = False,
         restart: bool = False,
         cancel_event: threading.Event | None = None,
+        skip_suspicious: bool = False,
+        allow_suspicious: bool = False,
     ) -> dict:
         """Chạy pipeline AI cho một file docx."""
         pipeline = Pipeline(self.cfg, client)
@@ -88,6 +157,8 @@ class FileService:
             ignore_mismatch=ignore_mismatch,
             restart=restart,
             cancel_event=cancel_event,
+            skip_suspicious=skip_suspicious,
+            allow_suspicious=allow_suspicious,
         )
 
     async def process_async(
@@ -99,6 +170,8 @@ class FileService:
         ignore_mismatch: bool = False,
         restart: bool = False,
         cancel_event: threading.Event | None = None,
+        skip_suspicious: bool = False,
+        allow_suspicious: bool = False,
     ) -> dict:
         """Chạy pipeline AI bất đồng bộ (asyncio) cho một file docx."""
         pipeline = Pipeline(self.cfg, client)
@@ -109,6 +182,8 @@ class FileService:
             ignore_mismatch=ignore_mismatch,
             restart=restart,
             cancel_event=cancel_event,
+            skip_suspicious=skip_suspicious,
+            allow_suspicious=allow_suspicious,
         )
 
     @staticmethod
@@ -155,15 +230,22 @@ class FileService:
         dismiss_stale: bool = False,
     ) -> dict:
         """Lưu bản nháp hiện tại và (tùy chọn) ghi thêm một phiên bản lịch sử."""
-        files_map = self.resolve_files()
-        if stem not in files_map:
-            raise FileNotFoundError(f"Không tìm thấy file '{stem}'.")
-
-        ws = FileWorkspace(self.cfg.work_dir, files_map[stem])
+        docx_path = self.resolve_file(stem)
+        ws = FileWorkspace(self.cfg.work_dir, docx_path)
         st = ws.load_state()
-        prev_status = st.get("status")
         prev_style = nfc(str((st.get("label") or {}).get("value") or "")).strip()
         new_style = nfc(str(style or "")).strip()
+        prev_ext = st.get("extract") or {}
+        prev_ext_txt = nfc(str(prev_ext.get("text") or "")).strip()
+        prev_ext_words = count_words(prev_ext_txt)
+        prev_ab_txt = nfc(str((st.get("abstract") or {}).get("text") or "")).strip()
+        prev_stale_reason = str(st.get("stale_reason") or "")
+        is_label_stale = (
+            prev_stale_reason.startswith("Nhãn phong cách đã thay đổi")
+            or prev_stale_reason.startswith("Đã gán nhãn phong cách")
+        )
+        is_extract_stale = prev_stale_reason.startswith(_EXTRACT_STALE_PREFIX)
+
         latest_snap = ws.latest_draft_version()
         ref_snap = latest_snap if create_version else None
         ref_ext = copy.deepcopy((ref_snap or st).get("extract") or {})
@@ -190,29 +272,82 @@ class FileService:
             st["extract"]["text"],
             st["abstract"]["text"],
             self.cfg,
+            suspicious_decision=st.get("suspicious_decision"),
         )
         st["checks"] = chk.to_dict()
+        sync_suspicious_state(st, units_data)
         if st["status"] not in (STATUS_APPROVED, STATUS_EXPORTED):
             st["status"] = STATUS_DRAFT if chk.ok else STATUS_PENDING
+
+        new_ext_txt = nfc(str((st.get("extract") or {}).get("text") or "")).strip()
+        new_ext_words = count_words(new_ext_txt)
+        new_ab_txt = nfc(str((st.get("abstract") or {}).get("text") or "")).strip()
+
+        style_changed_now = bool(new_style and prev_style and new_style != prev_style)
+        extract_changed_now = new_ext_txt != prev_ext_txt
+        abstract_changed_now = new_ab_txt != prev_ab_txt
+
+        latest_clean = bool(latest_snap is not None and not (latest_snap.get("stale_steps") or []))
+        baseline_style = nfc(str(((latest_snap or {}).get("label") or {}).get("value") or "")).strip()
+        baseline_ext = (latest_snap or {}).get("extract") or {}
+        baseline_ext_txt = nfc(str(baseline_ext.get("text") or "")).strip()
+        baseline_ext_words = count_words(baseline_ext_txt)
 
         if dismiss_stale:
             st["stale_steps"] = []
             st["stale_reason"] = None
-        elif new_style and prev_style and new_style != prev_style:
-            baseline_style = nfc(str(((latest_snap or {}).get("label") or {}).get("value") or "")).strip()
-            latest_clean = bool(latest_snap is not None and not (latest_snap.get("stale_steps") or []))
+        elif style_changed_now:
             if (
                 latest_clean
                 and new_style == baseline_style
-                and str(st.get("stale_reason") or "").startswith("Nhãn phong cách đã thay đổi")
+                and is_label_stale
+                and new_ext_txt == baseline_ext_txt
             ):
                 st["stale_steps"] = []
                 st["stale_reason"] = None
+            elif (
+                latest_clean
+                and new_style == baseline_style
+                and is_label_stale
+                and new_ext_txt != baseline_ext_txt
+            ):
+                st["stale_steps"] = []
+                if new_ext_txt:
+                    _mark_stale_after(
+                        st,
+                        "extract",
+                        reason=_format_manual_extract_stale_reason(baseline_ext_words, new_ext_words),
+                    )
             else:
                 _mark_stale_after(
                     st,
                     "label",
                     reason=f"Nhãn phong cách đã thay đổi từ '{prev_style}' sang '{new_style}'",
+                )
+        elif extract_changed_now:
+            if (
+                latest_clean
+                and new_ext_txt == baseline_ext_txt
+                and new_style == baseline_style
+                and is_extract_stale
+            ):
+                st["stale_steps"] = []
+                st["stale_reason"] = None
+            elif not new_ext_txt:
+                if is_extract_stale:
+                    st["stale_steps"] = []
+                    st["stale_reason"] = None
+            elif is_label_stale and "extract" in (st.get("stale_steps") or []) and not create_version:
+                pass
+            else:
+                if prev_ext_words == 0 and not (st.get("stale_steps") or []) and latest_clean and baseline_ext_words > 0:
+                    base_words = baseline_ext_words
+                else:
+                    base_words = _extract_stale_base_words(prev_stale_reason, prev_ext_words)
+                _mark_stale_after(
+                    st,
+                    "extract",
+                    reason=_format_manual_extract_stale_reason(base_words, new_ext_words),
                 )
 
         if create_version and st.get("stale_steps"):
@@ -221,15 +356,27 @@ class FileService:
             ref_ext_txt = nfc(str(ref_ext.get("text") or "")).strip()
             cur_ext_sel = _normalize_selections_sig((st.get("extract") or {}).get("selections"))
             ref_ext_sel = _normalize_selections_sig(ref_ext.get("selections"))
-            if "extract" in stale and (cur_ext_txt != ref_ext_txt or cur_ext_sel != ref_ext_sel):
+            if (
+                "extract" in stale
+                and not style_changed_now
+                and (cur_ext_txt != ref_ext_txt or cur_ext_sel != ref_ext_sel)
+            ):
                 stale.remove("extract")
             cur_ab_txt = nfc(str((st.get("abstract") or {}).get("text") or "")).strip()
             ref_ab_txt = nfc(str(ref_ab.get("text") or "")).strip()
-            if "abstract" in stale and cur_ab_txt != ref_ab_txt:
+            abstract_resolved = False
+            if (
+                "abstract" in stale
+                and not (extract_changed_now and not abstract_changed_now)
+                and cur_ab_txt != ref_ab_txt
+            ):
                 stale.remove("abstract")
+                abstract_resolved = True
             st["stale_steps"] = stale
             if not stale:
                 st["stale_reason"] = None
+            elif abstract_resolved and stale == ["judge"]:
+                st["stale_reason"] = "Bản biên soạn vừa được chỉnh sửa"
 
         if create_version:
             ver = ws.save_draft_version(
@@ -243,16 +390,16 @@ class FileService:
             saved_new_version = False
 
         ws.save_state(st)
-        if saved_new_version or st.get("status") != prev_status:
-            write_reports(self.cfg)
-        prev_snap = ws.find_previous_version(st)
+        versions = ws.list_draft_versions()
+        latest_after = versions[0] if versions else None
+        prev_snap = ws.find_previous_version(st, versions=versions)
         return {
             "version": ver,
             "saved_new_version": saved_new_version,
-            "has_unsaved_changes": ws.differs_from_latest_version(st),
+            "has_unsaved_changes": ws.differs_from_latest_version(st, latest=latest_after),
             "previous_version": prev_snap.get("version") if prev_snap else None,
             "state": st,
-            "versions": ws.list_draft_versions(),
+            "versions": versions,
             "checks": chk.to_dict(),
         }
 
@@ -264,10 +411,7 @@ class FileService:
         current_draft: dict | None = None,
     ) -> dict:
         """Khôi phục một phiên bản nháp từ lịch sử (hoặc lùi về version trước nếu version=None)."""
-        files_map = self.resolve_files()
-        if stem not in files_map:
-            raise FileNotFoundError(f"Không tìm thấy file '{stem}'.")
-        docx_path = files_map[stem]
+        docx_path = self.resolve_file(stem)
         ws = FileWorkspace(self.cfg.work_dir, docx_path)
         st = ws.load_state()
         units_data = ws.load_units()
@@ -370,15 +514,15 @@ class FileService:
             restored_from=target_ver,
         )
         ws.save_state(st)
-        write_reports(self.cfg)
-        prev_after = ws.find_previous_version(st)
+        versions = ws.list_draft_versions()
+        prev_after = ws.find_previous_version(st, versions=versions)
         return {
             "version": new_ver,
             "restored_from": target_ver,
             "has_unsaved_changes": False,
             "previous_version": prev_after.get("version") if prev_after else None,
             "state": st,
-            "versions": ws.list_draft_versions(),
+            "versions": versions,
         }
 
     def approve_and_export(
@@ -391,10 +535,7 @@ class FileService:
         allow_overwrite: bool = True,
     ) -> dict:
         """Duyệt bài và xuất file docx vào thư mục output_dir."""
-        files_map = self.resolve_files()
-        if stem not in files_map:
-            raise FileNotFoundError(f"Không tìm thấy file '{stem}'.")
-        docx_path = files_map[stem]
+        docx_path = self.resolve_file(stem)
         ws = FileWorkspace(self.cfg.work_dir, docx_path)
         st = ws.load_state()
         units_data = ws.load_units() or step_inspect(ws, self.cfg, st)
@@ -404,7 +545,14 @@ class FileService:
         abstract = nfc(abstract)
 
         self._apply_draft_fields(st, units_data, style, extract, abstract, cfg=self.cfg)
-        chk = run_checks(units_data, style, extract, abstract, self.cfg)
+        chk = run_checks(
+            units_data,
+            style,
+            extract,
+            abstract,
+            self.cfg,
+            suspicious_decision=st.get("suspicious_decision"),
+        )
         st["checks"] = chk.to_dict()
 
         if not chk.ok:
@@ -452,13 +600,13 @@ class FileService:
             )
         ws.save_state(st)
         mem = record_approved_sample(self.cfg.work_dir, units_data, st, style, extract, abstract)
-        write_reports(self.cfg)
-        prev_snap = ws.find_previous_version(st)
+        versions = ws.list_draft_versions()
+        prev_snap = ws.find_previous_version(st, versions=versions)
         return {
             "ok": True,
             "fill": fill_info,
             "state": st,
-            "versions": ws.list_draft_versions(),
+            "versions": versions,
             "has_unsaved_changes": False,
             "previous_version": prev_snap.get("version") if prev_snap else None,
             "learned_count": mem.get("total_approved_learned", 0),
@@ -498,7 +646,14 @@ class FileService:
             style = (st.get("label") or {}).get("value", "")
             extract = (st.get("extract") or {}).get("text", "")
             abstract = (st.get("abstract") or {}).get("text", "")
-            chk = run_checks(units_data, style, extract, abstract, self.cfg)
+            chk = run_checks(
+                units_data,
+                style,
+                extract,
+                abstract,
+                self.cfg,
+                suspicious_decision=st.get("suspicious_decision"),
+            )
             if not chk.ok:
                 failed += 1
                 details.append({"file": docx_path.name, "status": "blocked", "errors": len(chk.errors)})
@@ -523,7 +678,6 @@ class FileService:
                 failed += 1
                 details.append({"file": docx_path.name, "status": "error", "error": str(exc)})
 
-        write_reports(self.cfg)
         return {
             "exported": exported,
             "skipped": skipped,
@@ -560,7 +714,6 @@ class FileService:
                 shutil.rmtree(work_sub, ignore_errors=True)
             deleted.append(f"{stem}.docx")
 
-        write_reports(self.cfg)
         return deleted
 
     def get_status_rows(self) -> list[dict]:
@@ -574,10 +727,7 @@ class FileService:
 
     def get_file_detail(self, stem: str) -> dict:
         """Lấy chi tiết state, units (kèm kiểm tra cơ học mới nhất) và danh sách phiên bản của một file."""
-        files_map = self.resolve_files()
-        if stem not in files_map:
-            raise FileNotFoundError(f"Không tìm thấy file '{stem}'.")
-        docx_path = files_map[stem]
+        docx_path = self.resolve_file(stem)
         ws, st, units_data = self.inspect_file(docx_path)
         sync_manual_label_metadata(st, (st.get("label") or {}).get("value", ""), self.cfg)
         if units_data:
@@ -587,8 +737,10 @@ class FileService:
                 st.get("extract", {}).get("text", ""),
                 st.get("abstract", {}).get("text", ""),
                 self.cfg,
+                suspicious_decision=st.get("suspicious_decision"),
             )
             st["checks"] = chk.to_dict()
+        sync_suspicious_state(st, units_data)
         step_models = infer_step_models_from_logs(ws, st)
         for step_name, m_name in step_models.items():
             if step_name == "label" and isinstance(st.get("label"), dict) and st["label"].get("manual_edited"):
@@ -599,31 +751,145 @@ class FileService:
             inferred = _infer_model_from_logs(ws, st)
             if inferred:
                 st["model_used"] = inferred
-        prev_snap = ws.find_previous_version(st)
+        versions = ws.list_draft_versions()
+        latest_snap = versions[0] if versions else None
+        prev_snap = ws.find_previous_version(st, versions=versions)
         return {
             "state": st,
             "units": units_data,
-            "versions": ws.list_draft_versions(),
-            "has_unsaved_changes": ws.differs_from_latest_version(st),
+            "versions": versions,
+            "has_unsaved_changes": ws.differs_from_latest_version(st, latest=latest_snap),
             "previous_version": prev_snap.get("version") if prev_snap else None,
         }
 
     def get_file_versions(self, stem: str) -> dict:
         """Lấy danh sách phiên bản lịch sử và gợi ý rollback của một file."""
-        files_map = self.resolve_files()
-        if stem not in files_map:
-            raise FileNotFoundError(f"Không tìm thấy file '{stem}'.")
-        ws = FileWorkspace(self.cfg.work_dir, files_map[stem])
+        docx_path = self.resolve_file(stem)
+        ws = FileWorkspace(self.cfg.work_dir, docx_path)
         st = ws.load_state()
-        prev_snap = ws.find_previous_version(st)
+        versions = ws.list_draft_versions()
+        latest_snap = versions[0] if versions else None
+        prev_snap = ws.find_previous_version(st, versions=versions)
         return {
             "stem": stem,
             "file": st.get("file") or f"{stem}.docx",
             "current_version": int(st.get("current_version") or 0),
-            "has_unsaved_changes": ws.differs_from_latest_version(st),
+            "has_unsaved_changes": ws.differs_from_latest_version(st, latest=latest_snap),
             "previous_version": prev_snap.get("version") if prev_snap else None,
-            "versions": ws.list_draft_versions(),
+            "versions": versions,
         }
+
+    def set_suspicious_decision(self, stem: str, decision: str) -> dict:
+        """Ghi nhận quyết định của người dùng với file nghi hủy ('valid', 'invalid', hoặc '' để xem xét lại)."""
+        raw = nfc(str(decision or "")).strip().lower()
+        if raw in ("", "reset", "pending"):
+            clean_dec = SUSPICIOUS_DECISION_PENDING
+        elif raw in (SUSPICIOUS_DECISION_VALID, SUSPICIOUS_DECISION_INVALID):
+            clean_dec = raw
+        else:
+            raise ValueError(
+                f"Quyết định không hợp lệ: {decision!r}. Chỉ nhận 'valid', 'invalid' hoặc ''."
+            )
+
+        docx_path = self.resolve_file(stem)
+        ws, st, units_data = self.inspect_file(docx_path)
+        susp_info = sync_suspicious_state(st, units_data)
+        st["suspicious_decision"] = clean_dec
+        st["suspicious_decided_at"] = now_iso() if clean_dec else None
+        if units_data:
+            chk = run_checks(
+                units_data,
+                (st.get("label") or {}).get("value", ""),
+                (st.get("extract") or {}).get("text", ""),
+                (st.get("abstract") or {}).get("text", ""),
+                self.cfg,
+                suspicious_decision=clean_dec,
+            )
+            st["checks"] = chk.to_dict()
+        ws.save_state(st)
+        detail = self.get_file_detail(stem)
+        return {
+            "ok": True,
+            "stem": stem,
+            "suspicious_decision": detail["state"].get("suspicious_decision", ""),
+            "is_suspicious": susp_info["is_suspicious"],
+            "suspicious_reasons": susp_info["suspicious_reasons"],
+            "state": detail["state"],
+            "units": detail["units"],
+            "versions": detail["versions"],
+        }
+
+    def cleanup_orphaned_running_states(
+        self,
+        *,
+        active_stems: set[str] | list[str] | None = None,
+        server_started_epoch: float | None = None,
+    ) -> dict:
+        """Dọn dẹp trạng thái `current_step` và các bản ghi log `in_progress=True` bị mồ côi
+        từ phiên web server cũ (ví dụ khi chạy `khoi_dong.bat` mở server mới đè lên server cũ đang chạy AI)."""
+        import time
+
+        active_set = set(active_stems or ())
+        now_ts = time.time()
+        cleaned_states: list[str] = []
+        cleaned_logs: list[str] = []
+
+        if not self.cfg.work_dir.exists():
+            return {"cleaned_states": cleaned_states, "cleaned_logs": cleaned_logs}
+
+        for d in sorted(self.cfg.work_dir.iterdir()):
+            if not d.is_dir():
+                continue
+            stem = d.name
+            is_active = stem in active_set
+
+            state_path = d / "state.json"
+            if not is_active and state_path.exists():
+                st = read_json(state_path)
+                if isinstance(st, dict) and st.get("current_step"):
+                    st["current_step"] = None
+                    try:
+                        write_json_atomic(state_path, st)
+                        cleaned_states.append(stem)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            logs_dir = d / "logs"
+            if not logs_dir.exists():
+                continue
+            log_files = [
+                lp for lp in sorted(logs_dir.glob("*.json"))
+                if not lp.name.startswith(".") and not lp.name.endswith(".tmp")
+            ]
+            for lp in log_files[-10:]:
+                rec = read_json(lp)
+                if not isinstance(rec, dict) or not rec.get("in_progress"):
+                    continue
+                try:
+                    started_epoch = float(rec.get("started_epoch") or 0.0)
+                except (TypeError, ValueError):
+                    started_epoch = 0.0
+                started_before_server = (
+                    server_started_epoch is not None
+                    and (started_epoch <= 0 or started_epoch < server_started_epoch)
+                )
+                if started_before_server or not is_active:
+                    elapsed = round(max(0.0, now_ts - started_epoch), 1) if started_epoch > 0 else 0.0
+                    rec["in_progress"] = False
+                    rec["phase"] = "done"
+                    if str(rec.get("status") or "") in ("", "running", "waiting", "in_progress", "queued"):
+                        rec["status"] = "error"
+                    if not rec.get("duration_s"):
+                        rec["duration_s"] = elapsed
+                    if not rec.get("error"):
+                        rec["error"] = "Quá thời gian chờ hoặc tiến trình cũ đã kết thúc"
+                    try:
+                        write_json_atomic(lp, rec)
+                        cleaned_logs.append(f"{stem}/{lp.name}")
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        return {"cleaned_states": cleaned_states, "cleaned_logs": cleaned_logs}
 
     def get_file_logs(
         self,
@@ -679,14 +945,23 @@ class FileService:
                     in_prog = bool(d.get("in_progress", False))
                     started_epoch = float(d.get("started_epoch") or 0.0)
                     dur = d.get("duration_s", 0)
-                    if in_prog and started_epoch > 0:
-                        elapsed = round(max(0.0, now_ts - started_epoch), 1)
-                        dur = elapsed
+                    if in_prog:
+                        elapsed = round(max(0.0, now_ts - started_epoch), 1) if started_epoch > 0 else 0.0
+                        if started_epoch > 0:
+                            dur = elapsed
                         started_before_server = (
                             server_started_epoch is not None
-                            and started_epoch < (server_started_epoch - 1.0)
+                            and (started_epoch <= 0 or started_epoch < server_started_epoch)
                         )
-                        actively_in_current_server = is_running and not started_before_server
+                        not_running_in_server = (
+                            server_started_epoch is not None
+                            and not is_running
+                        )
+                        actively_in_current_server = (
+                            is_running
+                            and not started_before_server
+                            and started_epoch > 0
+                        )
                         if not actively_in_current_server:
                             model_name = str(d.get("model") or "")
                             logged_timeout = d.get("timeout_s")
@@ -710,12 +985,52 @@ class FileService:
                             wait_s_val = float(d.get("wait_s") or 0.0)
                             # Ngưỡng phát hiện log treo phải lớn hơn timeout thực tế của model (+30s đệm)
                             # cộng thời gian chờ giãn cách RPM để tránh báo lỗi giả khi API vẫn đang chạy;
-                            # nếu file đang chạy lại trong server hiện tại mà gặp log có từ trước khi server khởi động -> chắc chắn log cũ đã chết.
+                            # nếu log có từ trước khi server hiện tại khởi động hoặc file hiện không nằm trong
+                            # danh sách luồng đang chạy của server -> chắc chắn tiến trình cũ đã kết thúc.
                             stale_after_s = max(180.0, model_timeout + wait_s_val + 30.0, wait_s_val + 60.0)
-                            if elapsed > stale_after_s or (is_running and started_before_server):
+                            if (
+                                started_before_server
+                                or not_running_in_server
+                                or started_epoch <= 0
+                                or elapsed > stale_after_s
+                            ):
                                 in_prog = False
                                 if not d.get("error"):
                                     d["error"] = "Quá thời gian chờ hoặc tiến trình cũ đã kết thúc"
+                                if server_started_epoch is not None:
+                                    d["in_progress"] = False
+                                    d["phase"] = "done"
+                                    if str(d.get("status") or "") in ("", "running", "waiting", "in_progress", "queued"):
+                                        d["status"] = "error"
+                                    d["duration_s"] = dur
+                                    try:
+                                        write_json_atomic(lp, d)
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                    act_str = str(d.get("action") or "")
+                    err_str = str(d.get("error") or "")
+                    err_low = err_str.lower()
+                    rate_limit_kind = str(d.get("rate_limit_kind") or "")
+                    if not rate_limit_kind:
+                        if act_str == "mark_exhausted_rpd" and _is_regional_rpm_429(err_low) and _is_zero_quota_limit_token(err_low):
+                            rate_limit_kind = "zero_quota_regional"
+                        elif act_str == "cooldown_regional_rpm" or _is_regional_rpm_429(err_low):
+                            rate_limit_kind = "regional_rpm"
+                        elif act_str == "backoff_payload_qps" or _is_payload_qps_429(err_low):
+                            rate_limit_kind = "payload_qps"
+                        elif act_str in ("cooldown_bg_overload", "next_key_bg_overload") or _is_transient_processing_429(err_low):
+                            rate_limit_kind = "bg_processing_429"
+                        elif act_str == "mark_exhausted_rpd" or (
+                            "429" in err_low
+                            and any(t in err_low for t in ("per day", "requests per day", "requestsperday", "daily", "rpd"))
+                        ):
+                            rate_limit_kind = "daily_rpd"
+                        elif (
+                            act_str in ("cooldown_rpm", "cooldown_429_strike", "cooldown_project_quota")
+                            or "429" in err_low
+                            or "resource_exhausted" in err_low
+                        ):
+                            rate_limit_kind = "rpm"
                     items.append({
                         "filename": lp.name,
                         "started_at": d.get("started_at", ""),
@@ -727,51 +1042,70 @@ class FileService:
                         "key_label": d.get("key_label", ""),
                         "in_progress": in_prog,
                         "status": d.get("status", ""),
-                        "action": d.get("action", ""),
+                        "action": act_str,
+                        "rate_limit_kind": rate_limit_kind,
+                        "strikes_429": d.get("strikes_429"),
                         "phase": d.get("phase", ""),
                         "background": bool(d.get("background", False)),
                         "wait_s": d.get("wait_s", 0),
+                        "wait_reason": d.get("wait_reason", ""),
                         "duration_s": dur,
                         "usage": d.get("usage") or {},
-                        "error": d.get("error", ""),
+                        "error": err_str,
                         "response_text": d.get("response_text", ""),
                         "prompt": d.get("prompt", ""),
                     })
                 except Exception:  # noqa: BLE001
                     pass
             items.reverse()  # Mới nhất lên đầu
+
+        has_live_log = any(bool(it.get("in_progress")) for it in items)
+        raw_cur_step = st.get("current_step") or ""
+        if server_started_epoch is not None and not is_running and raw_cur_step:
+            st["current_step"] = None
+            raw_cur_step = ""
+            try:
+                write_json_atomic(ws.state_path, st)
+            except Exception:  # noqa: BLE001
+                pass
+        eff_cur_step = raw_cur_step if (is_running or (server_started_epoch is None and has_live_log)) else ""
         return {
             "stem": stem,
             "file": st.get("file") or f"{stem}.docx",
             "status": st.get("status", ""),
             "status_vi": st.get("status_vi", ""),
-            "current_step": st.get("current_step") or "",
+            "current_step": eff_cur_step,
             "logs": items,
             "log_dir": str(ws.logs_dir),
         }
 
     def check_content(self, stem: str, style: str, extract: str, abstract: str) -> dict:
         """Kiểm tra cơ học tức thì cho nội dung nhãn / trích chọn / biên soạn của một file."""
-        files_map = self.resolve_files()
-        if stem not in files_map:
-            raise FileNotFoundError(f"Không tìm thấy file '{stem}'.")
-        ws = self.get_workspace(files_map[stem])
+        docx_path = self.resolve_file(stem)
+        ws = self.get_workspace(docx_path)
+        st = ws.load_state()
         units_data = ws.load_units()
         if not units_data:
             raise ValueError("File chưa được inspect.")
         if "total_words" in (units_data.get("budget") or {}):
             units_data["budget"] = compute_budget(units_data["budget"]["total_words"], self.cfg)
-        chk = run_checks(units_data, style, extract, abstract, self.cfg)
+        chk = run_checks(
+            units_data,
+            style,
+            extract,
+            abstract,
+            self.cfg,
+            suspicious_decision=st.get("suspicious_decision"),
+        )
         return {"checks": chk.to_dict()}
 
     def assemble_extract_from_selections(
         self, stem: str, selections: dict, style: str = "", abstract: str = ""
     ) -> dict:
         """Ghép bản trích chọn từ danh sách ID đơn vị được chọn và chạy kiểm tra cơ học."""
-        files_map = self.resolve_files()
-        if stem not in files_map:
-            raise FileNotFoundError(f"Không tìm thấy file '{stem}'.")
-        ws = self.get_workspace(files_map[stem])
+        docx_path = self.resolve_file(stem)
+        ws = self.get_workspace(docx_path)
+        st = ws.load_state()
         units_data = ws.load_units()
         if not units_data:
             raise ValueError("File chưa được inspect.")
@@ -779,7 +1113,14 @@ class FileService:
             units_data["budget"] = compute_budget(units_data["budget"]["total_words"], self.cfg)
         sel_clean, id_errors = normalize_selections(units_data, selections)
         text, per_doc_words = assemble_extract(units_data, sel_clean)
-        chk = run_checks(units_data, style, text, abstract, self.cfg)
+        chk = run_checks(
+            units_data,
+            style,
+            text,
+            abstract,
+            self.cfg,
+            suspicious_decision=st.get("suspicious_decision"),
+        )
         return {
             "extract": text,
             "selections": {str(k): v for k, v in sel_clean.items()},

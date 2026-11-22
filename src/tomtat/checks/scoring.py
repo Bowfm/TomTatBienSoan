@@ -91,13 +91,20 @@ def estimate_bartscore(src_plain: str, extract: str, abstract: str, missing_nums
     return round(score, 2)
 
 
-def estimate_geval_heuristic(res: CheckResult, bart_est: float, rouge2_est: float) -> float:
-    """Ước lượng nhanh điểm G-Eval (thang 1.00 - 5.00, ngưỡng >= 4.25) khi chưa có điểm chấm từ LLM."""
+def estimate_geval_heuristic(res: CheckResult, bart_est: float, rouge2_est: float = 40.0) -> float:
+    """Ước lượng nhanh điểm G-Eval (thang 1.00 - 5.00, ngưỡng >= 4.25) khi chưa có điểm chấm từ LLM.
+
+    Chỉ trừ điểm theo các lỗi/cảnh báo thuộc chính bản biên soạn (`target == "abstract"`) và BARTScore,
+    tuyệt đối không để lỗi ở bước trích chọn (`compress_high`, `rouge2_low`, `suspicious_file`...)
+    kéo tụt `geval_est` và ép bước biên soạn phải chạy lại vô ích.
+    """
     if not res.metrics.get("abstract_words"):
         return 0.0
     score = 4.65
     for iss in res.issues:
         if iss.code in ("rouge2_low", "bartscore_low", "geval_low"):
+            continue
+        if iss.target != "abstract":
             continue
         if iss.level == ERROR:
             score -= 0.45
@@ -105,6 +112,4 @@ def estimate_geval_heuristic(res: CheckResult, bart_est: float, rouge2_est: floa
             score -= 0.15
     if bart_est < -2.56:
         score -= min(0.8, (-2.56 - bart_est) * 0.6)
-    if rouge2_est < 33.0:
-        score -= min(0.5, (33.0 - rouge2_est) * 0.02)
     return round(max(1.0, min(5.0, score)), 2)

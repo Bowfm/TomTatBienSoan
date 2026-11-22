@@ -83,6 +83,10 @@ class FileState(TypedDict, total=False):
     output_path: str | None
     model_used: str | None
     current_step: str | None
+    is_suspicious: bool
+    suspicious_reasons: list[str]
+    suspicious_decision: str
+    suspicious_decided_at: str | None
 
 
 # ---------------------------------------------------------------- units.json

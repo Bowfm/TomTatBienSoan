@@ -6,7 +6,15 @@ from pathlib import Path
 import threading
 
 from . import STYLES
-from .checks import estimate_rouge2, needs_retry, quality_key, retry_feedback, run_checks
+from .checks import (
+    estimate_rouge2,
+    needs_retry,
+    quality_key,
+    retry_feedback,
+    run_checks,
+    resolve_suspicious_status,
+    sync_suspicious_state,
+)
 from .docx_io import DocxError
 from .llm import (
     BaseClient,
@@ -33,10 +41,13 @@ from .state import (
 from .textutil import configure as configure_textutil, count_words, nfc
 from .units import (
     abstract_targets,
+    annotated_source_text,
     assemble_extract,
     inspect_docx,
     normalize_selections,
     source_text,
+    source_text_for_label,
+    trim_extract_selections,
     units_listing,
 )
 
@@ -249,6 +260,7 @@ def step_inspect(ws: FileWorkspace, cfg: dict, st: FileState) -> UnitsData:
         )
     for note in units_data["layout"].get("notes") or []:
         _add_flag(st, note)
+    sync_suspicious_state(st, units_data)
     ws.save_state(st)
     return units_data
 
@@ -260,7 +272,7 @@ def step_label(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
     prompt = renderer.render(
         "label.md",
         docs=units_data["docs"],
-        source_text=source_text(units_data),
+        source_text=source_text_for_label(units_data),
         learned_label_memory=format_label_memory(ws.dir.parent),
     )
     res = client.generate_json(
@@ -324,7 +336,7 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                  renderer: PromptRenderer, cfg: dict, st: FileState) -> None:
     ext_cfg = cfg["extract"]
     g_cfg = cfg["grading"]
-    max_attempts = int(ext_cfg.get("max_attempts", 3))
+    max_attempts = int(ext_cfg.get("max_attempts", 2))
     from .units import compute_budget
     total = units_data["budget"]["total_words"]
     budget = compute_budget(total, cfg)
@@ -357,10 +369,26 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         sel_map, id_errors = normalize_selections(units_data, res.data.get("selections") or [])
         text, per_doc_words = assemble_extract(units_data, sel_map)
         n_ext = count_words(text)
+        trimmed_local = False
+        if n_ext > budget["extract_max"] and sel_map:
+            sel_map, trimmed_local = trim_extract_selections(
+                units_data,
+                sel_map,
+                max_words=budget["extract_max"],
+                target_words=budget["extract_target_high"],
+                min_words=budget["extract_min"],
+            )
+            if trimmed_local:
+                text, per_doc_words = assemble_extract(units_data, sel_map)
+                n_ext = count_words(text)
+
         ratio = n_ext / total if total else 0.0
         r2_est = estimate_rouge2(units_data, text)
         r2_min = float(g_cfg.get("rouge2_min", 0.33)) * 100.0
         note = nfc(res.data.get("note", "")).strip()
+        if trimmed_local:
+            trim_tag = f"[Tự động cắt tỉa cục bộ về {n_ext}/{total} từ ({ratio:.1%}) để đạt ngưỡng ≤ 50%]"
+            note = f"{note} {trim_tag}".strip() if note else trim_tag
 
         candidate = {
             "selections": {str(k): v for k, v in sel_map.items()},
@@ -371,6 +399,7 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             "rouge2_est": r2_est,
             "note": note,
             "attempts": attempt,
+            "trimmed_local": trimmed_local,
             "custom_edited": False,
             "model_used": res.model,
         }
@@ -384,7 +413,7 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             best = candidate
             best_dist = dist
 
-        # Kiểm tra xem có cần thử lại không
+        # Chỉ thử lại khi vi phạm ngưỡng CỨNG (không đốt thêm RPD nếu đã nằm trong 10%–50% hợp lệ)
         problems = list(id_errors)
         if r2_est < r2_min:
             problems.append(
@@ -405,13 +434,6 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                 f"{g_cfg['compress_max']:.0%} ({budget['extract_max']} từ). Hãy BỚT các câu phụ khoảng "
                 f"{max(cut, n_ext - budget['extract_max'])} từ để đưa về khoảng {budget['extract_target_mid']} từ."
             )
-        elif ratio < ext_cfg["target_low"] or ratio > ext_cfg["target_high"]:
-            delta = budget["extract_target_mid"] - n_ext
-            action = f"chọn thêm khoảng {delta} từ" if delta > 0 else f"bớt khoảng {-delta} từ"
-            problems.append(
-                f"Tỉ lệ trích chọn hiện là {n_ext}/{total} từ ({ratio:.1%}), nằm ngoài khoảng an toàn "
-                f"{ext_cfg['target_low']:.0%}-{ext_cfg['target_high']:.0%} ({budget['extract_target_low']}-{budget['extract_target_high']} từ). Hãy {action}."
-            )
         if len(units_data["docs"]) > 1:
             missing_docs = [d["n"] for d in units_data["docs"] if not sel_map.get(d["n"])]
             if missing_docs:
@@ -431,6 +453,33 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
 
 # ------------------------------------------------------------------ Bước 3: abstract
 
+def _build_compress_info(candidate_text: str, n_ext: int, targets: dict) -> dict:
+    """Tính thông số nén định lượng cho chế độ rút gọn trực tiếp khi bản biên soạn vượt trần B/T."""
+    prev_w = count_words(candidate_text)
+    short_max = int(targets.get("short_max") or 0)
+    short_low = int(targets.get("short_low") or 0)
+    short_high = int(targets.get("short_high") or short_max)
+    goal_low = max(round(n_ext * 0.44), short_low - round(n_ext * 0.04)) if n_ext else short_low
+    goal_high = min(short_high, round(n_ext * 0.56)) if n_ext else short_high
+    if goal_high < goal_low:
+        goal_low = min(short_low, goal_high)
+    goal_mid = max(1, (goal_low + goal_high) // 2)
+    cut_pct = max(20, min(65, round((1.0 - (goal_mid / prev_w)) * 100))) if prev_w > 0 else 30
+    non_empty_lines = [ln for ln in candidate_text.splitlines() if ln.strip()]
+    line_count = max(1, len(non_empty_lines))
+    avg_w = max(1, round(prev_w / line_count))
+    return {
+        "prev_words": prev_w,
+        "prev_pct": f"{(prev_w / n_ext * 100.0):.1f}" if n_ext else "0.0",
+        "excess_words": max(0, prev_w - short_max),
+        "goal_low": goal_low,
+        "goal_high": goal_high,
+        "cut_pct": cut_pct,
+        "line_count": line_count,
+        "avg_words_per_line": avg_w,
+    }
+
+
 def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseClient,
                             renderer: PromptRenderer, cfg: dict, st: dict,
                             extra_errors: list[str] | None = None,
@@ -445,15 +494,80 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
         if targets["direction"] == "shorter"
         else targets["long_target"]
     )
-    limit_attempts = max_attempts or int(abs_cfg.get("max_attempts", 3))
-    prev_abstract = st.get("abstract", {}).get("text", "") if extra_errors else ""
+    limit_attempts = max_attempts or int(abs_cfg.get("max_attempts", 2))
+    raw_prev_abstract = st.get("abstract", {}).get("text", "") if extra_errors else ""
     retry_errs = list(extra_errors or [])
+
+    def _select_prev_abstract(
+        candidate_text: str,
+        errs: list[str],
+        chk_obj=None,
+    ) -> tuple[str, list[str], bool, dict | None]:
+        """Chọn chiến lược retry tối ưu theo độ dài và chất lượng bám nguồn của bản nháp trước.
+
+        - Nếu bản nháp quá dài (> 90% T): bỏ bản nháp cũ để tránh phình prompt và yêu cầu viết lại ngắn gọn từ đầu.
+        - Nếu bản nháp vượt trần 70% nhưng <= 90% T và bám nguồn tốt (không có `bartscore_low`):
+          bật chế độ `compress_only=True` (chỉ gửi bản nháp để nén trực tiếp, KHÔNG gửi lại cả bài gốc hàng vạn ký tự
+          vốn hay kéo model diễn giải phình thêm ở lần thử sau).
+        """
+        if not candidate_text:
+            return "", errs, False, None
+        prev_w = count_words(candidate_text)
+        err_codes = {i.code for i in chk_obj.errors} if chk_obj is not None else set()
+        warn_codes = {i.code for i in chk_obj.warnings} if chk_obj is not None else set()
+        if n_ext > 0 and (prev_w / n_ext) > 0.90:
+            extra_note = (
+                f"Bản nháp trước dài quá mức cho phép ({prev_w} tiếng = {prev_w / n_ext:.0%} bản trích chọn; "
+                f"lưu ý hệ thống đếm theo từng TIẾNG tách bằng khoảng trắng nên bạn thường ước lượng thấp hơn thực tế ~40–50%). "
+                f"Hãy BỎ bản nháp cũ và VIẾT LẠI NGẮN GỌN TỪ ĐẦU, gom nhóm mạnh các ý/danh mục/bài thuốc tương đồng "
+                f"để gói gọn trong khoảng {targets['short_low']}-{targets['short_high']} tiếng "
+                f"(tuyệt đối không vượt {targets['short_max']} tiếng)."
+            )
+            return "", [*errs, extra_note], False, None
+        ratio_over = (
+            ("ratio" in err_codes)
+            or (n_ext > 0 and prev_w > targets["short_max"])
+        )
+        well_grounded = ("bartscore_low" not in err_codes) and ("low_coverage" not in warn_codes)
+        if ratio_over and well_grounded:
+            c_info = _build_compress_info(candidate_text, n_ext, targets)
+            non_ratio_errs = [e for e in errs if "vượt " not in e and "G-Eval ước lượng" not in e]
+            return candidate_text, non_ratio_errs, True, c_info
+        return candidate_text, errs, False, None
+
+    prev_abstract, retry_errs, compress_only, compress_info = _select_prev_abstract(
+        raw_prev_abstract, retry_errs, chk_obj=None
+    )
+
+    merged_source = annotated_source_text(
+        units_data,
+        (st.get("extract") or {}).get("selections"),
+        extract_text=extract_text,
+    )
+    raw_ai_abs = nfc(units_data.get("ai_abstract", "")).strip()
+    # Bỏ gợi ý biên soạn cũ nếu nó tự thân dài quá ngưỡng 70% để tránh phình prompt & làm mỏ neo sai độ dài
+    ai_abs_for_prompt = (
+        raw_ai_abs
+        if raw_ai_abs and (targets["short_max"] <= 0 or count_words(raw_ai_abs) <= targets["short_max"])
+        else ""
+    )
 
     best_candidate = None
     best_check = None
     best_key = (999, 999, 999999.0)
+    from .checks import clean_abstract_text
 
-    for attempt in range(1, limit_attempts + 1):
+    n_docs = len(units_data.get("docs", []))
+    src_plain = nfc(" ".join(u["text"] for d in units_data.get("docs", []) for u in d.get("units", [])))
+
+    def _run_one_attempt(
+        attempt_idx: int,
+        cur_prev: str,
+        cur_errs: list[str],
+        cur_compress_only: bool,
+        cur_compress_info: dict | None,
+    ):
+        nonlocal best_candidate, best_check, best_key
         check_not_cancelled()
         prompt = renderer.render(
             "abstract.md",
@@ -464,12 +578,15 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
             targets=targets,
             ratio_limit=abs_cfg["ratio_limit"],
             style_guide=renderer.style_guide(style),
-            retry_errors=retry_errs,
-            previous_abstract=prev_abstract,
+            retry_errors=cur_errs,
+            previous_abstract=cur_prev,
+            compress_only=cur_compress_only,
+            compress_info=cur_compress_info,
             learned_style_memory=format_style_memory(ws.dir.parent, style),
             query=units_data.get("query", ""),
-            ai_abstract=units_data.get("ai_abstract", ""),
+            ai_abstract=ai_abs_for_prompt,
             source_text=source_text(units_data),
+            merged_source=merged_source,
         )
         res = client.generate_json(
             "abstract",
@@ -477,20 +594,23 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
             prompt,
             ABSTRACT_SCHEMA,
             log_dir=ws.logs_dir,
-            attempt=attempt,
+            attempt=attempt_idx,
             context={"data": units_data, "extract": extract_text, "targets": targets, "style": style},
         )
-        from .checks import clean_abstract_text
-
-        n_docs = len(units_data.get("docs", []))
-        src_plain = nfc(" ".join(u["text"] for d in units_data.get("docs", []) for u in d.get("units", [])))
         abs_text = clean_abstract_text(
             res.data.get("abstract", ""),
             n_docs=n_docs,
             preserve_source=src_plain,
         )
         note = nfc(res.data.get("note", "")).strip()
-        chk = run_checks(units_data, style, extract_text, abs_text, cfg)
+        chk = run_checks(
+            units_data,
+            style,
+            extract_text,
+            abs_text,
+            cfg,
+            suspicious_decision=st.get("suspicious_decision"),
+        )
         key = quality_key(chk, target_mid)
         if key < best_key:
             best_key = key
@@ -499,13 +619,63 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
                 "text": abs_text,
                 "words": count_words(abs_text),
                 "note": note,
-                "attempts": st.get("abstract", {}).get("attempts", 0) + attempt,
+                "attempts": st.get("abstract", {}).get("attempts", 0) + attempt_idx,
                 "model_used": res.model,
             }
+        return abs_text, chk
+
+    last_was_compress_only = False
+    prev_attempt_words: int | None = None
+    last_attempt_words: int | None = None
+    for attempt in range(1, limit_attempts + 1):
+        last_was_compress_only = bool(compress_only)
+        abs_text, chk = _run_one_attempt(attempt, prev_abstract, retry_errs, compress_only, compress_info)
+        prev_attempt_words = last_attempt_words
+        last_attempt_words = count_words(abs_text)
         if not needs_retry(chk, cfg, target="abstract"):
             break
-        retry_errs = retry_feedback(chk, cfg, target="abstract")
-        prev_abstract = abs_text
+        next_errs = retry_feedback(chk, cfg, target="abstract")
+        prev_abstract, retry_errs, compress_only, compress_info = _select_prev_abstract(
+            abs_text, next_errs, chk_obj=chk
+        )
+
+    # Nhịp nén cứu hộ duy nhất (chỉ kích hoạt cho step_abstract thông thường khi sau max_attempts
+    # bản tốt nhất đã bám nguồn tốt nhưng vẫn còn lỗi vượt trần B/T <= 70% trong dải <= 135% T,
+    # và chỉ khi vòng cuối chưa từng nén compress_only hoặc việc nén đang thực sự co ngắn rõ rệt).
+    if max_attempts is None and best_candidate is not None and best_check is not None:
+        best_err_codes = {i.code for i in best_check.errors}
+        best_warn_codes = {i.code for i in best_check.warnings}
+        best_w = best_candidate.get("words", 0)
+        compress_made_progress = (
+            not last_was_compress_only
+            or (
+                prev_attempt_words is not None
+                and last_attempt_words is not None
+                and prev_attempt_words > 0
+                and last_attempt_words < int(prev_attempt_words * 0.92)
+            )
+        )
+        if (
+            compress_made_progress
+            and "ratio" in best_err_codes
+            and "bartscore_low" not in best_err_codes
+            and "low_coverage" not in best_warn_codes
+            and n_ext > 0
+            and best_w > targets["short_max"]
+            and (best_w / n_ext) <= 1.35
+        ):
+            rescue_info = _build_compress_info(best_candidate["text"], n_ext, targets)
+            rescue_fb = [
+                e for e in retry_feedback(best_check, cfg, target="abstract")
+                if "vượt " not in e and "G-Eval ước lượng" not in e
+            ]
+            _run_one_attempt(
+                limit_attempts + 1,
+                best_candidate["text"],
+                rescue_fb,
+                True,
+                rescue_info,
+            )
 
     if best_candidate is not None:
         st["abstract"] = best_candidate
@@ -532,6 +702,11 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
     extract_text = st["extract"]["text"]
     abstract_text = st["abstract"]["text"]
 
+    merged_source = annotated_source_text(
+        units_data,
+        (st.get("extract") or {}).get("selections"),
+        extract_text=extract_text,
+    )
     prompt = renderer.render(
         "judge.md",
         style=style,
@@ -542,6 +717,7 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         abstract=abstract_text,
         abstract_words=count_words(abstract_text),
         source_text=source_text(units_data),
+        merged_source=merged_source,
     )
     res = client.generate_json(
         "judge",
@@ -613,6 +789,7 @@ def finalize_status(units_data: UnitsData, st: FileState, cfg: dict,
         st.get("extract", {}).get("text", ""),
         st.get("abstract", {}).get("text", ""),
         cfg,
+        suspicious_decision=st.get("suspicious_decision"),
     )
     st["checks"] = chk.to_dict()
     mismatch_stop = (
@@ -646,6 +823,8 @@ class Pipeline:
         ignore_mismatch: bool = False,
         restart: bool = False,
         cancel_event: threading.Event | None = None,
+        skip_suspicious: bool = False,
+        allow_suspicious: bool = False,
     ) -> dict:
         """Xử lý một file .docx qua pipeline."""
         return process_file(
@@ -658,6 +837,8 @@ class Pipeline:
             restart=restart,
             renderer=self.renderer,
             cancel_event=cancel_event,
+            skip_suspicious=skip_suspicious,
+            allow_suspicious=allow_suspicious,
         )
 
     async def process_async(
@@ -669,6 +850,8 @@ class Pipeline:
         ignore_mismatch: bool = False,
         restart: bool = False,
         cancel_event: threading.Event | None = None,
+        skip_suspicious: bool = False,
+        allow_suspicious: bool = False,
     ) -> dict:
         """Xử lý bất đồng bộ (asyncio) một file .docx qua pipeline."""
         import asyncio
@@ -681,6 +864,8 @@ class Pipeline:
             ignore_mismatch=ignore_mismatch,
             restart=restart,
             cancel_event=cancel_event,
+            skip_suspicious=skip_suspicious,
+            allow_suspicious=allow_suspicious,
         )
 
     async def process_batch_async(
@@ -690,6 +875,8 @@ class Pipeline:
         max_concurrency: int = 4,
         force: bool = False,
         only_step: str | None = None,
+        skip_suspicious: bool = True,
+        allow_suspicious: bool = False,
     ) -> list[dict]:
         """Xử lý bất đồng bộ nhiều file .docx song song với giới hạn concurrency."""
         import asyncio
@@ -700,17 +887,108 @@ class Pipeline:
 
         async def _one(p: str | Path) -> dict:
             async with sem:
-                return await self.process_async(p, force=force, only_step=only_step)
+                return await self.process_async(
+                    p,
+                    force=force,
+                    only_step=only_step,
+                    skip_suspicious=skip_suspicious,
+                    allow_suspicious=allow_suspicious,
+                )
 
         return list(await asyncio.gather(*(_one(p) for p in docx_paths)))
+
+
+def _blocked_suspicious_result(ws: FileWorkspace, st: FileState, susp_info: dict) -> dict:
+    """Dừng chạy tự động khi file nghi hủy chưa được người dùng xác nhận hợp lệ."""
+    st["current_step"] = None
+    if st.get("status") not in DONE_STATUSES:
+        st["status"] = STATUS_PENDING
+    ws.save_state(st)
+    return {
+        "skipped": True,
+        "suspicious_blocked": True,
+        "suspicious_reasons": list(susp_info.get("suspicious_reasons") or []),
+        "state": st,
+    }
+
+
+def _clear_judge_skip_flags(st: dict) -> None:
+    st["flags"] = [
+        f for f in (st.get("flags") or [])
+        if not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
+    ]
+
+
+def _clear_judge_state(st: dict) -> None:
+    """Xóa điểm G-Eval cũ cùng các cờ G-Eval cũ khi bản trích chọn/biên soạn vừa thay đổi."""
+    st["judge"] = None
+    _clear_stale(st, "judge")
+    st["flags"] = [
+        f for f in (st.get("flags") or [])
+        if not str(f).startswith("Điểm G-Eval tự chấm (")
+        and not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
+    ]
+
+
+def _run_judge_if_eligible(
+    ws: FileWorkspace,
+    units_data: UnitsData,
+    client: BaseClient,
+    renderer: PromptRenderer,
+    cfg: dict,
+    st: FileState,
+    *,
+    ignore_mismatch: bool,
+    eff_cancel: threading.Event | None,
+    backup_cb,
+    force_check: bool = False,
+) -> tuple[bool, str | None]:
+    """Chạy bước G-Eval khi judge.enabled=True và vượt qua gatekeeper only_if_checks_ok.
+
+    Trả về `(ran_judge, skipped_reason)`:
+    - Nếu bị chặn bởi `only_if_checks_ok`, ghi cờ giải thích rõ lý do lên `st["flags"]`
+      để người dùng không nhầm tưởng pipeline bỏ sót bước chấm G-Eval.
+    """
+    j_cfg = cfg.get("judge", {})
+    if not j_cfg.get("enabled", False):
+        return False, None
+
+    _clear_judge_skip_flags(st)
+    chk_cur = st.get("checks")
+    if chk_cur is None or force_check:
+        chk_cur = finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch).get("checks")
+    checks_passed = bool((chk_cur or {}).get("ok"))
+    if j_cfg.get("only_if_checks_ok", True) and not checks_passed:
+        n_err = int((chk_cur or {}).get("n_errors") or 0)
+        err_part = f"còn {n_err} lỗi cơ học" if n_err > 0 else "chưa đạt kiểm tra cơ học"
+        reason = (
+            f"Bỏ qua bước tự chấm G-Eval vì bản nháp {err_part} "
+            "(đang bật only_if_checks_ok để tiết kiệm RPD; bạn vẫn có thể bấm 'AI: Chấm G-Eval' để chấm thủ công)."
+        )
+        _add_flag(st, reason)
+        return False, reason
+
+    try:
+        check_not_cancelled(eff_cancel)
+        backup_cb("judge")
+        st["current_step"] = "judge"
+        ws.save_state(st)
+        step_judge(ws, units_data, client, renderer, cfg, st)
+        return True, None
+    except LLMError as judge_exc:
+        reason = f"Bỏ qua bước tự chấm G-Eval ({judge_exc})."
+        _add_flag(st, reason)
+        return False, reason
 
 
 def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                  force: bool = False, only_step: str | None = None,
                  ignore_mismatch: bool = False, restart: bool = False,
                  renderer: PromptRenderer | None = None,
-                 cancel_event: threading.Event | None = None) -> dict:
-    """Xử lý một file .docx (toàn bộ pipeline hoặc chỉ một bước)."""
+                 cancel_event: threading.Event | None = None,
+                 skip_suspicious: bool = False,
+                 allow_suspicious: bool = False) -> dict:
+    """Xử lý một file .docx (toàn bộ pipeline hoặc chỉ một bước / chạy nối tiếp từ một bước)."""
     ws = FileWorkspace(cfg.work_dir, docx_path)
     st = ws.load_state()
     if not force and not only_step and st["status"] in DONE_STATUSES:
@@ -723,6 +1001,37 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
 
     if renderer is None:
         renderer = PromptRenderer(cfg.prompts_dir)
+    # Kiểm tra trước bước hợp lệ và điều kiện tiên quyết của chế độ chạy từ một bước
+    # trước khi chạm vào state/flags để tránh làm hỏng trạng thái nếu thiếu dữ liệu đầu vào.
+    valid_only_steps = (*STEPS_ORDER, "extract_abstract", "from_extract", "from_abstract")
+    if only_step and only_step not in valid_only_steps:
+        raise ValueError(f"Bước không hợp lệ: {only_step}. Chọn: {valid_only_steps}")
+    if only_step in ("from_extract", "from_abstract"):
+        cur_lb = nfc(str((st.get("label") or {}).get("value") or "")).strip()
+        if cur_lb not in STYLES:
+            target_vi = "Trích chọn" if only_step == "from_extract" else "Biên soạn"
+            return {
+                "skipped": True,
+                "validation_error": True,
+                "error": (
+                    f"Chưa có nhãn phong cách hợp lệ để chạy từ bước {target_vi}. "
+                    "Hãy chọn phong cách hoặc chạy AI Gán nhãn trước."
+                ),
+                "state": st,
+            }
+        if only_step == "from_abstract":
+            cur_ext = nfc(str((st.get("extract") or {}).get("text") or "")).strip()
+            if not cur_ext:
+                return {
+                    "skipped": True,
+                    "validation_error": True,
+                    "error": (
+                        "Chưa có Bản trích chọn để chạy từ bước Biên soạn. "
+                        "Hãy chọn câu hoặc chạy bước Trích chọn trước."
+                    ),
+                    "state": st,
+                }
+
     # Xóa thông báo lỗi cũ trong flags mỗi khi bắt đầu chạy lại
     old_err = st.get("error_message")
     st["flags"] = [
@@ -743,7 +1052,12 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
     st["error_message"] = None
     if st.get("status") == STATUS_ERROR:
         st["status"] = STATUS_PENDING
-    st["current_step"] = only_step or "inspect"
+    init_step_map = {
+        "extract_abstract": "extract",
+        "from_extract": "extract",
+        "from_abstract": "abstract",
+    }
+    st["current_step"] = init_step_map.get(only_step, only_step) if only_step else "inspect"
     ws.save_state(st)
     pre_ai_backed_up = False
 
@@ -763,9 +1077,6 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         with bind_cancel_event(eff_cancel):
             check_not_cancelled(eff_cancel)
             if only_step:
-                valid_only_steps = (*STEPS_ORDER, "extract_abstract")
-                if only_step not in valid_only_steps:
-                    raise ValueError(f"Bước không hợp lệ: {only_step}. Chọn: {valid_only_steps}")
                 units_data = ws.load_units()
                 if only_step == "inspect" or units_data is None:
                     check_not_cancelled(eff_cancel)
@@ -773,8 +1084,11 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     ws.save_state(st)
                     units_data = step_inspect(ws, cfg, st)
                 if only_step != "inspect":
+                    susp_info = sync_suspicious_state(st, units_data)
+                    if skip_suspicious and susp_info["blocked_auto"] and not allow_suspicious:
+                        return _blocked_suspicious_result(ws, st, susp_info)
                     check_not_cancelled(eff_cancel)
-                    if only_step in ("extract", "extract_abstract", "abstract", "judge"):
+                    if only_step in ("extract", "extract_abstract", "from_extract", "abstract", "from_abstract", "judge"):
                         sync_manual_label_metadata(
                             st,
                             (st.get("label") or {}).get("value", ""),
@@ -784,6 +1098,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 prev_label = nfc(str((st.get("label") or {}).get("value") or "")).strip()
                 label_changed = False
                 new_label = prev_label
+                judge_skipped_reason: str | None = None
                 if only_step == "label":
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "label"
@@ -825,6 +1140,58 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     ws.save_state(st)
                     step_abstract(ws, units_data, client, renderer, cfg, st)
                     _mark_stale_after(st, "abstract", reason="Bản trích chọn và Bản biên soạn vừa được AI tạo lại")
+                elif only_step == "from_extract":
+                    # Ghi đè an toàn từng bước: chỉ cập nhật state khi bước hoàn tất,
+                    # xóa điểm G-Eval cũ & đánh dấu stale bước sau phòng khi lỗi/dừng giữa chừng.
+                    check_not_cancelled(eff_cancel)
+                    st["current_step"] = "extract"
+                    ws.save_state(st)
+                    step_extract(ws, units_data, client, renderer, cfg, st)
+                    mutated_by_ai = True
+                    _clear_judge_state(st)
+                    _mark_stale_after(st, "extract", reason="Bản trích chọn vừa được AI tạo lại")
+                    ws.save_state(st)
+
+                    check_not_cancelled(eff_cancel)
+                    st["current_step"] = "abstract"
+                    ws.save_state(st)
+                    step_abstract(ws, units_data, client, renderer, cfg, st)
+                    _clear_judge_state(st)
+                    ws.save_state(st)
+
+                    _, judge_skipped_reason = _run_judge_if_eligible(
+                        ws,
+                        units_data,
+                        client,
+                        renderer,
+                        cfg,
+                        st,
+                        ignore_mismatch=ignore_mismatch,
+                        eff_cancel=eff_cancel,
+                        backup_cb=_backup_before_ai,
+                        force_check=True,
+                    )
+                elif only_step == "from_abstract":
+                    check_not_cancelled(eff_cancel)
+                    st["current_step"] = "abstract"
+                    ws.save_state(st)
+                    step_abstract(ws, units_data, client, renderer, cfg, st)
+                    mutated_by_ai = True
+                    _clear_judge_state(st)
+                    ws.save_state(st)
+
+                    _, judge_skipped_reason = _run_judge_if_eligible(
+                        ws,
+                        units_data,
+                        client,
+                        renderer,
+                        cfg,
+                        st,
+                        ignore_mismatch=ignore_mismatch,
+                        eff_cancel=eff_cancel,
+                        backup_cb=_backup_before_ai,
+                        force_check=True,
+                    )
                 elif only_step == "abstract":
                     if not st["label"]["value"]:
                         check_not_cancelled(eff_cancel)
@@ -860,6 +1227,8 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     ws.save_draft_version(st, source=f"ai:{only_step}")
                 ws.save_state(st)
                 res_out: dict = {"skipped": False, "state": st}
+                if judge_skipped_reason:
+                    res_out["judge_skipped_reason"] = judge_skipped_reason
                 if only_step == "label":
                     res_out.update({
                         "label_changed": label_changed,
@@ -867,6 +1236,16 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                         "new_label": new_label,
                     })
                 return res_out
+
+            # Kiểm tra dấu hiệu nghi hủy TRƯỚC khi xóa state cũ (restart) hoặc gọi bất kỳ AI nào
+            if skip_suspicious and not allow_suspicious and restart and ws.docx_path.exists():
+                check_not_cancelled(eff_cancel)
+                peek_units = inspect_docx(ws.docx_path, cfg)
+                peek_susp = resolve_suspicious_status(st, peek_units)
+                if peek_susp["blocked_auto"]:
+                    ws.save_units(peek_units)
+                    sync_suspicious_state(st, peek_units)
+                    return _blocked_suspicious_result(ws, st, peek_susp)
 
             # Chạy toàn bộ pipeline: tự động kế thừa thông minh những bước đã làm xong đạt chuẩn,
             # chỉ gọi AI cho những bước còn thiếu hoặc cần sửa, trừ khi có yêu cầu restart từ đầu.
@@ -893,6 +1272,10 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 st["current_step"] = "inspect"
                 ws.save_state(st)
                 units_data = step_inspect(ws, cfg, st)
+
+            susp_info = sync_suspicious_state(st, units_data)
+            if skip_suspicious and susp_info["blocked_auto"] and not allow_suspicious:
+                return _blocked_suspicious_result(ws, st, susp_info)
 
             if (
                 units_data.get("filename_mismatch")
@@ -932,7 +1315,14 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             prev_ext_words = (st.get("extract") or {}).get("words", 0)
             has_valid_extract = False
             if prev_ext_text and prev_ext_sels and prev_ext_words > 0 and has_valid_label:
-                chk_prev = run_checks(units_data, st["label"]["value"], prev_ext_text, "ok.", cfg)
+                chk_prev = run_checks(
+                    units_data,
+                    st["label"]["value"],
+                    prev_ext_text,
+                    "ok.",
+                    cfg,
+                    suspicious_decision=st.get("suspicious_decision"),
+                )
                 has_valid_extract = len(chk_prev.of(level="error", target="extract")) == 0
 
             if restart or not has_valid_extract:
@@ -954,8 +1344,16 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             prev_abs_text = (st.get("abstract") or {}).get("text", "")
             prev_abs_words = (st.get("abstract") or {}).get("words", 0)
             has_valid_abstract = False
+            abstract_regenerated = False
             if prev_abs_text and prev_abs_words > 0 and has_valid_label and has_valid_extract:
-                chk_abs = run_checks(units_data, st["label"]["value"], st["extract"]["text"], prev_abs_text, cfg)
+                chk_abs = run_checks(
+                    units_data,
+                    st["label"]["value"],
+                    st["extract"]["text"],
+                    prev_abs_text,
+                    cfg,
+                    suspicious_decision=st.get("suspicious_decision"),
+                )
                 has_valid_abstract = chk_abs.ok
                 if not has_valid_abstract:
                     # Nếu abstract cũ có lỗi cơ học, gửi lỗi cũ để AI sửa
@@ -969,47 +1367,52 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                         ws, units_data, client, renderer, cfg, st,
                         extra_errors=err_list,
                     )
+                    _clear_judge_state(st)
                     mutated_by_ai = True
                     ran_ai = True
+                    abstract_regenerated = True
                 else:
                     st["checks"] = chk_abs.to_dict()
             else:
                 check_not_cancelled(eff_cancel)
                 _backup_before_ai("abstract")
                 st["abstract"] = {}  # Nếu bước trước làm dở/chưa xong 100%, hủy bỏ và làm lại từ đầu bước này
+                _clear_judge_state(st)
                 mutated_by_ai = True
                 st["current_step"] = "abstract"
                 ws.save_state(st)
                 step_abstract(ws, units_data, client, renderer, cfg, st)
                 ran_ai = True
+                abstract_regenerated = True
 
             # Bước 4: Tự chấm G-Eval (nếu được bật, chưa có điểm và đạt ngưỡng kiểm tra cơ học khi bật gatekeeper)
-            j_cfg = cfg.get("judge", {})
-            if j_cfg.get("enabled", False) and (restart or not st.get("judge")):
-                chk_cur = st.get("checks")
-                if chk_cur is None:
-                    chk_cur = finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch).get("checks")
-                checks_passed = bool((chk_cur or {}).get("ok"))
-                if j_cfg.get("only_if_checks_ok", True) and not checks_passed:
-                    pass  # Không đốt lượt gọi G-Eval cho bản nháp vẫn còn lỗi cơ học
-                else:
-                    try:
-                        check_not_cancelled(eff_cancel)
-                        _backup_before_ai("judge")
-                        st["current_step"] = "judge"
-                        ws.save_state(st)
-                        step_judge(ws, units_data, client, renderer, cfg, st)
-                        mutated_by_ai = True
-                        ran_ai = True
-                    except LLMError as judge_exc:
-                        _add_flag(st, f"Bỏ qua bước tự chấm G-Eval ({judge_exc}).")
+            judge_skipped_reason: str | None = None
+            if restart or abstract_regenerated or not st.get("judge"):
+                ran_judge, judge_skipped_reason = _run_judge_if_eligible(
+                    ws,
+                    units_data,
+                    client,
+                    renderer,
+                    cfg,
+                    st,
+                    ignore_mismatch=ignore_mismatch,
+                    eff_cancel=eff_cancel,
+                    backup_cb=_backup_before_ai,
+                    force_check=abstract_regenerated,
+                )
+                if ran_judge:
+                    mutated_by_ai = True
+                    ran_ai = True
 
             finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch)
             st["current_step"] = None
             if ran_ai or ws.differs_from_latest_version(st):
                 ws.save_draft_version(st, source="ai:pipeline")
             ws.save_state(st)
-            return {"skipped": False, "state": st}
+            res_full: dict = {"skipped": False, "state": st}
+            if judge_skipped_reason:
+                res_full["judge_skipped_reason"] = judge_skipped_reason
+            return res_full
     except LLMCancelledError:
         st["current_step"] = None
         st["error_message"] = None

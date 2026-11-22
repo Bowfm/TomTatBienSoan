@@ -8,6 +8,7 @@ from flask import Blueprint, current_app, jsonify, request
 
 from ... import STYLES
 from ... import config as _cfg_mod
+from ...checks import resolve_suspicious_status
 from ...config import get_pool_scaling, load_config
 from ...docx_io import DocxError
 from ...llm import get_rpd_status
@@ -31,14 +32,24 @@ def _service() -> FileService:
     return FileService(_cfg())
 
 
+def _ensure_orphans_cleaned(svc: FileService, running_stems: list[str] | set[str]) -> None:
+    started_epoch = current_app.config.get("TOMTAT_STARTED_EPOCH")
+    if started_epoch is None:
+        return
+    if current_app.config.get("_TOMTAT_ORPHANS_CLEANED_EPOCH") != started_epoch:
+        svc.cleanup_orphaned_running_states(
+            active_stems=set(running_stems),
+            server_started_epoch=float(started_epoch),
+        )
+        current_app.config["_TOMTAT_ORPHANS_CLEANED_EPOCH"] = started_epoch
+
+
 @bp.get("/api/files")
 def api_files():
     cfg = _cfg()
     cfg.reload()
-    fresh_cfg = load_config()
     svc = _service()
-    rows = svc.get_status_rows()
-    g = fresh_cfg.get("gemini", {})
+    g = cfg.get("gemini", {})
     keys = _cfg_mod.get_api_keys()
     scaling = get_pool_scaling(cfg, api_keys=keys)
     running_stems: list[str] = []
@@ -49,6 +60,7 @@ def api_files():
     queued_rerun_positions: dict[str, int] = {}
     queued_reruns: list[dict] = []
     allowed_workers = scaling.get("recommended_workers", 1)
+    rpd_status = None
     mgr = current_app.config.get("TOMTAT_BATCH_MGR")
     if mgr is not None:
         bst = mgr.status()
@@ -60,6 +72,16 @@ def api_files():
         queued_rerun_positions = bst.get("queued_rerun_positions", {})
         queued_reruns = bst.get("queued_reruns", [])
         allowed_workers = bst.get("allowed_workers", allowed_workers)
+        rpd_status = bst.get("rpd_status")
+    _ensure_orphans_cleaned(svc, running_stems)
+    rows = svc.get_status_rows()
+    running_set = set(running_stems)
+    for r in rows:
+        r_stem = Path(str(r.get("file") or "")).stem
+        if r_stem not in running_set and r.get("current_step"):
+            r["current_step"] = ""
+    if rpd_status is None:
+        rpd_status = get_rpd_status(cfg, api_keys=keys)
     return jsonify({
         "files": rows,
         "styles": STYLES,
@@ -72,7 +94,7 @@ def api_files():
         "primary_model": g.get("model", ""),
         "fallback_models": g.get("fallback_models") or [],
         "learned_count": svc.get_learned_count(),
-        "rpd_status": get_rpd_status(cfg, api_keys=keys),
+        "rpd_status": rpd_status,
         "running_stems": running_stems,
         "running_steps": running_steps,
         "stopping_stems": stopping_stems,
@@ -112,7 +134,7 @@ def api_rpd_keys():
 
 @bp.post("/api/rpd/unlock")
 def api_rpd_unlock():
-    """Mở khóa trạng thái hết RPD / strikes_429 / cooldown cho 1 cặp (key, model), 1 model hoặc tất cả."""
+    """Mở khóa trạng thái hết RPD / strikes_429 / cooldown (hoặc khóa thủ công khi chỉ định key_id / include_manual)."""
     from ...services.batch_service import unlock_rpd_quota
 
     cfg = _cfg()
@@ -120,8 +142,47 @@ def api_rpd_unlock():
     payload = request.get_json(silent=True) or {}
     key_id = str(payload.get("key_id") or "").strip() or None
     model = str(payload.get("model") or "").strip() or None
+    include_disabled = bool(payload.get("include_disabled", False))
+    include_manual = bool(payload.get("include_manual", False))
     try:
-        return jsonify(unlock_rpd_quota(cfg, key_id=key_id, model=model))
+        return jsonify(
+            unlock_rpd_quota(
+                cfg,
+                key_id=key_id,
+                model=model,
+                include_disabled=include_disabled,
+                include_manual=include_manual,
+            )
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
+@bp.post("/api/rpd/lock")
+def api_rpd_lock():
+    """Khóa thủ công 1 API key (toàn bộ model) hoặc 1 cặp (key, model) để không bao giờ gọi nữa."""
+    from ...services.batch_service import lock_rpd_quota
+
+    cfg = _cfg()
+    cfg.reload()
+    payload = request.get_json(silent=True) or {}
+    key_id = str(payload.get("key_id") or "").strip()
+    model = str(payload.get("model") or "").strip() or None
+    raw_perm = payload.get("permanent", None)
+    permanent: bool | None = None if raw_perm is None else bool(raw_perm)
+    note = str(payload.get("note") or "").strip()
+    if not key_id:
+        return jsonify({"error": "Thiếu key_id để khóa thủ công."}), 400
+    try:
+        return jsonify(
+            lock_rpd_quota(
+                cfg,
+                key_id=key_id,
+                model=model,
+                permanent=permanent,
+                note=note,
+            )
+        )
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 404
 
@@ -194,32 +255,47 @@ def api_upload():
         })
 
     processed_stems: list[str] = []
+    suspicious_stems: list[str] = []
+    suspicious_reasons_map: dict[str, list[str]] = {}
     for dst in saved_paths:
         try:
-            svc.inspect_file(dst, force=True, reset=overwrite)
+            _, st_inspected, units_inspected = svc.inspect_file(dst, force=True, reset=overwrite)
             processed_stems.append(dst.stem)
+            susp_info = resolve_suspicious_status(st_inspected, units_inspected)
+            if susp_info["blocked_auto"]:
+                suspicious_stems.append(dst.stem)
+                suspicious_reasons_map[dst.stem] = susp_info["suspicious_reasons"]
         except DocxError as exc:
             errors.append(f"{dst.name}: {exc}")
             continue
 
     processed_stems.sort()
+    susp_set = set(suspicious_stems)
+    skipped_suspicious: list[str] = []
 
     if run_now and processed_stems:
         try:
             client = make_client(cfg, force_mock=use_mock)
             for stem in processed_stems:
+                if stem in susp_set:
+                    skipped_suspicious.append(stem)
+                    continue
                 dst = cfg.input_dir / f"{stem}.docx"
-                res = svc.process(dst, client, force=True)
-                if res.get("error"):
+                res = svc.process(dst, client, force=True, skip_suspicious=True)
+                if res.get("suspicious_blocked"):
+                    skipped_suspicious.append(stem)
+                elif res.get("error"):
                     errors.append(f"{dst.name}: {res['error']}")
         except RuntimeError as exc:
             errors.append(str(exc))
 
-    svc.write_reports()
     return jsonify({
         "ok": True,
         "added": sorted([p.name for p in saved_paths]),
         "stems": processed_stems,
+        "suspicious_stems": suspicious_stems,
+        "suspicious_reasons": suspicious_reasons_map,
+        "skipped_suspicious": skipped_suspicious,
         "skipped_existing": skipped_existing,
         "errors": errors,
     })
@@ -230,8 +306,19 @@ def api_get_file(stem: str):
     cfg = _cfg()
     cfg.reload()
     svc = _service()
+    mgr = current_app.config.get("TOMTAT_BATCH_MGR")
+    running_stems: list[str] = []
+    if mgr is not None:
+        if hasattr(mgr, "get_active_stems"):
+            running_stems = mgr.get_active_stems()
+        else:
+            bst = mgr.status()
+            running_stems = bst.get("all_running", bst.get("running", []))
+    _ensure_orphans_cleaned(svc, running_stems)
     try:
         detail = svc.get_file_detail(stem)
+        if stem not in set(running_stems) and (detail.get("state") or {}).get("current_step"):
+            detail["state"]["current_step"] = None
         detail["rpd_status"] = get_rpd_status(cfg)
         return jsonify(detail)
     except FileNotFoundError as exc:
@@ -254,6 +341,7 @@ def api_get_logs(stem: str):
     queued_rerun_positions: dict[str, int] = {}
     allowed_workers = 0
     batch_active = False
+    rpd_status = None
     mgr = current_app.config.get("TOMTAT_BATCH_MGR")
     if mgr is not None:
         bst = mgr.status()
@@ -265,12 +353,17 @@ def api_get_logs(stem: str):
         queued_rerun_steps = bst.get("queued_rerun_steps", {})
         queued_rerun_positions = bst.get("queued_rerun_positions", {})
         allowed_workers = bst.get("allowed_workers", 0)
+        rpd_status = bst.get("rpd_status")
+    _ensure_orphans_cleaned(svc, running_stems)
+    is_stem_running = (stem in running_stems) or (
+        mgr is not None and (stem in mgr.running_stems or stem in mgr.rerun_stems)
+    )
     res = svc.get_file_logs(
         stem,
-        is_running=(stem in running_stems),
+        is_running=is_stem_running,
         server_started_epoch=current_app.config.get("TOMTAT_STARTED_EPOCH"),
     )
-    res["rpd_status"] = get_rpd_status(cfg)
+    res["rpd_status"] = rpd_status if rpd_status is not None else get_rpd_status(cfg)
     res["batch_active"] = batch_active
     res["running_stems"] = running_stems
     res["running_steps"] = running_steps

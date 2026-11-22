@@ -7,9 +7,12 @@ import time
 
 from flask import Blueprint, Response, current_app, jsonify, request
 
+from ... import STYLES
+from ...checks import resolve_suspicious_status
 from ...llm import get_rpd_status
 from ...pipeline import sync_manual_label_metadata
 from ...services.file_service import FileService
+from ...state import FileWorkspace
 from ...textutil import count_words, nfc
 from ..batch import BatchManager, make_client
 
@@ -93,6 +96,7 @@ def api_process_batch():
     payload = request.get_json(force=True) or {}
     use_mock = bool(payload.get("mock", _mock()))
     force = bool(payload.get("force", False))
+    allow_suspicious = bool(payload.get("allow_suspicious", False))
     stems = payload.get("stems") or []
 
     try:
@@ -107,7 +111,7 @@ def api_process_batch():
         if stems
         else list(files_map.values())
     )
-    ran, skipped, errs = [], [], []
+    ran, skipped, skipped_suspicious, errs = [], [], [], []
     mgr = _batch_mgr()
     for p in targets:
         acquired, err_msg, job = mgr.reserve_rerun(p.stem, "all")
@@ -117,7 +121,14 @@ def api_process_batch():
             continue
 
         def _run_target(ev, path=p):
-            out = svc.process(path, client, force=force, cancel_event=ev)
+            out = svc.process(
+                path,
+                client,
+                force=force,
+                cancel_event=ev,
+                skip_suspicious=not allow_suspicious,
+                allow_suspicious=allow_suspicious,
+            )
             return out, 200
 
         res, _ = mgr.run_rerun_job(
@@ -127,15 +138,17 @@ def api_process_batch():
         )
         if res.get("skipped"):
             skipped.append(p.name)
+            if res.get("suspicious_blocked"):
+                skipped_suspicious.append(p.name)
         else:
             ran.append(p.name)
         if res.get("error"):
             errs.append(f"{p.name}: {res['error']}")
-    svc.write_reports()
     return jsonify({
         "ok": True,
         "ran": ran,
         "skipped": skipped,
+        "skipped_suspicious": skipped_suspicious,
         "errors": errs,
     })
 
@@ -145,15 +158,16 @@ def api_rerun(stem: str):
     """Chạy lại một bước (hoặc toàn bộ) bằng AI; tự xếp hàng chờ nếu đã đủ số luồng cho phép."""
     cfg = _cfg()
     svc = _service()
-    files_map = svc.resolve_files()
-    if stem not in files_map:
+    try:
+        docx_path = svc.resolve_file(stem)
+    except FileNotFoundError:
         return jsonify({"error": f"Không tìm thấy file '{stem}'."}), 404
-    docx_path = files_map[stem]
     payload = request.get_json(force=True) or {}
     step = payload.get("step") or None
     use_mock = bool(payload.get("mock", _mock()))
     ignore_mismatch = bool(payload.get("ignore_mismatch", False))
     async_mode = bool(payload.get("async", False))
+    confirm_suspicious = bool(payload.get("confirm_suspicious", False) or payload.get("allow_suspicious", False))
     raw_conc = payload.get("concurrency")
     requested_concurrency: int | None = None
     if raw_conc not in (None, "", "auto", 0) and not isinstance(raw_conc, bool):
@@ -168,6 +182,56 @@ def api_rerun(stem: str):
     restart = bool(payload["restart"]) if "restart" in payload else (step in (None, "all"))
 
     cfg.reload()
+    allow_suspicious = confirm_suspicious
+    ws_pre = FileWorkspace(cfg.work_dir, docx_path)
+    has_state_pre = ws_pre.state_path.exists()
+    st_pre = ws_pre.load_state() if has_state_pre else {}
+    if step != "inspect":
+        units_pre = ws_pre.load_units(copy_data=False)
+        if units_pre is not None or has_state_pre:
+            susp_info = resolve_suspicious_status(st_pre, units_pre)
+            if susp_info["blocked_auto"]:
+                if confirm_suspicious:
+                    svc.set_suspicious_decision(stem, "valid")
+                    allow_suspicious = True
+                else:
+                    return jsonify({
+                        "error": (
+                            f"File '{stem}.docx' đang ở trạng thái Nghi hủy và chưa được xác nhận hợp lệ. "
+                            "Hãy xem nội dung file và chọn 'Hợp lệ' trước khi chạy AI."
+                        ),
+                        "suspicious_blocked": True,
+                        "suspicious_reasons": susp_info["suspicious_reasons"],
+                    }), 400
+
+    # Kiểm tra trước điều kiện tiên quyết cho chế độ chạy nối tiếp từ một bước
+    # (không tự gọi AI chạy bù bước trước nếu đang trống).
+    if step in ("from_extract", "from_abstract"):
+        eff_style = nfc(
+            str(payload.get("style") if "style" in payload else (st_pre.get("label") or {}).get("value") or "")
+        ).strip()
+        if eff_style not in STYLES:
+            target_vi = "Trích chọn" if step == "from_extract" else "Biên soạn"
+            return jsonify({
+                "error": (
+                    f"Chưa có nhãn phong cách hợp lệ để chạy từ bước {target_vi}. "
+                    "Hãy chọn phong cách hoặc chạy AI Gán nhãn trước."
+                ),
+                "validation_error": True,
+            }), 400
+        if step == "from_abstract":
+            eff_extract = nfc(
+                str(payload.get("extract") if "extract" in payload else (st_pre.get("extract") or {}).get("text") or "")
+            ).strip()
+            if not eff_extract:
+                return jsonify({
+                    "error": (
+                        "Chưa có Bản trích chọn để chạy từ bước Biên soạn. "
+                        "Hãy chọn câu hoặc chạy bước Trích chọn trước."
+                    ),
+                    "validation_error": True,
+                }), 400
+
     mgr = _batch_mgr()
     acquired, err_msg, job = mgr.reserve_rerun(
         stem,
@@ -202,16 +266,28 @@ def api_rerun(stem: str):
 
         # Lưu tạm các chỉnh sửa trên màn hình trước khi chạy bước tiếp theo
         # (không ghi đè state cũ khi chuẩn bị chạy lại từ bước label hoặc restart cả bài)
-        if step in ("extract", "extract_abstract", "abstract", "judge") or (step in (None, "all") and not restart):
+        if step in ("extract", "extract_abstract", "from_extract", "abstract", "from_abstract", "judge") or (
+            step in (None, "all") and not restart
+        ):
             ws = svc.get_workspace(docx_path)
             st = ws.load_state()
             changed = False
             if payload.get("style"):
                 if sync_manual_label_metadata(st, payload["style"], cfg):
                     changed = True
-            if payload.get("extract") is not None and step in ("abstract", "judge"):
-                st.setdefault("extract", {})["text"] = nfc(payload["extract"])
-                st["extract"]["words"] = count_words(st["extract"]["text"])
+            if payload.get("extract") is not None and step in ("abstract", "from_abstract", "judge"):
+                ext_d = st.setdefault("extract", {})
+                new_ext_text = nfc(payload["extract"])
+                ext_d["text"] = new_ext_text
+                ext_d["words"] = count_words(new_ext_text)
+                if isinstance(payload.get("selections"), dict):
+                    ext_d["selections"] = payload["selections"]
+                if "custom_edited" in payload:
+                    ext_d["custom_edited"] = bool(payload["custom_edited"])
+                u_comp = ws.load_units(copy_data=False)
+                total_w = ((u_comp or {}).get("budget") or {}).get("total_words", 0)
+                if total_w:
+                    ext_d["compress"] = round(ext_d["words"] / total_w, 4)
                 changed = True
             if payload.get("abstract") is not None and step == "judge":
                 st.setdefault("abstract", {})["text"] = nfc(payload["abstract"])
@@ -242,10 +318,24 @@ def api_rerun(stem: str):
                 ignore_mismatch=ignore_mismatch,
                 restart=restart,
                 cancel_event=ev,
+                skip_suspicious=not allow_suspicious,
+                allow_suspicious=allow_suspicious,
             )
-            svc.write_reports()
             rpd = get_rpd_status(cfg)
             detail = svc.get_file_detail(stem)
+            if out.get("suspicious_blocked"):
+                return {
+                    "error": (
+                        f"File '{stem}.docx' đang ở trạng thái Nghi hủy và chưa được xác nhận hợp lệ. "
+                        "Hãy xem nội dung file và chọn 'Hợp lệ' trước khi chạy AI."
+                    ),
+                    "suspicious_blocked": True,
+                    "suspicious_reasons": out.get("suspicious_reasons") or [],
+                    "state": detail["state"],
+                    "units": detail["units"],
+                    "versions": detail["versions"],
+                    "rpd_status": rpd,
+                }, 400
             if out.get("cancelled"):
                 return {
                     "ok": False,
@@ -271,6 +361,8 @@ def api_rerun(stem: str):
                 "versions": detail["versions"],
                 "rpd_status": rpd,
             }
+            if out.get("judge_skipped_reason"):
+                resp["judge_skipped_reason"] = out["judge_skipped_reason"]
             if step == "label":
                 resp["label_changed"] = bool(out.get("label_changed"))
                 resp["previous_label"] = out.get("previous_label", "")

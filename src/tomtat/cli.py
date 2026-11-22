@@ -33,6 +33,13 @@ def _build_client(cfg: Config, mock: bool):
 
 def _print_file_summary(idx: int, total: int, res: dict) -> None:
     st = res["state"]
+    if res.get("suspicious_blocked"):
+        reasons = "; ".join(res.get("suspicious_reasons") or st.get("suspicious_reasons") or [])
+        print(
+            f"[{idx}/{total}] {st['file']}: BỎ QUA TỰ ĐỘNG (NGHI HỦY — chờ bạn xem và xác nhận hợp lệ"
+            f"{f': {reasons}' if reasons else ''})"
+        )
+        return
     if res.get("skipped"):
         print(f"[{idx}/{total}] {st['file']}: BỎ QUA (đã ở trạng thái '{st['status_vi']}'; dùng --force để chạy lại)")
         return
@@ -89,12 +96,15 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
         f"{f', chỉ bước={args.only}' if args.only else ''})..."
     )
 
+    allow_susp = bool(getattr(args, "allow_suspicious", False))
     results = []
     if workers == 1 or len(files) == 1:
         for i, fpath in enumerate(files, start=1):
             r = service.process(
                 fpath, client, force=args.force, only_step=args.only,
                 ignore_mismatch=args.ignore_mismatch,
+                skip_suspicious=not allow_susp,
+                allow_suspicious=allow_susp,
             )
             _print_file_summary(i, len(files), r)
             results.append(r)
@@ -105,6 +115,8 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
                     service.process, fpath, client,
                     force=args.force, only_step=args.only,
                     ignore_mismatch=args.ignore_mismatch,
+                    skip_suspicious=not allow_susp,
+                    allow_suspicious=allow_susp,
                 ): fpath
                 for fpath in files
             }
@@ -113,14 +125,12 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
                 _print_file_summary(i, len(files), r)
                 results.append(r)
 
-    xlsx_path, csv_path = service.write_reports()
     counts: dict[str, int] = {}
     for r in results:
         st_name = r["state"]["status_vi"]
         counts[st_name] = counts.get(st_name, 0) + 1
     summary = ", ".join(f"{k}: {v}" for k, v in counts.items())
     print(f"\nHoàn tất. Tổng kết trạng thái: {summary}")
-    print(f"Đã cập nhật báo cáo: {xlsx_path} (và {csv_path})")
     return 0
 
 
@@ -167,6 +177,15 @@ def cmd_review(args: argparse.Namespace, cfg: Config) -> int:
     port = int(args.port or cfg.get("review", {}).get("port", 8765))
     _free_port_windows(port)
     app = create_app(cfg, mock=args.mock)
+    try:
+        started_ep = float(app.config.get("TOMTAT_STARTED_EPOCH") or 0.0)
+        FileService(cfg).cleanup_orphaned_running_states(
+            active_stems=set(),
+            server_started_epoch=started_ep if started_ep > 0 else None,
+        )
+        app.config["_TOMTAT_ORPHANS_CLEANED_EPOCH"] = app.config.get("TOMTAT_STARTED_EPOCH")
+    except Exception:  # noqa: BLE001
+        pass
     threading.Thread(
         target=get_startup_update_info,
         args=(app,),
@@ -196,10 +215,9 @@ def cmd_export(args: argparse.Namespace, cfg: Config) -> int:
         elif d["status"] == "error":
             print(f"[LỖI] {d['file']}: {d['error']}")
 
-    xlsx_path, _ = service.write_reports()
     print(
         f"\nKết quả xuất: thành công {result['exported']}, "
-        f"bỏ qua {result['skipped']}, lỗi/chặn {result['failed']}. Báo cáo: {xlsx_path}"
+        f"bỏ qua {result['skipped']}, lỗi/chặn {result['failed']}."
     )
     return 0 if result["failed"] == 0 else 1
 
@@ -304,24 +322,129 @@ def cmd_versions(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def _resolve_cli_key_selector(keys: list[str], selector: str) -> str | None:
+    """Tìm key theo số thứ tự (`1` / `#1`), `key_id` (`k_1_xxxx`), 4 ký tự cuối, hoặc chuỗi key gốc."""
+    from .llm.base import _safe_key_id
+
+    sel = (selector or "").strip()
+    if not sel or not keys:
+        return None
+    if sel in keys:
+        return sel
+    idx_str = sel[1:] if sel.startswith("#") else sel
+    if idx_str.isdigit():
+        idx = int(idx_str)
+        if 1 <= idx <= len(keys):
+            return keys[idx - 1]
+    for k in keys:
+        if _safe_key_id(k) == sel:
+            return k
+    tail_matches = [k for k in keys if (k[-4:] if len(k) > 6 else "***") == sel]
+    if len(tail_matches) == 1:
+        return tail_matches[0]
+    if len(tail_matches) > 1:
+        raise ValueError(
+            f"Có {len(tail_matches)} API key cùng kết thúc bằng '{sel}'; hãy truyền Key # (vd --key 1) hoặc key_id."
+        )
+    return None
+
+
 def cmd_rpd(args: argparse.Namespace, cfg: Config) -> int:
+    from .config import get_api_keys
     from .llm import get_key_rpd_details
-    from .services.batch_service import unlock_rpd_quota
+    from .llm.base import _safe_key_id
+    from .services.batch_service import lock_rpd_quota, unlock_rpd_quota
+
+    if getattr(args, "lock", False) and getattr(args, "unlock", False):
+        print("Lỗi: Không thể dùng đồng thời --lock và --unlock.", file=sys.stderr)
+        return 2
+
+    target_key_id: str | None = None
+    if getattr(args, "key", ""):
+        all_keys = get_api_keys()
+        try:
+            resolved_key = _resolve_cli_key_selector(all_keys, args.key)
+        except ValueError as exc:
+            print(f"Lỗi: {exc}", file=sys.stderr)
+            return 2
+        if not resolved_key:
+            print(f"Lỗi: Không tìm thấy API key khớp '{args.key}' trong cấu hình hiện hành.", file=sys.stderr)
+            return 2
+        target_key_id = _safe_key_id(resolved_key)
+
+    if getattr(args, "lock", False):
+        if not target_key_id:
+            print("Lỗi: Khi dùng --lock bắt buộc phải chỉ định --key (vd: --key 1 hoặc --key k_1_xxxx).", file=sys.stderr)
+            return 2
+        perm_arg: bool | None = None
+        if getattr(args, "permanent", False):
+            perm_arg = True
+        elif getattr(args, "today_only", False):
+            perm_arg = False
+        res = lock_rpd_quota(
+            cfg,
+            key_id=target_key_id,
+            model=args.model or None,
+            permanent=perm_arg,
+            note=getattr(args, "note", "") or "",
+        )
+        scope_vi = f"trên model {args.model}" if args.model else "trên TOÀN BỘ model"
+        print(f"Đã khóa thủ công key ({scope_vi}; {res['locked']} mục). Hệ thống sẽ không gọi key này nữa.")
 
     if args.unlock:
-        res = unlock_rpd_quota(cfg, model=args.model or None)
+        res = unlock_rpd_quota(
+            cfg,
+            key_id=target_key_id,
+            model=args.model or None,
+            include_manual=bool(getattr(args, "include_manual", False)),
+        )
         print(f"Đã mở khóa {res['unlocked']} mục RPD/cooldown.")
 
     details = get_key_rpd_details(cfg)
+    disabled_cnt = int(details.get("disabled_keys_count") or 0)
+    manual_cnt = int(details.get("manual_locked_keys_count") or 0)
+    manual_pair_cnt = int(details.get("manual_locked_pairs_count") or 0)
+    active_cnt = int(details.get("active_key_count", details["key_count"]))
+    zero_cnt = int(details.get("zero_quota_suspected_count") or 0)
+    dis_note = f" | Bị khóa/suspended: {disabled_cnt} (còn hoạt động: {active_cnt})" if disabled_cnt else ""
+    man_note = (
+        f" | Khóa thủ công: {manual_cnt} key"
+        + (f" + {manual_pair_cnt} cặp" if manual_pair_cnt else "")
+        + (f" (còn hoạt động: {active_cnt})" if not disabled_cnt and manual_cnt else "")
+        if (manual_cnt or manual_pair_cnt)
+        else ""
+    )
+    zero_note = f" | Nghi 0 quota vùng: {zero_cnt}" if zero_cnt else ""
     print(
         f"Chu kỳ RPD: {details['cycle_date']} (reset: {details['next_reset_local']}) | "
-        f"Tổng keys: {details['key_count']}"
+        f"Tổng keys: {details['key_count']}{dis_note}{man_note}{zero_note}"
     )
+    if disabled_cnt:
+        dis_labels = ", ".join(str(x.get("key_label") or "") for x in (details.get("disabled_keys") or []))
+        print(f"[CẢNH BÁO] {disabled_cnt} API key đang bị Google khóa/vô hiệu hóa (đã cách ly qua reset 15:00 VN): {dis_labels}")
+    if manual_cnt or manual_pair_cnt:
+        mk_labels = ", ".join(str(x.get("key_label") or "") for x in (details.get("manual_locked_keys") or []))
+        mp_labels = ", ".join(f"{x.get('key_label')}@{x.get('model')}" for x in (details.get("manual_locked_pairs") or []))
+        parts_man = [p for p in (f"cả key: {mk_labels}" if mk_labels else "", f"theo model: {mp_labels}" if mp_labels else "") if p]
+        print(f"[KHÓA THỦ CÔNG] Hệ thống đang chặn gọi tới: {'; '.join(parts_man)}")
+    if zero_cnt:
+        z_labels = ", ".join(str(x.get("key_label") or "") for x in (details.get("zero_quota_keys") or []))
+        print(f"[CẢNH BÁO] {zero_cnt} API key nghi project bị cấp quota=0 theo vùng (OK=0): {z_labels}")
     for m_info in details["models"]:
         qps_note = f", QPS={m_info.get('qps_429_used', 0)}" if m_info.get("qps_429_used") else ""
+        reg_note = (
+            f", RPM_vùng={m_info.get('regional_rpm_429_used', 0)}"
+            if m_info.get("regional_rpm_429_used")
+            else ""
+        )
+        bg_note = (
+            f", 429_nền={m_info.get('bg_429_used', 0)}"
+            if m_info.get("bg_429_used")
+            else ""
+        )
         print(
             f" - {m_info['model']}: tổng {m_info['used']}/{m_info['limit']} "
-            f"(OK={m_info['ok_used']}, 503/Timeout/Hủy={m_info['transient_used']}{qps_note}) | "
+            f"(OK={m_info['ok_used']}, 503/Timeout/Hủy={m_info['transient_used']}{qps_note}{reg_note}{bg_note}) | "
             f"còn {m_info['available_keys']}/{details['key_count']} key"
         )
     models_to_show = [args.model] if args.model else [m["model"] for m in details["models"]]
@@ -331,11 +454,26 @@ def cmd_rpd(args: argparse.Namespace, cfg: Config) -> int:
             cell = row["models"].get(m)
             if not cell:
                 continue
-            if args.exhausted_only and not cell["exhausted"] and not cell["strikes_429"]:
+            if (
+                args.exhausted_only
+                and not cell["exhausted"]
+                and not cell["strikes_429"]
+                and cell.get("status") not in ("cooldown_regional_rpm", "cooldown_bg_overload")
+            ):
                 continue
             qps_cell = f", QPS={cell['qps_429_count']}, gửi={cell['total_sent_with_qps']}" if cell.get("qps_429_count") else ""
+            reg_cell = (
+                f", RPM_vùng={cell['regional_rpm_429_count']}"
+                if cell.get("regional_rpm_429_count")
+                else ""
+            )
+            bg_cell = (
+                f", 429_nền={cell['bg_429_count']}"
+                if cell.get("bg_429_count")
+                else ""
+            )
             parts.append(
-                f"{m}=[{cell['status_vi']}; OK={cell['ok_used']}, 503/TO={cell['transient_used']}{qps_cell}, "
+                f"{m}=[{cell['status_vi']}; OK={cell['ok_used']}, 503/TO={cell['transient_used']}{qps_cell}{reg_cell}{bg_cell}, "
                 f"tổng={cell['used']}/{cell['rpd_limit']}]"
             )
         if parts:
@@ -359,6 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc.add_argument("--mock", action="store_true", help="Chạy ở chế độ giả lập (không gọi Gemini)")
     p_proc.add_argument("--workers", type=int, default=None, help="Số luồng xử lý song song")
     p_proc.add_argument("--ignore-mismatch", action="store_true", help="Bỏ qua cảnh báo lệch cấu trúc")
+    p_proc.add_argument("--allow-suspicious", action="store_true", help="Cho phép chạy cả các file có dấu hiệu nghi hủy")
     p_proc.set_defaults(func=cmd_process)
 
     # review
@@ -400,9 +539,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     # rpd
     p_rpd = sub.add_parser("rpd", help="Xem trạng thái còn/hết RPD của từng model theo từng API key")
-    p_rpd.add_argument("--model", default="", help="Lọc theo tên model cụ thể")
+    p_rpd.add_argument("--model", default="", help="Lọc/khóa/mở theo tên model cụ thể")
     p_rpd.add_argument("--exhausted-only", action="store_true", help="Chỉ hiện các key đang bị khóa hoặc có cảnh báo 429")
+    p_rpd.add_argument("--key", default="", help="Chọn API key cụ thể theo số thứ tự (vd: 1, #1), key_id (k_1_xxxx) hoặc 4 ký tự cuối")
+    p_rpd.add_argument("--lock", action="store_true", help="Tự khóa thủ công --key (mặc định giữ qua reset 15:00 VN nếu không truyền --model)")
+    p_rpd.add_argument("--permanent", action="store_true", help="Khi dùng --lock --model: khóa vĩnh viễn qua cả reset 15:00 VN tới khi tự mở")
+    p_rpd.add_argument("--today-only", action="store_true", help="Khi dùng --lock: chỉ khóa hết chu kỳ hôm nay tới 15:00 VN")
+    p_rpd.add_argument("--note", default="", help="Ghi chú lý do khi tự khóa thủ công (--lock)")
     p_rpd.add_argument("--unlock", action="store_true", help="Mở khóa trạng thái hết RPD/cooldown hiện tại")
+    p_rpd.add_argument("--include-manual", action="store_true", help="Khi dùng --unlock hàng loạt: mở khóa cả các mục bạn đã tự khóa thủ công")
     p_rpd.set_defaults(func=cmd_rpd)
 
     return p

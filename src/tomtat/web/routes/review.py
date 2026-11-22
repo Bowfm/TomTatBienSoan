@@ -22,6 +22,8 @@ def _check_not_running(stem: str) -> str | None:
     mgr = current_app.config.get("TOMTAT_BATCH_MGR")
     if mgr is None:
         return None
+    if hasattr(mgr, "check_stem_busy"):
+        return mgr.check_stem_busy(stem)
     bst = mgr.status()
     running = bst.get("all_running", bst.get("running", []))
     if stem in running:
@@ -175,10 +177,11 @@ def api_approve(stem: str):
 
     svc = _service()
     payload = request.get_json(force=True) or {}
-    files_map = svc.resolve_files()
-    if stem not in files_map:
+    try:
+        docx_path = svc.resolve_file(stem)
+    except FileNotFoundError:
         return jsonify({"error": f"Không tìm thấy file '{stem}'."}), 404
-    ws = svc.get_workspace(files_map[stem])
+    ws = svc.get_workspace(docx_path)
     st = ws.load_state()
 
     style = nfc(payload.get("style") or st["label"]["value"]).strip()
@@ -204,3 +207,22 @@ def api_approve(stem: str):
         return jsonify({"error": str(exc)}), 400
     except FileNotFoundError as exc:
         return jsonify({"error": str(exc)}), 404
+
+
+@bp.post("/api/file/<stem>/suspicious-decision")
+def api_suspicious_decision(stem: str):
+    """Lưu quyết định của người duyệt đối với file nghi hủy ('valid', 'invalid', hoặc '' để xem xét lại)."""
+    err_running = _check_not_running(stem)
+    if err_running:
+        return jsonify({"error": err_running, "already_running": True}), 409
+
+    svc = _service()
+    payload = request.get_json(silent=True) or {}
+    decision = payload.get("decision", "")
+    try:
+        res = svc.set_suspicious_decision(stem, str(decision or ""))
+        return jsonify(res)
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except (ValueError, DocxError) as exc:
+        return jsonify({"error": str(exc)}), 400
