@@ -1,7 +1,4 @@
-"""Đọc / ghi bảng trong file .docx của dự án.
-
-Tái cấu trúc từ skill_ref/.../scripts/common.py (load_table, detect_layout) và fill_docx.py.
-"""
+"""Đọc / ghi bảng trong file .docx của dự án."""
 from __future__ import annotations
 
 import copy

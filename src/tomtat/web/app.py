@@ -12,7 +12,7 @@ from ..config import Config, get_llm_provider
 from ..llm import get_configured_models, get_provider_summary, get_rpd_status
 from ..state import STATUS_VI
 from ..textutil import configure as configure_textutil
-from .batch import BatchManager, make_client, resolve_files
+from ..services.batch_service import BatchManager, make_client, resolve_files
 from .routes import register_routes
 
 # Re-exports cho backward compatibility (tests và các module khác)

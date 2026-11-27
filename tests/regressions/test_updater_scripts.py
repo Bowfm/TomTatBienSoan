@@ -1,0 +1,1141 @@
+"""Kiểm thử hồi quy Hệ thống tự cập nhật Git/ZIP, Đồng bộ khuôn mẫu Proxy, Script .bat và Push Helper."""
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+from pathlib import Path
+import re
+import time
+import zipfile
+
+import pytest
+
+from tomtat.config import get_api_keys, load_config
+from tomtat.llm import GeminiClient, LLMError, MockClient
+from tomtat.updater import PROTECTED_ENTRIES, check_update, run_update
+from ._helpers import (
+    PROJECT_ROOT,
+    _FakeResp,
+    _build_bug_095_single_para_data,
+    _make_batch_cfg,
+    _make_bug_073_vaccine_doc_data,
+    _make_proxy_cfg,
+    _run_batch_and_measure,
+    _setup_version_test_env,
+    read_frontend_source,
+)
+
+
+
+
+def test_bug_004_config_models_valid_and_consistent():
+    """BUG-004: config.yaml không được chứa model khai tử (2.5/3.7/3.5-pro) và phải đủ hạn mức cho cả chain."""
+    cfg = load_config()
+    cfg.validate(raise_on_error=True)
+
+    g = cfg["gemini"]
+    chain = [g["model"]] + list(g.get("fallback_models") or [])
+    assert len(chain) >= 2
+
+    banned = ("gemini-2.5", "gemini-3.7", "gemini-3.5-pro")
+    for model_name in chain:
+        assert not any(model_name.startswith(b) for b in banned), f"Invalid/deprecated model: {model_name}"
+        assert model_name in (g.get("rpd_limits") or {}), f"Missing rpd_limits for {model_name}"
+        assert model_name in (g.get("rpm_limits") or {}), f"Missing rpm_limits for {model_name}"
+        assert model_name in (g.get("min_interval_s") or {}), f"Missing min_interval_s for {model_name}"
+
+
+def test_bug_005_updater_zip_protects_user_entries(tmp_path, monkeypatch):
+    """BUG-005: Cập nhật qua ZIP (máy không có Git) phải giữ nguyên 100% PROTECTED_ENTRIES của người dùng."""
+    # Tạo dữ liệu người dùng cần được bảo vệ
+    (tmp_path / "input").mkdir()
+    (tmp_path / "input" / "user_doc.docx").write_bytes(b"user-input")
+    (tmp_path / "output").mkdir()
+    (tmp_path / "output" / "done.docx").write_bytes(b"user-output")
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "state.json").write_text('{"keep": true}', encoding="utf-8")
+    (tmp_path / ".venv" / "Scripts").mkdir(parents=True)
+    (tmp_path / ".venv" / "Scripts" / "python.exe").write_bytes(b"venv")
+    (tmp_path / ".env").write_text("SECRET=user", encoding="utf-8")
+    (tmp_path / "api_keys.txt").write_text("user_real_key\n", encoding="utf-8")
+    (tmp_path / ".github_repo_url").write_text("https://github.com/Bowfm/TomTatBienSoan.git", encoding="utf-8")
+
+    # Tạo archive ZIP giả lập bản mới từ GitHub có chứa cả file trùng tên trong PROTECTED_ENTRIES
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.comment = b"abcdef1234567890"
+        zf.writestr("TomTatBienSoan-main/README.md", "updated readme")
+        zf.writestr("TomTatBienSoan-main/input/user_doc.docx", "OVERWRITTEN")
+        zf.writestr("TomTatBienSoan-main/output/done.docx", "OVERWRITTEN")
+        zf.writestr("TomTatBienSoan-main/work/state.json", "OVERWRITTEN")
+        zf.writestr("TomTatBienSoan-main/.venv/Scripts/python.exe", "OVERWRITTEN")
+        zf.writestr("TomTatBienSoan-main/.env", "OVERWRITTEN")
+        zf.writestr("TomTatBienSoan-main/api_keys.txt", "OVERWRITTEN")
+    zip_data = buf.getvalue()
+
+    class FakeResp:
+        def __init__(self, data: bytes):
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=30, context=None: FakeResp(zip_data))
+
+    ok, _msg = run_update(tmp_path)
+    assert ok is True
+    assert PROTECTED_ENTRIES == {"input", "output", "work", ".venv", ".env", "api_keys.txt"}
+    assert (tmp_path / "README.md").read_text(encoding="utf-8") == "updated readme"
+    assert (tmp_path / "input" / "user_doc.docx").read_bytes() == b"user-input"
+    assert (tmp_path / "output" / "done.docx").read_bytes() == b"user-output"
+    assert (tmp_path / "work" / "state.json").read_text(encoding="utf-8") == '{"keep": true}'
+    assert (tmp_path / ".venv" / "Scripts" / "python.exe").read_bytes() == b"venv"
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == "SECRET=user"
+    assert (tmp_path / "api_keys.txt").read_text(encoding="utf-8") == "user_real_key\n"
+
+
+def test_bug_007_setup_bat_avoids_nested_paren_blocks_and_checks_paths():
+    """BUG-007: setup.bat không được dùng khối `if (...)` bọc logic dò Python đa đường dẫn gây văng cmd.exe."""
+    setup_text = (PROJECT_ROOT / "setup.bat").read_text(encoding="utf-8")
+
+    # Vẫn giữ bước chống chạy trực tiếp bên trong ZIP chưa giải nén
+    assert 'if exist "%~dp0requirements.txt" goto :has_requirements' in setup_text
+    # Logic dò Python dùng goto nhãn tuyến tính thay vì lồng khối dấu ngoặc
+    assert ":check_python_cmd" in setup_text
+    assert ":check_default_paths" in setup_text
+    assert not re.search(r"where\s+py\s+.*\n\s*if\s+not\s+errorlevel\s+1\s*\(", setup_text, re.IGNORECASE)
+
+
+def test_bug_008_khoi_dong_bat_non_blocking_startup():
+    """BUG-008: khoi_dong.bat không được chạy run_update() đồng bộ chặn lúc khởi động Web UI."""
+    kd_text = (PROJECT_ROOT / "khoi_dong.bat").read_text(encoding="utf-8")
+    assert "run_update(" not in kd_text
+    assert "check_update(" in kd_text
+    assert "tomtat.bat" in kd_text
+
+
+def test_bug_009_updater_does_not_report_update_when_local_ahead(tmp_path, monkeypatch):
+    """BUG-009: Khi commit local mới hơn GitHub (remote là tổ tiên của HEAD), check_update phải báo up_to_date."""
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr("tomtat.updater.get_current_commit", lambda root=None: "2222222bbbbbbb")
+    monkeypatch.setattr("tomtat.updater.get_remote_commit", lambda root=None: "1111111aaaaaaa")
+    monkeypatch.setattr(
+        "tomtat.updater._is_git_ancestor",
+        lambda root, ancestor, descendant: ancestor == "1111111aaaaaaa" and descendant == "2222222bbbbbbb",
+    )
+
+    res = check_update(tmp_path)
+    assert res["has_update"] is False
+    assert res["status"] == "up_to_date"
+    assert "mới hơn GitHub" in res["message"]
+
+
+def test_bug_023_every_commit_detected_across_smart_http_bom_and_git(tmp_path, monkeypatch):
+    """BUG-023: Mọi commit push lên GitHub phải được phát hiện ở thiết bị khác (cả Smart HTTP,
+    REST API, version.json có UTF-8 BOM, và repo .git không bị làm bẩn version.json)."""
+    import json
+    import subprocess
+    from tomtat.updater import _read_version_commit, get_remote_commit
+
+    # 1. version.json có UTF-8 BOM (do PowerShell 5.1 tạo) vẫn phải đọc đúng commit
+    (tmp_path / "version.json").write_bytes(
+        b"\xef\xbb\xbf" + json.dumps({"commit": "1111111aaaaaaa"}).encode("utf-8")
+    )
+    assert _read_version_commit(tmp_path) == "1111111aaaaaaa"
+
+    # 2. Git Smart HTTP (/info/refs?service=git-upload-pack) phân tích đúng SHA mới nhất không cần .git
+    (tmp_path / ".github_repo_url").write_text("https://github.com/Bowfm/TomTatBienSoan.git", encoding="utf-8")
+
+    def _pkt(payload: bytes) -> bytes:
+        return f"{len(payload) + 4:04x}".encode("ascii") + payload
+
+    pkt_body = (
+        _pkt(b"# service=git-upload-pack\n")
+        + b"0000"
+        + _pkt(b"2222222222222222222222222222222222222222 HEAD\x00symref=HEAD:refs/heads/main\n")
+        + _pkt(b"2222222222222222222222222222222222222222 refs/heads/main\n")
+        + b"0000"
+    )
+
+    class FakeResp:
+        def __init__(self, data: bytes):
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=5, context=None: FakeResp(pkt_body))
+    rem_sha = get_remote_commit(tmp_path)
+    assert rem_sha == "2222222222222222222222222222222222222222"
+
+    res = check_update(tmp_path)
+    assert res["has_update"] is True
+    assert res["status"] == "update_available"
+    assert res["current_commit"] == "1111111"
+    assert res["latest_commit"] == "2222222"
+
+    # 3. Khi phản hồi HTTP là HTML lỗi proxy (không phải SHA hợp lệ) -> không nhận nhầm làm commit SHA
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=5, context=None: FakeResp(b"<html>Blocked</html>"))
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    assert get_remote_commit(tmp_path) == ""
+
+    # 4. Repo .git: run_update thành công qua git pull không được ghi đè bẩn version.json
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    orig_v = b'{\n  "commit": "1111111aaaaaaa"\n}'
+    (tmp_path / "version.json").write_bytes(orig_v)
+    monkeypatch.setattr("tomtat.updater.get_current_commit", lambda root=None: "1111111aaaaaaa")
+    monkeypatch.setattr("tomtat.updater.get_remote_commit", lambda root=None: "2222222bbbbbbb")
+    monkeypatch.setattr("shutil.which", lambda name: "git.exe" if name == "git" else None)
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] == ["git", "merge-base"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+        if cmd[:2] == ["git", "pull"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="Updating 1111111..2222222", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    ok, msg = run_update(tmp_path)
+    assert ok is True
+    assert "[Git]" in msg
+    assert any(c[:2] == ["git", "pull"] for c in calls)
+    assert (tmp_path / "version.json").read_bytes() == orig_v
+
+
+def test_bug_023_startup_only_update_notification_ignores_mid_session_commits(tmp_path, monkeypatch):
+    """BUG-023: Thông báo cập nhật chỉ kiểm tra theo phiên khởi động; nếu có commit mới trong
+    khi người dùng đang dùng thì không báo giữa phiên, chỉ báo ở phiên khởi động tiếp theo."""
+    from tomtat.web import create_app
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+
+    state_commits = {"cur": "aaaa1110000000", "rem": "aaaa1110000000"}
+    monkeypatch.setattr("tomtat.updater.get_current_commit", lambda root=None: state_commits["cur"])
+    monkeypatch.setattr("tomtat.updater.get_remote_commit", lambda root=None: state_commits["rem"])
+
+    # Phiên 1: Khởi động khi local == GitHub -> không có thông báo cập nhật
+    app1 = create_app(cfg, mock=True)
+    tc1 = app1.test_client()
+    r1 = tc1.get("/api/check-update").get_json()
+    assert r1["has_update"] is False
+    assert r1["status"] == "up_to_date"
+
+    # Đang sử dụng phiên 1 thì có commit mới push lên GitHub -> làm mới trang vẫn KHÔNG báo
+    state_commits["rem"] = "bbbb2220000000"
+    r1_reload = tc1.get("/api/check-update").get_json()
+    assert r1_reload["has_update"] is False
+    assert r1_reload["status"] == "up_to_date"
+
+    # Kiểm tra live thủ công (?live=1) thấy commit mới nhưng vẫn không làm lộ thông báo tự động giữa phiên
+    r1_live = tc1.get("/api/check-update?live=1").get_json()
+    assert r1_live["has_update"] is True
+    assert r1_live["latest_commit"] == "bbbb222"
+    r1_after_live = tc1.get("/api/check-update").get_json()
+    assert r1_after_live["has_update"] is False
+
+    # Phiên 2 (khởi động lại công cụ): phát hiện ngay commit mới từ GitHub
+    app2 = create_app(cfg, mock=True)
+    tc2 = app2.test_client()
+    r2 = tc2.get("/api/check-update").get_json()
+    assert r2["has_update"] is True
+    assert r2["status"] == "update_available"
+    assert r2["current_commit"] == "aaaa111"
+    assert r2["latest_commit"] == "bbbb222"
+
+    # Sau khi bấm cập nhật thành công -> trạng thái phiên chuyển sang up_to_date, reload không hiện lại banner
+    def fake_run_update(_root=None):
+        state_commits["cur"] = "bbbb2220000000"
+        return True, "[GitHub Archive] Đã cập nhật thành công 3 files (phiên bản bbbb222) từ kho GitHub!"
+
+    monkeypatch.setattr("tomtat.updater.run_update", fake_run_update)
+    r_upd = tc2.post("/api/self-update", json={})
+    assert r_upd.status_code == 200
+    upd_data = r_upd.get_json()
+    assert upd_data["ok"] is True
+    assert upd_data["current_commit"] == "bbbb222"
+
+    r2_after_upd = tc2.get("/api/check-update").get_json()
+    assert r2_after_upd["has_update"] is False
+    assert r2_after_upd["status"] == "up_to_date"
+    assert r2_after_upd["current_commit"] == "bbbb222"
+
+
+def test_bug_023_frontend_and_packaging_update_contract():
+    """BUG-023: Frontend không polling cập nhật giữa phiên; kiểm tra thủ công dùng ?live=1;
+    dong_goi_chia_se.bat ghi version.json vào $stage không BOM và cli cmd_review tiền kiểm tra lúc khởi động."""
+    modals_js = read_frontend_source("modals")
+    assert 'api("/api/check-update")' in modals_js
+    assert 'api("/api/check-update?live=1")' in modals_js
+    assert 'info.status === "offline"' in modals_js
+    init_block = modals_js[modals_js.index("initUpdateChecker"):modals_js.index("openVersionsModal")]
+    assert "setInterval" not in init_block
+
+    pack_bat = (PROJECT_ROOT / "dong_goi_chia_se.bat").read_text(encoding="utf-8")
+    assert "Join-Path $stage 'version.json'" in pack_bat
+    assert "UTF8Encoding($false)" in pack_bat
+
+    cli_py = (PROJECT_ROOT / "src" / "tomtat" / "cli.py").read_text(encoding="utf-8")
+    assert "get_startup_update_info" in cli_py
+
+
+def test_bug_024_zip_update_cleans_obsolete_files_and_protects_local_config(tmp_path, monkeypatch):
+    """BUG-024: Cập nhật ZIP qua run_update_detailed phải:
+    1) Xóa các file mã nguồn/prompt cũ không còn trong ZIP mới (theo .updater_manifest.json).
+    2) Theo dõi chính xác changed_python (True khi .py đổi/xóa, False khi chỉ sửa prompt).
+    3) Bảo vệ tuyệt đối PROTECTED_ENTRIES và config.local.yaml."""
+    from tomtat.updater import run_update_detailed
+
+    (tmp_path / ".github_repo_url").write_text("https://github.com/Bowfm/TomTatBienSoan.git", encoding="utf-8")
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "user_state.json").write_text('{"keep": 1}', encoding="utf-8")
+    (tmp_path / "config.local.yaml").write_text("workers: 1\nreview:\n  port: 8766\n", encoding="utf-8")
+
+    def _make_zip(comment: bytes, files: dict[str, str]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.comment = comment
+            for rel, content in files.items():
+                zf.writestr(f"TomTatBienSoan-main/{rel}", content)
+        return buf.getvalue()
+
+    class FakeResp:
+        def __init__(self, data: bytes):
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    # Lần 1: Cài bản v1 gồm old_mod.py + keep_mod.py + prompts/old.md + config.local.yaml giả trong ZIP
+    z1 = _make_zip(
+        b"1111111111111111111111111111111111111111",
+        {
+            "src/tomtat/old_mod.py": "x = 1\n",
+            "src/tomtat/keep_mod.py": "y = 1\n",
+            "prompts/old.md": "old prompt\n",
+            "prompts/keep.md": "keep v1\n",
+            "config.local.yaml": "workers: 99\n",
+        },
+    )
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=30, context=None: FakeResp(z1))
+    d1 = run_update_detailed(tmp_path)
+    assert d1["ok"] is True
+    assert d1["changed_python"] is True
+    assert (tmp_path / "src" / "tomtat" / "old_mod.py").exists()
+    assert (tmp_path / "prompts" / "old.md").exists()
+    # config.local.yaml của máy người dùng không bị ghi đè
+    assert "port: 8766" in (tmp_path / "config.local.yaml").read_text(encoding="utf-8")
+
+    # Lần 2: Bản v2 bỏ old_mod.py và prompts/old.md, chỉ cập nhật prompts/keep.md + xóa old_mod.py
+    z2 = _make_zip(
+        b"2222222222222222222222222222222222222222",
+        {
+            "src/tomtat/keep_mod.py": "y = 1\n",
+            "prompts/keep.md": "keep v2\n",
+        },
+    )
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=30, context=None: FakeResp(z2))
+    d2 = run_update_detailed(tmp_path)
+    assert d2["ok"] is True
+    assert not (tmp_path / "src" / "tomtat" / "old_mod.py").exists()
+    assert not (tmp_path / "prompts" / "old.md").exists()
+    assert "src/tomtat/old_mod.py" in d2["removed_files"]
+    assert "prompts/old.md" in d2["removed_files"]
+    assert d2["changed_python"] is True  # vì old_mod.py bị xóa
+
+    # Lần 3: Bản v3 chỉ sửa prompt (không đụng .py) -> changed_python phải là False
+    z3 = _make_zip(
+        b"3333333333333333333333333333333333333333",
+        {
+            "src/tomtat/keep_mod.py": "y = 1\n",
+            "prompts/keep.md": "keep v3\n",
+        },
+    )
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=30, context=None: FakeResp(z3))
+    d3 = run_update_detailed(tmp_path)
+    assert d3["ok"] is True
+    assert d3["updated"] is True
+    assert d3["changed_python"] is False
+    assert (tmp_path / "work" / "user_state.json").read_text(encoding="utf-8") == '{"keep": 1}'
+    assert "port: 8766" in (tmp_path / "config.local.yaml").read_text(encoding="utf-8")
+
+
+def test_bug_024_config_local_yaml_deep_merge_and_reload(tmp_path):
+    """BUG-024: config.local.yaml phải ghi đè từng khóa lồng nhau (deep merge) lên config.yaml
+    mà không làm mất các khóa khác trong cùng mục, và reload() phải nạp lại được."""
+    import shutil
+    shutil.copy2(PROJECT_ROOT / "config.yaml", tmp_path / "config.yaml")
+    (tmp_path / "config.local.yaml").write_text(
+        "workers: 1\nreview:\n  port: 8766\n",
+        encoding="utf-8-sig",
+    )
+
+    cfg = load_config(root=tmp_path)
+    assert cfg["workers"] == 1
+    assert cfg["review"]["port"] == 8766
+    assert cfg["review"]["host"] == "127.0.0.1"
+    assert cfg["gemini"]["model"]
+
+    (tmp_path / "config.local.yaml").write_text(
+        "workers: 2\nreview:\n  port: 8799\n",
+        encoding="utf-8",
+    )
+    cfg.reload()
+    assert cfg["workers"] == 2
+    assert cfg["review"]["port"] == 8799
+
+
+def test_bug_024_update_summary_and_startup_cache_handoff(tmp_path, monkeypatch):
+    """BUG-024: check_update(cache_for_startup=True, include_details=True) lấy nội dung commit mới
+    và truyền cache cho server khi khởi động để không gọi mạng GitHub 2 lần liên tiếp."""
+    import json
+    from tomtat.web import create_app
+    from tomtat.web.app import get_startup_update_info
+
+    (tmp_path / ".github_repo_url").write_text("https://github.com/Bowfm/TomTatBienSoan.git", encoding="utf-8")
+    cur_sha = "1111111111111111111111111111111111111111"
+    rem_sha = "2222222222222222222222222222222222222222"
+    monkeypatch.setattr("tomtat.updater.get_current_commit", lambda root=None: cur_sha)
+    monkeypatch.setattr("tomtat.updater.get_remote_commit", lambda root=None: rem_sha)
+
+    cmp_payload = json.dumps({
+        "ahead_by": 2,
+        "commits": [
+            {"commit": {"message": "Commit 1"}},
+            {"commit": {"message": "Toi uu co che cap nhat\nChi tiet dong 2"}},
+        ],
+    }).encode("utf-8")
+
+    class FakeResp:
+        def read(self):
+            return cmp_payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=3, context=None: FakeResp())
+    info = check_update(tmp_path, cache_for_startup=True, include_details=True)
+    assert info["has_update"] is True
+    assert info["ahead_by"] == 2
+    assert info["latest_message"] == "Toi uu co che cap nhat"
+    cache_file = tmp_path / "work" / ".startup_update_cache.json"
+    assert cache_file.exists()
+
+    # Server khởi động ngay sau đó phải tiêu thụ cache (không gọi lại check_update)
+    cfg = load_config()
+    cfg.root = tmp_path
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    monkeypatch.setattr(
+        "tomtat.updater.check_update",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Không được gọi lại check_update khi đã có startup cache!")),
+    )
+    app = create_app(cfg, mock=True)
+    got = get_startup_update_info(app)
+    assert got["has_update"] is True
+    assert got["latest_message"] == "Toi uu co che cap nhat"
+    assert not cache_file.exists()
+
+
+def test_bug_024_self_update_ai_lock_restart_flags_and_scripts(tmp_path, monkeypatch):
+    """BUG-024: POST /api/self-update phải chặn 409 khi có AI đang chạy, trả restart_required /
+    restarting đúng khi file Python thay đổi, và các file .bat/.gitignore/.js giữ đúng hợp đồng."""
+    import threading
+    from tomtat.web import create_app
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    app = create_app(cfg, mock=True)
+    tc = app.test_client()
+
+    # 1. Đang chạy AI -> chặn cập nhật 409
+    app.config["TOMTAT_BATCH_MGR"].running_stems.add("M54629")
+    r_busy = tc.post("/api/self-update", json={})
+    assert r_busy.status_code == 409
+    assert r_busy.get_json()["ok"] is False
+    app.config["TOMTAT_BATCH_MGR"].running_stems.clear()
+
+    # 2. Khi testing=True và có thay đổi Python -> trả restart_required=True, không thoát tiến trình
+    monkeypatch.setattr(
+        "tomtat.updater.run_update_detailed",
+        lambda _root=None: {
+            "ok": True,
+            "message": "[Git] Đã cập nhật thành công",
+            "method": "git",
+            "updated": True,
+            "changed_python": True,
+            "current_commit": "abcdef1234567",
+            "removed_files": [],
+        },
+    )
+    app.testing = True
+    r_req = tc.post("/api/self-update", json={}).get_json()
+    assert r_req["ok"] is True
+    assert r_req["changed_python"] is True
+    assert r_req["restarting"] is False
+    assert r_req["restart_required"] is True
+
+    # 3. Khi chạy qua khoi_dong.bat (TOMTAT_RESTART_ON_EXIT=1) và không ở chế độ testing -> hẹn thoát mã 42
+    scheduled: list[tuple] = []
+
+    class FakeTimer:
+        def __init__(self, interval, fn, args=()):
+            self.interval = interval
+            self.fn = fn
+            self.args = args
+            self.daemon = False
+
+        def start(self):
+            scheduled.append((self.interval, self.fn, self.args))
+
+    monkeypatch.setenv("TOMTAT_RESTART_ON_EXIT", "1")
+    monkeypatch.setattr(threading, "Timer", FakeTimer)
+    app.testing = False
+    r_auto = tc.post("/api/self-update", json={}).get_json()
+    assert r_auto["ok"] is True
+    assert r_auto["restarting"] is True
+    assert r_auto["restart_required"] is False
+    assert scheduled and scheduled[0][2] == (42,)
+
+    # 4. Kiểm tra hợp đồng tĩnh các file script và frontend
+    kd_bat = (PROJECT_ROOT / "khoi_dong.bat").read_text(encoding="utf-8")
+    assert "TOMTAT_RESTART_ON_EXIT=1" in kd_bat
+    assert "errorlevel 42" in kd_bat
+    assert "--no-browser" in kd_bat
+    assert "cache_for_startup=True" in kd_bat
+
+    push_bat = (PROJECT_ROOT / "day_cap_nhat.bat").read_text(encoding="utf-8")
+    assert "verify_guard.py" in push_bat
+    assert "pytest.exe" in push_bat
+    assert "pyproject.toml" in push_bat
+
+    pack_bat = (PROJECT_ROOT / "dong_goi_chia_se.bat").read_text(encoding="utf-8")
+    assert ".updater_manifest.json" in pack_bat
+    assert "pyproject.toml" in pack_bat
+
+    gitignore = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "config.local.yaml" in gitignore
+
+    modals_js = read_frontend_source("modals")
+    assert "res.restarting" in modals_js
+    assert "res.restart_required" in modals_js
+    assert "info.latest_message" in modals_js
+
+
+def test_bug_033_push_helper_staged_safety_and_commit_message(tmp_path):
+    """BUG-033: push_helper.py phải chặn mọi file bí mật/dữ liệu cá nhân đang stage
+    và tự động tạo commit message ASCII rõ ràng từ thay đổi thực tế."""
+    import importlib.util
+    import json
+    import subprocess
+
+    helper_path = PROJECT_ROOT / ".agents" / "push_helper.py"
+    spec = importlib.util.spec_from_file_location("push_helper", helper_path)
+    assert spec is not None and spec.loader is not None
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+
+    # 1. Kiểm tra bộ lọc đường dẫn nhạy cảm
+    for forbidden in (
+        "api_keys.txt",
+        ".env",
+        "config.local.yaml",
+        "work/quota_exhausted.json",
+        "work/S89769/state.json",
+        "input/S89769.docx",
+        "output/S89769.docx",
+        "TomTatBienSoan_ChiaSe.zip",
+        "docs/~$HUONG_DAN.docx",
+    ):
+        assert helper.is_forbidden_staged_path(forbidden) is not None, f"Phải chặn {forbidden}"
+
+    for allowed in (
+        "src/tomtat/pipeline.py",
+        "config.yaml",
+        "day_cap_nhat.bat",
+        ".agents/push_helper.py",
+        "work/learned_memory.json",
+        "work/.gitkeep",
+        "input/.gitkeep",
+        "samples/M54629.docx",
+        "docs/KNOWN_BUGS.md",
+    ):
+        assert helper.is_forbidden_staged_path(allowed) is None, f"Không được chặn nhầm {allowed}"
+
+    # 2. Kiểm tra sinh commit message trên repo git thật trong tmp_path
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+
+    (repo / "docs").mkdir()
+    (repo / "work").mkdir()
+    (repo / "docs" / "KNOWN_BUGS.md").write_text("### BUG-001: Cu\n", encoding="utf-8")
+    (repo / "work" / "learned_memory.json").write_text(json.dumps({"total_approved_learned": 97}), encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+    # Trường hợp A: chỉ cập nhật learned_memory.json
+    (repo / "work" / "learned_memory.json").write_text(json.dumps({"total_approved_learned": 98}), encoding="utf-8")
+    subprocess.run(["git", "add", "work/learned_memory.json"], cwd=str(repo), check=True)
+    ok_mem, bad_mem = helper.check_staged(repo)
+    assert ok_mem is True and bad_mem == []
+    msg_mem = helper.build_commit_message(repo)
+    assert "bo nho hoc tap" in msg_mem
+    assert "98 bai" in msg_mem
+
+    # Trường hợp B: thêm mục BUG mới vào docs/KNOWN_BUGS.md
+    (repo / "docs" / "KNOWN_BUGS.md").write_text(
+        "### BUG-001: Cu\n### BUG-033: Nang cap day cap nhat GitHub\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "docs/KNOWN_BUGS.md"], cwd=str(repo), check=True)
+    msg_bug = helper.build_commit_message(repo)
+    assert "BUG-033" in msg_bug
+    assert "learned_memory" in msg_bug
+    assert msg_bug.isascii()
+
+    # Trường hợp C: lỡ stage file nhạy cảm -> check_staged phải chặn
+    (repo / "api_keys.txt").write_text("AIzaSySECRET", encoding="utf-8")
+    subprocess.run(["git", "add", "-f", "api_keys.txt"], cwd=str(repo), check=True)
+    ok_bad, bad_list = helper.check_staged(repo)
+    assert ok_bad is False
+    assert any(p == "api_keys.txt" for p, _ in bad_list)
+
+
+def test_bug_033_day_cap_nhat_bat_contract_and_e2e(tmp_path, monkeypatch):
+    """BUG-033: day_cap_nhat.bat phải giữ đúng hợp đồng tĩnh (CRLF, thuần ASCII, không *.txt,
+    chạy verify_guard/pytest, đồng bộ nhánh main) và đẩy thành công kể cả khi remote có commit mới."""
+    import os
+    import shutil
+    import subprocess
+
+    bat_path = PROJECT_ROOT / "day_cap_nhat.bat"
+    raw = bat_path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    assert raw.count(b"\n") == raw.count(b"\r\n")
+    assert all(b < 128 for b in raw), "day_cap_nhat.bat phải thuần ASCII"
+
+    bat_text = raw.decode("ascii")
+    for required in (
+        "verify_guard.py",
+        "pytest.exe",
+        "pyproject.toml",
+        "push_helper.py",
+        "work\\learned_memory.json",
+        "git fetch origin main",
+        "git pull --rebase",
+        "--no-pause",
+    ):
+        assert required in bat_text
+    assert "*.txt" not in bat_text
+
+    # Mô phỏng chạy thật bằng cmd.exe với bare remote cục bộ
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-B", "main"], cwd=str(seed), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Seed"], cwd=str(seed), check=True)
+    subprocess.run(["git", "config", "user.email", "seed@example.com"], cwd=str(seed), check=True)
+    (seed / "src").mkdir()
+    (seed / "src" / "app.py").write_text("v = 1\n", encoding="utf-8")
+    (seed / "work").mkdir()
+    (seed / "work" / "learned_memory.json").write_text('{"total_approved_learned": 1}\n', encoding="utf-8")
+    (seed / ".github_repo_url").write_text(f"{bare}\n", encoding="utf-8")
+    (seed / ".gitignore").write_text(".env\napi_keys.txt\nconfig.local.yaml\nwork/\ninput/*.docx\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-f", "work/learned_memory.json"], cwd=str(seed), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(seed), check=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=str(seed), check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(seed), check=True, capture_output=True)
+
+    # Clone bản làm việc từ bare remote
+    local_repo = tmp_path / "local_repo"
+    subprocess.run(["git", "clone", "-b", "main", str(bare), str(local_repo)], check=True, capture_output=True)
+    shutil.copy2(bat_path, local_repo / "day_cap_nhat.bat")
+    (local_repo / ".agents").mkdir(exist_ok=True)
+    shutil.copy2(PROJECT_ROOT / ".agents" / "push_helper.py", local_repo / ".agents" / "push_helper.py")
+
+    # Tạo commit mới trên bare remote (giả lập máy khác vừa push trước)
+    (seed / "README.md").write_text("# Remote newer commit\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=str(seed), check=True)
+    subprocess.run(["git", "commit", "-m", "remote commit"], cwd=str(seed), check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=str(seed), check=True, capture_output=True)
+
+    # Ở máy local: sửa code + learned_memory + đặt file bí mật (tuyệt đối không được đẩy)
+    (local_repo / "src" / "app.py").write_text("v = 2\n", encoding="utf-8")
+    (local_repo / "work" / "learned_memory.json").write_text('{"total_approved_learned": 2}\n', encoding="utf-8")
+    (local_repo / "api_keys.txt").write_text("AIzaSyDO_NOT_PUSH\n", encoding="utf-8")
+    (local_repo / ".env").write_text("GEMINI_API_KEY=SECRET\n", encoding="utf-8")
+    (local_repo / "config.local.yaml").write_text("workers: 1\n", encoding="utf-8")
+    (local_repo / "input").mkdir(exist_ok=True)
+    (local_repo / "input" / "doc.docx").write_bytes(b"secret")
+
+    url_before = (local_repo / ".github_repo_url").read_bytes()
+    env = os.environ.copy()
+    env["TOMTAT_PUSH_REPO"] = str(bare)
+    res = subprocess.run(
+        ["cmd.exe", "/c", "day_cap_nhat.bat", "--no-pause"],
+        cwd=str(local_repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "[THANH CONG]" in res.stdout
+    assert (local_repo / ".github_repo_url").read_bytes() == url_before
+
+    # Kiểm tra nội dung đã lên bare remote
+    ls_remote = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", "refs/heads/main"],
+        cwd=str(bare),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert "src/app.py" in ls_remote
+    assert "work/learned_memory.json" in ls_remote
+    assert "README.md" in ls_remote
+    for secret in ("api_keys.txt", ".env", "config.local.yaml", "input/doc.docx"):
+        assert secret not in ls_remote
+
+
+def test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves_user_cookies(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """BUG-105:
+    1. Cập nhật ZIP qua `run_update_detailed()` tạo đầy đủ `work/gemini-web-proxy/` từ
+       `tools/gemini-web-proxy/`, buộc `GEMINI_COOKIES=` để trống trong mọi `proxy*.env`
+       (kể cả khi file nguồn lỡ chứa cookie), vẫn bảo vệ nguyên vẹn `PROTECTED_ENTRIES`
+       và mọi file khác trong `work/`.
+    2. Cập nhật lần sau (cả ZIP lẫn Git) cập nhật mã nguồn/script/extension và dọn file mã cũ,
+       nhưng tuyệt đối KHÔNG ghi đè `work/gemini-web-proxy/proxy*.env` đã có cookie người dùng
+       và KHÔNG đụng thư mục `cookies*`.
+    3. Chuyển tiếp từ bản updater cũ (chỉ giải nén `tools/gemini-web-proxy/`, bỏ qua `work/`):
+       khi `create_app(cfg)` khởi động, `sync_gemini_web_proxy` tự động tạo `work/gemini-web-proxy/`
+       ngay lập tức; đồng thời không ghi đè `work/gemini-web-proxy/src/` nếu máy local đang có
+       repo `src/.git`."""
+    import io
+    import shutil
+    import subprocess
+    import zipfile
+    from tomtat.config import load_config
+    from tomtat.updater import (
+        PROTECTED_ENTRIES,
+        run_update_detailed,
+        sanitize_proxy_env_text,
+        sync_gemini_web_proxy,
+    )
+    from tomtat.web import create_app
+
+    # 1. Kiểm tra sanitize_proxy_env_text làm sạch mọi khóa cookie, giữ nguyên cấu hình khác & CRLF
+    dirty_env = (
+        "GEMINI_COOKIES=SID=secret; __Secure-1PSID=tok1; __Secure-1PSIDTS=tok2\r\n"
+        "GEMINI_SECURE_1PSID=tok1\r\n"
+        "GEMINI_SECURE_1PSIDTS=tok2\r\n"
+        "GEMINI_REFRESH_INTERVAL=1440\r\n"
+        "RATE_LIMIT_MAX_REQUESTS=60\r\n"
+    )
+    cleaned_env = sanitize_proxy_env_text(dirty_env)
+    assert "secret" not in cleaned_env and "tok1" not in cleaned_env and "tok2" not in cleaned_env
+    assert "GEMINI_COOKIES=\r\n" in cleaned_env
+    assert "GEMINI_SECURE_1PSID=\r\n" in cleaned_env
+    assert "GEMINI_REFRESH_INTERVAL=1440\r\n" in cleaned_env
+    assert "RATE_LIMIT_MAX_REQUESTS=60\r\n" in cleaned_env
+
+    # 2. ZIP update lần 1 trên máy người dùng mới (chưa có work/gemini-web-proxy/)
+    zip_ws = tmp_path / "zip_user"
+    zip_ws.mkdir()
+    (zip_ws / ".github_repo_url").write_text("https://github.com/Bowfm/TomTatBienSoan.git", encoding="utf-8")
+    (zip_ws / "work").mkdir()
+    (zip_ws / "work" / "user_state.json").write_text('{"keep": true}', encoding="utf-8")
+
+    def _make_zip(comment: bytes, files: dict[str, str]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.comment = comment
+            for rel, content in files.items():
+                zf.writestr(f"TomTatBienSoan-main/{rel}", content)
+        return buf.getvalue()
+
+    class FakeResp:
+        def __init__(self, data: bytes):
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    z1 = _make_zip(
+        b"1111111111111111111111111111111111111111",
+        {
+            "README.md": "v1\n",
+            "work/user_state.json": '{"OVERWRITTEN": true}',
+            "tools/gemini-web-proxy/start_proxy.bat": "@echo off\r\necho v1\r\n",
+            "tools/gemini-web-proxy/khoi_dong_all.bat": "@echo off\r\necho all v1\r\n",
+            "tools/gemini-web-proxy/proxy.env": "GEMINI_COOKIES=LEAKED_SHOULD_STRIP\nGEMINI_REFRESH_INTERVAL=1440\n",
+            "tools/gemini-web-proxy/proxy2.env": "GEMINI_COOKIES=\nGEMINI_REFRESH_INTERVAL=1440\n",
+            "tools/gemini-web-proxy/cookie-sync-extension/manifest.json": '{"version":"1.0.1"}\n',
+            "tools/gemini-web-proxy/src/main.go": "package main // v1\n",
+            "tools/gemini-web-proxy/src/old.go": "package main // old\n",
+        },
+    )
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=30, context=None: FakeResp(z1))
+    d1 = run_update_detailed(zip_ws)
+    assert d1["ok"] is True
+    assert PROTECTED_ENTRIES == {"input", "output", "work", ".venv", ".env", "api_keys.txt"}
+    assert (zip_ws / "work" / "user_state.json").read_text(encoding="utf-8") == '{"keep": true}'
+
+    pdir = zip_ws / "work" / "gemini-web-proxy"
+    assert pdir.is_dir()
+    assert (pdir / "start_proxy.bat").read_text(encoding="utf-8") == "@echo off\necho v1\n" or "echo v1" in (pdir / "start_proxy.bat").read_text(encoding="utf-8")
+    assert (pdir / "src" / "main.go").read_text(encoding="utf-8") == "package main // v1\n"
+    assert (pdir / "src" / "old.go").exists()
+    p1_txt = (pdir / "proxy.env").read_text(encoding="utf-8")
+    assert "LEAKED_SHOULD_STRIP" not in p1_txt
+    assert "GEMINI_COOKIES=\n" in p1_txt and "GEMINI_REFRESH_INTERVAL=1440" in p1_txt
+    assert "GEMINI_COOKIES=\n" in (pdir / "proxy2.env").read_text(encoding="utf-8")
+
+    # 3. Người dùng điền cookie thật vào proxy.env + có thư mục cookies/ -> cập nhật lần 2 PHẢI giữ nguyên 100%
+    user_cookie_env = "GEMINI_COOKIES=SID=my_real_sid; __Secure-1PSID=my_psid\nGEMINI_REFRESH_INTERVAL=1440\n"
+    (pdir / "proxy.env").write_text(user_cookie_env, encoding="utf-8")
+    (pdir / "cookies").mkdir()
+    (pdir / "cookies" / "pushed-session.json").write_text('{"live": true}', encoding="utf-8")
+
+    z2 = _make_zip(
+        b"2222222222222222222222222222222222222222",
+        {
+            "README.md": "v2\n",
+            "tools/gemini-web-proxy/start_proxy.bat": "@echo off\r\necho v2\r\n",
+            "tools/gemini-web-proxy/khoi_dong_all.bat": "@echo off\r\necho all v2\r\n",
+            "tools/gemini-web-proxy/proxy.env": "GEMINI_COOKIES=\nGEMINI_REFRESH_INTERVAL=9999\n",
+            "tools/gemini-web-proxy/proxy2.env": "GEMINI_COOKIES=\nGEMINI_REFRESH_INTERVAL=9999\n",
+            "tools/gemini-web-proxy/proxy3.env": "GEMINI_COOKIES=\nGEMINI_REFRESH_INTERVAL=1440\n",
+            "tools/gemini-web-proxy/cookie-sync-extension/manifest.json": '{"version":"1.0.2"}\n',
+            "tools/gemini-web-proxy/src/main.go": "package main // v2\n",
+        },
+    )
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=30, context=None: FakeResp(z2))
+    d2 = run_update_detailed(zip_ws)
+    assert d2["ok"] is True
+    assert "echo v2" in (pdir / "start_proxy.bat").read_text(encoding="utf-8")
+    assert (pdir / "src" / "main.go").read_text(encoding="utf-8") == "package main // v2\n"
+    assert not (pdir / "src" / "old.go").exists()  # dọn file mã nguồn cũ
+    assert (pdir / "proxy.env").read_text(encoding="utf-8") == user_cookie_env  # bảo toàn cookie người dùng
+    assert (pdir / "cookies" / "pushed-session.json").read_text(encoding="utf-8") == '{"live": true}'
+    assert (pdir / "proxy3.env").exists() and "GEMINI_COOKIES=\n" in (pdir / "proxy3.env").read_text(encoding="utf-8")
+
+    # 4. Chuyển tiếp từ bản updater cũ: chỉ mới có tools/gemini-web-proxy/, chưa có work/gemini-web-proxy/
+    #    -> create_app(cfg) tự động đồng bộ ngay khi server khởi động lại (exit 42)
+    old_ws = tmp_path / "old_updater_transition"
+    old_ws.mkdir()
+    shutil.copy2(PROJECT_ROOT / "config.yaml", old_ws / "config.yaml")
+    (old_ws / "tools" / "gemini-web-proxy" / "src").mkdir(parents=True)
+    (old_ws / "tools" / "gemini-web-proxy" / "start_proxy.bat").write_text("@echo off\r\n", encoding="utf-8")
+    (old_ws / "tools" / "gemini-web-proxy" / "proxy.env").write_text("GEMINI_COOKIES=\nAPP_ENV=production\n", encoding="utf-8")
+    (old_ws / "tools" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM alpine\n", encoding="utf-8")
+
+    cfg_old = load_config(root=old_ws)
+    create_app(cfg_old, mock=True)
+    assert (old_ws / "work" / "gemini-web-proxy" / "proxy.env").read_text(encoding="utf-8") == "GEMINI_COOKIES=\nAPP_ENV=production\n"
+    assert (old_ws / "work" / "gemini-web-proxy" / "src" / "Dockerfile").exists()
+
+    # 5. Nếu máy phát triển có work/gemini-web-proxy/src/.git -> không ghi đè code trong src/
+    (old_ws / "work" / "gemini-web-proxy" / "src" / ".git").mkdir()
+    (old_ws / "work" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM local-dev-edit\n", encoding="utf-8")
+    (old_ws / "tools" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM remote-overwrite\n", encoding="utf-8")
+    sync_gemini_web_proxy(old_ws, force_update_code=True)
+    assert (old_ws / "work" / "gemini-web-proxy" / "src" / "Dockerfile").read_text(encoding="utf-8") == "FROM local-dev-edit\n"
+
+    # 6. Git pull update path: đồng bộ work/gemini-web-proxy và giữ nguyên proxy.env đã điền cookie
+    bare = tmp_path / "bare_proxy.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    seed = tmp_path / "seed_proxy"
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-B", "main"], cwd=str(seed), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Seed"], cwd=str(seed), check=True)
+    subprocess.run(["git", "config", "user.email", "seed@example.com"], cwd=str(seed), check=True)
+    (seed / "README.md").write_text("v1\n", encoding="utf-8")
+    (seed / ".github_repo_url").write_text(f"{bare}\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(seed), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(seed), check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(seed), check=True, capture_output=True)
+
+    git_user = tmp_path / "git_user"
+    subprocess.run(["git", "clone", "-b", "main", str(bare), str(git_user)], check=True, capture_output=True)
+
+    # Push bản mới có tools/gemini-web-proxy/ lên bare remote
+    (seed / "tools" / "gemini-web-proxy" / "src").mkdir(parents=True)
+    (seed / "tools" / "gemini-web-proxy" / "proxy.env").write_text("GEMINI_COOKIES=\nAPP_ENV=production\n", encoding="utf-8")
+    (seed / "tools" / "gemini-web-proxy" / "src" / "app.go").write_text("package main // git-v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(seed), check=True)
+    subprocess.run(["git", "commit", "-m", "add proxy"], cwd=str(seed), check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=str(seed), check=True, capture_output=True)
+
+    remote_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=str(seed), capture_output=True, text=True, check=True
+    ).stdout.strip()
+    monkeypatch.setattr("tomtat.updater.get_remote_commit", lambda _r=None: remote_head)
+    g1 = run_update_detailed(git_user)
+    assert g1["ok"] is True and g1["method"] == "git"
+    assert (git_user / "work" / "gemini-web-proxy" / "proxy.env").read_text(encoding="utf-8") == "GEMINI_COOKIES=\nAPP_ENV=production\n"
+    assert (git_user / "work" / "gemini-web-proxy" / "src" / "app.go").read_text(encoding="utf-8") == "package main // git-v1\n"
+
+
+def test_bug_105_push_helper_sanitizes_and_blocks_cookie_leaks_and_repo_template_contract(tmp_path: Path):
+    """BUG-105:
+    1. `push_helper.sync_proxy_template` đồng bộ `work/gemini-web-proxy` -> `tools/gemini-web-proxy`,
+       xóa sạch cookie trong mọi `proxy*.env`, bỏ qua `cookies*`, `pushed-session.json` và `src/.git`.
+    2. `push_helper.check_staged` PHẢI chặn mọi file `proxy*.env` đang stage có chứa giá trị
+       cookie hoặc token Google, cũng như mọi file trong `tools/gemini-web-proxy/cookies*` / `src/.git`.
+    3. Hợp đồng tĩnh trên kho thật: `tools/gemini-web-proxy/` đầy đủ mã nguồn/script/extension/4 file
+       `proxy*.env` đều để trống `GEMINI_COOKIES=`, không có `cookies*`/`src/.git`; và kiểm tra thực thi
+       subroutine kiểm tra cookie trong `start_proxy.bat` (trống -> skip, có cookie -> chạy)."""
+    import importlib.util
+    import subprocess
+
+    helper_path = PROJECT_ROOT / ".agents" / "push_helper.py"
+    spec = importlib.util.spec_from_file_location("push_helper_bug105", helper_path)
+    assert spec is not None and spec.loader is not None
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+
+    # 1. Mô phỏng sync_proxy_template & check_staged trên repo tạm
+    repo = tmp_path / "repo"
+    (repo / "work" / "gemini-web-proxy" / "src" / ".git").mkdir(parents=True)
+    (repo / "work" / "gemini-web-proxy" / "cookies").mkdir(parents=True)
+    (repo / "work" / "gemini-web-proxy" / "cookies2").mkdir(parents=True)
+    (repo / "work" / "gemini-web-proxy" / "cookie-sync-extension").mkdir(parents=True)
+
+    (repo / "work" / "gemini-web-proxy" / "proxy.env").write_text(
+        "GEMINI_COOKIES=SID=abc; __Secure-1PSID=supersecret1; __Secure-1PSIDTS=supersecret2\n"
+        "GEMINI_REFRESH_INTERVAL=1440\n",
+        encoding="utf-8",
+    )
+    (repo / "work" / "gemini-web-proxy" / "proxy2.env").write_text(
+        "GEMINI_COOKIES=SID=xyz; SAPISID=secret3\nGEMINI_REFRESH_INTERVAL=1440\n",
+        encoding="utf-8",
+    )
+    (repo / "work" / "gemini-web-proxy" / "cookies" / "pushed-session.json").write_text('{"c":"secret"}', encoding="utf-8")
+    (repo / "work" / "gemini-web-proxy" / "cookies2" / "cache.txt").write_text("secret", encoding="utf-8")
+    (repo / "work" / "gemini-web-proxy" / "src" / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (repo / "work" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM alpine\n", encoding="utf-8")
+    (repo / "work" / "gemini-web-proxy" / "cookie-sync-extension" / "manifest.json").write_text("{}\n", encoding="utf-8")
+
+    sync_res = helper.sync_proxy_template(repo)
+    assert sync_res["synced"] is True
+    assert sync_res["sanitized_envs"] == ["proxy.env", "proxy2.env"]
+    tpl = repo / "tools" / "gemini-web-proxy"
+    assert (tpl / "src" / "Dockerfile").exists()
+    assert not (tpl / "src" / ".git").exists()
+    assert not (tpl / "cookies").exists()
+    assert not (tpl / "cookies2").exists()
+    for fname in ("proxy.env", "proxy2.env"):
+        txt = (tpl / fname).read_text(encoding="utf-8")
+        assert helper.find_proxy_env_cookie_leaks(txt) == []
+        assert "GEMINI_COOKIES=\n" in txt
+        assert "secret" not in txt
+
+    # 2. Kiểm tra check_staged cho phép bản sạch và CHẶN bản lộ cookie / cookies* / src/.git
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "add", "tools/gemini-web-proxy"], cwd=str(repo), check=True)
+    ok_clean, bad_clean = helper.check_staged(repo)
+    assert ok_clean is True and bad_clean == []
+
+    # Cố tình chèn cookie vào tools/gemini-web-proxy/proxy.env và stage -> PHẢI CHẶN
+    (tpl / "proxy.env").write_text("GEMINI_COOKIES=SID=real; __Secure-1PSID=leaked\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tools/gemini-web-proxy/proxy.env"], cwd=str(repo), check=True)
+    ok_leak, bad_leak = helper.check_staged(repo)
+    assert ok_leak is False
+    assert any(p == "tools/gemini-web-proxy/proxy.env" for p, _ in bad_leak)
+
+    assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/cookies/abc.txt") is not None
+    assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/cookies4/pushed-session.json") is not None
+    assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/src/.git/HEAD") is not None
+    assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/proxy.env") is None
+
+    # 3. Hợp đồng tĩnh của thư mục khuôn mẫu tools/gemini-web-proxy/ thật trên repo
+    real_tpl = PROJECT_ROOT / "tools" / "gemini-web-proxy"
+    assert real_tpl.is_dir()
+    for req in (
+        "start_proxy.bat",
+        "khoi_dong_all.bat",
+        "proxy.env",
+        "proxy2.env",
+        "proxy3.env",
+        "proxy4.env",
+        "cookie-sync-extension/manifest.json",
+        "cookie-sync-extension/background.js",
+        "src/Dockerfile",
+    ):
+        assert (real_tpl / req).exists(), f"Thiếu {req} trong tools/gemini-web-proxy"
+    assert not (real_tpl / "src" / ".git").exists()
+    for bloat in ("assets", "examples", "docs", ".github", "README.md", "taskfile.yml", ".air.toml"):
+        assert not (real_tpl / "src" / bloat).exists(), f"Rác upstream không được nằm trong tools/gemini-web-proxy/src/{bloat}"
+    for child in real_tpl.iterdir():
+        assert not child.name.lower().startswith("cookies"), f"Không được đưa {child.name} vào tools/gemini-web-proxy"
+    for env_f in sorted(real_tpl.glob("proxy*.env")):
+        txt = env_f.read_text(encoding="utf-8")
+        assert helper.find_proxy_env_cookie_leaks(txt) == [], f"{env_f.name} bị lộ cookie!"
+        assert any(line.strip() == "GEMINI_COOKIES=" for line in txt.splitlines())
+
+    # 4. Hợp đồng script đẩy/cập nhật/đóng gói/cài đặt
+    assert "sync-proxy-template" in (PROJECT_ROOT / "day_cap_nhat.bat").read_text(encoding="ascii")
+    assert "tools" in (PROJECT_ROOT / "day_cap_nhat.bat").read_text(encoding="ascii")
+    assert "tools\\gemini-web-proxy" in (PROJECT_ROOT / "cap_nhat.bat").read_text(encoding="utf-8")
+    assert "tools\\gemini-web-proxy" in (PROJECT_ROOT / "dong_goi_chia_se.bat").read_text(encoding="utf-8")
+    assert "sync_gemini_web_proxy" in (PROJECT_ROOT / "setup.bat").read_text(encoding="utf-8")
+
+    # 5. Kiểm tra thực thi logic :env_has_cookie_or_session của start_proxy.bat trên cmd.exe
+    #    (bỏ qua proxy*.env rỗng và nhận diện đúng chuỗi cookie 3KB có ký tự đặc biệt)
+    for bat_name in ("start_proxy.bat", "khoi_dong_all.bat"):
+        raw_bat = (real_tpl / bat_name).read_bytes()
+        assert raw_bat.count(b"\n") == raw_bat.count(b"\r\n"), f"{bat_name} phải dùng CRLF cho cmd.exe"
+    start_bat_txt = (real_tpl / "start_proxy.bat").read_text(encoding="utf-8")
+    marker = "\n:env_has_cookie_or_session"
+    assert marker in start_bat_txt
+    sub_code = start_bat_txt[start_bat_txt.index(marker) + 1 :]
+    harness = tmp_path / "test_cookie_chk.bat"
+    harness.write_bytes(
+        (
+            "@echo off\r\ncall :env_has_cookie_or_session \"%~1\" \"%~2\"\r\nexit /b %errorlevel%\r\n"
+            + sub_code.replace("\r\n", "\n").replace("\n", "\r\n")
+        ).encode("ascii")
+    )
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text("GEMINI_COOKIES=\r\nAPP_ENV=production\r\n", encoding="utf-8")
+    filled_env = tmp_path / "filled.env"
+    filled_env.write_text(
+        "GEMINI_COOKIES=SID=abc; __Secure-1PSID=" + ("A" * 2900) + "; X=\"a&b|c\"\r\nAPP_ENV=production\r\n",
+        encoding="utf-8",
+    )
+    no_cdir = tmp_path / "no_cookies"
+    with_cdir = tmp_path / "with_cookies"
+    with_cdir.mkdir()
+    (with_cdir / "pushed-session.json").write_text("{}", encoding="utf-8")
+
+    rc_empty = subprocess.run(["cmd.exe", "/c", str(harness), str(empty_env), str(no_cdir)], capture_output=True).returncode
+    rc_filled = subprocess.run(["cmd.exe", "/c", str(harness), str(filled_env), str(no_cdir)], capture_output=True).returncode
+    rc_session = subprocess.run(["cmd.exe", "/c", str(harness), str(empty_env), str(with_cdir)], capture_output=True).returncode
+    assert rc_empty == 1, "proxy*.env có GEMINI_COOKIES= rỗng phải bị bỏ qua (errorlevel 1)"
+    assert rc_filled == 0, "proxy*.env có cookie 3KB phải được nhận diện (errorlevel 0)"
+    assert rc_session == 0, "proxy*.env rỗng nhưng có pushed-session.json phải được nhận diện (errorlevel 0)"
+
+
+def test_bug_108_push_helper_check_staged_allows_deleting_forbidden_paths_but_blocks_acmr(tmp_path: Path):
+    """BUG-108: `push_helper.check_staged` PHẢI cho phép stage thao tác XÓA (`D`) các file rác/cấm
+    đã từng bị track trước đó (như rác upstream trong `tools/gemini-web-proxy/src/{examples,assets,.air.toml}`
+    hoặc file bí mật cần gỡ khỏi Git), đồng thời vẫn CHẶN TUYỆT ĐỐI mọi thao tác thêm/sửa/đổi tên (`ACMRT`)
+    đường dẫn bị cấm hoặc lộ cookie trong `proxy*.env`."""
+    import importlib.util
+    import subprocess
+
+    helper_path = PROJECT_ROOT / ".agents" / "push_helper.py"
+    spec = importlib.util.spec_from_file_location("push_helper_bug108", helper_path)
+    assert spec is not None and spec.loader is not None
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+
+    repo = tmp_path / "repo_bug108"
+    (repo / "tools" / "gemini-web-proxy" / "src" / "examples").mkdir(parents=True)
+    (repo / "tools" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM alpine\n", encoding="utf-8")
+    (repo / "tools" / "gemini-web-proxy" / "src" / ".air.toml").write_text("root = '.'\n", encoding="utf-8")
+    (repo / "tools" / "gemini-web-proxy" / "src" / "examples" / "demo.py").write_text("print(1)\n", encoding="utf-8")
+    (repo / "tools" / "gemini-web-proxy" / "proxy.env").write_text("GEMINI_COOKIES=\n", encoding="utf-8")
+    (repo / "api_keys.txt").write_text("OLD_ACCIDENTAL_KEY\n", encoding="utf-8")
+
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "legacy commit with bloat"], cwd=str(repo), check=True, capture_output=True)
+
+    # 1. Stage XÓA (D) các file rác upstream và file bí mật -> check_staged PHẢI cho qua (an toàn)
+    subprocess.run(
+        [
+            "git",
+            "rm",
+            "-q",
+            "tools/gemini-web-proxy/src/.air.toml",
+            "tools/gemini-web-proxy/src/examples/demo.py",
+            "api_keys.txt",
+        ],
+        cwd=str(repo),
+        check=True,
+    )
+    ok_del, bad_del = helper.check_staged(repo)
+    assert ok_del is True and bad_del == [], f"Không được chặn thao tác xóa file cấm cũ: {bad_del}"
+
+    # 2. Nhưng thêm mới (A) một file rác upstream khác -> PHẢI chặn ngay
+    (repo / "tools" / "gemini-web-proxy" / "src" / "examples").mkdir(parents=True, exist_ok=True)
+    (repo / "tools" / "gemini-web-proxy" / "src" / "examples" / "new_bloat.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tools/gemini-web-proxy/src/examples/new_bloat.py"], cwd=str(repo), check=True)
+    ok_add, bad_add = helper.check_staged(repo)
+    assert ok_add is False
+    assert any(p == "tools/gemini-web-proxy/src/examples/new_bloat.py" for p, _ in bad_add)
+
+    # 3. Gỡ file rác mới thêm, nhưng sửa (M) proxy.env chứa cookie thật -> PHẢI chặn ngay
+    subprocess.run(["git", "reset", "-q", "HEAD", "--", "tools/gemini-web-proxy/src/examples/new_bloat.py"], cwd=str(repo), check=True)
+    (repo / "tools" / "gemini-web-proxy" / "proxy.env").write_text(
+        "GEMINI_COOKIES=SID=secret; __Secure-1PSID=tok\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "tools/gemini-web-proxy/proxy.env"], cwd=str(repo), check=True)
+    ok_cookie, bad_cookie = helper.check_staged(repo)
+    assert ok_cookie is False
+    assert any(p == "tools/gemini-web-proxy/proxy.env" for p, _ in bad_cookie)

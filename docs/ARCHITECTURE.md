@@ -1,418 +1,216 @@
-# 🏗️ Phân tích Kiến trúc Dự án TomTatBienSoan
+# Kiến trúc Dự án `TomTatBienSoan`
 
-> [!NOTE]
-> Phân tích toàn diện dựa trên việc đọc **100% source code** (15 module Python, ~3,200 dòng logic + 1,144 dòng JS + 576 dòng CSS + 279 dòng HTML) và cấu trúc 20,493 file, ~387 MB.
-
----
-
-## 1. Tổng quan Dự án
-
-**Mục đích:** Công cụ tự động hóa quy trình "Tóm tắt – Biên soạn" văn bản tiếng Việt dùng Gemini API, chạy local trên Windows, hỗ trợ cả CLI batch và Web UI review.
-
-**Tech Stack:**
-- Python 3.12, google-genai SDK (Interactions API)
-- Flask web server (127.0.0.1:8765)
-- Vanilla JS (SPA pattern), CSS thuần
-- python-docx cho I/O .docx, openpyxl cho báo cáo Excel
-- Pool 60+ API keys xoay vòng (Free Tier Gemini)
+Tài liệu này mô tả kiến trúc thực tế hiện tại của `TomTatBienSoan` sau đợt tái cấu trúc mô-đun hóa toàn diện (backend Python, frontend ES modules/CSS, khuôn mẫu Proxy dùng chung và bộ kiểm thử hồi quy theo miền).
 
 ---
 
-## 2. Kiến trúc Hiện tại — Bản đồ Module
+## 1. Tổng quan & Quy mô Mã nguồn
 
-```mermaid
-graph TD
-    subgraph "Entry Points"
-        CLI["cli.py<br/>358 LOC"]
-        WEB["web/app.py<br/>801 LOC<br/>(Flask Server)"]
-        BAT["*.bat scripts<br/>7 files"]
-    end
-
-    subgraph "Core Pipeline"
-        PIPE["pipeline.py<br/>602 LOC<br/>⭐ BỘ NÃO"]
-        LLM["llm.py<br/>490 LOC<br/>Gemini Client"]
-        PROMPT["prompts.py<br/>127 LOC<br/>Jinja2 Renderer"]
-        CHECK["checks.py<br/>675 LOC<br/>QA Engine"]
-    end
-
-    subgraph "Data Layer"
-        STATE["state.py<br/>192 LOC<br/>FileWorkspace"]
-        UNITS["units.py<br/>194 LOC<br/>Text Segmenter"]
-        DOCX["docx_io.py<br/>270 LOC<br/>.docx R/W"]
-        MEM["memory.py<br/>143 LOC<br/>Self-Learning"]
-    end
-
-    subgraph "Utilities"
-        TEXT["textutil.py<br/>122 LOC<br/>NLP Basics"]
-        RPT["report.py<br/>190 LOC<br/>Excel/CSV"]
-        UPD["updater.py<br/>326 LOC<br/>GitHub OTA"]
-        CFG["config.py<br/>94 LOC<br/>YAML Config"]
-    end
-
-    subgraph "Frontend"
-        HTML["index.html<br/>279 LOC"]
-        JS["app.js<br/>1144 LOC"]
-        CSS["app.css<br/>576 LOC"]
-    end
-
-    subgraph "Data Dirs"
-        INPUT["input/<br/>.docx files"]
-        WORK["work/<br/>40 file dirs<br/>state.json<br/>units.json<br/>drafts/<br/>logs/"]
-        OUTPUT["output/<br/>exported .docx"]
-        PROMPTS_DIR["prompts/<br/>5 templates<br/>5 style guides"]
-    end
-
-    CLI --> PIPE
-    WEB --> PIPE
-    BAT --> CLI
-    BAT --> WEB
-    PIPE --> LLM
-    PIPE --> PROMPT
-    PIPE --> CHECK
-    PIPE --> STATE
-    PIPE --> UNITS
-    PIPE --> MEM
-    CHECK --> TEXT
-    UNITS --> DOCX
-    UNITS --> TEXT
-    WEB --> STATE
-    WEB --> CHECK
-    WEB --> RPT
-    WEB --> MEM
-    WEB --> UPD
-    CLI --> RPT
-    CFG --> STATE
-    LLM --> PROMPTS_DIR
-    DOCX --> INPUT
-    STATE --> WORK
-    DOCX --> OUTPUT
-```
+- **Mục tiêu:** Tự động hóa quy trình gán nhãn **Tóm tắt – Biên soạn** văn bản tiếng Việt trên file `.docx` (đơn văn bản `S*` và đa văn bản `M*`), kết hợp Web UI review thời gian thực, CLI, và quy trình Agent Batch Zero-API.
+- **Tech Stack:**
+  - **Backend:** Python 3.11+ (`google-genai` SDK Interactions API, `requests` cho OpenAI-compatible Proxy, Flask + SSE, `python-docx`, `openpyxl`, `Jinja2`, `PyYAML`).
+  - **Frontend:** Vanilla ES Modules (`type="module"`), CSS phân tách theo tầng, không cần bundler.
+  - **Proxy (tùy chọn):** Go proxy `gemini-web-to-api` đóng gói trong Docker (`tools/gemini-web-proxy/` → đồng bộ sang `work/gemini-web-proxy/`) kèm Chrome MV3 Cookie Sync Extension.
+- **Quy mô sau tái cấu trúc:**
+  - **Backend Python (`src/tomtat/`):** 65 file (31.016 LOC) — không còn file "god-object" trộn nhiều tầng trách nhiệm.
+  - **Frontend (`src/tomtat/web/static/`):** 22 file JS ES modules (6.787 LOC), 5 file CSS (2.056 LOC), 1 template `index.html` (425 LOC).
+  - **Kiểm thử (`tests/`):** 19 file (27.089 LOC), **282 test tự động** (gồm bộ hồi quy chia theo 6 miền trong `tests/regressions/`).
 
 ---
 
-## 3. Pipeline Xử lý — Luồng AI 5 bước
-
-```mermaid
-sequenceDiagram
-    participant U as User/Web
-    participant P as pipeline.py
-    participant I as step_inspect
-    participant L as step_label
-    participant E as step_extract
-    participant A as step_abstract
-    participant J as step_judge
-    participant G as Gemini API
-    participant C as checks.py
-
-    U->>P: process_file(docx_path)
-    P->>I: Đọc .docx → tách câu → units.json
-    I-->>P: units_data
-
-    P->>L: Phân loại phong cách
-    L->>G: label.md prompt + JSON schema
-    G-->>L: {label, per_doc, confidence}
-    L-->>P: state.label
-
-    P->>E: Trích chọn câu (~33%)
-    loop max 3 attempts
-        E->>G: extract.md prompt
-        G-->>E: {selections: [{doc, ids}]}
-        E->>C: Kiểm compress, ROUGE-2
-        alt Lỗi → retry
-            C-->>E: retry_msg
-        else OK
-            C-->>E: pass
-        end
-    end
-    E-->>P: state.extract
-
-    P->>A: Biên soạn tóm tắt
-    loop max 3 attempts
-        A->>G: abstract.md prompt + style_guide
-        G-->>A: {abstract text}
-        A->>C: 25+ kiểm tra cơ học
-        alt Lỗi → retry
-            C-->>A: retry_feedback
-        else OK
-            C-->>A: pass
-        end
-    end
-    A-->>P: state.abstract
-
-    opt judge.enabled = true
-        P->>J: Tự chấm G-Eval
-        J->>G: judge.md prompt
-        G-->>J: {relevance, coherence, ...}
-        opt avg < 4.25 → rewrite
-            J->>A: Viết lại 1 lần
-        end
-    end
-
-    P->>P: finalize_status
-    P-->>U: state = "đã có nháp" | "chưa xử lý" | "lỗi"
-```
-
----
-
-## 4. Đánh giá Kiến trúc Hiện tại
-
-### ✅ Điểm Mạnh
-| # | Điểm | Chi tiết |
-|---|-------|----------|
-| 1 | **Pipeline rõ ràng** | 5 bước tuần tự, mỗi bước independent, có retry + best-candidate selection |
-| 2 | **API Key Pool thông minh** | 60+ key xoay vòng, RPM tracking, cooldown, quota exhaustion per-model, persistent trên `quota_exhausted.json` |
-| 3 | **Bộ kiểm tra cơ học mạnh** | 25+ rule checks (ROUGE-2, BARTScore, G-Eval ước lượng, dấu thập phân, bullet, markdown, số liệu bịa...) |
-| 4 | **Self-learning Memory** | Tự học từ bài đã duyệt → Few-shot prompt cho bài sau |
-| 5 | **Version history** | Mỗi lần chạy AI/sửa thủ công đều lưu drafts/vNNN.json, có restore |
-| 6 | **Separation of concerns** | Config tách YAML, prompt tách Jinja2, state tách JSON → dễ tune |
-| 7 | **Mock client** | Test toàn bộ pipeline mà không tốn API |
-| 8 | **OTA Update** | Tự cập nhật code/prompt từ GitHub (git pull hoặc ZIP archive) |
-| 9 | **Fallback model chain** | 5 cấp model tự trượt khi hết quota: hydrogen → 3.8 flash → 3.6 flash → 3.5 flash-lite → 3.1 flash-lite |
-| 10 | **Phát hiện file bất thường** | 8 loại file "nghi hủy" (chuyển khoản, danh bạ, từ điển, lặp từ...) |
-
-### ⚠️ Vấn đề & Rủi ro
-
-| # | Vấn đề | Mức độ | File | Giải thích |
-|---|--------|--------|------|------------|
-| 1 | **web/app.py là God Object** | 🔴 Cao | `web/app.py` (801 LOC) | Chứa 20+ route handlers, `BatchManager`, client caching, file resolution, tất cả trong 1 closure `create_app()` |
-| 2 | **checks.py quá tải** | 🟡 TB | `checks.py` (675 LOC) | Vừa kiểm tra extract, vừa kiểm tra abstract, vừa ước lượng ROUGE-2/BARTScore/G-Eval, vừa phát hiện file bất thường — 4 trách nhiệm khác nhau |
-| 3 | **Duplicate `return reasons`** | 🔴 Cao | `checks.py:177` | Hàm `check_suspicious_document` có **2 lần** `return reasons` (line 175 và 177) — dòng 177 là dead code nhưng gây confusion |
-| 4 | **Frontend monolith** | 🟡 TB | `app.js` (1,144 LOC) | Toàn bộ SPA logic (fetch, render, event handlers) trong 1 file JS thuần, không component |
-| 5 | **Global mutable state** | 🟡 TB | `textutil.py` | `_abbrevs`, `_heading_words` là global mutable, `configure()` thay đổi chúng — unsafe khi multi-thread |
-| 6 | **Thiếu type hints systematic** | 🟢 Thấp | Nhiều file | Dùng `dict` thay vì dataclass cho state, config — dễ sai key |
-| 7 | **1 file test duy nhất** | 🟡 TB | `test_tomtat.py` (28K) | Test monolith, không phân tách theo module |
-| 8 | **No async I/O** | 🟢 Thấp | `llm.py`, `web/app.py` | Dùng threading cho concurrency thay vì asyncio — OK cho scale hiện tại nhưng chạm trần ở ~12 threads |
-| 9 | **Config là `dict` subclass** | 🟢 Thấp | `config.py` | `Config(dict)` không có validation, dễ crash runtime khi thiếu key |
-| 10 | **Tight coupling web ↔ pipeline** | 🟡 TB | `web/app.py` | Web app gọi trực tiếp `process_file`, `step_inspect`, `run_checks` — không có service layer |
-
----
-
-## 5. Architecture Tối Ưu Đề Xuất
-
-### 5.1. Nguyên tắc thiết kế
-
-1. **Modular Responsibility** — mỗi module chỉ làm 1 việc rõ ràng
-2. **Service Layer Pattern** — tách business logic khỏi presentation (web/cli)
-3. **Data Classes Over Dicts** — type safety cho state/config
-4. **Pluggable Components** — dễ thay Gemini bằng OpenAI/local model sau này
-5. **Incremental Refactor** — không phá code đang chạy, refactor từng bước
-
-### 5.2. Cấu trúc Module Đề Xuất
-
-```
-src/tomtat/
-├── __init__.py              # Constants (STYLES, STYLE_SLUGS) — GIỮ NGUYÊN
-├── __main__.py              # Entry point — GIỮ NGUYÊN
-│
-├── config.py                # ✏️ NÂNG CẤP: thêm Pydantic/dataclass validation
-├── models.py                # 🆕 Dataclasses: FileState, CheckResult, LLMResult, etc.
-│
-├── textutil.py              # ✏️ SỬA: bỏ global mutable, dùng class TextProcessor
-├── docx_io.py               # GIỮ NGUYÊN (đã tốt)
-├── units.py                 # GIỮ NGUYÊN (đã tốt)
-│
-├── llm/                     # 🆕 TÁCH thành sub-package
-│   ├── __init__.py          # Export: BaseClient, GeminiClient, MockClient
-│   ├── base.py              # BaseClient, LLMResult, LLMError
-│   ├── gemini.py            # GeminiClient + KeyPool logic
-│   └── mock.py              # MockClient
-│
-├── prompts.py               # GIỮ NGUYÊN (đã tốt)
-│
-├── checks/                  # 🆕 TÁCH checks.py thành sub-package
-│   ├── __init__.py          # Export: run_checks, CheckResult
-│   ├── extract_checks.py   # check_extract, estimate_rouge2
-│   ├── abstract_checks.py  # check_abstract, check_length
-│   ├── scoring.py           # estimate_bartscore, estimate_geval_heuristic
-│   ├── suspicious.py        # check_suspicious_document
-│   └── feedback.py          # retry_feedback, needs_retry, quality_key
-│
-├── pipeline.py              # ✏️ NÂNG CẤP: Pipeline class thay vì hàm rời
-├── memory.py                # GIỮ NGUYÊN (đã tốt)
-│
-├── services/                # 🆕 SERVICE LAYER
-│   ├── __init__.py
-│   ├── file_service.py      # Orchestrate: upload, process, approve, export, delete
-│   └── batch_service.py     # BatchManager (tách từ web/app.py)
-│
-├── state.py                 # ✏️ NÂNG CẤP: FileWorkspace dùng dataclass cho state
-├── report.py                # GIỮ NGUYÊN
-├── updater.py               # GIỮ NGUYÊN
-│
-├── cli.py                   # ✏️ NÂNG CẤP: gọi services thay vì pipeline trực tiếp
-│
-└── web/
-    ├── __init__.py
-    ├── app.py               # ✏️ THU NHỎ: chỉ còn route registration, gọi services
-    ├── routes/              # 🆕 TÁCH routes
-    │   ├── __init__.py
-    │   ├── files.py         # /api/files, /api/file/<stem>, /api/upload
-    │   ├── process.py       # /api/batch/*, /api/process-batch, /api/file/<stem>/rerun
-    │   ├── review.py        # /api/file/<stem>/save, /check, /assemble, /approve, /restore
-    │   └── system.py        # /api/check-update, /api/self-update, /api/download-*
-    ├── static/
-    │   ├── app.css
-    │   └── app.js           # (tương lai: tách thành modules nếu cần)
-    └── templates/
-        └── index.html
-```
-
-### 5.3. Sơ đồ Dependency mới
+## 2. Sơ đồ Phân tầng & Phụ thuộc
 
 ```mermaid
 graph TD
     subgraph "Presentation Layer"
-        CLI["cli.py"]
-        ROUTES["web/routes/*"]
-        APP["web/app.py<br/>(route registration only)"]
+        CLI["cli.py (680 LOC)"]
+        APP["web/app.py (110 LOC)"]
+        ROUTES["web/routes/<br/>files, process, review, system, _helpers"]
+        FE["web/static/<br/>app.js + modules/{editor/, modals/, ...}<br/>app.css + styles/{base,layout,editor,modals}.css"]
+        SCRIPTS["scripts/agent_batch.py"]
     end
 
-    subgraph "Service Layer 🆕"
-        FS["file_service.py<br/>upload, process<br/>approve, export"]
-        BS["batch_service.py<br/>BatchManager"]
+    subgraph "Service Layer (src/tomtat/services/)"
+        FS["file_service.py<br/>CRUD, save, approve, export"]
+        BS["batch_service.py<br/>BatchManager, SSE, auto-retry"]
+        CS["client_service.py<br/>Client cache & RPD admin"]
+        LS["log_service.py<br/>Log formatting & healing"]
+        PS["provider_service.py<br/>Provider config & live status"]
+        RS["rerun_service.py<br/>Step/full rerun orchestration"]
     end
 
     subgraph "Domain Layer"
-        PIPE["pipeline.py<br/>(Pipeline class)"]
-        CHK["checks/*<br/>(4 modules)"]
-        MEM["memory.py"]
+        PIPE["pipeline/<br/>orchestrator, steps, stale"]
+        CHK["checks/<br/>core, extract_checks, abstract_checks,<br/>scoring, suspicious, feedback"]
+        MEM["memory/<br/>store, retrieval, suspicious_learning, backfill"]
+        UNITS["units/<br/>core, structure, trimming"]
+        TEXT["textutil/<br/>core, hygiene"]
     end
 
-    subgraph "Infrastructure"
-        LLM_PKG["llm/*<br/>(3 modules)"]
-        STATE["state.py"]
+    subgraph "Infrastructure & Integration"
+        LLM_BASE["llm/<br/>base, quota, quota_logs, mock"]
+        LLM_GEM["llm/gemini/<br/>client, pool, stream, quota_sync, outage"]
+        LLM_OAI["llm/openai_compat/<br/>client, pool, json_repair, probe"]
+        STATE["state.py & models.py"]
         DOCX["docx_io.py"]
-        UNITS["units.py"]
-        TEXT["textutil.py"]
-        PROMPT["prompts.py"]
-        CFG["config.py"]
+        PROMPTS["prompts.py + prompts/*.md"]
+        CFG["config.py + config.yaml"]
+        UPD["updater.py + proxy_sync.py"]
         RPT["report.py"]
-        UPD["updater.py"]
     end
 
+    FE --> ROUTES
+    APP --> ROUTES
+    APP --> UPD
     CLI --> FS
+    CLI --> CS
     CLI --> BS
     ROUTES --> FS
     ROUTES --> BS
-    APP --> ROUTES
+    ROUTES --> CS
+    ROUTES --> LS
+    ROUTES --> PS
+    ROUTES --> RS
+    SCRIPTS --> UNITS
+    SCRIPTS --> CHK
+    SCRIPTS --> STATE
 
+    BS --> FS
+    BS --> CS
+    RS --> FS
+    RS --> BS
+    RS --> PIPE
+    PS --> CS
+    PS --> LLM_OAI
     FS --> PIPE
     FS --> STATE
     FS --> DOCX
     FS --> CHK
     FS --> MEM
+    FS --> LS
     FS --> RPT
-    BS --> FS
 
-    PIPE --> LLM_PKG
-    PIPE --> PROMPT
+    PIPE --> LLM_BASE
+    PIPE --> PROMPTS
     PIPE --> CHK
     PIPE --> STATE
     PIPE --> UNITS
     PIPE --> MEM
 
+    LLM_GEM --> LLM_BASE
+    LLM_OAI --> LLM_BASE
+    LLM_BASE --> CFG
     CHK --> TEXT
+    CHK --> UNITS
     UNITS --> DOCX
     UNITS --> TEXT
-    LLM_PKG --> CFG
+    MEM --> TEXT
+    MEM --> UNITS
 ```
 
 ---
 
-## 6. Lộ trình Refactor — Trạng thái Thực thi
+## 3. Luồng Xử lý AI (Pipeline)
 
-> [!NOTE]
-> Toàn bộ 4 giai đoạn refactor cùng các mục dọn dẹp sau audit đã hoàn tất 100% (commit `f2377c2`) với **26/26 tests PASS**, CLI (`tomtat.bat`) và Web UI đều hoạt động đầy đủ.
+```mermaid
+sequenceDiagram
+    participant U as Web UI / CLI
+    participant S as Services (Batch/File/Rerun)
+    participant P as pipeline/ (orchestrator + steps)
+    participant L as llm/ (Gemini hoặc OpenAICompat)
+    participant C as checks/ (25+ rules)
+    participant M as memory/ (TF-IDF + Rules)
 
-### Phase 1: Quick Wins ✅ HOÀN THÀNH
-- [x] **1.1** Sửa bug `return reasons` duplicate trong checks (`checks.py`)
-- [x] **1.2** Tách `check_suspicious_document` → `suspicious.py`
-- [x] **1.3** Tách `BatchManager` → `services/batch_service.py` & `web/batch.py` shim
-- [x] **1.4** Sửa global mutable trong `textutil.py` sang cấu trúc `TextConfig` bất biến
-
-### Phase 2: Structural ✅ HOÀN THÀNH
-- [x] **2.1** Tạo `models.py` với `TypedDict` chuẩn xác khớp dữ liệu thực tế (`FileState`, `UnitsData`, `DocumentBudget`, `DocSegment`, `UnitItem`) và gắn type hints vào `state.py`, `units.py`, `file_service.py`
-- [x] **2.2** Tách `checks.py` → `checks/` package (`core.py`, `abstract_checks.py`, `extract_checks.py`, `scoring.py`, `feedback.py`) và xóa shim thừa
-- [x] **2.3** Tách `llm.py` → `llm/` package (`base.py`, `gemini.py`, `mock.py`) và xóa shim thừa
-- [x] **2.4** Tách web routes → `web/routes/` (`files.py`, `process.py`, `review.py`, `system.py`), giảm `web/app.py` từ 801 LOC xuống 46 LOC
-
-### Phase 3: Architecture Upgrade ✅ HOÀN THÀNH
-- [x] **3.1** Tạo `services/file_service.py` — Service Layer điều phối toàn bộ nghiệp vụ file, được sử dụng thống nhất bởi 4/4 Web route blueprints và CLI
-- [x] **3.2** Refactor `cli.py` gọi Service Layer (`FileService` & `make_client`) dùng chung với Web
-- [x] **3.3** Thêm Config validation (`validate()`), `reload()` và `ConfigValidationError` trong `config.py`
-- [x] **3.4** Encapsulate `Pipeline` class trong `pipeline.py`
-
-### Phase 4: Polish & Modernization ✅ HOÀN THÀNH
-- [x] **4.1** Tách `app.js` (1,288 LOC) thành 6 ES modules trong `web/static/modules/` (`state.js`, `utils.js`, `sidebar.js`, `editor.js`, `batch.js`, `modals.js`) + entry point `app.js` (108 LOC)
-- [x] **4.2** Tách test monolith → 7 file test + `conftest.py` (**26/26 tests PASS**)
-- [x] **4.3** Async I/O (`asyncio`): `generate_json_async`, `generate_json_batch_async` trong `BaseClient`, `Pipeline.process_async` / `process_batch_async`, và `FileService.process_async`
-- [x] **4.4** Tiến độ real-time bằng Server-Sent Events (SSE) `/api/batch/events` từ backend tới `EventSource` ở frontend (kèm cơ chế tự động fallback về polling khi mất kết nối)
-
----
-
-## 7. Code Metrics Hiện Tại
-
-| Module | LOC | Trách nhiệm | Complexity |
-|--------|-----|-------------|------------|
-| `web/app.py` | 801 | 20 routes + BatchManager + client cache | 🔴 Cao |
-| `checks.py` | 675 | 4 trách nhiệm khác nhau | 🔴 Cao |
-| `pipeline.py` | 602 | Pipeline orchestration (đúng) | 🟡 TB |
-| `llm.py` | 490 | Gemini client + mock + key pool | 🟡 TB |
-| `cli.py` | 358 | CLI commands (5 subcommands) | 🟢 OK |
-| `updater.py` | 326 | GitHub OTA update | 🟢 OK |
-| `docx_io.py` | 270 | .docx read/write | 🟢 OK |
-| `units.py` | 194 | Text segmentation | 🟢 OK |
-| `state.py` | 192 | FileWorkspace + state management | 🟢 OK |
-| `report.py` | 190 | Excel/CSV export | 🟢 OK |
-| `memory.py` | 143 | Self-learning memory | 🟢 OK |
-| `prompts.py` | 127 | Prompt templates + JSON schema | 🟢 OK |
-| `textutil.py` | 122 | NFC, word count, sentence split | 🟢 OK |
-| `config.py` | 94 | Config loader | 🟢 OK |
-| **Total Python** | **~3,284** | — | — |
-| `app.js` | 1,144 | Full SPA | 🟡 TB |
-| `app.css` | 576 | Styles | 🟢 OK |
-| `index.html` | 279 | Template | 🟢 OK |
-
----
-
-## 8. Hướng dẫn Làm việc với Nhiều Conversation
-
-> [!TIP]
-> Bạn đã nhận ra đúng: **1 conversation cho toàn bộ dự án là anti-pattern**. Dưới đây là cách chia conversation hiệu quả.
-
-### Nguyên tắc: 1 Conversation = 1 Nhiệm vụ Rõ ràng
-
-| Conversation | Mục đích | Ví dụ |
-|---|---|---|
-| **Architecture** (this one) | Phân tích, thiết kế tổng thể, đưa ra roadmap | Bạn đang ở đây ✅ |
-| **Refactor: checks** | Thực thi tách `checks.py` → `checks/` package | Chỉ làm 1 việc: tách module |
-| **Refactor: web routes** | Tách `web/app.py` → routes + service layer | Chỉ làm 1 việc: tách web |
-| **Bug fixes** | Sửa bug cụ thể (ví dụ: `return reasons` duplicate) | Nhỏ, nhanh, tập trung |
-| **Feature: X** | Thêm tính năng mới (ví dụ: WebSocket progress) | 1 feature = 1 conversation |
-| **Testing** | Viết thêm test, tách test modules | Chỉ làm testing |
-
-### Lý do conversation dài gây hại:
-1. **Context window bão hòa** — model phải nhớ quá nhiều, bắt đầu "quên" quyết định cũ
-2. **Quyết định mâu thuẫn** — thiết kế phút 1 xung đột với code phút 500
-3. **Khó rollback** — nếu hướng sai, mất toàn bộ context
-4. **Token lãng phí** — model đọc lại cả lịch sử không liên quan mỗi lần
-
-### Workflow đề xuất:
-```
-Conversation Architecture (đây) → ra Roadmap
-    ├─→ Conv "Phase 1: Quick Wins" → sửa bug, tách BatchManager
-    ├─→ Conv "Phase 2: Tách checks" → checks/ package
-    ├─→ Conv "Phase 2: Tách llm" → llm/ package
-    ├─→ Conv "Phase 2: Tách web routes" → web/routes/
-    └─→ Conv "Phase 3: Service Layer" → services/
+    U->>S: Chạy hàng loạt hoặc chạy lại 1 file
+    S->>P: process_file(docx_path)
+    P->>P: step_inspect → đọc .docx, tách units, kiểm nghi hủy
+    alt File nghi hủy & chưa duyệt Hợp lệ
+        P-->>S: Dừng an toàn (chờ người duyệt xác nhận)
+    else File hợp lệ
+        P->>M: Truy xuất bài mẫu gần nhất + Sổ tay quy tắc
+        alt combine_label_extract = true (mặc định)
+            P->>L: step_label_and_extract (1 lượt gọi)
+        else Tách rời
+            P->>L: step_label → step_extract
+        end
+        P->>C: Kiểm trích chọn (nguyên văn, excerpts, đề mục, 10–50%)
+        P->>L: _generate_abstract_loop (tối đa max_attempts + nén khẩn cấp)
+        P->>C: Kiểm biên soạn (B/T <= 70%, số liệu, ký tự lạ, viết tắt, thoát chuỗi...)
+        opt judge.enabled = true & checks OK (hoặc gọi thủ công)
+            P->>L: step_judge (G-Eval bằng Flash-Lite)
+        end
+        P->>P: finalize_status & lưu state.json + drafts/vNNN.json
+        P-->>S: Kết quả + tiến độ SSE
+    end
 ```
 
-Mỗi conversation bắt đầu bằng: *"Đây là dự án TomTatBienSoan, tôi đang refactor theo roadmap. Nhiệm vụ hôm nay: [X]. Tham khảo architecture tại [link artifact]."*
+---
+
+## 4. Bản đồ Package & Trách nhiệm Chi tiết
+
+### 4.1. Tầng LLM (`src/tomtat/llm/`)
+Tất cả symbol công khai được re-export qua `tomtat.llm`, `tomtat.llm.base`, `tomtat.llm.gemini` và `tomtat.llm.openai_compat` để giữ tương thích hoàn toàn.
+
+| Module | LOC | Trách nhiệm chính |
+| :--- | ---: | :--- |
+| `llm/base.py` | 575 | `BaseClient`, `LLMResult`, `LLMError`, `LLMAuthError`, `LLMCancelledError`, `LLMAntiSweepError`, context vars (`bind_log_context`, `bind_cancel_event`, `bind_model_override`), provider summary. |
+| `llm/quota.py` | 1.865 | Chu kỳ reset `00:00 PT` (`15:00 VN`), đọc/ghi bền vững `quota_exhausted.json`, `disabled_keys.json`, `manual_locked_keys.json`, `get_rpd_status`, `get_key_rpd_details`, `lock/unlock_quota_on_disk`. |
+| `llm/quota_logs.py` | 897 | Phân loại log RPD, cache đọc log theo chu kỳ (`_get_cached_cycle_log_records`), tự phục hồi lỗi RPM vùng tạm thời (`_heal_regional_rpm_exhausted_items`). |
+| `llm/gemini/client.py` | 2.190 | `GeminiClient` điều phối vòng lặp `generate_json`, fallback chuỗi 5 model, retry/failover, khóa cứng `*-lite` khi non-lite còn RPD. |
+| `llm/gemini/stream.py` | 1.532 | Gọi `google-genai` Interactions API (SSE streaming tiền cảnh `store=False`, tùy chọn chạy nền), nối dòng, đọc thought/text và chuẩn hóa lỗi mạng/SDK. |
+| `llm/gemini/quota_sync.py` | 1.727 | Đồng bộ nóng khóa thủ công/khóa vĩnh viễn, cộng RPD cục bộ (`stop_at_local_ok_rpd`), cách ly `429_zero_quota`, cầu dao Anti-Sweep, `probe_key_model`. |
+| `llm/gemini/pool.py` | 871 | Chiến lược chọn key (`sticky` / `round_robin`), đặt chỗ pacing RPM `(key, model)` dưới `_key_lock`, giãn nhịp cổng toàn cục & QPS backoff. |
+| `llm/gemini/outage.py` | 602 | Mạch ngắt bão `503` (1 lỗi → hạ nhiệt leo thang `3p→6p→12p→15p`), nửa mở (`half-open probe lease`), và định tuyến bước nhẹ khi model chính chậm. |
+| `llm/openai_compat/client.py` | 1.024 | `OpenAICompatClient.generate_json`, hỗ trợ `reasoning_effort_by_model`, phát hiện hạ cấp/thiếu Thinking/canned refusal, `fallback_on_transient_errors`. |
+| `llm/openai_compat/json_repair.py` | 781 | Trích xuất & phục hồi JSON từ Proxy Web (bao gồm tiền tố cắt cụt `BUG-103`, dấu phẩy thừa, ngoặc kép chưa escape, nhận diện từ chối mẫu). |
+| `llm/openai_compat/pool.py` | 596 | Pool đa tài khoản Proxy (`_ProxyEndpointState`), lập lịch đa model song song (`_acquire_endpoint_for_models`, `in_flight <= 1`/tài khoản), cooldown 429/timeout và cách ly theo model. |
+| `llm/openai_compat/probe.py` | 286 | Kiểm tra sức khỏe endpoint Proxy (`probe_openai_compat`), dọn danh sách model hiển thị (`hidden_models`), chuẩn hóa URL. |
+| `llm/mock.py` | 199 | `MockClient` chạy pipeline offline để kiểm thử không cần API key. |
+
+### 4.2. Tầng Nghiệp vụ Miền (Domain Layer)
+
+| Package / Module | Files | LOC | Trách nhiệm chính |
+| :--- | ---: | ---: | :--- |
+| `pipeline/` (`orchestrator`, `steps`, `stale`) | 4 | 2.106 | Điều phối `Pipeline` & `process_file`, 5 bước xử lý (`step_inspect`, `step_label`, `step_extract`, `step_label_and_extract`, `step_abstract`, `step_judge`), đồ thị `STALE_DEPENDENTS`. |
+| `checks/` (`core`, `extract_checks`, `abstract_checks`, `scoring`, `suspicious`, `feedback`) | 7 | 1.687 | 25+ quy tắc kiểm tra cơ học: `_UnitMatcherIndex` kiểm nguyên văn + `excerpts`, kiểm độ dài `B/T <= 70%`, số liệu/ngoại lai/viết tắt/thoát chuỗi, ước lượng ROUGE-2/BARTScore/G-Eval, phát hiện file nghi hủy. |
+| `memory/` (`store`, `retrieval`, `suspicious_learning`, `backfill`) | 5 | 1.727 | Lưu trữ `learned_memory.json`, cache chỉ mục TF-IDF truy xuất bài mẫu gần nhất, tự học/hiệu chỉnh luật nghi hủy offline, backfill từ bài đã duyệt. |
+| `units/` (`core`, `structure`, `trimming`) | 4 | 1.531 | Phân rã văn bản thành `units`, `units_content_digest` duy nhất toàn dự án, xử lý `excerpts` & ghép bản trích chọn, giữ đề mục đánh số, cắt tỉa cục bộ khi > 50%. |
+| `textutil/` (`core`, `hygiene`) | 3 | 1.136 | Chuẩn hóa NFC, đếm từ, tách câu (`TextConfig`), làm sạch/phát hiện chuỗi thoát (`\n`, `&#10;`, `<br>`), ký tự ngoại lai, từ tiếng Anh lọt, từ viết tắt phi chuẩn. |
+| `state.py`, `models.py`, `docx_io.py`, `prompts.py` | 4 | 1.070 | `FileWorkspace` & lịch sử phiên bản `drafts/vNNN.json`, `TypedDict` mô hình dữ liệu, đọc/ghi `.docx` theo mẫu bảng 3 hàng, render prompt Jinja2 + JSON schemas. |
+
+### 4.3. Tầng Dịch vụ, Trình bày & Tiện ích Hạ tầng
+
+| Package / Module | Files | LOC | Trách nhiệm chính |
+| :--- | ---: | ---: | :--- |
+| `services/` (`batch_service`, `file_service`, `rerun_service`, `provider_service`, `client_service`, `log_service`) | 7 | 4.457 | Toàn bộ nghiệp vụ dùng chung cho Web và CLI: hàng đợi song song `BatchManager` + SSE + `retry_until_draft`, vòng đời file, chạy lại từng bước có xếp hàng, cấu hình/kiểm tra Provider, quản lý cache client & RPD, chuẩn hóa & dọn log treo. |
+| `web/` (`app.py`, `routes/{files,process,review,system,_helpers}.py`) | 8 | 1.195 | Lớp HTTP mỏng (Blueprint) xác thực input và ủy quyền hoàn toàn xuống `services/`. |
+| `web/static/modules/` (`editor/`, `modals/`, `batch`, `sidebar`, `provider`, `state`, `utils`) + `app.js` | 22 | 6.787 | SPA ES Modules chia theo miền (`editor.js` và `modals.js` là barrel mỏng re-export từ 7 submodule mỗi thư mục). |
+| `web/static/styles/` (`base`, `layout`, `editor`, `modals`) + `app.css` | 5 | 2.056 | Giao diện tách 4 stylesheet theo phạm vi, nạp tập trung qua `@import` trong `app.css`. |
+| `updater.py` & `proxy_sync.py` | 2 | 1.231 | Cập nhật OTA từ GitHub (Git/ZIP, bảo vệ `PROTECTED_ENTRIES`) và một nguồn duy nhất (`proxy_sync.py`) cho việc đồng bộ/làm sạch khuôn mẫu `tools/gemini-web-proxy/` ↔ `work/gemini-web-proxy/` (dùng chung cho `updater.py`, `web/app.py` và `.agents/push_helper.py`). |
+| `config.py`, `cli.py`, `report.py` | 3 | 1.508 | Tải/hợp nhất `config.yaml` + `config.local.yaml` + `api_keys.txt`, lệnh CLI `tomtat`, xuất báo cáo Excel/CSV theo yêu cầu. |
 
 ---
 
-## 9. Kết luận
+## 5. Kiến trúc Kiểm thử & Regression Guard
 
-Dự án TomTatBienSoan có **nền tảng kiến trúc tốt** — pipeline rõ ràng, separation of concerns ở mức cơ bản, và nhiều tính năng thông minh (self-learning, model fallback chain, 25+ quality checks). Vấn đề chính là **2 file God Object** (`web/app.py` và `checks.py`) và thiếu **Service Layer** làm cầu nối giữa presentation (web/cli) và domain (pipeline/checks).
+Để tránh lặp lại các lỗi đã khắc phục, dự án vận hành quy trình khóa lỗi 3 lớp (xem chi tiết tại [AGENTS.md](../AGENTS.md) và [docs/KNOWN_BUGS.md](KNOWN_BUGS.md)):
 
-Refactor theo 4 phase ở trên sẽ giảm complexity mà **không phá bất cứ tính năng nào đang hoạt động**.
+1. **Guard tĩnh nhanh (`.agents/verify_guard.py`):** Kiểm tra cú pháp Python toàn bộ `src/tomtat/`, `scripts/`, `.agents/`, kiểm tra ES module `import`/`export` (kể cả barrel re-export) & cú pháp JS qua Node.js, kiểm tra CSS `@import`, xác thực `config.yaml`, đối chiếu ID/script/style trong `index.html`, và chặn tuyệt đối rò rỉ cookie hoặc file rác upstream trong `tools/gemini-web-proxy/`.
+2. **Unit & Integration tests (`tests/test_*.py`):** 58 test bao phủ `textutil`, `docx_io`, `checks`, `llm`, `openai_compat`, `pipeline`, `services`, `agent_batch`.
+3. **Bộ Regression Tests chia theo 6 miền (`tests/regressions/`):** 224 test gắn trực tiếp với từng mục `BUG-001` → `BUG-106`:
+   - `test_llm_gemini.py` (80 tests)
+   - `test_services_web.py` (51 tests)
+   - `test_pipeline_checks.py` (36 tests)
+   - `test_llm_openai_compat.py` (26 tests)
+   - `test_updater_scripts.py` (16 tests)
+   - `test_memory_suspicious.py` (11 tests)
+   - `_helpers.py` (fixture & helper dùng chung, kèm `tests/helpers.py::read_frontend_source` để kiểm tra hợp đồng toàn bộ submodule JS/CSS).
+
+---
+
+## 6. Các Bất Biến Kiến Trúc Cốt Lõi
+
+- **An toàn dữ liệu người dùng:** `input/`, `output/`, `work/`, `.venv/`, `.env`, `api_keys.txt`, `config.local.yaml` nằm ngoài kiểm soát Git và được `PROTECTED_ENTRIES` + `proxy_sync.py` bảo vệ tuyệt đối khi cập nhật/đồng bộ.
+- **Tương thích monkeypatch & API nội bộ:** Các package tách mới (`llm/`, `llm/gemini/`, `llm/openai_compat/`, `textutil/`, `units/`, `memory/`, `pipeline/`, `services/`) đều re-export đầy đủ symbol tại `__init__.py` và đọc động các hook cần thiết từ package gốc (`_g()` trong `llm/gemini/`, `_cache_holder()` trong `services/client_service.py`, `sys.modules[__package__].process_file` trong `pipeline/orchestrator.py`).
+- **Tách bạch hai chế độ Provider:** Google AI Studio Free Tier luôn giữ trần cứng `max_workers: 3`, `sticky`, `15:00 VN` reset, khóa ngay `429 RPD ngày` ở lần đầu (`BUG-066`); Multi-Account Proxy mở rộng theo số endpoint thực tế tối đa `MAX_PROXY_WORKERS = 8` với cô lập `in_flight <= 1`/tài khoản (`BUG-100`, `BUG-104`).
+- **Chuẩn nghiệp vụ gán nhãn:** `B/T <= 70%` tuyệt đối; trích chọn nguyên văn hỗ trợ `excerpts` (`BUG-096`); quy tắc 4 bước cho nội dung phản động/xuyên tạc (`BUG-087`); chặn tự động file `nghi hủy` tới khi người duyệt xác nhận (`BUG-047`).

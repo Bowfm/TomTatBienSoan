@@ -8,103 +8,112 @@
 | ID | Ngày | Khu vực | Tóm tắt lỗi đã fix | Test bảo vệ |
 | :--- | :--- | :--- | :--- | :--- |
 | BUG-001 | 2026-11-18 | `checks/suspicious.py` | Nhận diện nhầm văn bản tài chính/trading (`M54341`) là biên lai chuyển tiền | `tests/test_checks.py::test_check_suspicious_document` |
-| BUG-002 | 2026-11-18 | `config.py`, `llm/gemini.py` | Key cũ trong `.env` đè `api_keys.txt`; lỗi `401/403` không loại ngay key khỏi toàn bộ model | `tests/test_regressions.py::test_bug_002_*` |
+| BUG-002 | 2026-11-18 | `config.py`, `llm/gemini.py` | Key cũ trong `.env` đè `api_keys.txt`; lỗi `401/403` không loại ngay key khỏi toàn bộ model | `tests/regressions/test_llm_gemini.py::test_bug_002_*` |
 | BUG-003 | 2026-11-18 | `services/`, `web/` | Chạy batch từ trình duyệt gây cạn socket; chuyển sang server thread pool + SSE | `tests/test_services.py::test_api_batch_endpoints`, `test_batch_sse_stream_until_done` |
-| BUG-004 | 2026-11-18 | `config.yaml` | Model đã khai tử/không hợp lệ (`2.5`, `3.5-pro`, `3.7`) lọt vào danh sách fallback | `tests/test_regressions.py::test_bug_004_config_models_valid_and_consistent` |
-| BUG-005 | 2026-11-18 | `updater.py` | Cập nhật qua ZIP trên máy không cài Git có nguy cơ ghi đè dữ liệu người dùng | `tests/test_regressions.py::test_bug_005_updater_zip_protects_user_entries` |
+| BUG-004 | 2026-11-18 | `config.yaml` | Model đã khai tử/không hợp lệ (`2.5`, `3.5-pro`, `3.7`) lọt vào danh sách fallback | `tests/regressions/test_updater_scripts.py::test_bug_004_config_models_valid_and_consistent` |
+| BUG-005 | 2026-11-18 | `updater.py` | Cập nhật qua ZIP trên máy không cài Git có nguy cơ ghi đè dữ liệu người dùng | `tests/regressions/test_updater_scripts.py::test_bug_005_updater_zip_protects_user_entries` |
 | BUG-006 | 2026-11-18 | `llm/base.py`, `llm/gemini.py` | Reset quota theo nửa đêm giờ VN thay vì `00:00` Pacific Time (`15:00` VN) | `tests/test_llm.py::test_quota_cycle_pacific_time` |
-| BUG-007 | 2026-11-18 | `setup.bat` | Khối `if (...)` lồng dấu ngoặc trong batch gây thoát đột ngột trên Windows | `tests/test_regressions.py::test_bug_007_setup_bat_avoids_nested_paren_blocks_and_checks_paths` |
-| BUG-008 | 2026-11-18 | `khoi_dong.bat`, `updater.py` | Tự động cập nhật đồng bộ chặn khởi động Web UI & lỗi SSL trên Windows thiếu root CA | `tests/test_regressions.py::test_bug_008_khoi_dong_bat_non_blocking_startup` |
-| BUG-009 | 2026-11-19 | `updater.py` | Báo nhầm có bản cập nhật mới khi commit local đang đi trước GitHub (`origin/main`) | `tests/test_regressions.py::test_bug_009_updater_does_not_report_update_when_local_ahead` |
+| BUG-007 | 2026-11-18 | `setup.bat` | Khối `if (...)` lồng dấu ngoặc trong batch gây thoát đột ngột trên Windows | `tests/regressions/test_updater_scripts.py::test_bug_007_setup_bat_avoids_nested_paren_blocks_and_checks_paths` |
+| BUG-008 | 2026-11-18 | `khoi_dong.bat`, `updater.py` | Tự động cập nhật đồng bộ chặn khởi động Web UI & lỗi SSL trên Windows thiếu root CA | `tests/regressions/test_updater_scripts.py::test_bug_008_khoi_dong_bat_non_blocking_startup` |
+| BUG-009 | 2026-11-19 | `updater.py` | Báo nhầm có bản cập nhật mới khi commit local đang đi trước GitHub (`origin/main`) | `tests/regressions/test_updater_scripts.py::test_bug_009_updater_does_not_report_update_when_local_ahead` |
 | BUG-010 | 2026-11-19 | `llm/gemini.py` | Lỗi `429` RPM tạm thời khóa oan toàn bộ `(key, model)` suốt cả ngày | `tests/test_llm.py::test_rpm_429_sets_cooldown_instead_of_exhausted`, `test_three_429_strikes_per_key_and_model` |
 | BUG-011 | 2026-11-19 | `services/file_service.py`, `llm/gemini.py`, `web/routes/files.py` | Ngưỡng phát hiện log treo dùng số cố định hoặc báo lỗi giả khi tiến trình đang chạy trong `BatchManager`; chạy lại cùng file bị trùng; output rỗng do `max_output_tokens` không rõ lý do | `tests/test_services.py::test_get_file_logs_stale_threshold_respects_model_timeout`, `test_api_get_logs_never_marks_actively_running_file_as_stale`, `test_rerun_prevents_concurrent_same_file`, `tests/test_llm.py::test_incomplete_empty_output_logs_clear_reason_and_retries` |
 | BUG-012 | 2026-11-19 | `checks/abstract_checks.py`, `prompts/abstract.md` | Cho phép bản biên soạn dài hơn trích chọn khi trích chọn ngắn, vi phạm quy tắc `B/T <= 70%` | `tests/test_checks.py::test_abstract_must_be_shorter_than_70_percent` |
-| BUG-013 | 2026-11-19 | `web/static/`, `web/templates/index.html` | Lỗi cú pháp hoặc lệch tên `import`/`export` giữa các ES modules sau khi tách `app.js` | `tests/test_regressions.py::test_bug_013_frontend_es_modules_syntax_and_imports` |
-| BUG-014 | 2026-11-20 | `config.yaml`, `config.py`, `services/batch_service.py`, `cli.py`, `web/` | Nâng lên xử lý 2 file song song; chống chọn nhầm 4–16 luồng (UI/API/CLI) và chống vượt RPM/key khi nhiều luồng | `tests/test_regressions.py::test_bug_014_*` |
-| BUG-015 | 2026-11-20 | `pipeline.py`, `web/routes/process.py`, `web/static/modules/editor.js` | Nút "AI: Chạy lại cả bài" báo xong ngay lập tức mà không gọi AI hay ghi log mới | `tests/test_regressions.py::test_bug_015_*` |
-| BUG-016 | 2026-11-20 | `llm/gemini.py`, `llm/base.py`, `services/file_service.py` | Lỗi 429 QPS payload trùng lặp khóa oan toàn bộ model fallback (`3.8`/`3.6`/`lite`) và `get_file_logs` hiển thị sai `net_try=1` thành `#59` | `tests/test_regressions.py::test_bug_016_*` |
-| BUG-017 | 2026-11-20 | `state.py`, `pipeline.py`, `services/file_service.py`, `web/`, `cli.py` | Thiếu UI lưu/rollback version; `autoSaveSilent` spam `vNNN.json`; `restore_draft` không xóa `judge` cũ và không bảo toàn bản sửa tay trước AI/rollback | `tests/test_regressions.py::test_bug_017_*` |
-| BUG-018 | 2026-11-20 | `state.py`, `services/file_service.py`, `web/static/modules/` | Bấm Duyệt ở `v002` (không sửa nội dung) bị tạo thêm `v003` trùng hệt thay vì giữ nguyên `v002` | `tests/test_regressions.py::test_bug_018_approve_keeps_current_version_when_unchanged_and_creates_new_when_edited` |
-| BUG-019 | 2026-11-20 | `pipeline.py`, `web/routes/process.py`, `services/file_service.py`, `web/` | Nút "AI: Gán nhãn lại" luôn báo `stale_steps` (`extract, abstract, judge`) kể cả khi nhãn không đổi | `tests/test_regressions.py::test_bug_019_*` |
-| BUG-020 | 2026-11-20 | `web/templates/index.html`, `web/static/`, `web/routes/process.py`, `services/file_service.py`, `pipeline.py`, `prompts/` | *(Đã được thay thế có chủ đích bởi BUG-074 ngày 2026-11-24)* Trước đây gỡ `#ai-note`/`user_note`; nay khôi phục theo yêu cầu mới nhưng vẫn giữ bất biến tách biệt `#version-note` và 4 nút `data-rerun` | `tests/test_regressions.py::test_bug_020_ai_rerun_note_removed_cleanly`, `tests/test_regressions_054_plus.py::test_bug_074_*` |
-| BUG-021 | 2026-11-20 | `llm/`, `pipeline.py`, `services/batch_service.py`, `web/` | Bấm 1 trong 5 nút AI chạy lại hiện đang chạy bên trái nhưng không có nút Dừng và không hủy được luồng AI đang chờ/gọi API | `tests/test_regressions.py::test_bug_021_*` |
-| BUG-023 | 2026-11-20 | `updater.py`, `web/app.py`, `web/routes/system.py`, `web/static/modules/modals.js`, `cli.py`, `dong_goi_chia_se.bat` | Nhận diện mọi commit GitHub qua Smart HTTP & UTF-8 BOM, nhưng chỉ thông báo cập nhật theo phiên khởi động (không báo giữa phiên) | `tests/test_regressions.py::test_bug_023_*` |
-| BUG-024 | 2026-11-20 | `updater.py`, `config.py`, `web/app.py`, `web/routes/system.py`, `web/static/modules/modals.js`, `*.bat`, `.gitignore` | Tối ưu cập nhật: tự khởi động lại server (exit 42), dọn file cũ theo manifest ZIP, hiện commit message, gộp cache khởi động, `config.local.yaml`, guard trước khi push | `tests/test_regressions.py::test_bug_024_*` |
-| BUG-022 | 2026-11-20 | `config.yaml`, `llm/base.py`, `llm/gemini.py`, `services/batch_service.py`, `services/file_service.py` | Lỗi `APITimeoutError` ở `gemini-3.8-flash` và các model khác do timeout mặc định `90s` cắt ngang làm phí RPD; đặt trần an toàn rộng theo từng model (`600s`/`420s`/`360s`/`180s`), nới khi retry, ngắt mạch trượt model và hỗ trợ `null` khi cần bỏ giới hạn | `tests/test_regressions.py::test_bug_022_*` |
-| BUG-025 | 2026-11-20 | `services/file_service.py` | Rollback về phiên bản cũ kế thừa nhầm `stale_steps` / `stale_reason` ("Bản trích chọn vừa được AI tạo lại...") của snapshot lịch sử | `tests/test_regressions.py::test_bug_025_rollback_clears_stale_steps_and_stale_reason` |
-| BUG-026 | 2026-11-20 | `pipeline.py`, `services/file_service.py`, `web/routes/process.py`, `report.py`, `memory.py`, `web/static/modules/editor.js` | Chỉnh sửa phong cách thủ công (và chạy lại Trích chọn & Biên soạn) vẫn giữ nguyên ghi chú giải thích `label.reason`, độ chắc chắn và cờ cảnh báo của phong cách AI cũ | `tests/test_regressions.py::test_bug_026_*` |
-| BUG-027 | 2026-11-20 | `config.yaml`, `llm/{base,gemini}.py`, `memory.py`, `web/templates/index.html` | Nâng lên xử lý song song 3 luồng an toàn với mạch ngắt bão `503` tiết kiệm RPD, giãn nhịp cổng toàn cục & hạ nhiệt dùng chung chống `429 QPS` | `tests/test_regressions.py::test_bug_027_*` |
-| BUG-029 | 2026-11-20 | `services/batch_service.py`, `web/routes/{process,files,review,system}.py`, `web/static/` | Khi đã chạy đủ số luồng cho phép (vd 3/3), bấm 1 trong 5 nút AI ở file đang xem phải xếp hàng chờ lượt thay vì tạo thêm luồng thứ N+1 | `tests/test_regressions.py::test_bug_029_*` |
-| BUG-028 | 2026-11-20 | `textutil.py`, `checks/abstract_checks.py`, `pipeline.py`, `prompts.py`, `prompts/abstract.md` | Bản biên soạn xuất hiện ký tự `\n` viết thô (`S89777`) do LLM double-escape trong JSON; thêm làm sạch ở cả đơn/đa văn bản và lỗi cơ học `literal_escape` | `tests/test_regressions.py::test_bug_028_*` |
-| BUG-030 | 2026-11-20 | `web/static/{app.css,modules/{utils,sidebar,editor}.js}`, `web/templates/index.html` | Ấn chọn file ở cột bên trái làm danh sách tự cuộn xuống dưới ngay lập tức (nhất là khi zoom trình duyệt `< 100%`) | `tests/test_regressions.py::test_bug_030_sidebar_click_preserves_scroll_contract_and_behavior` |
-| BUG-031 | 2026-11-20 | `llm/gemini.py` | Jitter trong `_reserve_gateway_wait` cộng sau vòng lặp `slots` làm slot mới có thể nhảy đè lên slot đã đặt kế tiếp (`test_bug_027_anti_qps_stagger...` fail ngẫu nhiên) | `tests/test_regressions.py::test_bug_031_reserve_gateway_wait_jitter_never_collides_with_existing_slots` |
-| BUG-032 | 2026-11-20 | `config.yaml`, `llm/{base,gemini}.py`, `prompts.py`, `prompts/judge.md`, `pipeline.py`, `web/` | Chuẩn hóa G-Eval (`JUDGE_SCHEMA` lý do trước điểm, rubric + query + đa văn bản) và tách model riêng theo bước (`model_by_step.judge` dùng Flash-Lite 500 RPD/key) kèm gatekeeper `only_if_checks_ok` | `tests/test_regressions.py::test_bug_032_*` |
-| BUG-033 | 2026-11-20 | `day_cap_nhat.bat`, `.agents/push_helper.py`, `.gitignore` | Nâng cấp script đẩy GitHub 1-click: tránh wildcard `*.txt`, không làm bẩn `.github_repo_url`, kiểm tra nhánh `main`/rebase trước khi push, chặn bí mật stage và tự sinh commit message | `tests/test_regressions.py::test_bug_033_*` |
-| BUG-034 | 2026-11-20 | `web/templates/index.html`, `web/static/app.js` | Bỏ nút thừa `Ghép lại từ các câu đã tick` (`#btn-rebuild-extract`) và listener tương ứng, giữ nguyên tự động ghép khi tick/bỏ tick câu | `tests/test_regressions.py::test_bug_034_rebuild_extract_button_removed_cleanly` |
-| BUG-035 | 2026-11-20 | `llm/{base,gemini,__init__}.py`, `services/batch_service.py`, `web/{routes/files.py,templates/index.html,static/}`, `cli.py` | Tự khóa sai `(key, model)` theo bộ đếm cục bộ (cả lỗi `503`/kết nối), cooldown `429 RPM/TPM` 30s ngắn hơn cửa sổ 60s, và thiếu giao diện xem/mở khóa/test RPD từng model của từng key | `tests/test_regressions.py::test_bug_035_*` |
-| BUG-036 | 2026-11-20 | `config.yaml`, `llm/{base,gemini}.py`, `services/file_service.py`, `web/static/modules/modals.js` | Sửa lỗi treo `600.07s` + `504 deadline_exceeded`: bật `background=True` khi timeout >= 540s, thêm `thinking_level` theo bước (giữ `*-lite` mặc định), fallback nhanh khi gặp server `504`/tường dài và mở mạch cooldown timeout dùng chung | `tests/test_regressions.py::test_bug_036_*` |
-| BUG-037 | 2026-11-20 | `llm/{base,gemini}.py`, `web/static/modules/modals.js`, `cli.py` | `gemini-4-hydrogen` vượt RPM (8/5) do cửa sổ 60s `_model_rpm_tracker` mất khi restart, SDK `automatic_continuation` bắn hop liên thanh không giãn nhịp/không đếm RPD, `probe_key_model` không pacing RPM; và UI ma trận ẩn `429 QPS` gây lệch đối soát AI Studio | `tests/test_regressions.py::test_bug_037_*` |
-| BUG-038 | 2026-11-21 | `config.yaml`, `report.py`, `services/{file_service,batch_service}.py`, `web/routes/{files,process}.py`, `cli.py` | Tự động ghi thừa `output/baocao.xlsx` và `output/baocao.csv` vào thư mục chứa `.docx` thành phẩm dù không module nào đọc lại | `tests/test_regressions.py::test_bug_038_no_automatic_baocao_files_generated_in_output` |
-| BUG-039 | 2026-11-21 | `llm/gemini.py`, `config.yaml` | Xoáy chết retry đồng thời gây bão `429 QPS` làm gãy hàng loạt file ở `label`/`extract`/`abstract`, thiếu phục hồi QPS và khóa chậm key `quota_limit_value: 0` không phải RPM vùng | `tests/test_regressions.py::test_bug_039_*` |
-| BUG-040 | 2026-11-21 | `llm/{base,gemini}.py`, `services/file_service.py`, `cli.py`, `web/static/`, `app.css` | Khóa oan hàng loạt API key còn RPD (kể cả 0 RPD đã dùng) là hết RPD ngày khi gặp lỗi `429` `'Request limit per minute for a region'` (`ApiRequestsPerMinutePerProjectPerRegion` tạm thời) | `tests/test_regressions.py::test_bug_040_*` |
-| BUG-041 | 2026-11-21 | `config.yaml`, `llm/{base,gemini}.py`, `web/static/modules/modals.js` | 1 timeout trên `gemini-4-hydrogen` nhảy ngay sang `3.8-flash`, timeout đồng bộ `420s`, cắt nền `600s` và khóa oan `429` xử lý nền | `tests/test_regressions.py::test_bug_041_*` |
-| BUG-042 | 2026-11-21 | `services/file_service.py`, `web/routes/files.py`, `cli.py`, `web/static/modules/modals.js` | Chạy `khoi_dong.bat` mở web mới đè lên web cũ khiến các file đang chạy ở web cũ vẫn hiện "Đang chạy trực tiếp" / `in_progress` trong log dù cột trái không chạy | `tests/test_regressions.py::test_bug_042_restart_server_cleans_orphaned_running_logs_and_current_step` |
-| BUG-043 | 2026-11-21 | `llm/gemini.py`, `config.yaml` | Lỗi `429 QPS` 3 lần liên tiếp trên `gemini-4-hydrogen` nhảy ngay xuống `gemini-3.8-flash` dù còn hàng chục key Hydrogen chưa dùng hết RPD | `tests/test_regressions.py::test_bug_043_primary_model_does_not_fallback_after_three_qps_errors_while_keys_remain` |
-| BUG-044 | 2026-11-21 | `llm/base.py`, `services/{file_service,batch_service}.py`, `web/routes/{files,review,process}.py`, `report.py`, `state.py`, `config.py`, `web/static/modules/editor.js` | Ấn chọn chuyển file mất ~2 giây do `api_get_file` gọi `get_rpd_status` 2 lần và `_heal_regional_rpm_exhausted_items` đọc lại toàn bộ `work/*/logs/*.json` không qua cache | `tests/test_regressions.py::test_bug_044_file_selection_fast_without_redundant_log_scans` |
-| BUG-045 | 2026-11-22 | `llm/{base,gemini}.py`, `services/file_service.py`, `cli.py`, `web/static/{modules/modals.js,app.css}` | `_BackgroundInteractionError: 429 RESOURCE_EXHAUSTED: There was a problem processing your request` ở key đã hết RPD trên AI Studio bị coi là lỗi nền không khóa/không cooldown nên lặp vô tận | `tests/test_regressions.py::test_bug_045_*` |
-| BUG-047 | 2026-11-22 | `checks/suspicious.py`, `state.py`, `models.py`, `pipeline.py`, `report.py`, `services/{file,batch}_service.py`, `web/`, `cli.py` | Chặn chạy AI tự động với các file `nghi hủy` để người duyệt tự xem file và quyết định `Hợp lệ` hay `Không hợp lệ` | `tests/test_regressions.py::test_bug_047_*` |
-| BUG-048 | 2026-11-22 | `config.yaml`, `llm/gemini.py`, `services/file_service.py`, `web/static/modules/modals.js` | Xoáy chậm chờ ~1 phút (`_global_qps_next_ts` 30–90s đóng băng chéo mọi file/model + cộng dồn ngủ lại + `BG429` xóa `qps_streak` + bắn lại key `quota_limit_value=0` sau restart + `genai.Client()` giữ `_key_lock` 0.7s) rồi gọi lại lỗi ngay | `tests/test_regressions.py::test_bug_048_*` |
-| BUG-049 | 2026-11-22 | `services/file_service.py`, `web/routes/process.py`, `web/templates/index.html`, `web/static/{app.css,modules/editor.js}` | Tự chỉnh sửa (thêm/bớt) bản trích chọn chưa gợi ý sửa bản biên soạn và thiếu truyền `skip_suspicious` qua `FileService.process` | `tests/test_regressions.py::test_manual_extract_edit_*` |
-| BUG-050 | 2026-11-22 | `llm/{base,gemini}.py`, `services/batch_service.py`, `web/routes/files.py`, `cli.py`, `config.py`, `web/static/` | Tính năng tự khóa API key / cặp `(key, model)` thủ công (`manual_locked_keys.json`), chặn gọi & chặn Test tuyệt đối | `tests/test_regressions.py::test_bug_050_*` |
-| BUG-051 | 2026-11-22 | `config.yaml`, `api_keys.txt`, `src/tomtat/llm/{base,gemini}.py`, `services/file_service.py`, `web/static/modules/modals.js` | Làm sạch lưu lượng Free Tier (bỏ đột biến prompt/section, tắt `background=True` & ép RPD model chính), giữ `workers: 3`, khóa ngay `429_zero_quota`, dừng sớm `local_ok_rpd` & giới hạn `max_errors_per_call`, dọn 23 key Warned/Suspended | `tests/test_regressions.py::test_bug_051_clean_traffic_no_prompt_mutation_zero_quota_quarantine_and_caps` |
-| BUG-053 | 2026-11-22 | `textutil.py`, `checks/abstract_checks.py`, `prompts.py`, `prompts/{abstract,judge}.md` | Bản biên soạn xuất hiện thực thể HTML/XML `&#10;` viết thô (`S87118`) thay vì xuống dòng thực sự; mở rộng làm sạch & bắt lỗi `literal_escape` cho thực thể HTML/XML (`&#10;`, `&#13;`, `&#x0A;`, `&nbsp;`, `&amp;`...), `<br>` và `\u000a` | `tests/test_regressions.py::test_bug_053_*` |
-| BUG-054 | 2026-11-22 | `checks/feedback.py`, `pipeline.py`, `services/file_service.py`, `report.py`, `web/static/modules/editor.js` | Đã xác nhận file nghi hủy là hợp lệ (`suspicious_decision == 'valid'`) nhưng khung Kiểm tra cơ học, bộ đếm cảnh báo và bước Duyệt vẫn giữ `[CẢNH BÁO HỦY BÀI]` | `tests/test_regressions_054_plus.py::test_bug_054_confirmed_valid_suspicious_file_clears_warning_across_checks_api_and_ui` |
-| BUG-055 | 2026-11-22 | `config.yaml`, `units.py`, `checks/{scoring,abstract_checks}.py`, `pipeline.py`, `prompts/{abstract,judge}.md` | Đốt 3 RPD/bước ở `extract`/`abstract` do retry ngưỡng mềm 45%, thiếu cắt tỉa cục bộ khi > 50%, bug `estimate_geval_heuristic` lây lỗi `extract` sang `abstract`, và prompt lặp nội dung 2–3 lần (`S87115`, `S87471`) | `tests/test_regressions_054_plus.py::test_bug_055_*` |
-| BUG-056 | 2026-11-22 | `web/static/modules/batch.js` | Chạy lại AI đơn lẻ cho file đang xem (`st.active === false`) gọi lặp `GET /api/file/<stem>` mỗi `600ms` dù bước chạy chưa đổi | `tests/test_regressions_054_plus.py::test_bug_056_single_rerun_poll_does_not_spam_get_file` |
-| BUG-057 | 2026-11-22 | `pipeline.py`, `web/routes/process.py`, `services/batch_service.py`, `web/{templates/index.html,static/}` | Rút gọn thanh AI còn 4 nút 1-click không trùng lặp (`all`, `from_extract`, `from_abstract`, `judge`), ghi đè an toàn từng bước, chặn thiếu đầu vào, nâng cấp banner vàng và hiển thị rõ lý do khi `judge.only_if_checks_ok` bỏ qua G-Eval | `tests/test_regressions_054_plus.py::test_bug_057_*` |
-| BUG-058 | 2026-11-22 | `prompts/abstract.md`, `pipeline.py`, `web/static/modules/editor.js` | File dài (`S87115.docx`) lặp lại lỗi `B/T > 70%` do LLM ước lượng thấp số tiếng tiếng Việt & phình lại khi retry nhồi cả bài gốc 53 KB + bản nháp; đồng thời `m-geval` hiển thị sai `0.00 (AI)` khi `judge === null` | `tests/test_regressions_054_plus.py::test_bug_058_*` |
-| BUG-059 | 2026-11-22 | `config.yaml`, `config.py`, `prompts/*.md`, `llm/gemini.py`, `pipeline.py`, `web/static/modules/{sidebar,editor}.js` | Bão `429 QPS` chéo mọi file/model/key (298 lỗi/giờ, 6/13 file lỗi) do gửi `system_instruction` tĩnh 1.957 ký tự + tiền tố mẫu 5–11 KB; đồng thời chạy rất chậm do chờ QPS, 503 lặp và chạy tuần tự `label`→`extract` trên model nghẽn | `tests/test_regressions_054_plus.py::test_bug_059_*` |
-| BUG-060 | 2026-11-22 | `config.yaml`, `services/batch_service.py`, `web/routes/{review,process}.py`, `cli.py`, `web/static/modules/{batch,editor}.js` | Khi chạy AI hàng loạt rồi quay lại vẫn còn file kẹt ở trạng thái `lỗi` / `chưa xử lý` (không tự chạy bù lỗi tạm thời) và các file `nghi hủy` đã được người dùng duyệt là `Hợp lệ` vẫn nằm im chưa được chạy AI | `tests/test_regressions_054_plus.py::test_bug_060_*` |
-| BUG-061 | 2026-11-22 | `config.yaml`, `src/tomtat/llm/gemini.py` | Ưu tiên chất lượng: `gemini-4-hydrogen` bị cắt timeout 120s/150s, hạ cấp `slow_step` & mạch ngắt `503` sớm trượt thẳng xuống `*-lite` dù Hydrogen/non-lite còn ~690/760 RPD; bật ưu tiên Hydrogen quét đủ mọi key trước khi mượn `3.8`/`3.6` và khóa cứng `*-lite` cho đến khi toàn bộ non-lite cạn RPD (giữ `judge` dùng `*-lite`) | `tests/test_regressions_054_plus.py::test_bug_061_*` |
-| BUG-062 | 2026-11-22 | `textutil.py`, `units.py`, `checks/extract_checks.py`, `services/file_service.py`, `web/` | Gộp nhầm 2 câu làm 1 khi câu sau mở đầu bằng emoji/bullet/`#`/markdown (`béo béo. 🔶Protein:`) hoặc thiếu khoảng trắng sau dấu chấm (`bạn.Môi`); báo cảnh báo giả `mid_cut` khi cắt bỏ nửa câu gộp; bổ sung nút `✂` tách câu thủ công & `↻ Tách lại câu` từ `.docx` giữ nguyên nháp | `tests/test_regressions_054_plus.py::test_bug_062_*` |
-| BUG-063 | 2026-11-23 | `memory.py`, `checks/{suspicious,feedback}.py`, `config.yaml`, `prompts/distill_rules.md`, `pipeline.py`, `services/file_service.py`, `web/` | Nâng cấp tự học tích lũy 3 phương án (Kho lịch sử + TF-IDF truy xuất bài giống nhất; Tự học & hiệu chỉnh File nghi hủy offline; Đúc kết Sổ tay quy tắc khóa cứng Flash-Lite 0 RPD model chính) + Nút `⛔ Đánh dấu hủy` thủ công cho mọi file | `tests/test_regressions_054_plus.py::test_bug_063_*` |
-| BUG-066 | 2026-11-23 | `src/tomtat/llm/gemini.py`, `config.yaml`, `AGENTS.md` | Bỏ cơ chế chờ 3 lần cho lỗi `429` hết RPD ngày (`limit: 20 requests per day on Free Tier`): khóa ngay `(key, model)` ở lần đầu tiên, không gọi lại trong chu kỳ ngày | `tests/test_regressions_054_plus.py::test_bug_066_explicit_daily_rpd_429_exhausts_immediately_without_three_strikes` |
-| BUG-067 | 2026-11-23 | `src/tomtat/llm/gemini.py`, `config.yaml` | Lỗi `APITimeoutError` (`client-side timeout` 420s + 567s) làm mất thời gian/phí RPD do gọi đồng bộ không streaming và `prioritize_primary_model_rpd=true` tắt mạch ngắt đầu chuỗi; bật SSE Streaming (`stream=True`, `stream_idle_timeout_s: 300`), mở mạch ngắt tức thì khi stream chết và nâng `workers: 2` giữ `sticky` | `tests/test_regressions_054_plus.py::test_bug_067_*` |
-| BUG-068 | 2026-11-24 | `src/tomtat/textutil.py`, `src/tomtat/checks/abstract_checks.py`, `prompts/{system,abstract,judge}.md` | Bản biên soạn bị lọt ký tự ngoại lai không có trong bản gốc (chữ Hán/Trung `脑` ở `S86485`..., chữ Hàn `압` ở `S86168`, chữ Cyrillic `гора` ở `S86144`) nhưng kiểm tra cơ học vẫn báo OK; thêm bộ phát hiện `find_foreign_script_chars`, lỗi `ERROR foreign_script` kích hoạt tự retry & chặn duyệt, và cấm trong prompt | `tests/test_regressions_054_plus.py::test_bug_068_*` |
-| BUG-069 | 2026-11-24 | `src/tomtat/units.py`, `src/tomtat/pipeline.py`, `src/tomtat/checks/extract_checks.py`, `prompts/{extract,label_extract}.md` | Bản trích chọn bị mất đề mục đánh số xen kẽ (nhảy từ `1.` sang `3.`, `5.` sang `8.` ở `S86366`...) khiến nội dung mục sau dính vào mục trước do `trim_extract_selections` cắt rụng tiêu đề ngắn ít bigram hoặc AI bỏ sót dòng đề mục | `tests/test_regressions_054_plus.py::test_bug_069_*` |
-| BUG-070 | 2026-11-24 | `config.yaml`, `src/tomtat/llm/{base,gemini,__init__}.py`, `src/tomtat/pipeline.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/process.py`, `src/tomtat/cli.py`, `src/tomtat/web/static/{app.css,modules/{modals,batch}.js}` | Đốt RPD hàng loạt khi gặp lỗi `503` (Google AI Studio vẫn tính 503 vào RPD): thử lại 2–3 lần mới trượt model, bắn mù vào model đang outage khi cả 3 non-lite cùng bão 503, và `api_rerun` retry sau 0ms; siết Fail-Fast 503 sau 1 lần gọi, hạ nhiệt leo thang `3p→6p→12p→15p`, chặn bắn mù All-Outage, tạm nghỉ Batch & hiển thị bão 503 trên UI | `tests/test_regressions_054_plus.py::test_bug_070_*` |
-| BUG-071 | 2026-11-24 | `config.yaml`, `src/tomtat/llm/gemini.py`, `src/tomtat/services/file_service.py`, `src/tomtat/web/static/modules/modals.js` | Lỗi `_StreamInteractionError: Stream error (deadline_exceeded)` ở đúng mốc `600s` trên `gemini-3.8-flash` (`S86375`, `S86202`, `S86185`) do trần cứng server Google cho lời gọi tiền cảnh `background=False`; nâng cấp **Background Streaming** (`background=True + stream=True + nối lại last_event_id`, trần `900s`, ngắt sớm `queued > 300s`, `thinking_summaries: auto`) cho `4-hydrogen` & `3.8-flash`, giữ `3.6-flash`/`*-lite` tiền cảnh `store=False`, và hiển thị tiến độ trực tiếp trong Nhật ký | `tests/test_regressions_054_plus.py::test_bug_071_*` |
-| BUG-072 | 2026-11-24 | `src/tomtat/llm/gemini.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/{process,files}.py`, `src/tomtat/web/static/modules/` | Bấm nút chạy lại AI đơn lẻ lúc bão `503` bị dừng chết `lỗi` thay vì tự vào hàng chờ tạm nghỉ bão 503 và thăm dò lại khi hết hạ nhiệt | `tests/test_regressions_054_plus.py::test_bug_072_*` |
-| BUG-073 | 2026-11-24 | `src/tomtat/{textutil,units,pipeline}.py`, `src/tomtat/checks/extract_checks.py`, `prompts/{extract,label_extract}.md` | Bản trích chọn bỏ mất đề mục đánh số mở đầu (`1.`, `2.`) và sót gạch đầu dòng mồ côi ở văn bản đề mục liền câu (`S86170`) / kèm emoji (`S85981`) | `tests/test_regressions_054_plus.py::test_bug_073_*` |
-| BUG-074 | 2026-11-24 | `src/tomtat/llm/{base,gemini,mock,__init__}.py`, `prompts/*.md`, `src/tomtat/{pipeline,cli}.py`, `src/tomtat/services/{file,batch}_service.py`, `src/tomtat/web/` | Khôi phục có chủ đích Ghi chú gửi cho AI theo bước chạy lại (`#ai-note` / `user_note`, thay thế `BUG-020`) và bổ sung chọn đích danh & khóa cứng Model AI khi chạy lại (`#sel-rerun-model` / `bind_model_override` an toàn đa luồng, 0 fallback khi hết RPD/503) | `tests/test_regressions_054_plus.py::test_bug_074_*` |
-| BUG-075 | 2026-11-24 | `src/tomtat/textutil.py`, `src/tomtat/checks/abstract_checks.py`, `src/tomtat/memory.py`, `prompts/{system,abstract,judge}.md` | Bản biên soạn do `gemini-3.6-flash` sinh ra bị lọt từ tiếng Anh & cụm song ngữ Latin không có trong bản gốc (`brain/não` ở `S86131`, `S86470`; `brain (não)` ở `S86366`; `tụ dịch trong brain` ở `S86269`; `brain/trọng lượng não` ở `S86322`) lọt qua kiểm tra `foreign_script` và lan vào bộ nhớ tự học | `tests/test_regressions_054_plus.py::test_bug_075_*` |
-| BUG-076 | 2026-11-24 | `config.yaml`, `tests/test_regressions.py`, `tests/test_regressions_054_plus.py` | Chạy nền (`background_execution: auto` từ `BUG-071`) khiến `gemini-4-hydrogen` bị máy chủ Google ngâm `in_progress` tới `402,49s` (0 thought / 0 text) rồi mới trả `503` (`S86131`) thay vì fail-fast `~0,5s`; chuyển có chủ đích toàn bộ model non-lite & `*-lite` về tiền cảnh (`background_execution: never`, `background_models: []`, giữ `use_streaming: true`, `store=False`) | `tests/test_regressions_054_plus.py::test_bug_076_all_non_lite_models_run_foreground_streaming_and_fail_fast_503` |
-| BUG-077 | 2026-11-24 | `src/tomtat/llm/gemini.py` | Chế độ `sticky` + `max_errors_per_call=6` luôn ép quét lại từ Key #1 (`start=0`), không đẩy con trỏ qua key bị `429 RPM`/cooldown, không bỏ qua key đang cooldown `429`, và báo nhầm `"mọi key đều đã hết RPD"` khiến Key #7..#11 không bao giờ được chạm tới và `batch_auto_retries` bị ngắt oan | `tests/test_regressions_054_plus.py::test_bug_077_*` |
-| BUG-078 | 2026-11-25 | `src/tomtat/config.py`, `tests/conftest.py`, `tests/test_openai_compat.py` | File cá nhân `config.local.yaml` (`llm.provider: openai_compat`) ở gốc repo rò vào `load_config()` khi chạy `pytest` làm hỏng 24 test Google AI Studio | `tests/test_openai_compat.py::test_bug_078_pytest_isolated_from_repo_config_local_yaml` |
-| BUG-079 | 2026-11-25 | `src/tomtat/llm/openai_compat.py`, `src/tomtat/config.py`, `config.yaml`, `config.local.gemini-web.example.yaml`, `src/tomtat/web/static/modules/provider.js`, `docs/GEMINI_WEB_PROXY.md` | Lỗi HTTP 500 `context deadline exceeded` (300s) & crash `NameError: name '_status_of' is not defined` trên Proxy `gemini-web-to-api` (`S100174`, `S100157`) do thiếu import `_status_of`, `timeout_s=300` đua ngang trần 5 phút của proxy, `use_response_format=true` kích hoạt proxy gọi ngầm lượt sửa 2 (`ensureJSONReply`) trong cùng 300s, và không hạ nấc `reasoning_effort` khi retry timeout | `tests/test_openai_compat.py::test_bug_079_*` |
-| BUG-080 | 2026-11-25 | `src/tomtat/llm/openai_compat.py`, `src/tomtat/services/file_service.py`, `src/tomtat/web/static/modules/modals.js`, `docs/GEMINI_WEB_PROXY.md` | Câu từ chối mẫu (canned refusal) của Gemini Web (`S100089`, `S100084`, `S100157`) bị báo nhầm là lỗi JSON schema và bộ trích xuất JSON thiếu lớp sửa dấu phẩy thừa / escape sai / ngoặc kép chưa escape / chọn khối khớp schema *(phần hạ nấc `reasoning_effort` đã được thay đổi có chủ đích bởi BUG-081)* | `tests/test_openai_compat.py::test_bug_080_*` |
-| BUG-081 | 2026-11-25 | `src/tomtat/llm/openai_compat.py`, `src/tomtat/config.py`, `config.yaml`, `config.local.gemini-web.example.yaml`, `src/tomtat/web/routes/system.py`, `src/tomtat/web/static/modules/provider.js`, `docs/GEMINI_WEB_PROXY.md` | Ưu tiên chất lượng theo yêu cầu người dùng: khóa cứng giữ nguyên `reasoning_effort` khi thử lại (tuyệt đối không tự hạ `high → medium → low` khi timeout/refusal như `BUG-079`/`BUG-080`), nâng `openai_compat.timeout_s` mặc định lên `630s` và trần cấu hình Web API/UI lên `1800s` | `tests/test_openai_compat.py::test_bug_081_*` |
-| BUG-072 | 2026-11-24 | `src/tomtat/llm/gemini.py`, `src/tomtat/pipeline.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/{process,files}.py`, `src/tomtat/web/static/modules/{state,sidebar,batch,editor}.js` | Bấm nút chạy lại AI đơn lẻ (`AI: Từ Biên soạn` / `Từ Trích chọn` / `Chạy lại cả bài`...) lúc bão `503` lại chạy ngay lập tức rồi dừng chết ở trạng thái `lỗi` thay vì tự động vào hàng chờ tạm nghỉ bão `503` và tự thăm dò lại khi hết hạ nhiệt | `tests/test_regressions_054_plus.py::test_bug_072_*` |
-| BUG-073 | 2026-11-24 | `src/tomtat/textutil.py`, `src/tomtat/units.py`, `src/tomtat/checks/extract_checks.py`, `src/tomtat/pipeline.py`, `prompts/{extract,label_extract}.md` | Bản trích chọn bỏ mất mục đánh số mở đầu (`1.`, `2.`) và mục xen kẽ (`6.`), chỉ giữ gạch đầu dòng mồ côi của mục `1.` rồi bắt đầu từ `3.` ở văn bản đề mục liền câu (`S86170`) hoặc kèm emoji (`S85981`), nhưng kiểm tra cơ học báo OK | `tests/test_regressions_054_plus.py::test_bug_073_*` |
-| BUG-082 | 2026-11-25 | `config.yaml`, `src/tomtat/config.py`, `src/tomtat/llm/{base,openai_compat}.py`, `src/tomtat/pipeline.py`, `src/tomtat/services/{batch,file}_service.py`, `src/tomtat/web/` | Proxy Web (`gemini-web-to-api`) lọt qua `strict_model` khi Google Web âm thầm tắt pha suy luận (`reasoning_text` trống 0 ký tự) ở `medium`/`high`; thêm `_detect_missing_reasoning`, cờ cảnh báo + `require_reasoning` dừng sớm batch | `tests/test_openai_compat.py::test_bug_082_*` |
-| BUG-083 | 2026-11-25 | `src/tomtat/pipeline.py`, `src/tomtat/services/file_service.py`, `src/tomtat/web/static/modules/editor.js` | Đổi phong cách chức năng (thủ công hoặc AI gán nhãn lại) đánh dấu stale oan `extract` và gợi ý chạy lại từ Trích chọn dù `label` và `extract` hoàn toàn độc lập; đổi sang đồ thị phụ thuộc `STALE_DEPENDENTS` để chỉ đánh dấu `abstract` (và `judge`) | `tests/test_regressions_054_plus.py::test_bug_083_*` |
-| BUG-084 | 2026-11-26 | `src/tomtat/memory.py`, `src/tomtat/checks/suspicious.py`, `src/tomtat/services/file_service.py`, `src/tomtat/web/static/modules/{sidebar,editor}.js` | Chuyển file bị delay (`~216–253ms`) và bấm `Duyệt & Ghi .docx` mất `~6–7 giây` ngay khi bộ nhớ có bài hủy (`susp_invalid >= 1`) do `evaluate_learned_suspicious` tokenize & tính lại TF-IDF toàn bộ corpus (`~200+` bài) từ đầu ở mọi lời gọi (`/api/files` × 100 file = `~5,7s`, `/api/file/<stem>` gọi trùng 3 lần) | `tests/test_regressions_054_plus.py::test_bug_084_*` |
-| BUG-085 | 2026-11-26 | `src/tomtat/textutil.py`, `src/tomtat/checks/abstract_checks.py`, `src/tomtat/memory.py`, `prompts/{system,abstract,judge}.md` | Bản biên soạn chép nguyên hoặc để lọt từ viết tắt tiếng Việt phi chuẩn (`CS`, `VN`, `ĐCSVN`, `CSVN` ở `S100019`; `SN 1989`, `ĐBQH`, `BCH`, `HĐQT`, `NXB`, `GS`, `Công ty CP`, `H.Long Thành`, `Tp Hà nội`...) nhưng kiểm tra cơ học báo OK; thêm `find_improper_abbreviations`, lỗi `ERROR improper_abbreviation` kích hoạt retry/chặn duyệt, lọc bộ nhớ tự học và cấm rõ trong prompt | `tests/test_regressions_054_plus.py::test_bug_085_*` |
-| BUG-086 | 2026-11-26 | `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/process.py`, `src/tomtat/web/static/{app.js,modules/{state,sidebar,batch,editor}.js}` | Chọn `1 luồng` trên dropdown `#sel-concurrency` (khi `max_workers: 2`) và bấm chạy lại đơn lẻ nhưng thanh tiến độ vẫn hiện `1/2 luồng` do `BatchManager.status()` không theo dõi `_rerun_requested_concurrency` và `syncPoolScalingUI` trong `loadFileList` ghi đè `store.ALLOWED_WORKERS` về `recommended_workers` | `tests/test_regressions_054_plus.py::test_bug_086_*` |
-| BUG-087 | 2026-11-26 | `prompts/{system,abstract,judge,distill_rules}.md`, `prompts/styles/{chinh-luan,bao-chi,sinh-hoat}.md`, `src/tomtat/prompts.py`, `.agents/skills/tomtat-batch/SKILL.md`, `skill_ref/tom-tat-bien-soan/` | Biên soạn văn bản có nội dung phản động, xuyên tạc, chống phá chế độ (`S99735.docx`) bị trung lập hóa quá mức (`lập luận rằng`, `nhận định`), bỏ ngoặc kép cụm từ quy chụp và "tuột" chủ ngữ dẫn ở câu mở đầu / các vế `Một là... Hai là...` / câu kết | `tests/test_regressions_054_plus.py::test_bug_087_reactionary_content_guidelines_in_prompts_skills_and_doc_first_lcp` |
-| BUG-088 | 2026-11-26 | `src/tomtat/llm/openai_compat.py`, `src/tomtat/config.py`, `config.yaml`, `src/tomtat/services/{file,batch}_service.py`, `docs/GEMINI_WEB_PROXY.md` | Proxy Web (`gemini-deeper-analysis`) treo `600s` liên tiếp, câu từ chối *"nằm ngoài khả năng tôi được lập trình / chỉ có thể tạo văn bản"* bị báo nhầm lỗi JSON schema & batch không dừng sớm (`S99228`, `S99172`) *(mặc định cầu dao dừng sớm batch đã được chuyển sang tắt `deadline_breaker_threshold: 0` có chủ đích theo yêu cầu người dùng ở BUG-089)* | `tests/test_openai_compat.py::test_bug_088_*` |
-| BUG-089 | 2026-11-26 | `config.yaml`, `src/tomtat/config.py`, `src/tomtat/llm/{base,openai_compat}.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/system.py`, `docs/GEMINI_WEB_PROXY.md` | Đợt chạy hàng loạt trên Proxy Web (2 tài khoản `:4981`/`:4982`) bị cầu dao `BUG-088` dừng ngang ngay sau 2 file lỗi `gemini stream stalled` (`S99069`, `S99145`) và hủy oan file đang chạy (`S99063`), đồng thời lỗi `RemoteDisconnected` tạm thời bị cách ly/chặn auto-retry; đổi mặc định `deadline_breaker_threshold: 0` (luôn chạy tới hết danh sách), chỉ cách ly kết nối khi server thực sự refused, và giãn lệch pha nhẹ giữa 2 tài khoản cùng IP | `tests/test_openai_compat.py::test_bug_089_*` |
-| BUG-090 | 2026-11-26 | `config.yaml`, `src/tomtat/config.py`, `src/tomtat/llm/base.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/system.py`, `src/tomtat/web/templates/index.html`, `src/tomtat/web/static/modules/{provider,batch}.js`, `docs/GEMINI_WEB_PROXY.md` | Theo yêu cầu người dùng: bổ sung chế độ `openai_compat.retry_until_draft` (tự động chạy bù nhiều vòng cho các file lỗi API/mạng hoặc chưa sinh được bản nháp cho tới khi TẤT CẢ file hợp lệ đều có nháp; không tự chạy lại các file đã sinh xong bản nháp nhưng chỉ còn lỗi cơ học, kèm nghỉ giãn nhịp thích ứng `15s→60s` có thể hủy tức thì và giữ đủ đa luồng cho Proxy `>= 2` tài khoản trong các vòng retry) | `tests/test_openai_compat.py::test_bug_090_retry_until_draft_loops_transient_errors_until_all_have_drafts` |
-| BUG-091 | 2026-11-26 | `src/tomtat/llm/openai_compat.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/{system,files}.py`, `src/tomtat/web/templates/index.html`, `src/tomtat/web/static/{app.css,modules/{state,provider,batch,sidebar,modals}.js}` | Hiển thị trực tiếp tài khoản Proxy nào đang chạy file nào (`TK#1 :4981`, `TK#2 :4982`, trạng thái cách ly) trên thanh trạng thái, sidebar và Nhật ký; đồng thời sửa lỗi `phase='waiting_pace'` bị hiển thị nhầm cổng #1 & badge `'Đang gọi trực tiếp'` và chặn `GET /api/provider/status?check_proxy=1` tự gỡ cách ly `missing_reasoning`/`downgrade` giữa đợt chạy | `tests/test_openai_compat.py::test_bug_091_live_proxy_endpoint_tracking_waiting_pace_and_probe_preserves_thinking_quarantine` |
-| BUG-095 | 2026-11-27 | `src/tomtat/checks/extract_checks.py` | Bản trích chọn ghép nhiều đơn vị nhảy cóc trong cùng 1 đoạn không dấu câu / sau dấu chấm không viết hoa (`S98259.docx` sau khi tách bằng `✂`) bị báo lỗi giả `not_verbatim` & rỗng `matched_units` vì `split_sentences` không tách ngược lại được; bổ sung `_UnitMatcherIndex` phân rã theo đơn vị gốc giữ nguyên bố cục không chèn xuống dòng | `tests/test_regressions_054_plus.py::test_bug_095_*` |
-| BUG-096 | 2026-11-27 | `src/tomtat/{prompts,units,pipeline}.py`, `src/tomtat/checks/extract_checks.py`, `prompts/{extract,label_extract}.md`, `scripts/agent_batch.py`, `src/tomtat/web/`, `.agents/skills/tomtat-batch/SKILL.md`, `skill_ref/` | Thay đổi nghiệp vụ theo yêu cầu người dùng: nguyên tắc trích chọn **không nhất thiết phải chọn trọn cả câu** — được phép chỉ trích lọc các phần/vế nguyên văn mang ý chính trong câu (bỏ phần phụ đầu/giữa/cuối) qua trường tùy chọn `excerpts`, bỏ cảnh báo `mid_cut` cũ khi cắt đúng ranh giới từ, và giữ trọn câu khi hợp lý | `tests/test_regressions_054_plus.py::test_bug_096_*` |
-| BUG-097 | 2026-11-27 | `src/tomtat/llm/openai_compat.py`, `work/gemini-web-proxy/src/internal/modules/{providers/gemini_stream.go,openai/openai_controller.go}` | Read timed out 630s + hủy nhầm giữa pha Thinking sau 5–8 label do keepalive 38B làm treo watchdog và chưa theo dõi `candidates[0][37]`; bổ sung `extractThoughtText`, `seenLabels`, HTTP 504 cho stall/deadline và cooldown + failover nhanh khi timeout | `tests/test_openai_compat.py::test_bug_097_*` |
-| BUG-098 | 2026-11-27 | `src/tomtat/{config.py,llm/openai_compat.py,web/routes/system.py,web/static/modules/provider.js}`, `work/gemini-web-proxy/src/internal/modules/providers/gemini_stream.go` | Yêu cầu người dùng: giữ cắt nhanh 90s khi `labels=0` nhưng tuyệt đối không hủy giữa chừng khi đã có `>= 1` label/thought; sửa `effectiveInitial` khi `firstResponse == 0` và hỗ trợ `timeout_s: 0` (unlimited HTTP read timeout) | `tests/test_openai_compat.py::test_bug_098_*` |
-| BUG-099 | 2026-11-27 | `src/tomtat/llm/openai_compat.py`, `config.local.gemini-web.example.yaml`, `docs/GEMINI_WEB_PROXY.md`, `work/gemini-web-proxy/src/internal/commons/utils/utils.go` | Bọc tiền tố giả `System: ... User: ...` đẩy `system.md` lên đầu bài làm Gemini Web chậm & từ chối (`S92345`); chuyển sang thứ tự doc-first với `send_system_as_user: true` và bỏ `"User: "` cho tin nhắn đơn trong `BuildPromptFromMessages` | `tests/test_openai_compat.py::test_bug_099_*` |
-| BUG-100 | 2026-11-27 | `src/tomtat/{config.py,llm/openai_compat.py,web/routes/system.py,web/static/modules/provider.js}`, `work/gemini-web-proxy/{start_proxy.bat,khoi_dong_all.bat,cookie-sync-extension/*}`, `docs/GEMINI_WEB_PROXY.md`, `AGENTS.md` | Hỗ trợ chạy song song 4 tài khoản Proxy Web (`:4981`–`:4984`, tối đa `MAX_PROXY_WORKERS=8` giới hạn theo số endpoint) mà vẫn bảo toàn nguyên vẹn trần cứng `max_workers: 3` cho Google AI Studio Free Tier trong `config.yaml` (`BUG-014`/`BUG-065`/`BUG-067`) | `tests/test_openai_compat.py::test_bug_100_*` |
-| BUG-101 | 2026-11-27 | `work/gemini-web-proxy/src/internal/server/{server.go,rate_limit_test.go}`, `work/gemini-web-proxy/cookie-sync-extension/background.js`, `work/gemini-web-proxy/proxy{,2,3,4}.env` | `cookie-sync-extension` trên nhiều Chrome Profile báo `HTTP 429: lỗi không rõ` trên cả 4 cổng `:4981`–`:4984` do Fiber limiter đếm cả `OPTIONS`, `/admin/cookies`, `/health`, `/openai/v1/models` vào trần `12 req/60s` trên `127.0.0.1` và extension quét fan-out 4 cổng sau mỗi lần cookie phụ đổi; miễn trừ các route bảo trì/preflight khỏi limiter và tối ưu chống spam probe ở extension | `tests/test_openai_compat.py::test_bug_101_*`, `work/gemini-web-proxy/src/internal/server/rate_limit_test.go::TestRateLimiterExemptsAdminCookiesHealthModelsAndOptions` |
-| BUG-102 | 2026-11-27 | `work/gemini-web-proxy/cookie-sync-extension/{manifest.json,background.js}` | `cookie-sync-extension` đẩy cookie bị Proxy từ chối `HTTP 400: cookies rejected by Google` (kể cả tài khoản đang đăng nhập khỏe) vì `manifest.json` chỉ khai báo `https://*.google.com/*` nên Chrome MV3 âm thầm lọc mất 9 cookie non-Secure (`SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `SIDCC`, `NID`...), chỉ đọc `17/26` cookie; đổi sang `*://*.google.com/*` + `*://gemini.google.com/*`, đọc URL `/app` và kiểm tra đủ `SID` | `tests/test_openai_compat.py::test_bug_102_*` |
-| BUG-105 | 2026-11-27 | `tools/gemini-web-proxy/`, `src/tomtat/updater.py`, `src/tomtat/web/app.py`, `.agents/{push_helper,verify_guard}.py`, `day_cap_nhat.bat`, `cap_nhat.bat`, `dong_goi_chia_se.bat`, `setup.bat`, `work/gemini-web-proxy/{start_proxy,khoi_dong_all}.bat` | Máy khác bấm cập nhật từ GitHub không có thư mục `work/gemini-web-proxy/` (do `work/` nằm trong `.gitignore` và `PROTECTED_ENTRIES` của updater); bổ sung khuôn mẫu sạch `tools/gemini-web-proxy/` (để trống `GEMINI_COOKIES=`, không kèm `cookies*`/`src/.git`), tự đồng bộ vào `work/gemini-web-proxy/` khi cập nhật/khởi động mà tuyệt đối không ghi đè `proxy*.env` đã có cookie | `tests/test_regressions_054_plus.py::test_bug_105_*` |
+| BUG-013 | 2026-11-19 | `web/static/`, `web/templates/index.html` | Lỗi cú pháp hoặc lệch tên `import`/`export` giữa các ES modules sau khi tách `app.js` | `tests/regressions/test_services_web.py::test_bug_013_frontend_es_modules_syntax_and_imports` |
+| BUG-014 | 2026-11-20 | `config.yaml`, `config.py`, `services/batch_service.py`, `cli.py`, `web/` | Nâng lên xử lý 2 file song song; chống chọn nhầm 4–16 luồng (UI/API/CLI) và chống vượt RPM/key khi nhiều luồng | `tests/regressions/test_llm_gemini.py::test_bug_014_*`, `tests/regressions/test_services_web.py::test_bug_014_*` |
+| BUG-015 | 2026-11-20 | `pipeline.py`, `web/routes/process.py`, `web/static/modules/editor.js` | Nút "AI: Chạy lại cả bài" báo xong ngay lập tức mà không gọi AI hay ghi log mới | `tests/regressions/test_services_web.py::test_bug_015_*` |
+| BUG-016 | 2026-11-20 | `llm/gemini.py`, `llm/base.py`, `services/file_service.py` | Lỗi 429 QPS payload trùng lặp khóa oan toàn bộ model fallback (`3.8`/`3.6`/`lite`) và `get_file_logs` hiển thị sai `net_try=1` thành `#59` | `tests/regressions/test_llm_gemini.py::test_bug_016_*`, `tests/regressions/test_services_web.py::test_bug_016_*` |
+| BUG-017 | 2026-11-20 | `state.py`, `pipeline.py`, `services/file_service.py`, `web/`, `cli.py` | Thiếu UI lưu/rollback version; `autoSaveSilent` spam `vNNN.json`; `restore_draft` không xóa `judge` cũ và không bảo toàn bản sửa tay trước AI/rollback | `tests/regressions/test_services_web.py::test_bug_017_*` |
+| BUG-018 | 2026-11-20 | `state.py`, `services/file_service.py`, `web/static/modules/` | Bấm Duyệt ở `v002` (không sửa nội dung) bị tạo thêm `v003` trùng hệt thay vì giữ nguyên `v002` | `tests/regressions/test_services_web.py::test_bug_018_approve_keeps_current_version_when_unchanged_and_creates_new_when_edited` |
+| BUG-019 | 2026-11-20 | `pipeline.py`, `web/routes/process.py`, `services/file_service.py`, `web/` | Nút "AI: Gán nhãn lại" luôn báo `stale_steps` (`extract, abstract, judge`) kể cả khi nhãn không đổi | `tests/regressions/test_services_web.py::test_bug_019_*` |
+| BUG-020 | 2026-11-20 | `web/templates/index.html`, `web/static/`, `web/routes/process.py`, `services/file_service.py`, `pipeline.py`, `prompts/` | *(Đã được thay thế có chủ đích bởi BUG-074 ngày 2026-11-24)* Trước đây gỡ `#ai-note`/`user_note`; nay khôi phục theo yêu cầu mới nhưng vẫn giữ bất biến tách biệt `#version-note` và 4 nút `data-rerun` | `tests/regressions/test_services_web.py::test_bug_020_ai_rerun_note_removed_cleanly`, `tests/regressions/test_services_web.py::test_bug_074_*` |
+| BUG-021 | 2026-11-20 | `llm/`, `pipeline.py`, `services/batch_service.py`, `web/` | Bấm 1 trong 5 nút AI chạy lại hiện đang chạy bên trái nhưng không có nút Dừng và không hủy được luồng AI đang chờ/gọi API | `tests/regressions/test_llm_gemini.py::test_bug_021_*`, `tests/regressions/test_services_web.py::test_bug_021_*` |
+| BUG-022 | 2026-11-20 | `config.yaml`, `llm/base.py`, `llm/gemini.py`, `services/batch_service.py`, `services/file_service.py` | Lỗi `APITimeoutError` ở `gemini-3.8-flash` và các model khác do timeout mặc định `90s` cắt ngang làm phí RPD; đặt trần an toàn rộng theo từng model (`600s`/`420s`/`360s`/`180s`), nới khi retry, ngắt mạch trượt model và hỗ trợ `null` khi cần bỏ giới hạn | `tests/regressions/test_llm_gemini.py::test_bug_022_*` |
+| BUG-023 | 2026-11-20 | `updater.py`, `web/app.py`, `web/routes/system.py`, `web/static/modules/modals.js`, `cli.py`, `dong_goi_chia_se.bat` | Nhận diện mọi commit GitHub qua Smart HTTP & UTF-8 BOM, nhưng chỉ thông báo cập nhật theo phiên khởi động (không báo giữa phiên) | `tests/regressions/test_updater_scripts.py::test_bug_023_*` |
+| BUG-024 | 2026-11-20 | `updater.py`, `config.py`, `web/app.py`, `web/routes/system.py`, `web/static/modules/modals.js`, `*.bat`, `.gitignore` | Tối ưu cập nhật: tự khởi động lại server (exit 42), dọn file cũ theo manifest ZIP, hiện commit message, gộp cache khởi động, `config.local.yaml`, guard trước khi push | `tests/regressions/test_updater_scripts.py::test_bug_024_*` |
+| BUG-025 | 2026-11-20 | `services/file_service.py` | Rollback về phiên bản cũ kế thừa nhầm `stale_steps` / `stale_reason` ("Bản trích chọn vừa được AI tạo lại...") của snapshot lịch sử | `tests/regressions/test_services_web.py::test_bug_025_rollback_clears_stale_steps_and_stale_reason` |
+| BUG-026 | 2026-11-20 | `pipeline.py`, `services/file_service.py`, `web/routes/process.py`, `report.py`, `memory.py`, `web/static/modules/editor.js` | Chỉnh sửa phong cách thủ công (và chạy lại Trích chọn & Biên soạn) vẫn giữ nguyên ghi chú giải thích `label.reason`, độ chắc chắn và cờ cảnh báo của phong cách AI cũ | `tests/regressions/test_services_web.py::test_bug_026_*` |
+| BUG-027 | 2026-11-20 | `config.yaml`, `llm/{base,gemini}.py`, `memory.py`, `web/templates/index.html` | Nâng lên xử lý song song 3 luồng an toàn với mạch ngắt bão `503` tiết kiệm RPD, giãn nhịp cổng toàn cục & hạ nhiệt dùng chung chống `429 QPS` | `tests/regressions/test_llm_gemini.py::test_bug_027_*`, `tests/regressions/test_memory_suspicious.py::test_bug_027_*` |
+| BUG-028 | 2026-11-20 | `textutil.py`, `checks/abstract_checks.py`, `pipeline.py`, `prompts.py`, `prompts/abstract.md` | Bản biên soạn xuất hiện ký tự `\n` viết thô (`S89777`) do LLM double-escape trong JSON; thêm làm sạch ở cả đơn/đa văn bản và lỗi cơ học `literal_escape` | `tests/regressions/test_pipeline_checks.py::test_bug_028_*` |
+| BUG-029 | 2026-11-20 | `services/batch_service.py`, `web/routes/{process,files,review,system}.py`, `web/static/` | Khi đã chạy đủ số luồng cho phép (vd 3/3), bấm 1 trong 5 nút AI ở file đang xem phải xếp hàng chờ lượt thay vì tạo thêm luồng thứ N+1 | `tests/regressions/test_services_web.py::test_bug_029_*` |
+| BUG-030 | 2026-11-20 | `web/static/{app.css,modules/{utils,sidebar,editor}.js}`, `web/templates/index.html` | Ấn chọn file ở cột bên trái làm danh sách tự cuộn xuống dưới ngay lập tức (nhất là khi zoom trình duyệt `< 100%`) | `tests/regressions/test_services_web.py::test_bug_030_sidebar_click_preserves_scroll_contract_and_behavior` |
+| BUG-031 | 2026-11-20 | `llm/gemini.py` | Jitter trong `_reserve_gateway_wait` cộng sau vòng lặp `slots` làm slot mới có thể nhảy đè lên slot đã đặt kế tiếp (`test_bug_027_anti_qps_stagger...` fail ngẫu nhiên) | `tests/regressions/test_llm_gemini.py::test_bug_031_reserve_gateway_wait_jitter_never_collides_with_existing_slots` |
+| BUG-032 | 2026-11-20 | `config.yaml`, `llm/{base,gemini}.py`, `prompts.py`, `prompts/judge.md`, `pipeline.py`, `web/` | Chuẩn hóa G-Eval (`JUDGE_SCHEMA` lý do trước điểm, rubric + query + đa văn bản) và tách model riêng theo bước (`model_by_step.judge` dùng Flash-Lite 500 RPD/key) kèm gatekeeper `only_if_checks_ok` | `tests/regressions/test_pipeline_checks.py::test_bug_032_*` |
+| BUG-033 | 2026-11-20 | `day_cap_nhat.bat`, `.agents/push_helper.py`, `.gitignore` | Nâng cấp script đẩy GitHub 1-click: tránh wildcard `*.txt`, không làm bẩn `.github_repo_url`, kiểm tra nhánh `main`/rebase trước khi push, chặn bí mật stage và tự sinh commit message | `tests/regressions/test_updater_scripts.py::test_bug_033_*` |
+| BUG-034 | 2026-11-20 | `web/templates/index.html`, `web/static/app.js` | Bỏ nút thừa `Ghép lại từ các câu đã tick` (`#btn-rebuild-extract`) và listener tương ứng, giữ nguyên tự động ghép khi tick/bỏ tick câu | `tests/regressions/test_services_web.py::test_bug_034_rebuild_extract_button_removed_cleanly` |
+| BUG-035 | 2026-11-20 | `llm/{base,gemini,__init__}.py`, `services/batch_service.py`, `web/{routes/files.py,templates/index.html,static/}`, `cli.py` | Tự khóa sai `(key, model)` theo bộ đếm cục bộ (cả lỗi `503`/kết nối), cooldown `429 RPM/TPM` 30s ngắn hơn cửa sổ 60s, và thiếu giao diện xem/mở khóa/test RPD từng model của từng key | `tests/regressions/test_llm_gemini.py::test_bug_035_*` |
+| BUG-036 | 2026-11-20 | `config.yaml`, `llm/{base,gemini}.py`, `services/file_service.py`, `web/static/modules/modals.js` | Sửa lỗi treo `600.07s` + `504 deadline_exceeded`: bật `background=True` khi timeout >= 540s, thêm `thinking_level` theo bước (giữ `*-lite` mặc định), fallback nhanh khi gặp server `504`/tường dài và mở mạch cooldown timeout dùng chung | `tests/regressions/test_llm_gemini.py::test_bug_036_*` |
+| BUG-037 | 2026-11-20 | `llm/{base,gemini}.py`, `web/static/modules/modals.js`, `cli.py` | `gemini-4-hydrogen` vượt RPM (8/5) do cửa sổ 60s `_model_rpm_tracker` mất khi restart, SDK `automatic_continuation` bắn hop liên thanh không giãn nhịp/không đếm RPD, `probe_key_model` không pacing RPM; và UI ma trận ẩn `429 QPS` gây lệch đối soát AI Studio | `tests/regressions/test_llm_gemini.py::test_bug_037_*` |
+| BUG-038 | 2026-11-21 | `config.yaml`, `report.py`, `services/{file_service,batch_service}.py`, `web/routes/{files,process}.py`, `cli.py` | Tự động ghi thừa `output/baocao.xlsx` và `output/baocao.csv` vào thư mục chứa `.docx` thành phẩm dù không module nào đọc lại | `tests/regressions/test_services_web.py::test_bug_038_no_automatic_baocao_files_generated_in_output` |
+| BUG-039 | 2026-11-21 | `llm/gemini.py`, `config.yaml` | Xoáy chết retry đồng thời gây bão `429 QPS` làm gãy hàng loạt file ở `label`/`extract`/`abstract`, thiếu phục hồi QPS và khóa chậm key `quota_limit_value: 0` không phải RPM vùng | `tests/regressions/test_llm_gemini.py::test_bug_039_*` |
+| BUG-040 | 2026-11-21 | `llm/{base,gemini}.py`, `services/file_service.py`, `cli.py`, `web/static/`, `app.css` | Khóa oan hàng loạt API key còn RPD (kể cả 0 RPD đã dùng) là hết RPD ngày khi gặp lỗi `429` `'Request limit per minute for a region'` (`ApiRequestsPerMinutePerProjectPerRegion` tạm thời) | `tests/regressions/test_llm_gemini.py::test_bug_040_*` |
+| BUG-041 | 2026-11-21 | `config.yaml`, `llm/{base,gemini}.py`, `web/static/modules/modals.js` | 1 timeout trên `gemini-4-hydrogen` nhảy ngay sang `3.8-flash`, timeout đồng bộ `420s`, cắt nền `600s` và khóa oan `429` xử lý nền | `tests/regressions/test_llm_gemini.py::test_bug_041_*` |
+| BUG-042 | 2026-11-21 | `services/file_service.py`, `web/routes/files.py`, `cli.py`, `web/static/modules/modals.js` | Chạy `khoi_dong.bat` mở web mới đè lên web cũ khiến các file đang chạy ở web cũ vẫn hiện "Đang chạy trực tiếp" / `in_progress` trong log dù cột trái không chạy | `tests/regressions/test_services_web.py::test_bug_042_restart_server_cleans_orphaned_running_logs_and_current_step` |
+| BUG-043 | 2026-11-21 | `llm/gemini.py`, `config.yaml` | Lỗi `429 QPS` 3 lần liên tiếp trên `gemini-4-hydrogen` nhảy ngay xuống `gemini-3.8-flash` dù còn hàng chục key Hydrogen chưa dùng hết RPD | `tests/regressions/test_llm_gemini.py::test_bug_043_primary_model_does_not_fallback_after_three_qps_errors_while_keys_remain` |
+| BUG-044 | 2026-11-21 | `llm/base.py`, `services/{file_service,batch_service}.py`, `web/routes/{files,review,process}.py`, `report.py`, `state.py`, `config.py`, `web/static/modules/editor.js` | Ấn chọn chuyển file mất ~2 giây do `api_get_file` gọi `get_rpd_status` 2 lần và `_heal_regional_rpm_exhausted_items` đọc lại toàn bộ `work/*/logs/*.json` không qua cache | `tests/regressions/test_services_web.py::test_bug_044_file_selection_fast_without_redundant_log_scans` |
+| BUG-045 | 2026-11-22 | `llm/{base,gemini}.py`, `services/file_service.py`, `cli.py`, `web/static/{modules/modals.js,app.css}` | `_BackgroundInteractionError: 429 RESOURCE_EXHAUSTED: There was a problem processing your request` ở key đã hết RPD trên AI Studio bị coi là lỗi nền không khóa/không cooldown nên lặp vô tận | `tests/regressions/test_llm_gemini.py::test_bug_045_*` |
+| BUG-046 | 2026-11-22 | `llm/{base,quota,gemini}/`, `services/`, `web/`, `cli.py` | Cách ly bền vững key bị vô hiệu hóa (`401/403` → `disabled_keys.json`) qua reset chu kỳ, giãn lũy thừa `quota_limit_value=0` và xóa nhãn key khỏi payload phân biệt | `tests/regressions/test_llm_gemini.py::test_bug_046_*` |
+| BUG-047 | 2026-11-22 | `checks/suspicious.py`, `state.py`, `models.py`, `pipeline.py`, `report.py`, `services/{file,batch}_service.py`, `web/`, `cli.py` | Chặn chạy AI tự động với các file `nghi hủy` để người duyệt tự xem file và quyết định `Hợp lệ` hay `Không hợp lệ` | `tests/regressions/test_memory_suspicious.py::test_bug_047_*` |
+| BUG-048 | 2026-11-22 | `config.yaml`, `llm/gemini.py`, `services/file_service.py`, `web/static/modules/modals.js` | Xoáy chậm chờ ~1 phút (`_global_qps_next_ts` 30–90s đóng băng chéo mọi file/model + cộng dồn ngủ lại + `BG429` xóa `qps_streak` + bắn lại key `quota_limit_value=0` sau restart + `genai.Client()` giữ `_key_lock` 0.7s) rồi gọi lại lỗi ngay | `tests/regressions/test_llm_gemini.py::test_bug_048_*` |
+| BUG-049 | 2026-11-22 | `services/file_service.py`, `web/routes/process.py`, `web/templates/index.html`, `web/static/{app.css,modules/editor.js}` | Tự chỉnh sửa (thêm/bớt) bản trích chọn chưa gợi ý sửa bản biên soạn và thiếu truyền `skip_suspicious` qua `FileService.process` | `tests/regressions/test_services_web.py::test_manual_extract_edit_*` |
+| BUG-050 | 2026-11-22 | `llm/{base,gemini}.py`, `services/batch_service.py`, `web/routes/files.py`, `cli.py`, `config.py`, `web/static/` | Tính năng tự khóa API key / cặp `(key, model)` thủ công (`manual_locked_keys.json`), chặn gọi & chặn Test tuyệt đối | `tests/regressions/test_llm_gemini.py::test_bug_051_manual_key_lock_blocks_calls_persists_reset_and_bulk_unlock`, `tests/regressions/test_llm_gemini.py::test_bug_051_probe_refusal_external_sync_api_cli_and_ui_contract` |
+| BUG-051 | 2026-11-22 | `config.yaml`, `api_keys.txt`, `src/tomtat/llm/{base,gemini}.py`, `services/file_service.py`, `web/static/modules/modals.js` | Làm sạch lưu lượng Free Tier (bỏ đột biến prompt/section, tắt `background=True` & ép RPD model chính), giữ `workers: 3`, khóa ngay `429_zero_quota`, dừng sớm `local_ok_rpd` & giới hạn `max_errors_per_call`, dọn 23 key Warned/Suspended | `tests/regressions/test_llm_gemini.py::test_bug_052_clean_traffic_no_prompt_mutation_zero_quota_quarantine_and_caps` |
+| BUG-053 | 2026-11-22 | `textutil.py`, `checks/abstract_checks.py`, `prompts.py`, `prompts/{abstract,judge}.md` | Bản biên soạn xuất hiện thực thể HTML/XML `&#10;` viết thô (`S87118`) thay vì xuống dòng thực sự; mở rộng làm sạch & bắt lỗi `literal_escape` cho thực thể HTML/XML (`&#10;`, `&#13;`, `&#x0A;`, `&nbsp;`, `&amp;`...), `<br>` và `\u000a` | `tests/regressions/test_pipeline_checks.py::test_bug_053_*` |
+| BUG-054 | 2026-11-22 | `checks/feedback.py`, `pipeline.py`, `services/file_service.py`, `report.py`, `web/static/modules/editor.js` | Đã xác nhận file nghi hủy là hợp lệ (`suspicious_decision == 'valid'`) nhưng khung Kiểm tra cơ học, bộ đếm cảnh báo và bước Duyệt vẫn giữ `[CẢNH BÁO HỦY BÀI]` | `tests/regressions/test_memory_suspicious.py::test_bug_054_confirmed_valid_suspicious_file_clears_warning_across_checks_api_and_ui` |
+| BUG-055 | 2026-11-22 | `config.yaml`, `units.py`, `checks/{scoring,abstract_checks}.py`, `pipeline.py`, `prompts/{abstract,judge}.md` | Đốt 3 RPD/bước ở `extract`/`abstract` do retry ngưỡng mềm 45%, thiếu cắt tỉa cục bộ khi > 50%, bug `estimate_geval_heuristic` lây lỗi `extract` sang `abstract`, và prompt lặp nội dung 2–3 lần (`S87115`, `S87471`) | `tests/regressions/test_pipeline_checks.py::test_bug_055_*` |
+| BUG-056 | 2026-11-22 | `web/static/modules/batch.js` | Chạy lại AI đơn lẻ cho file đang xem (`st.active === false`) gọi lặp `GET /api/file/<stem>` mỗi `600ms` dù bước chạy chưa đổi | `tests/regressions/test_services_web.py::test_bug_056_single_rerun_poll_does_not_spam_get_file` |
+| BUG-057 | 2026-11-22 | `pipeline.py`, `web/routes/process.py`, `services/batch_service.py`, `web/{templates/index.html,static/}` | Rút gọn thanh AI còn 4 nút 1-click không trùng lặp (`all`, `from_extract`, `from_abstract`, `judge`), ghi đè an toàn từng bước, chặn thiếu đầu vào, nâng cấp banner vàng và hiển thị rõ lý do khi `judge.only_if_checks_ok` bỏ qua G-Eval | `tests/regressions/test_services_web.py::test_bug_057_*` |
+| BUG-058 | 2026-11-22 | `prompts/abstract.md`, `pipeline.py`, `web/static/modules/editor.js` | File dài (`S87115.docx`) lặp lại lỗi `B/T > 70%` do LLM ước lượng thấp số tiếng tiếng Việt & phình lại khi retry nhồi cả bài gốc 53 KB + bản nháp; đồng thời `m-geval` hiển thị sai `0.00 (AI)` khi `judge === null` | `tests/regressions/test_pipeline_checks.py::test_bug_058_*` |
+| BUG-059 | 2026-11-22 | `config.yaml`, `config.py`, `prompts/*.md`, `llm/gemini.py`, `pipeline.py`, `web/static/modules/{sidebar,editor}.js` | Bão `429 QPS` chéo mọi file/model/key (298 lỗi/giờ, 6/13 file lỗi) do gửi `system_instruction` tĩnh 1.957 ký tự + tiền tố mẫu 5–11 KB; đồng thời chạy rất chậm do chờ QPS, 503 lặp và chạy tuần tự `label`→`extract` trên model nghẽn | `tests/regressions/test_llm_gemini.py::test_bug_059_*` |
+| BUG-060 | 2026-11-22 | `config.yaml`, `services/batch_service.py`, `web/routes/{review,process}.py`, `cli.py`, `web/static/modules/{batch,editor}.js` | Khi chạy AI hàng loạt rồi quay lại vẫn còn file kẹt ở trạng thái `lỗi` / `chưa xử lý` (không tự chạy bù lỗi tạm thời) và các file `nghi hủy` đã được người dùng duyệt là `Hợp lệ` vẫn nằm im chưa được chạy AI | `tests/regressions/test_services_web.py::test_bug_060_*` |
+| BUG-061 | 2026-11-22 | `config.yaml`, `src/tomtat/llm/gemini.py` | Ưu tiên chất lượng: `gemini-4-hydrogen` bị cắt timeout 120s/150s, hạ cấp `slow_step` & mạch ngắt `503` sớm trượt thẳng xuống `*-lite` dù Hydrogen/non-lite còn ~690/760 RPD; bật ưu tiên Hydrogen quét đủ mọi key trước khi mượn `3.8`/`3.6` và khóa cứng `*-lite` cho đến khi toàn bộ non-lite cạn RPD (giữ `judge` dùng `*-lite`) | `tests/regressions/test_llm_gemini.py::test_bug_061_*` |
+| BUG-062 | 2026-11-22 | `textutil.py`, `units.py`, `checks/extract_checks.py`, `services/file_service.py`, `web/` | Gộp nhầm 2 câu làm 1 khi câu sau mở đầu bằng emoji/bullet/`#`/markdown (`béo béo. 🔶Protein:`) hoặc thiếu khoảng trắng sau dấu chấm (`bạn.Môi`); báo cảnh báo giả `mid_cut` khi cắt bỏ nửa câu gộp; bổ sung nút `✂` tách câu thủ công & `↻ Tách lại câu` từ `.docx` giữ nguyên nháp | `tests/regressions/test_pipeline_checks.py::test_bug_062_*` |
+| BUG-063 | 2026-11-23 | `memory.py`, `checks/{suspicious,feedback}.py`, `config.yaml`, `prompts/distill_rules.md`, `pipeline.py`, `services/file_service.py`, `web/` | Nâng cấp tự học tích lũy 3 phương án (Kho lịch sử + TF-IDF truy xuất bài giống nhất; Tự học & hiệu chỉnh File nghi hủy offline; Đúc kết Sổ tay quy tắc khóa cứng Flash-Lite 0 RPD model chính) + Nút `⛔ Đánh dấu hủy` thủ công cho mọi file | `tests/regressions/test_memory_suspicious.py::test_bug_063_*` |
+| BUG-064 | 2026-11-23 | `web/static/modules/modals/logs.js` | Hộp thoại Nhật ký gọi Gemini hiển thị nhầm các lượt `status="skipped"` (chưa gửi API) là `0s — ✓ Thành công` và `(trống)` | `tests/regressions/test_services_web.py::test_bug_064_skipped_log_display_not_shown_as_success` |
+| BUG-065 | 2026-11-23 | `config.yaml`, `prompts/label_extract.md`, `pipeline/`, `llm/`, `services/`, `web/` | Phòng chống Warned/Suspended trên Gemini Free Tier: chiến lược `sticky`, gộp `label_extract`, cầu dao Anti-Sweep (`LLMAntiSweepError`) và cách ly bền vững key `zero_quota` nhiều chu kỳ | `tests/regressions/test_llm_gemini.py::test_bug_065_*` |
+| BUG-066 | 2026-11-23 | `src/tomtat/llm/gemini.py`, `config.yaml`, `AGENTS.md` | Bỏ cơ chế chờ 3 lần cho lỗi `429` hết RPD ngày (`limit: 20 requests per day on Free Tier`): khóa ngay `(key, model)` ở lần đầu tiên, không gọi lại trong chu kỳ ngày | `tests/regressions/test_llm_gemini.py::test_bug_066_explicit_daily_rpd_429_exhausts_immediately_without_three_strikes` |
+| BUG-067 | 2026-11-23 | `src/tomtat/llm/gemini.py`, `config.yaml` | Lỗi `APITimeoutError` (`client-side timeout` 420s + 567s) làm mất thời gian/phí RPD do gọi đồng bộ không streaming và `prioritize_primary_model_rpd=true` tắt mạch ngắt đầu chuỗi; bật SSE Streaming (`stream=True`, `stream_idle_timeout_s: 300`), mở mạch ngắt tức thì khi stream chết và nâng `workers: 2` giữ `sticky` | `tests/regressions/test_llm_gemini.py::test_bug_067_*` |
+| BUG-068 | 2026-11-24 | `src/tomtat/textutil.py`, `src/tomtat/checks/abstract_checks.py`, `prompts/{system,abstract,judge}.md` | Bản biên soạn bị lọt ký tự ngoại lai không có trong bản gốc (chữ Hán/Trung `脑` ở `S86485`..., chữ Hàn `압` ở `S86168`, chữ Cyrillic `гора` ở `S86144`) nhưng kiểm tra cơ học vẫn báo OK; thêm bộ phát hiện `find_foreign_script_chars`, lỗi `ERROR foreign_script` kích hoạt tự retry & chặn duyệt, và cấm trong prompt | `tests/regressions/test_pipeline_checks.py::test_bug_068_*` |
+| BUG-069 | 2026-11-24 | `src/tomtat/units.py`, `src/tomtat/pipeline.py`, `src/tomtat/checks/extract_checks.py`, `prompts/{extract,label_extract}.md` | Bản trích chọn bị mất đề mục đánh số xen kẽ (nhảy từ `1.` sang `3.`, `5.` sang `8.` ở `S86366`...) khiến nội dung mục sau dính vào mục trước do `trim_extract_selections` cắt rụng tiêu đề ngắn ít bigram hoặc AI bỏ sót dòng đề mục | `tests/regressions/test_pipeline_checks.py::test_bug_069_*` |
+| BUG-070 | 2026-11-24 | `config.yaml`, `src/tomtat/llm/{base,gemini,__init__}.py`, `src/tomtat/pipeline.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/process.py`, `src/tomtat/cli.py`, `src/tomtat/web/static/{app.css,modules/{modals,batch}.js}` | Đốt RPD hàng loạt khi gặp lỗi `503` (Google AI Studio vẫn tính 503 vào RPD): thử lại 2–3 lần mới trượt model, bắn mù vào model đang outage khi cả 3 non-lite cùng bão 503, và `api_rerun` retry sau 0ms; siết Fail-Fast 503 sau 1 lần gọi, hạ nhiệt leo thang `3p→6p→12p→15p`, chặn bắn mù All-Outage, tạm nghỉ Batch & hiển thị bão 503 trên UI | `tests/regressions/test_llm_gemini.py::test_bug_070_*` |
+| BUG-071 | 2026-11-24 | `config.yaml`, `src/tomtat/llm/gemini.py`, `src/tomtat/services/file_service.py`, `src/tomtat/web/static/modules/modals.js` | Lỗi `_StreamInteractionError: Stream error (deadline_exceeded)` ở đúng mốc `600s` trên `gemini-3.8-flash` (`S86375`, `S86202`, `S86185`) do trần cứng server Google cho lời gọi tiền cảnh `background=False`; nâng cấp **Background Streaming** (`background=True + stream=True + nối lại last_event_id`, trần `900s`, ngắt sớm `queued > 300s`, `thinking_summaries: auto`) cho `4-hydrogen` & `3.8-flash`, giữ `3.6-flash`/`*-lite` tiền cảnh `store=False`, và hiển thị tiến độ trực tiếp trong Nhật ký | `tests/regressions/test_llm_gemini.py::test_bug_071_*` |
+| BUG-072 | 2026-11-24 | `src/tomtat/llm/gemini.py`, `src/tomtat/pipeline.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/{process,files}.py`, `src/tomtat/web/static/modules/{state,sidebar,batch,editor}.js` | Bấm nút chạy lại AI đơn lẻ (`AI: Từ Biên soạn` / `Từ Trích chọn` / `Chạy lại cả bài`...) lúc bão `503` lại chạy ngay lập tức rồi dừng chết ở trạng thái `lỗi` thay vì tự động vào hàng chờ tạm nghỉ bão `503` và tự thăm dò lại khi hết hạ nhiệt | `tests/regressions/test_services_web.py::test_bug_072_*` |
+| BUG-073 | 2026-11-24 | `src/tomtat/textutil.py`, `src/tomtat/units.py`, `src/tomtat/checks/extract_checks.py`, `src/tomtat/pipeline.py`, `prompts/{extract,label_extract}.md` | Bản trích chọn bỏ mất mục đánh số mở đầu (`1.`, `2.`) và mục xen kẽ (`6.`), chỉ giữ gạch đầu dòng mồ côi của mục `1.` rồi bắt đầu từ `3.` ở văn bản đề mục liền câu (`S86170`) hoặc kèm emoji (`S85981`), nhưng kiểm tra cơ học báo OK | `tests/regressions/test_pipeline_checks.py::test_bug_073_*` |
+| BUG-074 | 2026-11-24 | `src/tomtat/llm/{base,gemini,mock,__init__}.py`, `prompts/*.md`, `src/tomtat/{pipeline,cli}.py`, `src/tomtat/services/{file,batch}_service.py`, `src/tomtat/web/` | Khôi phục có chủ đích Ghi chú gửi cho AI theo bước chạy lại (`#ai-note` / `user_note`, thay thế `BUG-020`) và bổ sung chọn đích danh & khóa cứng Model AI khi chạy lại (`#sel-rerun-model` / `bind_model_override` an toàn đa luồng, 0 fallback khi hết RPD/503) | `tests/regressions/test_services_web.py::test_bug_074_*` |
+| BUG-075 | 2026-11-24 | `src/tomtat/textutil.py`, `src/tomtat/checks/abstract_checks.py`, `src/tomtat/memory.py`, `prompts/{system,abstract,judge}.md` | Bản biên soạn do `gemini-3.6-flash` sinh ra bị lọt từ tiếng Anh & cụm song ngữ Latin không có trong bản gốc (`brain/não` ở `S86131`, `S86470`; `brain (não)` ở `S86366`; `tụ dịch trong brain` ở `S86269`; `brain/trọng lượng não` ở `S86322`) lọt qua kiểm tra `foreign_script` và lan vào bộ nhớ tự học | `tests/regressions/test_pipeline_checks.py::test_bug_075_*` |
+| BUG-076 | 2026-11-24 | `config.yaml`, `tests/regressions/test_llm_gemini.py` | Chạy nền (`background_execution: auto` từ `BUG-071`) khiến `gemini-4-hydrogen` bị máy chủ Google ngâm `in_progress` tới `402,49s` (0 thought / 0 text) rồi mới trả `503` (`S86131`) thay vì fail-fast `~0,5s`; chuyển có chủ đích toàn bộ model non-lite & `*-lite` về tiền cảnh (`background_execution: never`, `background_models: []`, giữ `use_streaming: true`, `store=False`) | `tests/regressions/test_llm_gemini.py::test_bug_076_all_non_lite_models_run_foreground_streaming_and_fail_fast_503` |
+| BUG-077 | 2026-11-24 | `src/tomtat/llm/gemini.py` | Chế độ `sticky` + `max_errors_per_call=6` luôn ép quét lại từ Key #1 (`start=0`), không đẩy con trỏ qua key bị `429 RPM`/cooldown, không bỏ qua key đang cooldown `429`, và báo nhầm `"mọi key đều đã hết RPD"` khiến Key #7..#11 không bao giờ được chạm tới và `batch_auto_retries` bị ngắt oan | `tests/regressions/test_llm_gemini.py::test_bug_077_*` |
+| BUG-078 | 2026-11-25 | `src/tomtat/config.py`, `tests/conftest.py`, `tests/test_openai_compat.py` | File cá nhân `config.local.yaml` (`llm.provider: openai_compat`) ở gốc repo rò vào `load_config()` khi chạy `pytest` làm hỏng 24 test Google AI Studio | `tests/regressions/test_llm_openai_compat.py::test_bug_078_pytest_isolated_from_repo_config_local_yaml` |
+| BUG-079 | 2026-11-25 | `src/tomtat/llm/openai_compat.py`, `src/tomtat/config.py`, `config.yaml`, `config.local.gemini-web.example.yaml`, `src/tomtat/web/static/modules/provider.js`, `docs/GEMINI_WEB_PROXY.md` | Lỗi HTTP 500 `context deadline exceeded` (300s) & crash `NameError: name '_status_of' is not defined` trên Proxy `gemini-web-to-api` (`S100174`, `S100157`) do thiếu import `_status_of`, `timeout_s=300` đua ngang trần 5 phút của proxy, `use_response_format=true` kích hoạt proxy gọi ngầm lượt sửa 2 (`ensureJSONReply`) trong cùng 300s, và không hạ nấc `reasoning_effort` khi retry timeout | `tests/regressions/test_llm_openai_compat.py::test_bug_079_*` |
+| BUG-080 | 2026-11-25 | `src/tomtat/llm/openai_compat.py`, `src/tomtat/services/file_service.py`, `src/tomtat/web/static/modules/modals.js`, `docs/GEMINI_WEB_PROXY.md` | Câu từ chối mẫu (canned refusal) của Gemini Web (`S100089`, `S100084`, `S100157`) bị báo nhầm là lỗi JSON schema và bộ trích xuất JSON thiếu lớp sửa dấu phẩy thừa / escape sai / ngoặc kép chưa escape / chọn khối khớp schema *(phần hạ nấc `reasoning_effort` đã được thay đổi có chủ đích bởi BUG-081)* | `tests/regressions/test_llm_openai_compat.py::test_bug_080_*` |
+| BUG-081 | 2026-11-25 | `src/tomtat/llm/openai_compat.py`, `src/tomtat/config.py`, `config.yaml`, `config.local.gemini-web.example.yaml`, `src/tomtat/web/routes/system.py`, `src/tomtat/web/static/modules/provider.js`, `docs/GEMINI_WEB_PROXY.md` | Ưu tiên chất lượng theo yêu cầu người dùng: khóa cứng giữ nguyên `reasoning_effort` khi thử lại (tuyệt đối không tự hạ `high → medium → low` khi timeout/refusal như `BUG-079`/`BUG-080`), nâng `openai_compat.timeout_s` mặc định lên `630s` và trần cấu hình Web API/UI lên `1800s` | `tests/regressions/test_llm_openai_compat.py::test_bug_081_*` |
+| BUG-082 | 2026-11-25 | `config.yaml`, `src/tomtat/config.py`, `src/tomtat/llm/{base,openai_compat}.py`, `src/tomtat/pipeline.py`, `src/tomtat/services/{batch,file}_service.py`, `src/tomtat/web/` | Proxy Web (`gemini-web-to-api`) lọt qua `strict_model` khi Google Web âm thầm tắt pha suy luận (`reasoning_text` trống 0 ký tự) ở `medium`/`high`; thêm `_detect_missing_reasoning`, cờ cảnh báo + `require_reasoning` dừng sớm batch | `tests/regressions/test_llm_openai_compat.py::test_bug_082_*` |
+| BUG-083 | 2026-11-25 | `src/tomtat/pipeline.py`, `src/tomtat/services/file_service.py`, `src/tomtat/web/static/modules/editor.js` | Đổi phong cách chức năng (thủ công hoặc AI gán nhãn lại) đánh dấu stale oan `extract` và gợi ý chạy lại từ Trích chọn dù `label` và `extract` hoàn toàn độc lập; đổi sang đồ thị phụ thuộc `STALE_DEPENDENTS` để chỉ đánh dấu `abstract` (và `judge`) | `tests/regressions/test_pipeline_checks.py::test_bug_083_*` |
+| BUG-084 | 2026-11-26 | `src/tomtat/memory.py`, `src/tomtat/checks/suspicious.py`, `src/tomtat/services/file_service.py`, `src/tomtat/web/static/modules/{sidebar,editor}.js` | Chuyển file bị delay (`~216–253ms`) và bấm `Duyệt & Ghi .docx` mất `~6–7 giây` ngay khi bộ nhớ có bài hủy (`susp_invalid >= 1`) do `evaluate_learned_suspicious` tokenize & tính lại TF-IDF toàn bộ corpus (`~200+` bài) từ đầu ở mọi lời gọi (`/api/files` × 100 file = `~5,7s`, `/api/file/<stem>` gọi trùng 3 lần) | `tests/regressions/test_memory_suspicious.py::test_bug_084_*` |
+| BUG-085 | 2026-11-26 | `src/tomtat/textutil.py`, `src/tomtat/checks/abstract_checks.py`, `src/tomtat/memory.py`, `prompts/{system,abstract,judge}.md` | Bản biên soạn chép nguyên hoặc để lọt từ viết tắt tiếng Việt phi chuẩn (`CS`, `VN`, `ĐCSVN`, `CSVN` ở `S100019`; `SN 1989`, `ĐBQH`, `BCH`, `HĐQT`, `NXB`, `GS`, `Công ty CP`, `H.Long Thành`, `Tp Hà nội`...) nhưng kiểm tra cơ học báo OK; thêm `find_improper_abbreviations`, lỗi `ERROR improper_abbreviation` kích hoạt retry/chặn duyệt, lọc bộ nhớ tự học và cấm rõ trong prompt | `tests/regressions/test_pipeline_checks.py::test_bug_085_*` |
+| BUG-086 | 2026-11-26 | `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/process.py`, `src/tomtat/web/static/{app.js,modules/{state,sidebar,batch,editor}.js}` | Chọn `1 luồng` trên dropdown `#sel-concurrency` (khi `max_workers: 2`) và bấm chạy lại đơn lẻ nhưng thanh tiến độ vẫn hiện `1/2 luồng` do `BatchManager.status()` không theo dõi `_rerun_requested_concurrency` và `syncPoolScalingUI` trong `loadFileList` ghi đè `store.ALLOWED_WORKERS` về `recommended_workers` | `tests/regressions/test_services_web.py::test_bug_086_*` |
+| BUG-087 | 2026-11-26 | `prompts/{system,abstract,judge,distill_rules}.md`, `prompts/styles/{chinh-luan,bao-chi,sinh-hoat}.md`, `src/tomtat/prompts.py`, `.agents/skills/tomtat-batch/SKILL.md` | Biên soạn văn bản có nội dung phản động, xuyên tạc, chống phá chế độ (`S99735.docx`) bị trung lập hóa quá mức (`lập luận rằng`, `nhận định`), bỏ ngoặc kép cụm từ quy chụp và "tuột" chủ ngữ dẫn ở câu mở đầu / các vế `Một là... Hai là...` / câu kết | `tests/regressions/test_pipeline_checks.py::test_bug_087_reactionary_content_guidelines_in_prompts_skills_and_doc_first_lcp` |
+| BUG-088 | 2026-11-26 | `src/tomtat/llm/openai_compat.py`, `src/tomtat/config.py`, `config.yaml`, `src/tomtat/services/{file,batch}_service.py`, `docs/GEMINI_WEB_PROXY.md` | Proxy Web (`gemini-deeper-analysis`) treo `600s` liên tiếp, câu từ chối *"nằm ngoài khả năng tôi được lập trình / chỉ có thể tạo văn bản"* bị báo nhầm lỗi JSON schema & batch không dừng sớm (`S99228`, `S99172`) *(mặc định cầu dao dừng sớm batch đã được chuyển sang tắt `deadline_breaker_threshold: 0` có chủ đích theo yêu cầu người dùng ở BUG-089)* | `tests/regressions/test_llm_openai_compat.py::test_bug_088_*` |
+| BUG-089 | 2026-11-26 | `config.yaml`, `src/tomtat/config.py`, `src/tomtat/llm/{base,openai_compat}.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/system.py`, `docs/GEMINI_WEB_PROXY.md` | Đợt chạy hàng loạt trên Proxy Web (2 tài khoản `:4981`/`:4982`) bị cầu dao `BUG-088` dừng ngang ngay sau 2 file lỗi `gemini stream stalled` (`S99069`, `S99145`) và hủy oan file đang chạy (`S99063`), đồng thời lỗi `RemoteDisconnected` tạm thời bị cách ly/chặn auto-retry; đổi mặc định `deadline_breaker_threshold: 0` (luôn chạy tới hết danh sách), chỉ cách ly kết nối khi server thực sự refused, và giãn lệch pha nhẹ giữa 2 tài khoản cùng IP | `tests/regressions/test_llm_openai_compat.py::test_bug_089_*` |
+| BUG-090 | 2026-11-26 | `config.yaml`, `src/tomtat/config.py`, `src/tomtat/llm/base.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/system.py`, `src/tomtat/web/templates/index.html`, `src/tomtat/web/static/modules/{provider,batch}.js`, `docs/GEMINI_WEB_PROXY.md` | Theo yêu cầu người dùng: bổ sung chế độ `openai_compat.retry_until_draft` (tự động chạy bù nhiều vòng cho các file lỗi API/mạng hoặc chưa sinh được bản nháp cho tới khi TẤT CẢ file hợp lệ đều có nháp; không tự chạy lại các file đã sinh xong bản nháp nhưng chỉ còn lỗi cơ học, kèm nghỉ giãn nhịp thích ứng `15s→60s` có thể hủy tức thì và giữ đủ đa luồng cho Proxy `>= 2` tài khoản trong các vòng retry) | `tests/regressions/test_llm_openai_compat.py::test_bug_090_retry_until_draft_loops_transient_errors_until_all_have_drafts` |
+| BUG-091 | 2026-11-26 | `src/tomtat/llm/openai_compat.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/{system,files}.py`, `src/tomtat/web/templates/index.html`, `src/tomtat/web/static/{app.css,modules/{state,provider,batch,sidebar,modals}.js}` | Hiển thị trực tiếp tài khoản Proxy nào đang chạy file nào (`TK#1 :4981`, `TK#2 :4982`, trạng thái cách ly) trên thanh trạng thái, sidebar và Nhật ký; đồng thời sửa lỗi `phase='waiting_pace'` bị hiển thị nhầm cổng #1 & badge `'Đang gọi trực tiếp'` và chặn `GET /api/provider/status?check_proxy=1` tự gỡ cách ly `missing_reasoning`/`downgrade` giữa đợt chạy | `tests/regressions/test_llm_openai_compat.py::test_bug_091_live_proxy_endpoint_tracking_waiting_pace_and_probe_preserves_thinking_quarantine` |
+| BUG-092 | 2026-11-26 | `llm/openai_compat/`, `web/static/modules/{provider,modals/logs}.js`, `docs/GEMINI_WEB_PROXY.md` | Nhận diện `BardErrorInfo 1155` / HTTP 429 trên Proxy Web, đặt cooldown riêng từng endpoint và cách ly theo phạm vi model (`disabled_models`) để không chặn `fallback_models` | `tests/regressions/test_llm_openai_compat.py::test_bug_092_proxy_rate_limit_1155_per_endpoint_cooldown_and_model_scoped_quarantine` |
+| BUG-093 | 2026-11-27 | `llm/openai_compat/`, `docs/GEMINI_WEB_PROXY.md`, `tools/gemini-web-proxy/src/` | Phát hiện hết phiên đăng nhập Gemini Web âm thầm rơi về khách ẩn danh (0 Thinking, HTTP 200 giả) bằng `SessionExpiredError` & gợi ý nguyên nhân thiếu Thinking | `tests/regressions/test_llm_openai_compat.py::test_bug_093_session_expired_logged_out_guest_detection_and_missing_reasoning_hint` |
+| BUG-094 | 2026-11-27 | `config.yaml`, `config.py`, `llm/{base,openai_compat}/`, `web/` | Hỗ trợ mức suy luận riêng theo từng model Proxy (`reasoning_effort_by_model`), tự nâng `high` khi trượt sang `gemini-everyday-help` lúc mất Thinking | `tests/regressions/test_llm_openai_compat.py::test_bug_094_reasoning_effort_by_model_fallback_from_deeper_medium_to_everyday_high_on_missing_reasoning` |
+| BUG-095 | 2026-11-27 | `src/tomtat/checks/extract_checks.py` | Bản trích chọn ghép nhiều đơn vị nhảy cóc trong cùng 1 đoạn không dấu câu / sau dấu chấm không viết hoa (`S98259.docx` sau khi tách bằng `✂`) bị báo lỗi giả `not_verbatim` & rỗng `matched_units` vì `split_sentences` không tách ngược lại được; bổ sung `_UnitMatcherIndex` phân rã theo đơn vị gốc giữ nguyên bố cục không chèn xuống dòng | `tests/regressions/test_pipeline_checks.py::test_bug_095_*` |
+| BUG-096 | 2026-11-27 | `src/tomtat/{prompts,units,pipeline}.py`, `src/tomtat/checks/extract_checks.py`, `prompts/{extract,label_extract}.md`, `scripts/agent_batch.py`, `src/tomtat/web/`, `.agents/skills/tomtat-batch/SKILL.md` | Thay đổi nghiệp vụ theo yêu cầu người dùng: nguyên tắc trích chọn **không nhất thiết phải chọn trọn cả câu** — được phép chỉ trích lọc các phần/vế nguyên văn mang ý chính trong câu (bỏ phần phụ đầu/giữa/cuối) qua trường tùy chọn `excerpts`, bỏ cảnh báo `mid_cut` cũ khi cắt đúng ranh giới từ, và giữ trọn câu khi hợp lý | `tests/regressions/test_pipeline_checks.py::test_bug_096_*` |
+| BUG-097 | 2026-11-27 | `src/tomtat/llm/openai_compat.py`, `work/gemini-web-proxy/src/internal/modules/{providers/gemini_stream.go,openai/openai_controller.go}` | Read timed out 630s + hủy nhầm giữa pha Thinking sau 5–8 label do keepalive 38B làm treo watchdog và chưa theo dõi `candidates[0][37]`; bổ sung `extractThoughtText`, `seenLabels`, HTTP 504 cho stall/deadline và cooldown + failover nhanh khi timeout | `tests/regressions/test_llm_openai_compat.py::test_bug_097_*` |
+| BUG-098 | 2026-11-27 | `src/tomtat/{config.py,llm/openai_compat.py,web/routes/system.py,web/static/modules/provider.js}`, `work/gemini-web-proxy/src/internal/modules/providers/gemini_stream.go` | Yêu cầu người dùng: giữ cắt nhanh 90s khi `labels=0` nhưng tuyệt đối không hủy giữa chừng khi đã có `>= 1` label/thought; sửa `effectiveInitial` khi `firstResponse == 0` và hỗ trợ `timeout_s: 0` (unlimited HTTP read timeout) | `tests/regressions/test_llm_openai_compat.py::test_bug_098_*` |
+| BUG-099 | 2026-11-27 | `src/tomtat/llm/openai_compat.py`, `config.local.gemini-web.example.yaml`, `docs/GEMINI_WEB_PROXY.md`, `work/gemini-web-proxy/src/internal/commons/utils/utils.go` | Bọc tiền tố giả `System: ... User: ...` đẩy `system.md` lên đầu bài làm Gemini Web chậm & từ chối (`S92345`); chuyển sang thứ tự doc-first với `send_system_as_user: true` và bỏ `"User: "` cho tin nhắn đơn trong `BuildPromptFromMessages` | `tests/regressions/test_llm_openai_compat.py::test_bug_099_*` |
+| BUG-100 | 2026-11-27 | `src/tomtat/{config.py,llm/openai_compat.py,web/routes/system.py,web/static/modules/provider.js}`, `work/gemini-web-proxy/{start_proxy.bat,khoi_dong_all.bat,cookie-sync-extension/*}`, `docs/GEMINI_WEB_PROXY.md`, `AGENTS.md` | Hỗ trợ chạy song song 4 tài khoản Proxy Web (`:4981`–`:4984`, tối đa `MAX_PROXY_WORKERS=8` giới hạn theo số endpoint) mà vẫn bảo toàn nguyên vẹn trần cứng `max_workers: 3` cho Google AI Studio Free Tier trong `config.yaml` (`BUG-014`/`BUG-065`/`BUG-067`) | `tests/regressions/test_llm_openai_compat.py::test_bug_100_*` |
+| BUG-101 | 2026-11-27 | `work/gemini-web-proxy/src/internal/server/{server.go,rate_limit_test.go}`, `work/gemini-web-proxy/cookie-sync-extension/background.js`, `work/gemini-web-proxy/proxy{,2,3,4}.env` | `cookie-sync-extension` trên nhiều Chrome Profile báo `HTTP 429: lỗi không rõ` trên cả 4 cổng `:4981`–`:4984` do Fiber limiter đếm cả `OPTIONS`, `/admin/cookies`, `/health`, `/openai/v1/models` vào trần `12 req/60s` trên `127.0.0.1` và extension quét fan-out 4 cổng sau mỗi lần cookie phụ đổi; miễn trừ các route bảo trì/preflight khỏi limiter và tối ưu chống spam probe ở extension | `tests/regressions/test_llm_openai_compat.py::test_bug_101_*`, `work/gemini-web-proxy/src/internal/server/rate_limit_test.go::TestRateLimiterExemptsAdminCookiesHealthModelsAndOptions` |
+| BUG-102 | 2026-11-27 | `work/gemini-web-proxy/cookie-sync-extension/{manifest.json,background.js}` | `cookie-sync-extension` đẩy cookie bị Proxy từ chối `HTTP 400: cookies rejected by Google` (kể cả tài khoản đang đăng nhập khỏe) vì `manifest.json` chỉ khai báo `https://*.google.com/*` nên Chrome MV3 âm thầm lọc mất 9 cookie non-Secure (`SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `SIDCC`, `NID`...), chỉ đọc `17/26` cookie; đổi sang `*://*.google.com/*` + `*://gemini.google.com/*`, đọc URL `/app` và kiểm tra đủ `SID` | `tests/regressions/test_llm_openai_compat.py::test_bug_102_*` |
+| BUG-103 | 2026-11-27 | `llm/openai_compat/`, `checks/extract_checks.py`, `prompts/abstract.md`, `tools/gemini-web-proxy/` | Chặn Proxy trả HTTP 200 rỗng sau 900s, khôi phục JSON dính tiền tố cắt cụt (`S92227`, `S92108`) và sửa lỗi giả `not_verbatim` do bullet `▪️` (`S92287`) | `tests/regressions/test_llm_openai_compat.py::test_bug_103_truncated_prefix_json_recovery_empty_reply_clean_failover_and_proxy_contract`, `tests/regressions/test_pipeline_checks.py::test_bug_103_check_extract_bullet_prefixed_unit_excerpt_glued_before_emoji_unit` |
+| BUG-104 | 2026-11-27 | `llm/openai_compat/`, `docs/GEMINI_WEB_PROXY.md` | Lập lịch đa model song song trên pool Proxy (`_acquire_endpoint_for_models`) để tài khoản dự phòng (`:4983`, `:4984`) tiếp tục chạy đủ 4/4 luồng khi model chính đang bận | `tests/regressions/test_llm_openai_compat.py::test_bug_104_partial_fallback_accounts_keep_full_parallel_concurrency_while_primary_busy` |
+| BUG-105 | 2026-11-27 | `tools/gemini-web-proxy/`, `src/tomtat/updater.py`, `src/tomtat/web/app.py`, `.agents/{push_helper,verify_guard}.py`, `day_cap_nhat.bat`, `cap_nhat.bat`, `dong_goi_chia_se.bat`, `setup.bat`, `work/gemini-web-proxy/{start_proxy,khoi_dong_all}.bat` | Máy khác bấm cập nhật từ GitHub không có thư mục `work/gemini-web-proxy/` (do `work/` nằm trong `.gitignore` và `PROTECTED_ENTRIES` của updater); bổ sung khuôn mẫu sạch `tools/gemini-web-proxy/` (để trống `GEMINI_COOKIES=`, không kèm `cookies*`/`src/.git`), tự đồng bộ vào `work/gemini-web-proxy/` khi cập nhật/khởi động mà tuyệt đối không ghi đè `proxy*.env` đã có cookie | `tests/regressions/test_updater_scripts.py::test_bug_105_*` |
+| BUG-106 | 2026-11-28 | `config.yaml`, `config.py`, `llm/{base,openai_compat}/`, `web/routes/system.py`, `docs/GEMINI_WEB_PROXY.md` | Thêm cờ `openai_compat.fallback_on_transient_errors` để khi tắt (`false`), lỗi tạm thời (504/timeout/5xx) giữ nguyên model chính cho `retry_until_draft` mà vẫn cho fallback khi hạ cấp/mất Thinking | `tests/regressions/test_llm_openai_compat.py::test_bug_106_fallback_on_transient_errors_false_keeps_primary_on_timeout_but_allows_downgrade_and_no_thinking` |
+| BUG-107 | 2026-11-28 | `prompts/{system,abstract,judge,distill_rules}.md`, `prompts/styles/{chinh-luan,bao-chi,sinh-hoat}.md`, `src/tomtat/prompts.py`, `.agents/skills/tomtat-batch/SKILL.md`, `AGENTS.md`, `README.md` | Làm rõ 3 nhóm xử lý thông tin, quan điểm nhạy cảm/gây tranh cãi và khoanh chặt phạm vi giọng phê phán ở ngôi thứ ba: CHỈ áp dụng cho quan điểm độc hại, xuyên tạc nhắm trực tiếp vào Đảng Cộng sản Việt Nam và Nhà nước Việt Nam; các quan điểm độc hại/nhạy cảm/gây tranh cãi hướng về đối tượng khác không phải Việt Nam (cũng như tin giả/cáo buộc chưa kiểm chứng) chỉ trình bày trung lập, thận trọng; quan điểm đấu tranh phù hợp chủ trương của Đảng giữ nguyên, không chuyển thành trung lập | `tests/regressions/test_pipeline_checks.py::test_bug_107_sensitive_controversial_three_groups_and_vietnam_direct_scope_contract` |
+| BUG-108 | 2026-11-28 | `.agents/push_helper.py` | `check_staged()` duyệt cả file bị xóa (`D`) khiến thao tác dọn rác upstream (`tools/gemini-web-proxy/src/{examples,assets,.air.toml...}`) hoặc gỡ file cấm cũ bị chặn nhầm không thể push lên GitHub | `tests/regressions/test_updater_scripts.py::test_bug_108_push_helper_check_staged_allows_deleting_forbidden_paths_but_blocks_acmr` |
 
 ---
 
@@ -124,7 +133,7 @@
 - **Triệu chứng**: Người dùng thêm key mới vào `api_keys.txt` nhưng hệ thống vẫn dùng key cũ trong `.env`; gặp `401/403` vẫn quay lại gọi tiếp key hỏng ở model fallback.
 - **Nguyên nhân gốc**: `.env` được đọc trước hoặc trộn lẫn; nhánh xử lý `401/403` chỉ tiếp tục vòng lặp mà không khóa key trên toàn `models_chain`.
 - **Bất biến cần bảo vệ**: `api_keys.txt` (khi không rỗng) luôn thắng tuyệt đối `GEMINI_API_KEY` / `.env`; gặp `401/403` (hoặc `"unauthenticated"` / `"not valid"`) phải đánh dấu exhausted cho mọi model trong `models_chain` và chuyển key kế tiếp ngay.
-- **Regression Test**: `tests/test_regressions.py::test_bug_002_api_keys_txt_overrides_env`, `tests/test_regressions.py::test_bug_002_401_403_invalid_key_exhausts_all_models`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_002_api_keys_txt_overrides_env`, `tests/regressions/test_llm_gemini.py::test_bug_002_401_403_invalid_key_exhausts_all_models`
 
 ### BUG-003: Chạy batch song song từ trình duyệt làm nghẽn socket
 - **Commit / Nguồn**: `8d0235d`, `c89bbd6`
@@ -140,7 +149,7 @@
 - **Triệu chứng**: Gọi API gặp `404` liên tục vì chain chứa model `2.5` đã khai tử hoặc `3.5-pro`/`3.7` không có trong Free Tier.
 - **Nguyên nhân gốc**: Danh sách fallback không được kiểm tra tính nhất quán với bảng `rpd_limits`/`rpm_limits` và danh sách model hợp lệ.
 - **Bất biến cần bảo vệ**: Không chứa model `gemini-2.5*`, `gemini-3.7*`, hoặc `gemini-3.5-pro*` trong chain mặc định; mọi model trong `models_chain` đều phải có cấu hình `rpd_limits`, `rpm_limits`, `min_interval_s`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_004_config_models_valid_and_consistent`
+- **Regression Test**: `tests/regressions/test_updater_scripts.py::test_bug_004_config_models_valid_and_consistent`
 
 ### BUG-005: Cập nhật ZIP trên máy không cài Git ghi đè nhầm dữ liệu người dùng
 - **Commit / Nguồn**: `0cd3922`
@@ -148,7 +157,7 @@
 - **Triệu chứng**: Máy người dùng cuối không cài `git` bị lỗi cập nhật hoặc mất `api_keys.txt` / `.env` / `work` / `input` / `output` nếu giải nén đè.
 - **Nguyên nhân gốc**: Thiếu cơ chế fallback tải archive ZIP từ GitHub và bỏ qua các mục dữ liệu riêng tư.
 - **Bất biến cần bảo vệ**: `run_update` qua ZIP luôn giữ nguyên 100% nội dung trong `PROTECTED_ENTRIES` (`input`, `output`, `work`, `.venv`, `.env`, `api_keys.txt`).
-- **Regression Test**: `tests/test_regressions.py::test_bug_005_updater_zip_protects_user_entries`
+- **Regression Test**: `tests/regressions/test_updater_scripts.py::test_bug_005_updater_zip_protects_user_entries`
 
 ### BUG-006: Reset hạn mức ngày theo giờ địa phương thay vì Pacific Time
 - **Commit / Nguồn**: `e4ec1e5`
@@ -164,7 +173,7 @@
 - **Triệu chứng**: Chạy `setup.bat` trên Windows tự đóng cửa sổ đột ngột ở bước tìm Python hoặc khi biến môi trường/đường dẫn chứa dấu `(`.
 - **Nguyên nhân gốc**: Dùng khối lệnh `if ... ( ... )` cho nhánh tìm/cài Python có chứa `%PATH%` / chuỗi dấu ngoặc khiến parser `cmd.exe` lỗi cú pháp lúc runtime.
 - **Bất biến cần bảo vệ**: `setup.bat` dùng nhãn `goto :label` cho luồng tìm/cài Python, kiểm tra `requirements.txt` chống chạy trực tiếp trong ZIP, và không bọc khối `if (...)` quanh đoạn dò Python đa đường dẫn.
-- **Regression Test**: `tests/test_regressions.py::test_bug_007_setup_bat_avoids_nested_paren_blocks_and_checks_paths`
+- **Regression Test**: `tests/regressions/test_updater_scripts.py::test_bug_007_setup_bat_avoids_nested_paren_blocks_and_checks_paths`
 
 ### BUG-008: `khoi_dong.bat` tự động cập nhật chặn khởi động và lỗi SSL khi tải từ GitHub
 - **Commit / Nguồn**: `ec19bab`
@@ -172,7 +181,7 @@
 - **Triệu chứng**: Khởi động công cụ bị kẹt khi không có mạng hoặc chứng chỉ SSL máy Windows bị lỗi.
 - **Nguyên nhân gốc**: `khoi_dong.bat` chạy `run_update` đồng bộ trước khi mở server; `urllib` chỉ thử 1 context SSL mặc định.
 - **Bất biến cần bảo vệ**: `khoi_dong.bat` chỉ kiểm tra phiên bản nhẹ (không chặn bằng `run_update`) rồi gọi `tomtat.bat review`; `run_update` có đa tầng fallback tải ZIP.
-- **Regression Test**: `tests/test_regressions.py::test_bug_008_khoi_dong_bat_non_blocking_startup`
+- **Regression Test**: `tests/regressions/test_updater_scripts.py::test_bug_008_khoi_dong_bat_non_blocking_startup`
 
 ### BUG-009: Updater báo nhầm có bản cập nhật khi commit local mới hơn GitHub
 - **Commit / Nguồn**: `97b6a8a`
@@ -180,7 +189,7 @@
 - **Triệu chứng**: Sau khi commit cục bộ chưa push lên GitHub, giao diện vẫn báo "Có bản cập nhật mới" vì `HEAD != remote_sha`.
 - **Nguyên nhân gốc**: Chỉ so sánh bằng SHA (`current != remote`) mà không kiểm tra quan hệ tổ tiên (`git merge-base --is-ancestor`).
 - **Bất biến cần bảo vệ**: Nếu `remote` là tổ tiên của `current`, `check_update` phải trả `has_update=False`, `status="up_to_date"`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_009_updater_does_not_report_update_when_local_ahead`
+- **Regression Test**: `tests/regressions/test_updater_scripts.py::test_bug_009_updater_does_not_report_update_when_local_ahead`
 
 ### BUG-010: Lỗi `429` RPM khóa oan `(key, model)` suốt cả ngày
 - **Commit / Nguồn**: `8cc488d` và chỉnh sửa mới nhất ở `src/tomtat/llm/gemini.py`
@@ -212,7 +221,7 @@
 - **Triệu chứng**: Sửa hoặc đổi tên hàm export trong một module JS gây lỗi trắng trang hoặc chết nút trên trình duyệt mà `pytest` Python thuần không phát hiện ra.
 - **Nguyên nhân gốc**: Thiếu kiểm tra cú pháp JS và đối chiếu đồ thị `import`/`export` tự động trong bộ test.
 - **Bất biến cần bảo vệ**: Toàn bộ `.js` qua `node --check` (nếu có Node) và mọi `import { sym } from './...'` phải khớp chính xác với `export` trong file đích; tài nguyên tĩnh trong `index.html` phải tồn tại trên đĩa.
-- **Regression Test**: `tests/test_regressions.py::test_bug_013_frontend_es_modules_syntax_and_imports`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_013_frontend_es_modules_syntax_and_imports`
 
 ### BUG-014: Xử lý song song 2 file — trần luồng và an toàn RPM
 - **Commit / Nguồn**: Thay đổi ngày 2026-11-20 (`workers: 2`, `max_workers: 2`)
@@ -224,7 +233,7 @@
   - `_acquire_paced_key_client_with_ts` đặt chỗ `scheduled_ts` dưới `_key_lock`, và cả vòng ngủ `while rem_wait_s > 0:` (`_sibling_pacing_wait_unlocked`) lẫn kiểm tra ngay trước gọi API (`_has_sibling_pacing_conflict_unlocked` trong `pre_call_unusable` ở cả nhánh đồng bộ và `_call_once_cancellable`) đều đối chiếu lại các timestamp anh em trong `_model_rpm_tracker` (loại trừ 1 bản sao `scheduled_ts`, ưu tiên slot trước/đến hạn tất định để tránh nhảy cóc), nên mỗi `(key, model)` luôn có các lượt cách nhau `>= min_interval_s` và `<= rpm_limit` lượt trong mọi cửa sổ 60 s, **bất kể số luồng hay khi `need_qps_gate_wait` đẩy slot về sau**. `_release_reserved_slot` xóa `_next_allowed_ts` nếu `hist` rỗng.
   - Mọi model trong chain thỏa `60 / min_interval_s < rpm_limits[model]` (Hydrogen/3.8/3.6: 4,62 < 5; Lite: 13,3 < 15).
   - Khi thêm hoặc bớt key: pacing theo từng key (mỗi key là 1 project riêng) nên không cần chỉnh gì; trần 2 luồng giữ nguyên.
-- **Regression Test**: `tests/test_regressions.py::test_bug_014_parallel_acquire_never_exceeds_per_key_rpm`, `test_bug_014_batch_runs_exactly_two_files_concurrently`, `test_bug_014_max_workers_caps_ui_api_and_scaling`, `test_bug_014_config_concurrency_contract`, `test_bug_014_api_batch_start_respects_reload_and_cap`, `test_bug_014_out_of_order_timestamp_update_keeps_rpm_sorted`, `test_bug_014_040_concurrent_workers_qps_backoff_preserves_min_interval_and_rpm`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_014_parallel_acquire_never_exceeds_per_key_rpm`, `test_bug_014_batch_runs_exactly_two_files_concurrently`, `test_bug_014_max_workers_caps_ui_api_and_scaling`, `test_bug_014_config_concurrency_contract`, `test_bug_014_api_batch_start_respects_reload_and_cap`, `test_bug_014_out_of_order_timestamp_update_keeps_rpm_sorted`, `test_bug_014_040_concurrent_workers_qps_backoff_preserves_min_interval_and_rpm`
 
 ### BUG-015: Nút "AI: Chạy lại cả bài" báo xong ngay mà không chạy AI hay sinh log mới
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `pipeline.py`, `web/routes/process.py`, `web/static/modules/editor.js`
@@ -235,7 +244,7 @@
   - `rerunStep("all")` gửi `restart: step === "all"` và `api_rerun` mặc định `restart = True` khi `step in (None, "all")` (trừ khi caller truyền tường minh `"restart": false`).
   - Khi `step in (None, "all")` (với `restart=True`) hoặc `step == "label"`, `api_rerun` không ghi đè trước `label.value` từ màn hình vào `state.json`.
   - Khi `process_file(..., restart=True)` chạy: reset `status = STATUS_PENDING`, `label`/`extract`/`abstract` mặc định, `judge = None`, `checks = None`, `flags = []`, `stale_steps = []`, `model_used = ""`, và chạy lại `step_inspect` (khi `.docx` tồn tại) trước khi chạy đủ `label -> extract -> abstract` (và `judge` nếu bật).
-- **Regression Test**: `tests/test_regressions.py::test_bug_015_rerun_all_actually_reruns_llm_and_writes_logs`, `tests/test_regressions.py::test_bug_015_rerun_all_failure_does_not_overwrite_saved_label`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_015_rerun_all_actually_reruns_llm_and_writes_logs`, `tests/regressions/test_services_web.py::test_bug_015_rerun_all_failure_does_not_overwrite_saved_label`
 
 ### BUG-016: Lỗi 429 QPS payload trùng lặp khóa oan toàn bộ model fallback và hiển thị sai `net_try=1`
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `llm/base.py`, `llm/gemini.py`, `services/file_service.py`
@@ -247,7 +256,7 @@
   - Các request có payload giống hệt nhau được giãn nhịp tối thiểu (`_reserve_payload_wait`) khi retry nhanh để không kích hoạt QPS limit trên toàn bộ pool.
   - `quota_exhausted.json` phiên bản cũ (`schema_version < 2`) tự động được đối soát qua `_heal_qps_exhausted_items` để mở khóa các `(key, model)` chỉ bị khóa do QPS (vẫn giữ nguyên các key hết RPD thật / 401 / 403).
   - `FileService.get_file_logs` luôn tôn trọng mọi giá trị `net_try >= 1` đã lưu trong file log.
-- **Regression Test**: `tests/test_regressions.py::test_bug_016_payload_qps_429_does_not_exhaust_keys_and_falls_back_cleanly`, `tests/test_regressions.py::test_bug_016_qps_backoff_schedules_increasing_wait_and_payload_pacing`, `tests/test_regressions.py::test_bug_016_self_heals_legacy_qps_exhausted_quota_file`, `tests/test_regressions.py::test_bug_016_get_file_logs_respects_saved_net_try_one_after_previous_errors`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_016_payload_qps_429_does_not_exhaust_keys_and_falls_back_cleanly`, `tests/regressions/test_llm_gemini.py::test_bug_016_qps_backoff_schedules_increasing_wait_and_payload_pacing`, `tests/regressions/test_llm_gemini.py::test_bug_016_self_heals_legacy_qps_exhausted_quota_file`, `tests/regressions/test_services_web.py::test_bug_016_get_file_logs_respects_saved_net_try_one_after_previous_errors`
 
 ### BUG-017: Lưu version và rollback về version trước của mỗi file
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `state.py`, `pipeline.py`, `services/file_service.py`, `web/routes/review.py`, `cli.py`, `web/templates/index.html`, `web/static/`
@@ -260,7 +269,7 @@
   - Rollback luôn không phá hủy dữ liệu (append-only): nếu state hiện tại (hoặc payload sửa tay kèm theo) khác với version mới nhất thì tự động lưu `auto:before_restore` trước khi khôi phục, sau đó cập nhật đủ `label`, `extract`, `abstract`, `judge`, `checks`, `status`, `output_path` và ghi mốc `restore` (`restored_from`).
   - `/save` và `/restore` luôn bị chặn `409` nếu `stem` đang chạy AI trong `BatchManager`.
   - `list_draft_versions` luôn sắp xếp theo số nguyên `version` giảm dần (kể cả `>= 1000`) và tương thích ngược với snapshot cũ thiếu trường.
-- **Regression Test**: `tests/test_regressions.py::test_bug_017_version_save_auto_save_and_rollback_flow`, `tests/test_regressions.py::test_bug_017_pre_ai_backup_and_no_duplicate_resume_versions`, `tests/test_regressions.py::test_bug_017_numeric_version_sort_legacy_snapshot_and_concurrency_guard`, `tests/test_regressions.py::test_bug_017_cli_versions_and_frontend_contract`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_017_version_save_auto_save_and_rollback_flow`, `tests/regressions/test_services_web.py::test_bug_017_pre_ai_backup_and_no_duplicate_resume_versions`, `tests/regressions/test_services_web.py::test_bug_017_numeric_version_sort_legacy_snapshot_and_concurrency_guard`, `tests/regressions/test_services_web.py::test_bug_017_cli_versions_and_frontend_contract`
 
 ### BUG-018: Duyệt bài ở một version (vd `v002`) tạo thêm version trùng lặp (`v003`)
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `state.py`, `services/file_service.py`, `web/static/modules/editor.js`, `modals.js`
@@ -270,7 +279,7 @@
 - **Bất biến cần bảo vệ**:
   - Khi bấm duyệt mà nội dung khớp với `latest_draft_version` (`not ws.differs_from_latest_version(st)`), `approve_and_export` **tuyệt đối không** tạo version mới; chỉ cập nhật `approved=True`, `approved_at`, `status` ngay trên `latest_draft_version` qua `mark_version_approved` và giữ nguyên `current_version`.
   - Chỉ tạo version mới (`source="approve"`, `approved=True`) khi chưa có version nào hoặc nội dung vừa duyệt thực sự khác với version mới nhất.
-- **Regression Test**: `tests/test_regressions.py::test_bug_018_approve_keeps_current_version_when_unchanged_and_creates_new_when_edited`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_018_approve_keeps_current_version_when_unchanged_and_creates_new_when_edited`
 
 ### BUG-019: "AI: Gán nhãn lại" luôn báo cần sửa bước sau ngay cả khi nhãn không đổi
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `pipeline.py`, `models.py`, `state.py`, `services/file_service.py`, `web/routes/process.py`, `cli.py`, `web/templates/index.html`, `web/static/`
@@ -282,13 +291,13 @@
   - Khi `new_label == prev_label` (hoặc file mới chưa có nhãn trước và chưa có bước sau), **tuyệt đối không** đánh dấu thêm `stale_steps` và không làm mất `stale_steps` đã có từ bước khác.
   - Khi phong cách thay đổi (cả qua `AI: Gán nhãn lại` hoặc đổi tay trên dropdown `#sel-style`), UI hiển thị khung hỏi ngay trong `#label-stale-prompt` gợi ý chỉnh lại `Bản biên soạn` (`from_abstract` — cập nhật có chủ đích bởi `BUG-057` & `BUG-083`, không ép chạy lại `extract`), cùng nút bỏ qua (`dismiss_stale`); backend vẫn giữ tương thích ngược `step="extract_abstract"`.
   - `/api/file/<stem>/rerun` khi `step == "label"` phải trả về `label_changed`, `previous_label`, `new_label` để UI thông báo rõ cho người dùng và làm nổi bật các thẻ cần chỉnh sửa lại.
-- **Regression Test**: `tests/test_regressions.py::test_bug_019_relabel_marks_stale_only_when_label_differs`, `tests/test_regressions.py::test_bug_019_style_change_prompts_and_extract_abstract_action`, `tests/test_regressions.py::test_bug_019_frontend_relabel_stale_contract`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_019_relabel_marks_stale_only_when_label_differs`, `tests/regressions/test_services_web.py::test_bug_019_style_change_prompts_and_extract_abstract_action`, `tests/regressions/test_services_web.py::test_bug_019_frontend_relabel_stale_contract`
 
 ### BUG-020: Loại bỏ phần "Ghi chú gửi cho AI khi chạy lại" (`#ai-note` / `user_note`) *(Đã được thay thế có chủ đích bởi BUG-074)*
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20; **cập nhật đổi nghiệp vụ theo yêu cầu người dùng ngày 2026-11-24 ở `BUG-074`**.
 - **File / Symbol**: `index.html`, `editor.js`, `process.py`, `FileService.process`, `pipeline.py`, `prompts/*.md`
 - **Ghi chú chuyển tiếp**: Trước đây `BUG-020` gỡ `#ai-note` / `user_note`. Theo yêu cầu mới ngày 2026-11-24, tính năng Ghi chú cho AI theo bước chạy lại đã được khôi phục trong `BUG-074` cùng với chọn Model AI khóa cứng; bất biến giữ nguyên là `#ai-note` và `#version-note` hoàn toàn tách biệt, không gây lỗi DOM JS, không rò rỉ ghi chú khi đổi file, và vẫn giữ nguyên 4 nút `data-rerun` (`all`, `from_extract`, `from_abstract`, `judge`).
-- **Regression Test**: `tests/test_regressions.py::test_bug_020_ai_rerun_note_removed_cleanly`, `tests/test_regressions_054_plus.py::test_bug_074_*`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_020_ai_rerun_note_removed_cleanly`, `tests/regressions/test_services_web.py::test_bug_074_*`
 
 ### BUG-021: Thiếu nút Dừng và cơ chế hủy luồng AI khi bấm 1 trong 5 nút AI chạy lại
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `llm/{base,gemini,mock,__init__}.py`, `pipeline.py`, `services/{batch_service,file_service}.py`, `web/routes/{process,files}.py`, `web/templates/index.html`, `web/static/`
@@ -299,7 +308,7 @@
   - Bất cứ khi nào có file đang chạy AI (kể cả chạy đơn lẻ từ 5 nút AI lẫn chạy batch), giao diện **bắt buộc** hiển thị nút dừng ở thanh AI (`#btn-stop-file-ai`), ở thanh tiến độ cột trái (`#btn-stop-batch` + `#batch-progress` qua `syncRunningProgressBar`), và nút dừng nhanh trên dòng file đang chạy (`.btn-stop-item`).
   - `POST /api/file/<stem>/stop` và `POST /api/batch/stop` đều kích hoạt `cancel_event` để ngắt tức thì cả lúc ngủ chờ RPM (`cancelled_while_waiting`, phải trả slot RPM và **không** trừ RPD) lẫn lúc đang chờ `_call_once` (`cancelled_in_flight`, giải phóng semaphore và đóng log `status="cancelled"`).
   - Hủy chạy AI **tuyệt đối không** đẩy file sang trạng thái `loi` (`STATUS_ERROR`); file đã có nháp hợp lệ vẫn giữ `da_co_nhap` (hoặc `da_duyet`/`da_xuat` nếu chưa sửa gì), file mới/restart về `chua_xu_ly`, và khóa `BatchManager` được giải phóng ngay để có thể chạy lại.
-- **Regression Test**: `tests/test_regressions.py::test_bug_021_stop_single_file_rerun_via_file_stop_and_batch_stop`, `tests/test_regressions.py::test_bug_021_gemini_client_cancels_during_rpm_wait_and_inflight_call`, `tests/test_regressions.py::test_bug_021_batch_stop_cancels_inflight_file_cleanly`, `tests/test_regressions.py::test_bug_021_frontend_stop_buttons_contract`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_021_stop_single_file_rerun_via_file_stop_and_batch_stop`, `tests/regressions/test_llm_gemini.py::test_bug_021_gemini_client_cancels_during_rpm_wait_and_inflight_call`, `tests/regressions/test_services_web.py::test_bug_021_batch_stop_cancels_inflight_file_cleanly`, `tests/regressions/test_services_web.py::test_bug_021_frontend_stop_buttons_contract`
 
 ### BUG-022: Lỗi `APITimeoutError` ở `gemini-3.8-flash` và các model khác trong chain
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `config.yaml`, `src/tomtat/llm/base.py`, `src/tomtat/llm/gemini.py`, `src/tomtat/services/batch_service.py`, `src/tomtat/services/file_service.py`, `src/tomtat/pipeline.py`
@@ -311,7 +320,7 @@
   - `_compute_call_timeout_s` tự cộng đệm cho prompt dài (>25.000 ký tự) và nới timeout khi thử lại (trần mở rộng `>= 900s`); `_evict_client` loại client HTTP cũ khỏi cache và `max_timeouts_per_model` (mặc định `2`) trượt sang model kế tiếp thay vì kẹt hàng chục key.
   - Khi cấu hình `null`/`0`/`"none"` (toàn cục hoặc qua `timeout_s_by_model`), `get_model_timeout_s` trả `None` và `GeminiClient._build_http_options` giữ `read=None` với `connect=30s` (truyền `timeout=None` vào `interactions.create`); `sync_config()` đồng bộ nóng thay đổi từ `config.yaml`/`config.local.yaml`.
   - `FileService.get_file_logs` tôn trọng `timeout_s` ghi trong log / `get_model_timeout_s` / `DEFAULT_TIMEOUT_S` và tuyệt đối không đánh dấu treo khi tiến trình đang chạy trong `BatchManager` hiện tại.
-- **Regression Test**: `tests/test_regressions.py::test_bug_022_config_and_default_timeouts_use_wide_safety_ceilings`, `test_bug_022_timeout_escalates_evicts_client_and_falls_back_across_models`, `test_bug_022_sync_config_updates_cached_client_on_reload`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_022_config_and_default_timeouts_use_wide_safety_ceilings`, `test_bug_022_timeout_escalates_evicts_client_and_falls_back_across_models`, `test_bug_022_sync_config_updates_cached_client_on_reload`
 
 ### BUG-023: Mọi commit lên GitHub là một bản cập nhật mới — chỉ thông báo theo phiên khởi động
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `updater.py`, `web/app.py`, `web/routes/system.py`, `web/static/modules/modals.js`, `cli.py`, `dong_goi_chia_se.bat`
@@ -325,7 +334,7 @@
   - `_read_version_commit` dùng `encoding="utf-8-sig"` để đọc an toàn cả file có BOM lẫn không BOM; `dong_goi_chia_se.bat` ghi `$stage\version.json` không BOM và không làm bẩn repo gốc.
   - `run_update` trên repo `.git` thành công không ghi đè bẩn `version.json` (và khôi phục `version.json` nếu `git pull` thất bại trước khi rơi về ZIP).
   - `GET /api/check-update` mặc định (`live=False`) chỉ trả về snapshot của phiên khởi động (`TOMTAT_STARTUP_UPDATE_INFO`), tuyệt đối không hiện thông báo cập nhật tự động giữa phiên khi có commit mới sau lúc khởi động (chỉ báo ở phiên khởi động tiếp theo); sau `POST /api/self-update` thành công mới cập nhật snapshot phiên về `up_to_date`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_023_every_commit_detected_across_smart_http_bom_and_git`, `test_bug_023_startup_only_update_notification_ignores_mid_session_commits`, `test_bug_023_frontend_and_packaging_update_contract`
+- **Regression Test**: `tests/regressions/test_updater_scripts.py::test_bug_023_every_commit_detected_across_smart_http_bom_and_git`, `test_bug_023_startup_only_update_notification_ignores_mid_session_commits`, `test_bug_023_frontend_and_packaging_update_contract`
 
 ### BUG-024: Tối ưu toàn diện hệ thống cập nhật (restart server Python, manifest dọn file cũ, commit summary, startup cache, `config.local.yaml`, guard trước khi push)
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `src/tomtat/{updater.py,config.py,web/app.py,web/routes/system.py,web/static/modules/modals.js}`, `khoi_dong.bat`, `dong_goi_chia_se.bat`, `day_cap_nhat.bat`, `.gitignore`
@@ -341,7 +350,7 @@
   - `POST /api/self-update` phải chặn `409` khi có tiến trình AI đang chạy; nếu `changed_python=True` và chạy trong `khoi_dong.bat` (`TOMTAT_RESTART_ON_EXIT=1`, không phải `testing`), tự thoát mã `42` để `khoi_dong.bat` khởi động lại với `--no-browser` và frontend chờ server lên lại rồi reload; nếu không auto-restart được thì trả `restart_required=True`.
   - Cập nhật ZIP qua `run_update_detailed` dọn sạch file thừa dựa trên `work/.updater_manifest.json` mà tuyệt đối không chạm tới `PROTECTED_ENTRIES` hay `LOCAL_ONLY_FILES`.
   - `day_cap_nhat.bat` phải chạy `.agents/verify_guard.py` và `pytest -q` trước khi commit/push lên `main`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_024_zip_update_cleans_obsolete_files_and_protects_local_config`, `test_bug_024_config_local_yaml_deep_merge_and_reload`, `test_bug_024_update_summary_and_startup_cache_handoff`, `test_bug_024_self_update_ai_lock_restart_flags_and_scripts`
+- **Regression Test**: `tests/regressions/test_updater_scripts.py::test_bug_024_zip_update_cleans_obsolete_files_and_protects_local_config`, `test_bug_024_config_local_yaml_deep_merge_and_reload`, `test_bug_024_update_summary_and_startup_cache_handoff`, `test_bug_024_self_update_ai_lock_restart_flags_and_scripts`
 
 ### BUG-025: Rollback về phiên bản cũ hiển thị nhầm cảnh báo `stale_steps` / `stale_reason` từ snapshot lịch sử
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `src/tomtat/services/file_service.py`
@@ -350,7 +359,7 @@
 - **Nguyên nhân gốc**: `FileService.restore_draft` sao chép `snap.get("stale_steps")` và `snap.get("stale_reason")` từ snapshot cũ sang state hiện tại và bản ghi `restore` mới.
 - **Bất biến cần bảo vệ**:
   - `FileService.restore_draft` **tuyệt đối không** sao chép `stale_steps` hoặc `stale_reason` từ snapshot được khôi phục hay giữ lại từ state trước rollback; sau khi rollback, `st["stale_steps"] == []` và `st["stale_reason"] is None` (cả trong `state.json` lẫn bản chụp `restore` mới).
-- **Regression Test**: `tests/test_regressions.py::test_bug_025_rollback_clears_stale_steps_and_stale_reason`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_025_rollback_clears_stale_steps_and_stale_reason`
 
 ### BUG-026: Chỉnh sửa phong cách thủ công vẫn giữ nguyên ghi chú giải thích của phong cách AI cũ
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `src/tomtat/{pipeline.py,models.py,report.py,memory.py,services/file_service.py,web/routes/process.py,web/static/modules/editor.js}`
@@ -361,7 +370,7 @@
   - Mọi đường cập nhật phong cách thủ công (`save_draft`, `approve_and_export`, `restore_draft`, `api_rerun`, `get_file_detail` cho state lệch cũ) đều phải đi qua `sync_manual_label_metadata`: khi phong cách khác gợi ý AI gốc, lưu dữ liệu AI ban đầu vào `ai_*` (bảo toàn `model_label` / `ai_confidence` cho `memory.py`), đặt `manual_edited=True`, `confidence="thu_cong"` (vẫn truthy cho `process_file(..., restart=False)`), `per_doc=[]`, `model_used=None`, cập nhật `reason` rõ ràng theo phong cách mới và gỡ `LABEL_REVIEW_FLAG`.
   - Khi người dùng chọn quay lại đúng phong cách AI ban đầu, khôi phục nguyên vẹn `reason`, `confidence`, `per_doc`, `model_used` và `LABEL_REVIEW_FLAG` gốc; khi chạy `only_step="label"` hoặc `restart=True`, reset `manual_edited=False`.
   - `infer_step_models_from_logs` không được ghi đè `model_used` từ log cũ lên `label` khi `label.manual_edited` đang bật; `autoSaveSilent` ở frontend luôn đồng bộ lại vùng nhãn và `flags`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_026_manual_style_edit_updates_label_reason_and_preserves_through_rerun`, `tests/test_regressions.py::test_bug_026_frontend_label_sync_contract`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_026_manual_style_edit_updates_label_reason_and_preserves_through_rerun`, `tests/regressions/test_services_web.py::test_bug_026_frontend_label_sync_contract`
 
 ### BUG-027: Nâng lên xử lý song song 3 luồng an toàn — tiết kiệm RPD khi bão 503 và chống 429 QPS
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `config.yaml`, `src/tomtat/llm/{base,gemini}.py`, `src/tomtat/memory.py`, `src/tomtat/web/templates/index.html`, `AGENTS.md`
@@ -373,7 +382,7 @@
   - Khi `backoff_max > 0.5`: `_reserve_gateway_wait` giãn nhịp các lượt gửi nối tiếp tối thiểu `global_min_dispatch_interval_s` (`1.5s`) mà không chặn nhầm luồng đang chờ RPM dài; khi bất kỳ luồng nào gặp `429 QPS`, `_global_qps_next_ts` hạ nhiệt cổng chung (`qps_global_cooldown_s`), lùi lũy thừa tới 30s kèm jitter và biến đổi nhẹ hậu tố `call_prompt` ở lượt thử lại (giữ nguyên `record["prompt"]` trong log và `payload_sig`).
   - Lỗi `503` / tạm thời bị giới hạn theo cả từng lượt (`max_transient_per_model: 8`) lẫn mạch hạ nhiệt dùng chung cho 3 luồng (`model_outage_threshold: 5`, `model_outage_cooldown_s: 30s`) khi còn model dự phòng khả dụng, ngăn đốt RPD hàng loạt mà vẫn tự phục hồi model chính sau cooldown.
   - `BaseClient._sem_lock` và `memory._MEMORY_LOCK` bảo vệ tài nguyên dùng chung khi thao tác đa luồng.
-- **Regression Test**: `tests/test_regressions.py::test_bug_027_three_workers_safe_and_pacing_contract`, `test_bug_027_503_circuit_breaker_and_outage_cooldown_saves_rpd`, `test_bug_027_anti_qps_stagger_shared_cooldown_and_retry_differentiation`, `test_bug_027_memory_and_semaphore_thread_safety`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_027_three_workers_safe_and_pacing_contract`, `test_bug_027_503_circuit_breaker_and_outage_cooldown_saves_rpd`, `test_bug_027_anti_qps_stagger_shared_cooldown_and_retry_differentiation`, `test_bug_027_memory_and_semaphore_thread_safety`
 
 ### BUG-028: Bản biên soạn xuất hiện ký tự `\n` viết thô (`S89777`)
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `src/tomtat/{textutil.py,checks/abstract_checks.py,checks/__init__.py,pipeline.py,prompts.py}`, `prompts/abstract.md`, và dữ liệu `work/S89777`
@@ -384,7 +393,7 @@
   - `prompts/abstract.md` và `ABSTRACT_SCHEMA` yêu cầu xuống dòng thực sự trong chuỗi JSON và nghiêm cấm viết ký tự `\n` / `\n\n` theo nghĩa đen.
   - `_generate_abstract_loop` luôn chạy `clean_abstract_text(..., n_docs=n_docs, preserve_source=src_plain)` cho cả **đơn văn bản lẫn đa văn bản** để tự chuyển `\\n`/`\\r\\n`/`\\t` viết thô thành xuống dòng thực mà không làm hỏng đường dẫn Windows hay token có sẵn trong văn bản gốc.
   - `check_abstract` / `run_checks` bắt buộc báo `ERROR` mã `literal_escape` nếu bản biên soạn còn sót ký tự `\n`, `\r`, `\t` viết thô (chặn duyệt/xuất `.docx` và khiến `process_file(..., restart=False)` tự sửa lại state cũ lỗi).
-- **Regression Test**: `tests/test_regressions.py::test_bug_028_unescape_and_detect_literal_escapes`, `tests/test_regressions.py::test_bug_028_checks_pipeline_and_prompt_prevent_literal_newline_export`
+- **Regression Test**: `tests/regressions/test_pipeline_checks.py::test_bug_028_unescape_and_detect_literal_escapes`, `tests/regressions/test_pipeline_checks.py::test_bug_028_checks_pipeline_and_prompt_prevent_literal_newline_export`
 
 ### BUG-029: Bấm 1 trong 5 nút AI khi đang chạy đủ số luồng cho phép phải chờ lượt, không tạo thêm luồng thứ N+1
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `src/tomtat/services/batch_service.py`, `src/tomtat/web/routes/{process,files,review,system}.py`, `src/tomtat/web/static/`, `src/tomtat/web/templates/index.html`
@@ -395,7 +404,7 @@
   - Tổng số file đang thực sự chạy AI đồng thời (`len(running_stems | set(rerun_stems))`) **tuyệt đối không bao giờ** vượt quá `allowed_workers` (bị kẹp bởi `workers` / `max_workers` và `concurrency` của batch đang chạy).
   - Khi tất cả slot đã kín, `POST /api/file/<stem>/rerun` (cả `async=True` lẫn `async=False`) phải đưa file vào hàng chờ FIFO `_queued_reruns` (nhường lượt ngay cho file này khi 1 trong các luồng đang chạy hoàn thành, trước các file chưa bắt đầu trong `_batch_pending`), không bao giờ khởi chạy luồng AI thứ `N+1`.
   - File đang trong hàng chờ (`queued_rerun_stems`) vẫn bị chặn `409` ở `/save`, `/restore`, `/approve`, `/self-update`, không thể bấm chạy trùng và có thể bấm `⏹ Hủy chờ AI` / `⏹ Dừng` ngay lập tức mà không tốn lượt gọi API.
-- **Regression Test**: `tests/test_regressions.py::test_bug_029_single_file_rerun_waits_when_batch_full_and_never_creates_extra_thread`, `test_bug_029_multiple_single_reruns_and_explicit_batch_concurrency_respected`, `test_bug_029_cancel_queued_rerun_and_frontend_queue_contract`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_029_single_file_rerun_waits_when_batch_full_and_never_creates_extra_thread`, `test_bug_029_multiple_single_reruns_and_explicit_batch_concurrency_respected`, `test_bug_029_cancel_queued_rerun_and_frontend_queue_contract`
 
 ### BUG-030: Ấn chọn file ở cột bên trái làm danh sách tự cuộn xuống dưới ngay lập tức
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `src/tomtat/web/static/{app.css,modules/{utils,sidebar,editor}.js}`, `src/tomtat/web/templates/index.html`
@@ -406,7 +415,7 @@
   - `.file-list`, `.docs-container` và `.versions-list` trong `app.css` phải đặt `overflow-anchor: none` để tắt Scroll Anchoring gây nhảy `scrollTop` ở các vùng cuộn động khi zoom khác `100%`.
   - `selectFile` không được xóa/dựng lại DOM danh sách bên trái khi file đã có sẵn trong `#file-list` / `#done-list`; phải dùng `syncActiveFileItem()` cập nhật tại chỗ class `.active`.
   - Mọi lần buộc phải dựng lại DOM (`renderFileList`, `renderDoneList`, `renderDocsUnits({ preserveScroll: true })`, `renderVersions`) đều phải bọc qua `withPreservedScroll` để bảo toàn `scrollTop`/`scrollLeft` (chỉ reset về `0` cho `docs-container` và `versions-list` khi chuyển sang file khác).
-- **Regression Test**: `tests/test_regressions.py::test_bug_030_sidebar_click_preserves_scroll_contract_and_behavior`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_030_sidebar_click_preserves_scroll_contract_and_behavior`
 
 ### BUG-031: Jitter trong `_reserve_gateway_wait` cộng sau vòng lặp `slots` làm slot mới đè lên slot đã đặt
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `src/tomtat/llm/gemini.py`
@@ -416,7 +425,7 @@
 - **Bất biến cần bảo vệ**:
   - Jitter phải được cộng **ngay trong bước trượt slot** (`t_cand = s + dispatch_gap + random.uniform(jitter_min, jitter_cap)`) khi phát hiện va chạm, để mọi vòng lặp tiếp theo tiếp tục kiểm tra và đảm bảo `|t_new - s| >= global_min_dispatch_interval_s` với **toàn bộ** các slot đang hiệu lực.
   - `jitter_cap` không vượt quá `0.25s` và tỉ lệ hợp lý theo `dispatch_gap` (`min(0.25, max(0.02, dispatch_gap * 0.5))`).
-- **Regression Test**: `tests/test_regressions.py::test_bug_031_reserve_gateway_wait_jitter_never_collides_with_existing_slots`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_031_reserve_gateway_wait_jitter_never_collides_with_existing_slots`
 
 ### BUG-032: Tách model riêng cho `judge` (`model_by_step`) và chuẩn hóa G-Eval (`JUDGE_SCHEMA`, `judge.md`, `step_judge`)
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `config.yaml`, `src/tomtat/{llm/{base,gemini}.py,prompts.py,pipeline.py,web/templates/index.html,web/static/modules/editor.js}`, `prompts/judge.md`, `.agents/verify_guard.py`
@@ -429,7 +438,7 @@
   - `model_by_step.judge` (`gemini-3.5-flash-lite`) và `fallback_models_by_step.judge` (`["gemini-3.1-flash-lite"]`) dùng riêng pool 500 RPD/key cho bước `judge` và không nhảy ngược lên `gemini-4-hydrogen`; khi gặp `401/403`, key lỗi vẫn bị loại khỏi toàn bộ `_all_configured_models()`.
   - `JUDGE_SCHEMA` luôn đặt `issues` và `summary` **trước** 4 trường điểm số (`relevance`, `coherence`, `consistency`, `fluency`).
   - `step_judge` truyền đủ `docs` và `query` vào `judge.md`, kẹp điểm trong `[1.0, 5.0]`, lưu `st["judge"]["model_used"]`, và dọn sạch cờ điểm thấp/bỏ qua G-Eval cũ; ở chế độ batch (`process_file`), khi `judge.only_if_checks_ok=True` không gọi G-Eval cho bản nháp chưa đạt `checks.ok` (nhưng chạy riêng `only_step="judge"` vẫn hoạt động theo yêu cầu).
-- **Regression Test**: `tests/test_regressions.py::test_bug_032_judge_step_model_routing_and_config_contract`, `test_bug_032_judge_schema_reasoning_before_score_and_prompt_context`, `test_bug_032_step_judge_passes_query_docs_saves_model_and_respects_checks_gate`
+- **Regression Test**: `tests/regressions/test_pipeline_checks.py::test_bug_032_judge_step_model_routing_and_config_contract`, `test_bug_032_judge_schema_reasoning_before_score_and_prompt_context`, `test_bug_032_step_judge_passes_query_docs_saves_model_and_respects_checks_gate`
 
 ### BUG-033: Nâng cấp `day_cap_nhat.bat` đẩy lên GitHub 1-click an toàn và đồng bộ cho mọi máy cập nhật
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `day_cap_nhat.bat`, `.agents/push_helper.py`, `.gitignore`
@@ -441,7 +450,7 @@
 - **Bất biến cần bảo vệ**:
   - `day_cap_nhat.bat` phải chạy thuần ASCII + CRLF, giữ nguyên kiểm tra `verify_guard.py`, `pytest.exe` và `pyproject.toml` (`BUG-024`), không dùng `*.txt` wildcard và không dùng khối `if (...)` chứa biến đường dẫn (`BUG-007`).
   - Chỉ ghi `.github_repo_url` khi thiếu hoặc khác `DEFAULT_REPO`; luôn đảm bảo đứng trên nhánh `main`, kiểm tra bí mật qua `push_helper.py check-staged` (cấm `api_keys.txt`, `.env`, `config.local.yaml`, `input/*.docx`, `output/*`, `work/*` trừ `work/learned_memory.json` và `.gitkeep`), tự động sinh commit message từ thay đổi (`BUG-XXX` / vùng sửa), và `git fetch` + `pull --rebase` trước khi `git push -u origin main`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_033_push_helper_staged_safety_and_commit_message`, `test_bug_033_day_cap_nhat_bat_contract_and_e2e`
+- **Regression Test**: `tests/regressions/test_updater_scripts.py::test_bug_033_push_helper_staged_safety_and_commit_message`, `test_bug_033_day_cap_nhat_bat_contract_and_e2e`
 
 ### BUG-034: Loại bỏ nút thừa `Ghép lại từ các câu đã tick` (`#btn-rebuild-extract`)
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `src/tomtat/web/templates/index.html`, `src/tomtat/web/static/app.js`
@@ -451,7 +460,7 @@
 - **Bất biến cần bảo vệ**:
   - Không còn `#btn-rebuild-extract` hay `"Ghép lại từ các câu đã tick"` trong `index.html`, và không còn tham chiếu DOM `#btn-rebuild-extract` trong các file `.js` dưới `web/static/`.
   - Vẫn giữ nguyên `assembleFromSelections()` trong `editor.js` và endpoint `POST /api/file/<stem>/assemble` để tự động ghép tức thì khi người dùng tick/bỏ tick từng câu hoặc bấm `Chọn hết`/`Bỏ hết`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_034_rebuild_extract_button_removed_cleanly`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_034_rebuild_extract_button_removed_cleanly`
 
 ### BUG-035: Khóa sai `(key, model)` theo bộ đếm cục bộ, thiếu cooldown đủ 60s cho `429 RPM/TPM` và thiếu bảng xem/mở khóa/test RPD theo từng key
 - **Commit / Nguồn**: Sửa đổi ngày 2026-11-20 trong `src/tomtat/{llm/{base,gemini,__init__}.py,services/batch_service.py,web/{routes/files.py,templates/index.html,static/},cli.py}`
@@ -465,7 +474,7 @@
   - `_error_consumes_rpd` trả `False` cho `400`, `402` và `_is_connection_error`; `503` vẫn được tính vào `used` tổng để giữ tương thích nhưng luôn tách rõ `ok_used` vs `transient_used` trong `get_rpd_status` và `get_key_rpd_details`.
   - Lỗi `429` rõ ràng là RPM/TPM (`per minute`, `tokensperminute`, `rpm`, `tpm`, không phải daily) đặt cooldown `>= 65s` khi `_COOLDOWN_S > 0` để vượt qua cửa sổ `60s`; lý do khóa (`exhausted_meta`) và bộ đếm theo key (`key_rpd_counts`) được lưu bền vững trong `quota_exhausted.json` và đối soát với `work/*/logs/*.json`.
   - `/api/rpd/keys` tuyệt đối không lộ chuỗi API key thô (chỉ dùng `key_id` hash, `key_tail` 4 ký tự cuối, `key_label`); `/api/rpd/unlock` và `/api/rpd/probe` đồng bộ cả `_CACHED_CLIENT` trong RAM lẫn `quota_exhausted.json` trên đĩa.
-- **Regression Test**: `tests/test_regressions.py::test_bug_035_local_rpd_counter_never_exhausts_key_before_google_429_and_persists_per_key_counts`, `test_bug_035_explicit_rpm_429_uses_full_window_cooldown_and_records_exhaust_reason`, `test_bug_035_per_key_rpd_details_api_unlock_and_probe`, `test_bug_035_frontend_rpd_modal_and_cli_contract`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_035_local_rpd_counter_never_exhausts_key_before_google_429_and_persists_per_key_counts`, `test_bug_035_explicit_rpm_429_uses_full_window_cooldown_and_records_exhaust_reason`, `test_bug_035_per_key_rpd_details_api_unlock_and_probe`, `test_bug_035_frontend_rpd_modal_and_cli_contract`
 
 ### BUG-036: Lỗi `504 deadline_exceeded` ở mốc `600.07s` khi gọi đồng bộ, thiếu `thinking_level` và retry mù trên model đang quá tải
 - **Commit / Nguồn**: Báo cáo người dùng từ log thực tế (`Bước: abstract`, `lần tạo nháp 2, thử lại API #2`, `gemini-4-hydrogen`, `600.07s`, `504 deadline_exceeded`), sửa ngày 2026-11-20 trong `config.yaml`, `src/tomtat/llm/base.py`, `src/tomtat/llm/gemini.py`, `src/tomtat/services/file_service.py`, `src/tomtat/web/static/modules/modals.js`
@@ -480,7 +489,7 @@
   - Nếu API từ chối `background=True` (HTTP 400 `_BackgroundUnsupported`), tự động lùi về gọi đồng bộ `store=False` thay vì làm hỏng yêu cầu.
   - `thinking_level` chung đồng bộ chất lượng (`label: medium`, `extract: medium`, `abstract: medium`, `judge: low`) áp dụng cho toàn bộ model non-lite (`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`); nhóm `*-lite` (`gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`) giữ mặc định nhanh (`minimal`) cho `judge`/các bước khác trừ `abstract: low` được khai báo riêng qua `thinking_level_by_model`.
   - Khi gặp server `504 deadline_exceeded` trên phiên dài (`used_bg` / `>= 300s` / `call_timeout >= 540s`) hoặc timeout tường dài (`>= 480s`), fallback ngay sang model kế tiếp trong `models_chain` thay vì đốt thêm chu kỳ 600–810s; tích lũy streak timeout/504 để mở cooldown dùng chung `_model_outage_until` (trừ khi `backoff_max <= 0.5` trong test cô lập).
-- **Regression Test**: `tests/test_regressions.py::test_bug_036_config_thinking_level_and_deadline_helpers`, `tests/test_regressions.py::test_bug_036_background_execution_polling_cancel_and_sync_fallback`, `tests/test_regressions.py::test_bug_036_504_deadline_exceeded_fast_fallback_and_shared_outage_cooldown`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_036_config_thinking_level_and_deadline_helpers`, `tests/regressions/test_llm_gemini.py::test_bug_036_background_execution_polling_cancel_and_sync_fallback`, `tests/regressions/test_llm_gemini.py::test_bug_036_504_deadline_exceeded_fast_fallback_and_shared_outage_cooldown`
 
 ### BUG-037: Vượt RPM trên `gemini-4-hydrogen` và lệch đối soát `429 QPS` / continuation hops với Google AI Studio
 - **Commit / Nguồn**: Báo cáo người dùng từ ảnh chụp đối chiếu Google AI Studio (`Gemini 4 Hydrogen: RPM 8/5, RPD 16/20`; các model fallback `3.6/3.8/3.5L/3.1L` có RPD `2, 4, 2, 1`) và Web UI (Key #1 `OK:3 · Tổng:6/20`, các model khác `0`), ngày 2026-11-20 trong `src/tomtat/llm/gemini.py`, `src/tomtat/llm/base.py`, `src/tomtat/web/static/modules/modals.js`, `src/tomtat/cli.py`
@@ -498,7 +507,7 @@
   - Khi SDK hỗ trợ tham số tường minh `automatic_continuation`, gọi đồng bộ luôn đặt `automatic_continuation=False` và tự thực hiện vòng lặp continuation có đặt chỗ + ngủ đủ nhịp RPM giữa các hop, ghi nhận đủ `api_hops` / `completed_hops` vào RPM và RPD (kể cả khi hop sau lỗi).
   - `probe_key_model` bắt buộc đặt chỗ và tôn trọng pacing RPM qua `_reserve_specific_key_wait`, không ghi trùng 2 timestamp cho 1 lần probe.
   - `get_key_rpd_details` giữ `used` tương thích cũ nhưng công khai thêm `qps_429_count` / `qps_429_used` và `total_sent_with_qps` ở cả API, ma trận UI (`ALL`), tab chi tiết và hướng dẫn đối chiếu (24h trượt vs `00:00 PT`, `429 QPS`, kiểm tra trùng Project).
-- **Regression Test**: `tests/test_regressions.py::test_bug_037_rpm_sliding_window_persists_across_restart_and_log_reconciliation`, `tests/test_regressions.py::test_bug_037_paced_continuation_hops_and_probe_rpm_protection`, `tests/test_regressions.py::test_bug_037_qps_429_surfaced_in_rpd_details_ui_and_cli`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_037_rpm_sliding_window_persists_across_restart_and_log_reconciliation`, `tests/regressions/test_llm_gemini.py::test_bug_037_paced_continuation_hops_and_probe_rpm_protection`, `tests/regressions/test_llm_gemini.py::test_bug_037_qps_429_surfaced_in_rpd_details_ui_and_cli`
 
 ### BUG-038: Tự động ghi thừa `baocao.xlsx` và `baocao.csv` vào thư mục `output/`
 - **Commit / Nguồn**: Yêu cầu người dùng ngày 2026-11-21 (`config.yaml`, `src/tomtat/{report.py,cli.py,services/{file_service,batch_service}.py,web/routes/{files,process}.py}`)
@@ -508,7 +517,7 @@
 - **Bất biến cần bảo vệ**:
   - Không một luồng tự động nào (`FileService`, `BatchManager`, Web API routes, `cli.py` `process`/`export`) được tự động tạo `baocao.xlsx` hoặc `baocao.csv` trong `output/`.
   - Giữ nguyên `collect_rows`, `_infer_model_from_logs`, `infer_step_models_from_logs` trong `report.py` phục vụ Web UI và `tomtat status`; chỉ khi người dùng chủ động chạy `tomtat report` (hoặc `tomtat status --report`) mới xuất file báo cáo.
-- **Regression Test**: `tests/test_regressions.py::test_bug_038_no_automatic_baocao_files_generated_in_output`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_038_no_automatic_baocao_files_generated_in_output`
 
 ### BUG-039: Lỗi `429 QPS identical or near-identical request payloads` làm gãy hàng loạt file ở bước `label` / `abstract` / `extract`
 - **Commit / Nguồn**: Báo cáo người dùng và phân tích log thực tế `work/*/logs/20261121-*.json` (497 sự kiện `429 QPS` làm 21 file dừng lỗi ở bước `label`/`abstract`/`extract`), sửa ngày 2026-11-21 trong `src/tomtat/llm/gemini.py` và `config.yaml`
@@ -525,7 +534,7 @@
   - `_differentiate_request_payload` luôn giữ nguyên `record["system"]` và `record["prompt"]` sạch trong log JSON (và giữ nguyên `prompt` ngắn `< 500` ký tự ở lượt gọi đầu tiên cho unit test `BUG-027`), nhưng với mọi lượt retry hoặc prompt thực tế (`>= 500` ký tự) phải đa dạng hóa cả `system_instruction`, dòng thứ 2 của `prompt`, thứ tự ví dụ `## KINH NGHIỆM RÚT RA...`, thẻ trước phần dữ liệu đầu vào và hậu tố cuối `prompt`.
   - Khi lỗi `429` **không phải RPM theo vùng** (`not _is_regional_rpm_429`) có `'quota_limit_value': '0'` / `"quota_limit_value": "0"`, cả `generate_json` và `probe_key_model` phải phân loại là `is_explicit_daily_quota` và đánh dấu cạn hạn mức ngay ở lượt đầu (`strikes = 3`, `reason = "429_daily"`). Ngược lại, mọi lỗi `429` `'Request limit per minute for a region'` tuân thủ `BUG-040`.
   - Khi kết thúc 1 vòng chuỗi model mà lỗi cuối cùng là `429 QPS` (`_is_payload_qps_429`) và vẫn còn key khả dụng, `generate_json` (khi `backoff_max > 0.5`) thực hiện tối đa `max_qps_recovery_rounds` vòng phục hồi sau khi ngủ hết thời gian hạ nhiệt cổng chung.
-- **Regression Test**: `tests/test_regressions.py::test_bug_039_waking_threads_recheck_global_qps_cooldown_and_restagger_dispatch`, `tests/test_regressions.py::test_bug_039_multi_point_payload_differentiation_and_clean_logs`, `tests/test_regressions.py::test_bug_039_zero_quota_limit_immediate_exhaustion_and_qps_recovery_rounds`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_039_waking_threads_recheck_global_qps_cooldown_and_restagger_dispatch`, `tests/regressions/test_llm_gemini.py::test_bug_039_multi_point_payload_differentiation_and_clean_logs`, `tests/regressions/test_llm_gemini.py::test_bug_039_zero_quota_limit_immediate_exhaustion_and_qps_recovery_rounds`
 
 ### BUG-040: Khóa oan các API key còn RPD thành hết RPD ngày khi gặp `429` `'Request limit per minute for a region'`
 - **Commit / Nguồn**: Báo cáo người dùng & kiểm tra thực tế `work/quota_exhausted.json` + `work/*/logs/*.json` (255 log `ApiRequestsPerMinutePerProjectPerRegion` trên cả 5 model khiến 13 key có `0` RPD đã dùng bị khóa `429_rpm_3x` và nằm ở mức `2/3` strike trên các model fallback), sửa ngày 2026-11-21 trong `src/tomtat/llm/{base,gemini}.py`, `src/tomtat/services/file_service.py`, `src/tomtat/cli.py`, `src/tomtat/web/static/{modules/{modals,sidebar}.js,app.css}`
@@ -540,7 +549,7 @@
   - Lỗi `429` RPM theo vùng **tuyệt đối không** thêm `(key, model)` vào `_exhausted` và **không** tăng `_idle_429_strikes`; cooldown được theo dõi **theo từng `(key, model)`** (`_pair_cooldown` / `_pair_cooldown_reason`, giữ `_key_cooldown` đồng bộ tương thích ngược) để không làm kẹt 65s sang các model dự phòng khác; khi mọi key chưa cạn RPD trên `cur_model` đều đang cooldown (`> 1s`) mà model dự phòng phía sau sẵn sàng sớm hơn (`_should_skip_cooled_model_unlocked`), hoặc đang kẹt cooldown sâu RPM vùng (`> 15s` / có model ưu tiên đứng trước sẵn sàng `<= cur_earliest + 1s` qua `_all_remaining_keys_in_regional_cooldown_unlocked`), `generate_json` bỏ qua `cur_model` ngay (`0s` sleep), và khi cả chuỗi chạm RPM vùng (hoặc đều bị bỏ qua do cooldown RPM vùng), `can_recover_regional` chỉ ngủ đúng 1 lần trước mỗi vòng phục hồi theo mốc sẵn sàng sớm nhất toàn chuỗi (chặn cận thời gian kể cả khi `workers=3`, đồng thời tách `non_reg_passes_used` cho cooldown `30s` của key `429_daily` để không đốt oan `regional_passes_used` trước khi key `regional_rpm` hết 65s cooldown và phát gợi ý đúng `regional_rpm` thay vì báo hết RPD khi còn key khả dụng). Ngoài ra lỗi `regional_rpm` không gọi `_touch_payload_gap_after_failure`, `_payload_penalty_ts` tách riêng khỏi `_payload_next_ts` để tránh `need_qps_gate_wait` khuếch đại thời gian chờ giữa các luồng trùng payload, và `_reserve_payload_wait` chỉ đặt chỗ sau khi hết `wait_s` pacing của `(key, model)`. Khi `need_qps_gate_wait` / `eff_wait_s` đẩy `scheduled_ts` về sau, cả `while rem_wait_s > 0:` (`_sibling_pacing_wait_unlocked`) lẫn `pre_call_unusable` (`_has_sibling_pacing_conflict_unlocked` dưới `with sem:` ở cả nhánh đồng bộ và `_call_once_cancellable`) đều kiểm tra lại các slot anh em trong `_model_rpm_tracker` và cập nhật timestamp nguyên tử trong `_key_lock` để giữ bất biến `BUG-014` (`min_interval_s` & `rpm_limit`), đồng thời `_release_reserved_slot` xóa `_next_allowed_ts` nếu `hist` rỗng. Trong vòng lặp `generate_json`, `all_regional_in_round` phải loại trừ các key vừa bị khóa `_exhausted` trong cùng vòng (`non_exh_tried`), và mọi nhánh trước ngủ (`scheduled_ts + 0.01`), trong/sau ngủ (`cur_cd > scheduled_ts + 0.01`), và ngay trước `_call_once` (`cd_pre_call > now_pre_call`, cả nhánh đồng bộ lẫn `_call_once_cancellable`) tuyệt đối không cho phép gọi `_call_once` khi `(key, model)` còn cooldown. Vẫn giữ nguyên xử lý `401/403` (`invalid_key`), `429` RPD ngày thật (`429_daily`) và `GenerateRequestsPerMinutePerProjectPerModel` (`BUG-010`/`BUG-035`).
   - `_heal_regional_rpm_exhausted_items` chạy không điều kiện theo `schema_version` (`1` hoặc `2`, giữ nguyên `schema_version == 2` theo `BUG-016`) khi nạp `quota_exhausted.json` ở cả `_load_and_reconcile_quota_state` và `GeminiClient._load_exhausted`, tự mở khóa mọi cặp bị khóa oan (và `strikes_429` tương ứng) do RPM vùng trong khi giữ nguyên khóa `401/403`, `429_daily` thật và `429_rpm_3x` không phải theo vùng.
   - `get_rpd_status`, `get_key_rpd_details` (ưu tiên `pair_cooldown_reasons` tường minh trước fallback log cũ để tránh `Edge 2B` và không lan trạng thái cooldown sang model khác), `FileService.get_file_logs`, `probe_key_model`, `LLMError` hint, CLI `tomtat rpd` và Web UI (`modals.js`, `sidebar.js`, `app.css`) luôn phân biệt rõ RPM vùng (`cooldown_regional_rpm`, `rate_limited_regional_rpm`, `regional_rpm_429_used`, `regional_rpm_429_count`) với trạng thái hết RPD ngày (key cooldown RPM vùng vẫn tính vào `available_keys`).
-- **Regression Test**: `tests/test_regressions.py::test_bug_040_regional_per_minute_429_does_not_exhaust_keys_across_models`, `test_bug_040_preserves_401_403_and_genuine_daily_rpd_exhaustion`, `test_bug_040_persisted_quota_state_recovers_false_regional_429_locks_only`, `test_bug_040_logs_rpd_status_api_cli_and_ui_distinguish_regional_per_minute_429`, `test_bug_040_per_pair_cooldown_fast_fallback_skip_and_recovery_under_prod_cooldown`, `test_bug_040_toctou_cooldown_bypass_never_calls_during_active_cooldown`, `test_bug_040_concurrent_workers_permanent_regional_429_bounded_recovery`, `test_bug_040_last_model_mixed_exhaustion_and_regional_rpm_no_extra_sleep`, `test_bug_040_mixed_daily_exhaustion_and_regional_rpm_recovery_and_hint`, `test_bug_040_concurrent_workers_identical_payload_backoff_no_wait_amplification`, `test_bug_014_040_concurrent_workers_qps_backoff_preserves_min_interval_and_rpm`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_040_regional_per_minute_429_does_not_exhaust_keys_across_models`, `test_bug_040_preserves_401_403_and_genuine_daily_rpd_exhaustion`, `test_bug_040_persisted_quota_state_recovers_false_regional_429_locks_only`, `test_bug_040_logs_rpd_status_api_cli_and_ui_distinguish_regional_per_minute_429`, `test_bug_040_per_pair_cooldown_fast_fallback_skip_and_recovery_under_prod_cooldown`, `test_bug_040_toctou_cooldown_bypass_never_calls_during_active_cooldown`, `test_bug_040_concurrent_workers_permanent_regional_429_bounded_recovery`, `test_bug_040_last_model_mixed_exhaustion_and_regional_rpm_no_extra_sleep`, `test_bug_040_mixed_daily_exhaustion_and_regional_rpm_recovery_and_hint`, `test_bug_040_concurrent_workers_identical_payload_backoff_no_wait_amplification`, `test_bug_014_040_concurrent_workers_qps_backoff_preserves_min_interval_and_rpm`
 
 ---
 
@@ -560,7 +569,7 @@
   - **Không dùng `dur_s >= 480.0` ở timeout thường**: `hit_long_wall` chỉ kích hoạt khi có server `504` (`is_server_504`), không cắt model chỉ vì `dur_s >= 480.0` ở timeout thường/chạy nền.
   - **Chạy nền và trần chờ hợp lý (`background_models`, `background_min_wait_s=900`, `background_queue_timeout_s=300`)**: `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash` (khi `timeout >= 60s`) mặc định chạy `background=True` từ lượt 1 với trần chờ nền tối thiểu `900s` (nới `1200s` khi thử lại) và đồng bộ `record["timeout_s"]`; nếu kẹt `'queued'` quá `300s` thì ngắt sớm đổi key; mọi timeout đồng bộ đều bật `force_bg_next=True`; `adaptive_thinking_on_timeout` tự hạ 1 nấc `thinking_level` (`high -> medium -> low`) khi thử lại sau timeout.
   - **Không khóa oan ở lần đầu đối với 429 xử lý nền (đã tinh chỉnh tại BUG-045)**: `_is_transient_processing_429` phân loại `There was a problem processing your request` không khóa ngay ở lần 1–2 và reset strike khi có lượt thành công xen giữa; từ BUG-045 trở đi, lỗi này hạ nhiệt theo cặp `(key, model)` (`cooldown_bg_overload`) và chỉ khóa `_exhausted` (`429_bg_3x`) sau 3 lần liên tiếp; mặc định `_heal_regional_rpm_exhausted_items(..., include_transient_processing=False)` không tự mở khóa `429_bg_3x`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_041_hydrogen_timeout_rotates_all_keys_before_fallback_and_never_bans_primary`, `tests/test_regressions.py::test_bug_041_38_flash_and_hydrogen_background_wait_ceiling_and_queued_watchdog`, `tests/test_regressions.py::test_bug_041_transient_background_processing_429_does_not_lock_keys_or_strikes`, `tests/test_regressions.py::test_bug_041_retry_payload_differentiation_and_sync_fallback_bg_upgrade`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_041_hydrogen_timeout_rotates_all_keys_before_fallback_and_never_bans_primary`, `tests/regressions/test_llm_gemini.py::test_bug_041_38_flash_and_hydrogen_background_wait_ceiling_and_queued_watchdog`, `tests/regressions/test_llm_gemini.py::test_bug_041_transient_background_processing_429_does_not_lock_keys_or_strikes`, `tests/regressions/test_llm_gemini.py::test_bug_041_retry_payload_differentiation_and_sync_fallback_bg_upgrade`
 
 ---
 
@@ -576,7 +585,7 @@
   - Mọi bản ghi log có `in_progress == True` mà `started_epoch < server_started_epoch` (`started_before_server`) hoặc thuộc file hiện **không** nằm trong danh sách đang chạy của server (`server_started_epoch is not None and not is_running`) bắt buộc phải được đóng ngay (`in_progress = False`, `status = "error"`, `error = "Quá thời gian chờ hoặc tiến trình cũ đã kết thúc"`) và lưu cập nhật xuống file JSON trên đĩa.
   - Khi server khởi động (`cmd_review`) và ở lần truy cập API đầu tiên của mỗi `TOMTAT_STARTED_EPOCH` (`_ensure_orphans_cleaned` trong `/api/files`, `/api/file/<stem>`, `/api/file/<stem>/logs`), `FileService.cleanup_orphaned_running_states` tự động quét `work/*` để xóa mọi `state["current_step"]` và đóng mọi log `in_progress` mồ côi của các file không nằm trong `active_stems`.
   - `FileService.get_file_logs`, `/api/files`, `/api/file/<stem>` và `modals.js` (`renderLogsToolbar`, `renderLogsItems`) chỉ hiển thị `current_step` / `Đang chạy trực tiếp` / `in_progress` khi `stem` thực sự nằm trong `running_stems` của server hiện tại.
-- **Regression Test**: `tests/test_regressions.py::test_bug_042_restart_server_cleans_orphaned_running_logs_and_current_step`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_042_restart_server_cleans_orphaned_running_logs_and_current_step`
 
 ---
 
@@ -588,7 +597,7 @@
 - **Bất biến cần bảo vệ**:
   - Khi `prioritize_primary_model_rpd: true` (mặc định) và `cur_model` là model chính đầu chuỗi của bước (`_is_prioritized_primary_model(cur_model, step)`), lỗi `429 QPS` (`_is_payload_qps_429`) đạt `qps_streak >= 3` **tuyệt đối không** đặt `skip_model = True` chừng nào vẫn còn API key khả dụng chưa thử trong vòng hiện tại (`_has_untried_available_key(cur_model, tried_this_round)`); hệ thống tiếp tục lùi chờ hạ nhiệt QPS (`_schedule_payload_qps_backoff`) và xoay tiếp các key còn lại trên `gemini-4-hydrogen`.
   - Chỉ khi mọi key khả dụng trên `gemini-4-hydrogen` trong vòng hiện tại đã được thử hết (hoặc đã hết RPD thật) mới chuyển sang model dự phòng kế tiếp; các model fallback phía sau (`3.8-flash`, `3.6-flash`, `*-lite`) vẫn giữ giới hạn 3 lần QPS/model theo `BUG-016` để không quét dư khi toàn chuỗi đã cạn model chính.
-- **Regression Test**: `tests/test_regressions.py::test_bug_043_primary_model_does_not_fallback_after_three_qps_errors_while_keys_remain`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_043_primary_model_does_not_fallback_after_three_qps_errors_while_keys_remain`
 
 ---
 
@@ -604,7 +613,7 @@
   - `_reconcile_rpd_details_from_logs`, `_heal_regional_rpm_exhausted_items` và `_heal_qps_exhausted_items` bắt buộc dùng chung bộ đệm `_get_cached_cycle_log_records` (quét bằng `os.scandir`, chỉ đọc/parse file log JSON mới hoặc có `(mtime_ns, size)` thay đổi hoặc đang `in_progress`, và lưu sẵn chỉ mục phân loại lỗi 429 theo `version`).
   - `api_get_file` dùng `mgr.get_active_stems()` và `_check_not_running` dùng `mgr.check_stem_busy(stem)` (O(1) trong RAM, không gọi `mgr.status()` gây chạy trùng `get_rpd_status`); `api_files` và `api_get_logs` tái sử dụng `bst.get("rpd_status")` từ `mgr.status()`.
   - `infer_step_models_from_logs` chỉ quét `ws.logs_dir` khi có bước thực sự đã chạy/có nội dung trong `state.json` nhưng thiếu `model_used`; `FileService.resolve_file(stem)` kiểm tra trực tiếp `input/<stem>.docx` và `work/<stem>/state.json` theo O(1) trước khi fallback quét toàn bộ thư mục; `selectFile` ở frontend phản hồi highlight `.active` ngay khi click và bỏ qua response cũ nếu người dùng chuyển nhanh qua nhiều file.
-- **Regression Test**: `tests/test_regressions.py::test_bug_044_file_selection_fast_without_redundant_log_scans`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_044_file_selection_fast_without_redundant_log_scans`
 
 ---
 
@@ -621,7 +630,7 @@
   - Trong `generate_json`, tập `bg_overload_keys_this_round` PHẢI được gộp vào kiểm tra `all_cooled_in_round` để dừng ngay Vòng 1 khi mọi key khả dụng đều vừa gặp cooldown `regional_rpm`/`bg_overload`, tránh lặp Vòng 2/Vòng 3 trong cùng một lệnh gọi.
   - `_heal_regional_rpm_exhausted_items` mặc định `include_transient_processing=False` (kể cả khi được gọi từ `_load_exhausted` và `_load_and_reconcile_quota_state`), coi `next_key_bg_overload`, `cooldown_bg_overload`, và `_is_transient_processing_429` là `non_reg = True` để không tự động mở khóa `429_bg_3x` hay `quota_exhausted.json`; `regional_rpm` của BUG-040 vẫn được bảo toàn không khóa RPD và tự phục hồi như cũ.
   - `probe_key_model` khi gặp lỗi `429` không thuộc QPS/RPM/regional PHẢI đồng bộ trạng thái đĩa bằng `_mark_exhausted(key, model, reason="429_probe", ...)`; `unlock_quota` (khi `key is None and model is None`) và `_check_and_reset_cycle` phải dọn sạch `_key_bg_429_counts` và `_pair_cooldown` / `_pair_cooldown_reason`; UI/CLI/RPD details (`get_rpd_status`, `get_key_rpd_details`, `FileService.get_file_logs`, `modals.js`, `app.css`, `cmd_rpd`) phải phân biệt rõ `cooldown_bg_overload` (tạm hạ nhiệt X/3) và `mark_exhausted_rpd` (`429_bg_3x`, khóa RPD 3/3) mà không gắn nhãn sai `(không khóa RPD)` khi key đã bị khóa và không bao giờ lộ key thô.
-- **Regression Test**: `tests/test_regressions.py::test_bug_045_bg_processing_429_cools_down_and_exhausts_after_three_strikes`, `tests/test_regressions.py::test_bug_045_bg_processing_429_ui_cli_rpd_details_and_unlock_contract`, `tests/test_regressions.py::test_bug_041_transient_background_processing_429_does_not_lock_keys_or_strikes`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_045_bg_processing_429_cools_down_and_exhausts_after_three_strikes`, `tests/regressions/test_llm_gemini.py::test_bug_045_bg_processing_429_ui_cli_rpd_details_and_unlock_contract`, `tests/regressions/test_llm_gemini.py::test_bug_041_transient_background_processing_429_does_not_lock_keys_or_strikes`
 
 ---
 
@@ -641,13 +650,13 @@
   - Lỗi `regional_rpm` (`Request limit per minute for a region`) vẫn tuyệt đối KHÔNG thêm vào `_exhausted` hay `_idle_429_strikes` (giữ nguyên `BUG-040`), giữ cooldown `65s` ở 3 lần đầu; nhưng khi mang `quota_limit_value: '0'` và đạt `streak >= 4` liên tiếp không thành công (trên môi trường backoff thực `backoff_max > 0.5`), PHẢI giãn lũy thừa `900s -> 3600s -> 7200s` và tự lan hạ nhiệt `>= 3600s` cho các model khác trên cùng key khi `>= 3` model đều chạm `streak >= 4`.
   - `_differentiate_request_payload` tuyệt đối KHÔNG được nhúng `khóa={key_lbl}`, `vòng_qps=`, `qps=` hay nonce kiểu timestamp ngẫu nhiên vào payload gửi Google (chỉ dùng ngữ cảnh hồ sơ/bước/lượt gọi tất định, đồng thời bảo toàn các mốc `BUG-039`/`BUG-041`).
   - Khi gặp bão `429 QPS` trên model chính (`prioritize_primary_model_rpd=true`), số lần thử trên model chính trong 1 vòng bị chặn tối đa `max(6, min(8, len(keys)))` thay vì quét cạn toàn bộ 58 key trong một vòng; nút `Test N key đang khóa` và mở khóa hàng loạt trên UI phải loại trừ các cell `invalid_key`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_046_suspended_keys_persist_across_cycle_reset_and_bulk_unlock`, `tests/test_regressions.py::test_bug_046_zero_quota_regional_backoff_escalates_and_spreads_without_exhausting`, `tests/test_regressions.py::test_bug_046_clean_payload_diff_qps_cap_and_ui_cli_contract`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_046_suspended_keys_persist_across_cycle_reset_and_bulk_unlock`, `tests/regressions/test_llm_gemini.py::test_bug_046_zero_quota_regional_backoff_escalates_and_spreads_without_exhausting`, `tests/regressions/test_llm_gemini.py::test_bug_046_clean_payload_diff_qps_cap_and_ui_cli_contract`
 
 ---
 
 ### BUG-047: File nghi hủy không được chạy AI tự động; người dùng tự xem và quyết định hợp lệ hay hủy bài
 - **Ngày**: 2026-11-22
-- **File / Symbol**: `src/tomtat/checks/suspicious.py` (`resolve_suspicious_status`, `sync_suspicious_state`, `normalize_suspicious_decision`), `src/tomtat/suspicious.py`, `src/tomtat/models.py` (`FileState`), `src/tomtat/state.py` (`FileWorkspace.default_state`, `load_state`), `src/tomtat/pipeline.py` (`step_inspect`, `process_file`, `Pipeline.process`), `src/tomtat/report.py` (`collect_rows`), `src/tomtat/services/file_service.py` (`FileService.set_suspicious_decision`, `inspect_file`, `get_file_detail`, `save_draft`), `src/tomtat/services/batch_service.py` (`BatchManager.start`, `_run_all`, `status`), `src/tomtat/web/routes/{files,process,review}.py` (`api_upload`, `api_process_batch`, `api_rerun`, `api_suspicious_decision`), `src/tomtat/cli.py` (`cmd_process`, `_print_file_summary`), `src/tomtat/web/{templates/index.html,static/{app.css,modules/{sidebar,batch,editor}.js}}`
+- **File / Symbol**: `src/tomtat/checks/suspicious.py` (`resolve_suspicious_status`, `sync_suspicious_state`, `normalize_suspicious_decision`) *(shim `src/tomtat/suspicious.py` đã gỡ bỏ, dùng trực tiếp `checks/suspicious.py`)*, `src/tomtat/models.py` (`FileState`), `src/tomtat/state.py` (`FileWorkspace.default_state`, `load_state`), `src/tomtat/pipeline.py` (`step_inspect`, `process_file`, `Pipeline.process`), `src/tomtat/report.py` (`collect_rows`), `src/tomtat/services/file_service.py` (`FileService.set_suspicious_decision`, `inspect_file`, `get_file_detail`, `save_draft`), `src/tomtat/services/batch_service.py` (`BatchManager.start`, `_run_all`, `status`), `src/tomtat/web/routes/{files,process,review}.py` (`api_upload`, `api_process_batch`, `api_rerun`, `api_suspicious_decision`), `src/tomtat/cli.py` (`cmd_process`, `_print_file_summary`), `src/tomtat/web/{templates/index.html,static/{app.css,modules/{sidebar,batch,editor}.js}}`
 - **Triệu chứng**: Trước đây mọi file có dấu hiệu `⚠️ Nghi hủy` (`check_suspicious_document`) vẫn bị đưa vào chạy AI tự động khi tải file lên (nếu bật `Tự động chạy AI khi thêm file`), khi bấm `▶ Chạy AI`, hoặc qua `BatchManager` / `process_file`, làm tốn RPD và xử lý nhầm các file cần hủy.
 - **Nguyên nhân gốc**: Hệ thống chỉ gắn cờ cảnh báo hiển thị sau khi chạy kiểm tra mà chưa lưu trạng thái quyết định của người dùng (`suspicious_decision`: `""` / `"valid"` / `"invalid"`) và chưa có cổng chặn ở tầng pipeline, batch, upload, rerun và CLI.
 - **Invariant (CẤM PHÁ VỠ)**:
@@ -655,7 +664,7 @@
   - `/api/file/<stem>/rerun` phải từ chối (`400`, `suspicious_blocked=True`) khi `suspicious_decision != "valid"` (trừ bước `inspect` hoặc có `confirm_suspicious=True`).
   - `POST /api/file/<stem>/suspicious-decision` nhận `decision` thuộc `{"valid", "invalid", ""}` (bị chặn `409` nếu file đang chạy AI); quyết định `"valid"` được bảo toàn qua các lần `process_file(..., restart=True)`, nhưng bị reset về `""` khi tải file mới ghi đè (`overwrite=true`).
   - Giao diện Web UI hiển thị khung quyết định `#suspicious-review-banner` ngay khi mở file nghi hủy (với các nút `✅ Hợp lệ & Chạy AI ngay`, `✓ Xác nhận hợp lệ`, `⛔ Không hợp lệ (Hủy bài)`, `🗑 Xóa file`) và khóa các nút AI cho tới khi người dùng xác nhận hợp lệ.
-- **Regression Test**: `tests/test_regressions.py::test_bug_047_suspicious_files_blocked_from_auto_run_until_user_decides_valid`, `tests/test_regressions.py::test_bug_047_frontend_suspicious_manual_review_contract`
+- **Regression Test**: `tests/regressions/test_memory_suspicious.py::test_bug_047_suspicious_files_blocked_from_auto_run_until_user_decides_valid`, `tests/regressions/test_memory_suspicious.py::test_bug_047_frontend_suspicious_manual_review_contract`
 
 ---
 
@@ -674,7 +683,7 @@
   - `bg_processing_429` và `regional_rpm` KHÔNG được xóa `qps_streak` về 0; lỗi nền chậm (`>= 4s`) không gọi thêm `_touch_payload_gap_after_failure`.
   - `_load_exhausted` phải đối soát `zero_regional_429` (`OK=0`) từ log chu kỳ hiện tại để giữ streak & cooldown qua restart, và `_acquire_paced_key_client_with_ts` phải ưu tiên key khỏe sẵn sàng trước key nghi `quota_limit_value=0`, đồng thời gọi `_get_or_create_client` bên ngoài `_key_lock` và cập nhật `scheduled_ts` thực tế sau khi init lần đầu.
   - Log waiting (`eff_wait_s >= 0.5`) vẫn giữ `phase="waiting_rpm"` để tương thích ngược nhưng phải đính kèm `wait_reason` (`qps_payload`, `qps_gateway`, `dispatch_stagger`, `cooldown`, `rpm`) tới `FileService.get_file_logs` và UI `modals.js`; điều chỉnh `config.yaml` (`global_min_dispatch_interval_s: 1.5`, `qps_global_cooldown_s: 15`) bảo toàn ngưỡng `>= 1.0` / `>= 5` của `BUG-027`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_048_isolated_model_payload_qps_no_cross_file_freeze_and_anti_spiral`, `tests/test_regressions.py::test_bug_048_zero_regional_startup_hydration_key_prioritization_and_client_lock_speed`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_048_isolated_model_payload_qps_no_cross_file_freeze_and_anti_spiral`, `tests/regressions/test_llm_gemini.py::test_bug_048_zero_regional_startup_hydration_key_prioritization_and_client_lock_speed`
 
 ---
 
@@ -690,11 +699,11 @@
   - Khi người dùng bấm `🤖 Chỉnh lại Bản biên soạn` (`step="abstract"`), `rerunStep` & `api_rerun` phải đồng bộ `style`, `extract`, `selections`, `custom_edited` và `compress` mới nhất trước khi chạy `step_abstract`, rồi gỡ `"abstract"` khỏi `stale_steps`.
   - Giao diện hiển thị khung gợi ý `#abstract-stale-prompt` ngay trên thẻ `3. Bản biên soạn` (khi `abstract` stale không phải do đổi phong cách) nêu rõ bản biên soạn dựa trên cả phong cách chức năng hiện tại và bản trích chọn, kèm `#flags-box`, viền `.card-stale` và `#stale-badge-abstract`.
   - `FileService.process` và `FileService.process_async` luôn nhận và chuyển tiếp `skip_suspicious: bool = False` sang `Pipeline`.
-- **Regression Test**: `tests/test_regressions.py::test_manual_extract_edit_suggests_abstract_update_and_preserves_through_workflow`, `tests/test_regressions.py::test_manual_extract_edit_frontend_abstract_suggestion_contract`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_manual_extract_edit_suggests_abstract_update_and_preserves_through_workflow`, `tests/regressions/test_services_web.py::test_manual_extract_edit_frontend_abstract_suggestion_contract`
 
 ---
 
-### BUG-051: Tính năng tự khóa API key / cặp `(key, model)` thủ công, chặn gọi & chặn Test tuyệt đối
+### BUG-050: Tính năng tự khóa API key / cặp `(key, model)` thủ công, chặn gọi & chặn Test tuyệt đối
 - **Ngày**: 2026-11-22
 - **File / Symbol**: `src/tomtat/llm/base.py` (`_manual_locked_keys_path`, `_load_manual_locked_keys_unlocked`, `_save_manual_locked_keys_unlocked`, `_remove_manual_locks_unlocked`, `lock_quota_on_disk`, `unlock_quota_on_disk`, `_load_and_reconcile_quota_state`, `get_rpd_status`, `get_key_rpd_details`, `_heal_regional_rpm_exhausted_items`), `src/tomtat/llm/gemini.py` (`GeminiClient.lock_quota`, `unlock_quota`, `probe_key_model`, `_apply_manual_locks_unlocked`, `_sync_external_locks_unlocked`, `_check_and_reset_cycle`, `_load_exhausted`, `_mark_exhausted`, `generate_json`), `src/tomtat/services/batch_service.py` (`lock_rpd_quota`, `unlock_rpd_quota`), `src/tomtat/web/routes/files.py` (`api_rpd_lock`, `api_rpd_unlock`), `src/tomtat/cli.py` (`cmd_rpd`, `_resolve_cli_key_selector`), `src/tomtat/config.py` (`get_api_keys`), `src/tomtat/web/static/modules/modals.js`, `src/tomtat/web/static/modules/sidebar.js`, `src/tomtat/web/static/app.css`
 - **Triệu chứng / Nhu cầu**: Khi đối chiếu trên Google AI Studio thấy API key đã chạm/gần đạt giới hạn RPD nhưng công cụ chưa khóa (do sai khác cửa sổ 24h trượt vs chu kỳ 00:00 PT, hoặc nhiều key chung Project), việc tool tiếp tục gửi request vào key đã hết RPD hoặc dự án đang bị siết dễ kích hoạt hệ thống quét của Google dẫn đến cảnh báo/tạm ngưng key. Nếu xóa key trực tiếp khỏi `api_keys.txt` sẽ làm xáo trộn thứ tự `Key #idx`.
@@ -705,7 +714,7 @@
   - Tuyệt đối KHÔNG gửi request tới Google cho key/cặp đã khóa thủ công ở mọi nơi: `GeminiClient.generate_json` (kể cả kiểm tra đồng bộ nóng `_sync_external_locks_unlocked()` ở `_check_and_reset_cycle` và 5 điểm kiểm tra TOCTOU trước ngủ chờ/khi gọi) và `GeminiClient.probe_key_model` (trả ngay `outcome="manual_locked"`, `unlocked=False`, không đặt chỗ RPM và không gọi SDK).
   - Mở khóa 429 hàng loạt (`unlock_quota()`, `unlock_quota_on_disk()`, UI `#btn-rpd-unlock-bulk`, CLI `tomtat rpd --unlock`) và cơ chế tự phục hồi `_heal_regional_rpm_exhausted_items` TUYỆT ĐỐI giữ nguyên các mục `manual_key` / `manual_pair`. Chỉ gỡ khóa thủ công khi mở đích danh (`key` với `model=None` hoặc đúng cặp `manual_pair`, không mở xuyên khóa cả key bằng `model!=None`) hoặc truyền `include_manual=True`.
   - API (`/api/rpd*`) và UI chỉ thao tác qua `key_id` ẩn danh (`k_<idx>_<tail>`), tuyệt đối không lộ chuỗi API key thô; nút Test hàng loạt và UI dòng đang khóa thủ công bị vô hiệu hóa khi đang khóa.
-- **Regression Test**: `tests/test_regressions.py::test_bug_051_manual_key_lock_blocks_calls_persists_reset_and_bulk_unlock`, `tests/test_regressions.py::test_bug_051_probe_refusal_external_sync_api_cli_and_ui_contract`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_051_manual_key_lock_blocks_calls_persists_reset_and_bulk_unlock`, `tests/regressions/test_llm_gemini.py::test_bug_051_probe_refusal_external_sync_api_cli_and_ui_contract`
 
 ---
 
@@ -725,7 +734,7 @@
   - Khi Google trả 429 RPM vùng **có** `'quota_limit_value': '0'` (`_is_regional_rpm_429` & `_is_zero_quota_limit_token`), `generate_json` và `probe_key_model` PHẢI gọi `_quarantine_zero_quota_key_unlocked` khóa ngay key đó trên **toàn bộ** `models_chain` trong chu kỳ với `reason="429_zero_quota"` và log `rate_limit_kind="zero_quota_regional"`; `_heal_regional_rpm_exhausted_items` tuyệt đối KHÔNG tự mở khóa mục có `reason="429_zero_quota"`, `reason="local_ok_rpd"` hay `rate_limit_kind="zero_quota_regional"`. (Các lỗi RPM vùng tạm thời KHÔNG chứa `quota_limit_value=0` vẫn chỉ đặt cooldown theo `BUG-040`).
   - Khi `stop_at_local_ok_rpd=true`, `_increment_rpd_unlocked` chỉ khóa `(key, model)` với `reason="local_ok_rpd"` khi số lượt `200 OK` thực sự (`category="ok"`) đạt `get_model_rpd_per_key(model, cfg)` (lỗi `503`/timeout `category="transient"` tuyệt đối không kích hoạt).
   - Trong `generate_json`, khi `max_errors_per_call > 0`, tổng số lần lỗi gọi API thất bại đạt ngưỡng PHẢI dừng vòng lặp model & khôi phục ngay lập tức (`hit_error_cap=True`) để tránh bão request lỗi.
-- **Regression Test**: `tests/test_regressions.py::test_bug_051_clean_traffic_no_prompt_mutation_zero_quota_quarantine_and_caps`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_052_clean_traffic_no_prompt_mutation_zero_quota_quarantine_and_caps`
 
 ---
 
@@ -738,7 +747,7 @@
   - `unescape_escaped_newlines` (và `clean_abstract_text` / `clean_multi_doc_abstract`) PHẢI tự động chuyển thực thể HTML/XML (`&#10;`, `&#13;&#10;` → 1 dòng mới không nhân đôi, `&#x0A;`, `&amp;#10;`, `&nbsp;`, `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&mdash;`, `&ndash;`...), thẻ `<br>`/`<br/>` và chuỗi thoát Unicode (`\u000a`, `\u000d`, `\u0009`, `\u00a0`, `\u2028`, `\u2029`) thành ký tự/xuống dòng thực sự, đồng thời tôn trọng `preserve_source` (không làm hỏng đường dẫn Windows, token vốn có trong văn bản gốc hay văn bản tiếng Việt thường chứa `&`, `<`, `>`, `;`).
   - `find_literal_escapes` và `check_abstract` / `run_checks` BẮT BUỘC báo `ERROR` mã `literal_escape` nếu bản biên soạn còn sót bất kỳ chuỗi thoát/thực thể HTML/XML hoặc thẻ `<br>` viết thô nào (chặn duyệt/xuất `.docx` và khiến `process_file(..., restart=False)` tự phát hiện sửa lại state cũ lỗi).
   - `prompts/abstract.md`, `prompts/judge.md` và `ABSTRACT_SCHEMA` nghiêm cấm tường minh cả `\n` viết thô lẫn thực thể HTML/XML (`&#10;`) và thẻ `<br>`.
-- **Regression Test**: `tests/test_regressions.py::test_bug_053_unescape_and_detect_html_entities_br_and_unicode_escapes`, `tests/test_regressions.py::test_bug_053_checks_pipeline_and_prompt_block_html_entity_newlines`
+- **Regression Test**: `tests/regressions/test_pipeline_checks.py::test_bug_053_unescape_and_detect_html_entities_br_and_unicode_escapes`, `tests/regressions/test_pipeline_checks.py::test_bug_053_checks_pipeline_and_prompt_block_html_entity_newlines`
 
 ---
 
@@ -751,7 +760,7 @@
   - `run_checks(..., suspicious_decision=...)` khi `suspicious_decision == "valid"` vẫn giữ metadata `metrics["is_suspicious"]` / `metrics["suspicious_reasons"]` (để phục vụ khung trạng thái trên cùng và nút đặt lại), nhưng **tuyệt đối không** thêm `WARNING("suspicious_file")` vào `res.issues` hay `n_warnings`.
   - Mọi lời gọi `run_checks` trong `pipeline.py` và `FileService` (`save_draft`, `approve_and_export`, `export_batch`, `get_file_detail`, `set_suspicious_decision`, `check_content`, `assemble_extract_from_selections`) phải truyền `suspicious_decision=st.get("suspicious_decision")`, và `set_suspicious_decision` phải tính lại + lưu `st["checks"]` ngay xuống `state.json`.
   - `collect_rows` và `editor.js` (`renderChecks`) khi `suspicious_decision == "valid"` không hiển thị hay đếm `suspicious_file` / `[CẢNH BÁO HỦY BÀI]` (kể cả khi `state.json` trên đĩa có `checks` cũ); khi đặt lại quyết định về `""`, cảnh báo nghi hủy phải xuất hiện lại bình thường.
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_054_confirmed_valid_suspicious_file_clears_warning_across_checks_api_and_ui`
+- **Regression Test**: `tests/regressions/test_memory_suspicious.py::test_bug_054_confirmed_valid_suspicious_file_clears_warning_across_checks_api_and_ui`
 
 ---
 
@@ -769,7 +778,7 @@
   - `config.yaml` đặt `extract.max_attempts: 2`, `abstract.max_attempts: 2`, `abstract.short_target_low: 0.48`, `abstract.short_target_high: 0.60` (giữ nguyên bất biến `ratio_limit: 0.70`, `allow_longer_below_words: 0`).
   - `step_label` dùng `source_text_for_label` (giữ 100% bài `≤ 1200` từ, trích mẫu đầu+giữa+cuối cho bài dài); `abstract` và `judge` gộp `extract` đánh dấu `【...】` trên `source_text` qua `annotated_source_text` (tự fallback tách 2 mục khi `extract` đã sửa tay hoặc bản gốc sẵn có `【`/`】`), `clean_abstract_text` gỡ `【`/`】` nếu không có trong gốc; `_generate_abstract_loop` bỏ qua `previous_abstract` khi bản nháp cũ vượt `> 90%` bản trích chọn và bỏ `ai_abstract` nếu tự nó vượt `short_max`.
   - Import trực tiếp `tomtat.units` không được gây `ImportError` circular import.
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_055_extract_local_trim_and_no_soft_band_retry`, `tests/test_regressions_054_plus.py::test_bug_055_geval_heuristic_ignores_extract_errors_and_avoids_useless_abstract_retry`, `tests/test_regressions_054_plus.py::test_bug_055_compact_prompts_merged_source_label_sampling_and_skip_oversized_prev`
+- **Regression Test**: `tests/regressions/test_pipeline_checks.py::test_bug_055_extract_local_trim_and_no_soft_band_retry`, `tests/regressions/test_pipeline_checks.py::test_bug_055_geval_heuristic_ignores_extract_errors_and_avoids_useless_abstract_retry`, `tests/regressions/test_pipeline_checks.py::test_bug_055_compact_prompts_merged_source_label_sampling_and_skip_oversized_prev`
 
 ---
 
@@ -779,7 +788,7 @@
 - **Triệu chứng**: Khi chạy lại AI đơn lẻ trên file đang mở xem (ví dụ `S87115`, lúc này `st.active === false` và trình duyệt poll `/api/batch/status` mỗi `600ms`), log CMD xuất hiện cặp `GET /api/batch/status` + `GET /api/file/S87115` liên tục ~1–2 lần/giây và khung biên tập bên phải bị tải lại liên tục dù file vẫn đang chờ ở cùng một bước.
 - **Nguyên nhân gốc**: Ở nhánh `!st.active` của `handleBatchStatus`, điều kiện gọi `selectFile(store.CURRENT_STEM, ...)` đưa thẳng cờ `wasCurrentRunning` (chỉ kiểm tra file đang chạy trước poll đó, không kiểm tra `!isCurrentRunning`). Khi chạy lại đơn lẻ (`st.active === false`, `rerun_running` chứa `CURRENT_STEM`), `wasCurrentRunning` luôn đúng ở mọi chu kỳ poll `600ms`.
 - **Bất biến cần bảo vệ**: Ở nhánh `!st.active` của `handleBatchStatus`, `currentFinishedJustNow` phải kiểm tra `(wasCurrentRunning && !isCurrentRunning) || (wasCurrentBusy && !isCurrentBusy)` và không bao giờ dùng `wasCurrentRunning` trần để kích hoạt `selectFile`. Khi `CURRENT_STEM` vẫn đang chạy đơn lẻ mà `running_updated[CURRENT_STEM]` chưa đổi, `handleBatchStatus` không được gọi `GET /api/file/<stem>`; nhưng khi `running_updated[CURRENT_STEM]` đổi bước hoặc file vừa chạy xong/hủy, `selectFile` vẫn phải được gọi để cập nhật giao diện.
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_056_single_rerun_poll_does_not_spam_get_file`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_056_single_rerun_poll_does_not_spam_get_file`
 
 ---
 
@@ -796,7 +805,7 @@
   - Ghi đè an toàn từng bước: không xóa trắng bản cũ ngay lúc bắt đầu; bước nào hoàn tất mới cập nhật state, xóa `judge`/cờ G-Eval cũ (`_clear_judge_state`), đánh dấu `stale` bước kế tiếp phòng khi lỗi/dừng giữa chừng, và chỉ ghi đúng **1 mốc version** (`ai:from_extract` / `ai:from_abstract`) khi cả chuỗi hoàn tất (kèm `auto:before_ai` trước đó nếu có sửa tay chưa lưu).
   - Giữ nguyên gatekeeper `judge.only_if_checks_ok` (BUG-032) cho cả `Chạy lại cả bài`, Batch và `from_extract` / `from_abstract`, nhưng **luôn gắn cờ giải thích rõ** (`Bỏ qua bước tự chấm G-Eval vì bản nháp ...`) và trả `judge_skipped_reason` để giao diện thông báo; cờ tự dọn khi chạy lại hoặc chấm G-Eval thành công.
   - Khung cảnh báo vàng (`stale-inline-prompt`, nâng cấp có chủ đích từ BUG-049) dùng `from_extract` / `from_abstract` để nối tiếp G-Eval tự động, đồng thời giữ tương thích ngược `extract_abstract` ở backend (BUG-019/026).
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_057_rerun_from_extract_and_from_abstract_chains_to_judge_and_saves_one_version`, `test_bug_057_from_extract_safe_incremental_overwrite_on_failure_and_cancel`, `test_bug_057_judge_gatekeeper_records_clear_skip_flag_and_toast_for_all_and_from_steps`, `test_bug_057_frontend_rerun_from_controls_and_dom_contract`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_057_rerun_from_extract_and_from_abstract_chains_to_judge_and_saves_one_version`, `test_bug_057_from_extract_safe_incremental_overwrite_on_failure_and_cancel`, `test_bug_057_judge_gatekeeper_records_clear_skip_flag_and_toast_for_all_and_from_steps`, `test_bug_057_frontend_rerun_from_controls_and_dom_contract`
 
 ---
 
@@ -813,7 +822,7 @@
   - `prompts/abstract.md` luôn giải thích rõ cách đếm theo **tiếng (âm tiết)** cách nhau bằng khoảng trắng và có hướng dẫn gom nhóm mạnh cho bài rất dài (`extract_words >= 1500`).
   - Trong `_generate_abstract_loop`, khi bản nháp vượt trần `70%` nhưng `<= 90%` và bám nguồn tốt (không có lỗi `bartscore_low`), lần retry bật chế độ **`compress_only=True`** (chỉ gửi bản nháp + thông số nén định lượng `_build_compress_info`, **không gửi lại `merged_source`/`source_text`** để tránh phình dài); vẫn giữ nguyên bất biến `BUG-055` (`> 90%` bỏ bản nháp cũ và viết lại từ đầu). Sau `max_attempts`, nếu `max_attempts is None` và bản tốt nhất vẫn chỉ vướng `ratio` (`<= 135%`, không có `bartscore_low`), cho phép tối đa **1 nhịp nén cứu hộ `compress_only`** và chỉ thay thế khi `quality_key` thực sự tốt hơn.
   - Trong `editor.js` (`renderChecks`), chỉ hiển thị hậu tố `(AI)` khi `typeof jAvg === "number" && !Number.isNaN(jAvg)`; khi `judge === null` phải hiển thị `m.geval_est` kèm `(tạm tính)`.
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_058_abstract_compress_only_retry_and_rescue_pass_brings_long_doc_under_70_percent`, `test_bug_058_editor_geval_null_judge_displays_heuristic_not_zero_ai`
+- **Regression Test**: `tests/regressions/test_pipeline_checks.py::test_bug_058_abstract_compress_only_retry_and_rescue_pass_brings_long_doc_under_70_percent`, `test_bug_058_editor_geval_null_judge_displays_heuristic_not_zero_ai`
 
 ---
 
@@ -832,7 +841,7 @@
   - Cả 4 mẫu `prompts/{label,extract,abstract,judge}.md` luôn đặt **nội dung văn bản/bản nháp riêng của file lên đầu** trước hướng dẫn nhiệm vụ (LCP giữa 2 bài khác nhau `< 250` ký tự; `extract.md` mở đầu gọn bằng `## VĂN BẢN ĐÁNH SỐ`), đồng thời giữ nguyên 100% các bất biến `BUG-020`, `BUG-028`, `BUG-032`, `BUG-053`, `BUG-055`, `BUG-058` (kể cả chế độ `compress_only` đa văn bản không nhồi `merged_source`/`source_text`).
   - Trong `generate_json` (khi `backoff_max >= 2.0`): `_schedule_payload_qps_backoff` nhận bước theo model (`qps_streak + qps_pass`) thay vì `global_qps_hits` cộng dồn; bão 503 (`model_outage_threshold: 3`, `model_outage_cooldown_s: 90`) tự leo thang `90s → 180s → 300s` qua `_model_outage_strikes` (và 1 lỗi 503 treo `>= 30s`, hoặc 1 lỗi 503 nối tiếp bởi timeout dài `>= 30s`, kích hoạt ngắt mạch ngay khi có model khỏe dự phòng); timeout outage leo thang `180s → 360s → 600s` qua `_model_timeout_outage_strikes`; cả outage lẫn slow-step đều có **half-open single-probe lease nguyên tử** (`_model_outage_probe_owner` / `_step_slow_probe_owner` giành quyền ngay từ `_try_enter_model_unlocked` trước khi lấy key/ngủ chờ, giữ xuyên suốt qua mọi retry trên cùng model cho tới khi JSON hợp lệ hoặc giải phóng trong `finally:` kể cả khi hủy, và cuộc gọi bước nặng `abstract` đang chạy không chặn probe bước nhẹ); vòng chờ `eff_wait_s` và cửa pre-call sau semaphore (cả đồng bộ lẫn `_call_once_cancellable`, với `_PreCallSkipped(entered_outage, entered_slow)` và truyền `_tls_timeout_retries` sang luồng con cho `adaptive_thinking_on_timeout`) đều gọi `_evaluate_model_skip_unlocked` để phát hiện tức thì outage mới, probe half-open đang bận, slow-step cooldown mới và cuộc gọi in-flight vượt ngưỡng; probe half-open lỗi 503 hoặc timeout **mở lại mạch ngắt ngay ở lần thất bại đầu tiên** khi có model khỏe dự phòng; bảo vệ cùng đợt (`already_in_outage`) và sibling cũ (`api_call_t0 >= _model_outage_set_at` và `_step_slow_model_set_at`) chống leo thang lặp hoặc xóa oan outage/slow cooldown; vòng quét bù `routing_fallback_passes` quay lại thử các model còn key vừa bị bỏ qua nếu toàn bộ model đứng sau cạn key giữa chừng; `timeout_s_by_step` (`label: 120s`, `extract: 150s`) chặn bước nhẹ treo 420–600s và ngay lần timeout đầu tiên ở bước nhẹ lập tức đánh dấu model chậm trên cả `label`/`extract` + trượt sang model nhanh hơn (giữ nguyên trần 600s/420s cho `abstract` và `prioritize_primary_model_rpd=True`); `slow_step_threshold_s` (`label: 50s`, `extract: 75s`, `slow_step_cooldown_s: 300s` leo thang `300s → 600s → 900s`) lan đồng bộ giữa các bước nhẹ và **không bao giờ** hạ cấp bước `abstract`.
   - Khi `parallel_label_extract: true`: semaphore gọi API đồng thời (`_effective_semaphore_limit`) luôn cấp ít nhất `recommended_workers * 2` (6 slot cho 3 luồng) để không bị nghẽn semaphore; `process_file` chạy `step_label` và `step_extract` song song trên 2 bản sao state độc lập (`current_step="label_extract"`), hủy chéo tức thì khi có lỗi/người dùng bấm Dừng, và luôn bảo toàn xuống đĩa bước anh em đã kịp xong (kể cả khi người dùng bấm Dừng) để lần resume không tốn lại RPD.
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_059_inline_system_instruction_and_doc_first_prompts`, `test_bug_059_per_model_qps_backoff_escalating_503_outage_and_slow_step_routing`, `test_bug_059_parallel_label_extract_concurrency_cancellation_partial_resume_and_ui`, `test_bug_059_hardening_semaphore_slow_races_half_open_step_timeout_and_cancel_save`, `test_bug_059_half_open_probe_lease_blocks_concurrent_workers_and_retries`, `test_bug_059_wait_and_semaphore_pre_call_skip_on_probe_inflight_slow_and_slow_cooldown`, `test_bug_059_half_open_probe_reopens_on_first_failure_and_light_timeout_marks_slow`, `test_bug_059_concurrent_wave_stale_outage_routing_fallback_and_cancellable_thinking`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_059_inline_system_instruction_and_doc_first_prompts`, `test_bug_059_per_model_qps_backoff_escalating_503_outage_and_slow_step_routing`, `test_bug_059_parallel_label_extract_concurrency_cancellation_partial_resume_and_ui`, `test_bug_059_hardening_semaphore_slow_races_half_open_step_timeout_and_cancel_save`, `test_bug_059_half_open_probe_lease_blocks_concurrent_workers_and_retries`, `test_bug_059_wait_and_semaphore_pre_call_skip_on_probe_inflight_slow_and_slow_cooldown`, `test_bug_059_half_open_probe_reopens_on_first_failure_and_light_timeout_marks_slow`, `test_bug_059_concurrent_wave_stale_outage_routing_fallback_and_cancellable_thinking`
 
 ---
 
@@ -850,7 +859,7 @@
   - Các đường chạy `/api/file/<stem>/rerun`, `/api/process-batch` và CLI `cmd_process` cũng tự động thử lại tối đa `batch_auto_retries` lần (với `restart=False` ở lượt retry) khi gặp lỗi API tạm thời mà vẫn còn quota.
   - Khi người dùng xác nhận một file nghi hủy là `"valid"`: nếu đang có batch chạy (`mgr.is_active`), `api_suspicious_decision` và `_sweep_newly_validated_suspicious_unlocked` tự động đưa ngay file đó vào hàng đợi batch đang chạy (`enqueued_in_batch = True`, xóa khỏi `skipped_suspicious_stems`); nếu không có batch đang chạy và file chưa hoàn tất (`status !== "da_co_nhap"`), `submitSuspiciousDecision("valid")` tự động gọi `rerunStep("all", stem)` (với `targetStem` cố định để người dùng chuyển sang xem file khác cũng không làm rơi/lệch lượt chạy).
   - `runPendingFiles()` và `uploadFiles()` trong `batch.js` luôn quét trên toàn bộ danh sách file chưa duyệt (`!isApprovedStatus(r.status)`), không phụ thuộc giá trị đang chọn của `#filter-status`, và gửi kèm các file nghi hủy lên `/api/batch/start` để server quản lý `skipped_suspicious`.
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_060_batch_auto_retries_transient_llm_and_mechanical_errors_until_all_complete`, `tests/test_regressions_054_plus.py::test_bug_060_suspicious_confirmed_valid_auto_enqueued_in_active_batch_and_merged_start`, `tests/test_regressions_054_plus.py::test_bug_060_rerun_process_batch_cli_auto_retry_and_frontend_valid_suspicious_contract`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_060_batch_auto_retries_transient_llm_and_mechanical_errors_until_all_complete`, `tests/regressions/test_services_web.py::test_bug_060_suspicious_confirmed_valid_auto_enqueued_in_active_batch_and_merged_start`, `tests/regressions/test_services_web.py::test_bug_060_rerun_process_batch_cli_auto_retry_and_frontend_valid_suspicious_contract`
 
 ---
 
@@ -870,7 +879,7 @@
   - Khi `prioritize_primary_model_rpd=True`: `gemini-4-hydrogen` giữ trần `600s` cho mọi bước (`label`/`extract`/`abstract`), không bị `slow_step` hạ cấp và **không bao giờ bị đóng băng trong `_model_outage_until`** do `503` hoặc `timeout`; khi gặp `503` phải xoay hết toàn bộ các key khả dụng trên Hydrogen (và tôn trọng `max_rounds_per_model` nếu pool chỉ còn `< max_transient_per_model` key) trước khi tạm chuyển sang `3.8-flash` / `3.6-flash` cho lượt gọi đó. Hot-reload `sync_config` chuyển cờ `False → True` tự dọn trạng thái outage/slow cũ của model chính.
   - Khi `reserve_lite_until_non_lite_exhausted=True` trên các bước có cả non-lite và `*-lite` (`label`/`extract`/`abstract`): chừng nào còn ít nhất 1 key chưa cạn RPD (`_exhausted`) trên bất kỳ model non-lite nào (`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`), **tuyệt đối không** gọi hay xếp `*-lite` vào `ordered_models`/`active_chain`/phục hồi QPS/regional; nếu toàn bộ non-lite cạn RPD (kể cả ngay giữa một lượt gọi `generate_json`), lập tức mở khóa `*-lite` liền mạch. Khi mọi non-lite chỉ lỗi `503` tạm thời mà còn RPD, ném `LLMError` có chú thích rõ và **không** khớp `_is_unrecoverable_batch_error` để `BUG-060` tự động thử lại.
   - `max_errors_per_call: auto` tự tính `max(20, len(keys) + 15)` khi `prioritize_primary_model_rpd=True` (cập nhật qua `sync_keys`), `20` khi `False`; vẫn tuân thủ tuyệt đối mọi giá trị số nguyên dương tường minh (hoặc `0`).
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_061_quality_first_hydrogen_503_rotates_all_keys_before_38_36_and_never_uses_lite`, `tests/test_regressions_054_plus.py::test_bug_061_lite_unlocks_only_when_all_non_lite_exhausted_and_judge_keeps_lite`
+- **Regression Test**: `tests/regressions/test_llm_gemini.py::test_bug_061_quality_first_hydrogen_503_rotates_all_keys_before_38_36_and_never_uses_lite`, `tests/regressions/test_llm_gemini.py::test_bug_061_lite_unlocks_only_when_all_non_lite_exhausted_and_judge_keeps_lite`
 
 ---
 
@@ -886,7 +895,7 @@
   - `split_sentences` luôn tách được câu sau dấu kết câu + khoảng trắng + tiền tố emoji/symbol/gạch đầu dòng/`#`/markdown dẫn vào chữ hoa/số, và trường hợp thiếu khoảng trắng `[chữ thường >= 2 ký tự][.!?…][Chữ hoa][chữ thường]` trong khi **tuyệt đối không** tách nhầm viết tắt (`PGS.TS.`, `TP.HCM`), tên miền/URL (`VnExpress.Net`, `https://...`), số thập phân (`18,5%`, `3.5`), số thứ tự đầu mục (`1. **...**`), hoặc lỗi gõ chữ thường (`Đặc bi.ệt`).
   - `check_extract` không báo `mid_cut` khi câu trích chọn nguyên văn dừng tại dấu kết câu hợp lệ bên trong một unit bị gộp *(cập nhật có chủ đích tại `BUG-096`: theo yêu cầu mới của người dùng, mọi trích đoạn nguyên văn đúng ranh giới từ thuộc phần ý chính của câu đều hợp lệ không phát `mid_cut`, còn cắt cụt giữa từ luôn báo `ERROR not_verbatim`)*.
   - `POST /api/file/<stem>/units/split` và `POST /api/file/<stem>/units/resplit` bị chặn `409` khi file đang chạy AI; tách thủ công tự động dịch chuyển `selections` (giữ chọn cả 2 nửa nếu unit cũ đang được chọn) và tách lại từ `.docx` giữ nguyên `extract.text` / `abstract.text` cùng việc ánh xạ lại `selections`.
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_062_split_sentences_handles_emoji_bullets_and_missing_space`, `tests/test_regressions_054_plus.py::test_bug_062_check_extract_no_false_mid_cut_on_complete_sentence_in_merged_unit`, `tests/test_regressions_054_plus.py::test_bug_062_manual_split_unit_and_resplit_from_docx_preserve_draft_and_api`
+- **Regression Test**: `tests/regressions/test_pipeline_checks.py::test_bug_062_split_sentences_handles_emoji_bullets_and_missing_space`, `tests/regressions/test_pipeline_checks.py::test_bug_062_check_extract_no_false_mid_cut_on_complete_sentence_in_merged_unit`, `tests/regressions/test_pipeline_checks.py::test_bug_062_manual_split_unit_and_resplit_from_docx_preserve_draft_and_api`
 
 ---
 
@@ -904,7 +913,7 @@
   - `sync_suspicious_state` và `resolve_suspicious_status` **tuyệt đối bảo toàn** `suspicious_decision == "invalid"` & `suspicious_note` ngay cả trên file thường (`is_suspicious == False`), chặn chạy AI ở mọi luồng và chặn `approve_and_export`; hoàn tác về `""` phải gỡ mẫu tương ứng khỏi `suspicious_history`.
   - Tầng tự học nghi hủy (`work_dir` chỉ áp dụng khi caller truyền tường minh — giữ nguyên test unit cô lập `BUG-001`) chạy 100% offline: chỉ hạ **luật mềm** khi có `>= 6` đánh giá với tỉ lệ đúng `<= 25%` (tuyệt đối không bao giờ hạ luật cứng `empty_doc` / `too_short`), và cảnh báo `[Học từ bài đã hủy]` dùng so khớp đối chiếu (biên `+0.08` so với bài hợp lệ/đã duyệt) để chống báo oan.
   - Bước `distill_rules` khóa cứng trong `config.yaml` (`model_by_step.distill_rules: gemini-3.5-flash-lite`, `fallback_models_by_step.distill_rules: [gemini-3.1-flash-lite]`) — **0 RPD** lên model chính (`gemini-4-hydrogen`/`3.8`/`3.6`), không thay đổi `thinking_level` (`BUG-036`/`BUG-051`), chỉ chạy khi người dùng chủ động bấm nút, và giữ nguyên 4 nút `.ai-rerun-bar` (`BUG-057`).
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_063_dynamic_few_shot_retrieval_large_history_and_backfill`, `tests/test_regressions_054_plus.py::test_bug_063_manual_discard_and_adaptive_suspicious_learning_and_calibration`, `tests/test_regressions_054_plus.py::test_bug_063_distill_rules_flash_lite_only_api_and_prompt_injection`, `tests/test_regressions_054_plus.py::test_bug_063_frontend_manual_discard_and_memory_modal_contract`
+- **Regression Test**: `tests/regressions/test_memory_suspicious.py::test_bug_063_dynamic_few_shot_retrieval_large_history_and_backfill`, `tests/regressions/test_memory_suspicious.py::test_bug_063_manual_discard_and_adaptive_suspicious_learning_and_calibration`, `tests/regressions/test_memory_suspicious.py::test_bug_063_distill_rules_flash_lite_only_api_and_prompt_injection`, `tests/regressions/test_memory_suspicious.py::test_bug_063_frontend_manual_discard_and_memory_modal_contract`
 
 ---
 
@@ -915,22 +924,9 @@
 - **Nguyên nhân gốc**: `buildLogSummaryHtml()` chỉ rẽ nhánh `in_progress`, `status === "cancelled"`, và `lg.error`; vì bản ghi `skipped` không có `lg.error` nên rơi vào nhánh `else` mặc định in `✓ Thành công`, còn `buildLogBodyHtml()` không có `response_text` nên in `(trống)`.
 - **Bất biến cần bảo vệ**:
   - Trong `modals.js`, mọi bản ghi log có `lg.status === "skipped"` PHẢI được xử lý riêng trước nhánh `else` thành công: hiển thị badge `⏭ Đã bỏ qua (chưa gọi API...)` kèm ghi chú `(chờ Xs, chưa gửi API)` / `(chưa gửi API)` và phần thân giải thích rõ lý do theo `lg.action` cùng thông báo `0 RPD`, tuyệt đối không báo `✓ Thành công` hay `(trống)`.
-- **Regression Test**: `tests/test_regressions_054_plus.py::test_bug_064_skipped_log_display_not_shown_as_success`
+- **Regression Test**: `tests/regressions/test_services_web.py::test_bug_064_skipped_log_display_not_shown_as_success`
 
 ---
-
-## Mẫu Ghi Lỗi Mới (Copy khi fix bug mới)
-
-```markdown
-### BUG-XXX: <Tên lỗi ngắn gọn>
-- **Commit / Nguồn**: `<commit hoặc ngày>`
-- **File / Symbol**: `src/tomtat/...` (`ten_ham`)
-- **Triệu chứng**: Mô tả lỗi quan sát thấy.
-- **Nguyên nhân gốc**: Giải thích tại sao xảy ra ở tầng logic/dữ liệu.
-- **Bất biến cần bảo vệ**: Điều kiện tuyệt đối không được phá vỡ về sau.
-- **Regression Test**: `tests/test_regressions.py::test_bug_xxx_...`
-```
-
 
 ### BUG-065: Phòng chống triệt để tình trạng Warned / Suspended trên Gemini Free Tier (35/39 key bị `quota_limit_value=0` đồng loạt)
 - **Ngày**: 2026-11-23
@@ -950,11 +946,11 @@
   - Key bị `429_zero_quota` trên `>= 2` chu kỳ ngày khác nhau tự động chuyển vào `disabled_keys.json` (`kind="persistent_zero_quota"`).
   - Gộp `label_extract` giúp mỗi file chỉ tốn 2 lượt gọi AI (`label_extract` + `abstract`) khi `judge.enabled=false`, vẫn giữ nguyên `step_label`, `step_extract` và nút chấm `G-Eval` thủ công từng file.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_065_sticky_key_drains_first_key_and_no_hop_on_transient`
-  - `tests/test_regressions_054_plus.py::test_bug_065_rpd_soft_cap_stops_at_19_non_lite_and_490_lite`
-  - `tests/test_regressions_054_plus.py::test_bug_065_anti_sweep_trips_and_aborts_batch_on_two_keys`
-  - `tests/test_regressions_054_plus.py::test_bug_065_persistent_zero_quota_quarantines_after_two_cycles`
-  - `tests/test_regressions_054_plus.py::test_bug_065_combined_label_extract_and_config_ui_contract`
+  - `tests/regressions/test_llm_gemini.py::test_bug_065_sticky_key_drains_first_key_and_no_hop_on_transient`
+  - `tests/regressions/test_llm_gemini.py::test_bug_065_rpd_soft_cap_stops_at_19_non_lite_and_490_lite`
+  - `tests/regressions/test_llm_gemini.py::test_bug_065_anti_sweep_trips_and_aborts_batch_on_two_keys`
+  - `tests/regressions/test_llm_gemini.py::test_bug_065_persistent_zero_quota_quarantines_after_two_cycles`
+  - `tests/regressions/test_llm_gemini.py::test_bug_065_combined_label_extract_and_config_ui_contract`
 
 
 ### BUG-066: Lỗi `429` hết RPD ngày (`requests per day`) phải khóa ngay `(key, model)` ở lần đầu, bỏ cơ chế chờ 3 lần
@@ -967,7 +963,7 @@
   - Không đặt cooldown chung lên `key` khi khóa `429_daily` để không cản trở các model fallback khác của cùng key.
   - Vẫn giữ cơ chế cooldown + 3 strike cho lỗi `429` RPM/TPM tạm thời (`is_explicit_rpm_quota`) và `429` project chung để không khóa oan key còn RPD.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_066_explicit_daily_rpd_429_exhausts_immediately_without_three_strikes`
+  - `tests/regressions/test_llm_gemini.py::test_bug_066_explicit_daily_rpd_429_exhausts_immediately_without_three_strikes`
   - `tests/test_llm.py::test_sequential_key_order_and_429_exhaustion`
   - `tests/test_llm.py::test_three_429_strikes_per_key_and_model`
 
@@ -986,8 +982,8 @@
   - Khi `use_streaming=True` trên SDK thật (`interactions.create` có `automatic_continuation` hoặc `stream`), `_call_once` gửi `stream=True` kèm `httpx.Timeout(connect=30.0, read=stream_idle_timeout_s, write=30.0, pool=30.0)` để đồng hồ `read` đặt lại sau mỗi nhịp SSE (`thought`/`text`), ghép đúng `text` delta, bỏ qua `thought` delta, lấy `usage`/`status` từ `interaction.completed`, kiểm tra hủy giữa các chunk và luôn đóng stream trong `finally:`.
   - Khi một lượt stream vẫn bị timeout (0 byte suốt `stream_idle_timeout_s` = kết nối chết thật) và có model dự phòng khỏe, lập tức kích hoạt mạch ngắt `_model_outage_until` và trượt model ngay ở lần đầu (không retry lần 2 trên kết nối đang treo).
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_067_streaming_assembles_text_ignores_thoughts_uses_idle_httpx_timeout`
-  - `tests/test_regressions_054_plus.py::test_bug_067_dead_stream_timeout_opens_circuit_breaker_and_config_contract`
+  - `tests/regressions/test_llm_gemini.py::test_bug_067_streaming_assembles_text_ignores_thoughts_uses_idle_httpx_timeout`
+  - `tests/regressions/test_llm_gemini.py::test_bug_067_dead_stream_timeout_opens_circuit_breaker_and_config_contract`
 
 
 ### BUG-068: Bản biên soạn bị lọt ký tự ngoại lai (chữ Trung Quốc `脑`, chữ Hàn `압`, chữ Cyrillic `гора`) không có trong bản gốc
@@ -1000,8 +996,8 @@
   - `check_abstract` PHẢI phát sinh `ERROR` mã `foreign_script` (`target="abstract"`) kèm đoạn ngữ cảnh chứa ký tự lọt để: (1) kích hoạt `needs_retry` gửi phản hồi sửa lỗi cho AI ở lần thử sau trong `step_abstract`, (2) hiện cảnh báo đỏ trên Web UI, và (3) chặn duyệt/xuất `.docx` khi chưa sửa sạch.
   - `prompts/system.md`, `prompts/abstract.md`, `prompts/judge.md` luôn giữ quy định cấm trộn ký tự ngoại lai không có trong văn bản gốc.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_068_find_foreign_script_chars_detects_cjk_hangul_cyrillic_and_preserves_source`
-  - `tests/test_regressions_054_plus.py::test_bug_068_checks_pipeline_and_prompt_block_and_retry_foreign_script`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_068_find_foreign_script_chars_detects_cjk_hangul_cyrillic_and_preserves_source`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_068_checks_pipeline_and_prompt_block_and_retry_foreign_script`
 
 
 
@@ -1018,9 +1014,9 @@
   - `trim_extract_selections` PHẢI bảo vệ mọi đề mục đang có ít nhất 1 câu nội dung được chọn (`_is_active_heading`) qua các lượt cắt tỉa thông thường (chỉ được động tới ở lượt bất đắc dĩ cuối cùng nếu toàn bộ câu thân bài đều không đủ để hạ `<= max_words`).
   - `check_extract` PHẢI phát cảnh báo `WARNING` mã `missing_section_heading` nếu bản trích chọn chứa câu nội dung của đề mục nhưng thiếu dòng đề mục tương ứng.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_069_trim_extract_selections_preserves_active_section_headings`
-  - `tests/test_regressions_054_plus.py::test_bug_069_ensure_extract_headings_restores_missing_headings_and_skips_toc_and_false_positives`
-  - `tests/test_regressions_054_plus.py::test_bug_069_check_extract_warns_missing_section_heading_and_pipeline_repairs`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_069_trim_extract_selections_preserves_active_section_headings`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_069_ensure_extract_headings_restores_missing_headings_and_skips_toc_and_false_positives`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_069_check_extract_warns_missing_section_heading_and_pipeline_repairs`
 
 
 ### BUG-070: Lỗi `503` (vẫn bị Google AI Studio tính vào RPD) bị thử lại 3 lần liên tiếp & bắn mù vào model đang outage gây đốt sạch RPD
@@ -1038,9 +1034,9 @@
   - Việc đặt/leo thang `_model_outage_until` và đánh dấu `tripped_outage_now` **không bao giờ phụ thuộc `has_outage_fb`**. Khi toàn bộ model còn key trong `active_chain` đều đang outage (và không bật `allow_lite_on_all_non_lite_outage`), tuyệt đối KHÔNG bắn request mù vào model đang outage: chỉ ngủ chờ tại chỗ nếu còn `<= all_outage_inline_wait_s`, lâu hơn thì ném `LLMAllModelsOutageError(retry_after_s=...)` (`0 RPD` thừa).
   - `api_rerun` / `api_process_batch` tôn trọng `batch_retry_cooldown_s` và KHÔNG auto-retry ngay khi nhận `all_models_outage=True`; `BatchManager` tạm nghỉ thả file mới đúng theo `retry_after_s` (xuất `outage_pause_remaining_s` cho UI) rồi thả trước đúng **1 file thăm dò** sau khi hết nghỉ; `unlock_quota(model=m)` xóa được outage của riêng model `m` trên cả RAM lẫn đĩa.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_070_503_fail_fast_single_attempt_escalating_cooldown_and_conn_error_separation`
-  - `tests/test_regressions_054_plus.py::test_bug_070_all_models_outage_blocks_blind_calls_persists_restart_and_optional_lite`
-  - `tests/test_regressions_054_plus.py::test_bug_070_rerun_cooldown_batch_outage_pause_and_ui_contract`
+  - `tests/regressions/test_llm_gemini.py::test_bug_070_503_fail_fast_single_attempt_escalating_cooldown_and_conn_error_separation`
+  - `tests/regressions/test_llm_gemini.py::test_bug_070_all_models_outage_blocks_blind_calls_persists_restart_and_optional_lite`
+  - `tests/regressions/test_llm_gemini.py::test_bug_070_rerun_cooldown_batch_outage_pause_and_ui_contract`
 
 
 ### BUG-071: Lỗi `_StreamInteractionError (deadline_exceeded)` ở mốc `600s` trên `gemini-3.8-flash` — Nâng cấp Background Streaming (`last_event_id`) & tiến độ trực tiếp
@@ -1059,8 +1055,8 @@
     - Tôn trọng hủy giữa chừng (`cancel_ev`) ngay lập tức (dừng stream, `cancel` + `delete` trên server, không ghi đè log `cancelled` từ callback tiến độ nền).
   - `FileService.get_file_logs` và `modals.js` (`formatRunningLogLabels`) luôn xuất và hiển thị trực tiếp các trường tiến độ (`stream`, `stream_phase`: `queued`/`thinking`/`writing`/`reconnecting`, `stream_text_chars`, `stream_thought_chars`, `stream_reconnects`).
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_071_background_streaming_reconnects_last_event_id_past_600s_and_cleans_up`
-  - `tests/test_regressions_054_plus.py::test_bug_071_background_stream_queued_watchdog_900s_cap_circuit_breaker_cancel_and_ui`
+  - `tests/regressions/test_llm_gemini.py::test_bug_071_background_streaming_reconnects_last_event_id_past_600s_and_cleans_up`
+  - `tests/regressions/test_llm_gemini.py::test_bug_071_background_stream_queued_watchdog_900s_cap_circuit_breaker_cancel_and_ui`
 
 
 ### BUG-072: Bấm nút chạy lại AI đơn lẻ (`AI: Từ Biên soạn`...) lúc bão `503` chạy ngay rồi dừng chết `lỗi`, không tự vào hàng chờ tự thăm dò lại khi hết hạ nhiệt
@@ -1078,9 +1074,9 @@
     - Giữ nguyên nguyên tắc **thăm dò đúng 1 file tại một thời điểm** (`_outage_probe_in_flight` + `_need_outage_probe`) đồng bộ giữa cả Batch và Rerun; không để job đang ngủ bão 503 chặn đầu hàng đợi các job khác đã sẵn sàng (`judge`/batch khỏe); cho phép `/stop` hủy ngay khi đang chờ và `/api/rpd/unlock` đánh thức tức thì qua `notify_outage_unlocked`.
   - Giữ nguyên hành vi đồng bộ (`async=False`) fail-fast không chặn HTTP (`BUG-070`), hành vi xóa cờ cũ `"Gọi Gemini tạm nghỉ..."` trong `process_file`, và bất biến `BUG-056` (không đưa giây đếm ngược vào `queuedKey` tránh spam `GET /api/file/<stem>`).
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_072_async_rerun_from_abstract_requeues_on_503_outage_and_auto_probes_to_completion`
-  - `tests/test_regressions_054_plus.py::test_bug_072_async_rerun_queues_immediately_during_503_outage_allows_judge_cancel_and_unlock`
-  - `tests/test_regressions_054_plus.py::test_bug_072_batch_rerun_single_probe_resume_from_extract_and_frontend_contract`
+  - `tests/regressions/test_services_web.py::test_bug_072_async_rerun_from_abstract_requeues_on_503_outage_and_auto_probes_to_completion`
+  - `tests/regressions/test_services_web.py::test_bug_072_async_rerun_queues_immediately_during_503_outage_allows_judge_cancel_and_unlock`
+  - `tests/regressions/test_services_web.py::test_bug_072_batch_rerun_single_probe_resume_from_extract_and_frontend_contract`
 
 
 ### BUG-073: Bản trích chọn bỏ mất đề mục đánh số mở đầu (`1.`, `2.`), bắt đầu từ `3.` và để sót gạch đầu dòng mồ côi ở văn bản đề mục liền câu (`S86170`) / kèm emoji (`S85981`)
@@ -1100,9 +1096,9 @@
   - `check_extract` phát cảnh báo `WARNING` mã `numbered_sequence_gap` khi bản trích chọn bỏ sót mục mở đầu (`1., 2.`) hoặc nhảy cóc mục có thật trong văn bản gốc (không báo oan khi chính bản gốc đánh số nhảy cóc như `S86271`), và `step_label_and_extract` / `step_extract` tự gửi phản hồi cụ thể để sửa khi chuỗi mục có thể nằm gọn trong trần 50% (không làm tăng lượt gọi với văn bản thường không có lỗi chuỗi mục theo `BUG-055`).
   - `prompts/extract.md` và `prompts/label_extract.md` giữ nguyên chỉ dẫn `Giữ trọn đề mục đánh số`, nhắc rõ không bỏ mất mục mở đầu `1., 2.` và giữ bố cục doc-first (`BUG-059`).
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_073_inline_numbered_sequences_trim_ensure_and_emoji_split`
-  - `tests/test_regressions_054_plus.py::test_bug_073_check_extract_warns_numbered_sequence_gap_and_avoids_false_positives`
-  - `tests/test_regressions_054_plus.py::test_bug_073_pipeline_auto_repairs_skipped_opening_items_and_prompts_contract`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_073_inline_numbered_sequences_trim_ensure_and_emoji_split`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_073_check_extract_warns_numbered_sequence_gap_and_avoids_false_positives`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_073_pipeline_auto_repairs_skipped_opening_items_and_prompts_contract`
 
 
 ### BUG-074: Khôi phục Ghi chú gửi cho AI theo bước chạy lại (`#ai-note` / `user_note`) và thêm chọn đích danh & khóa cứng Model AI khi chạy lại (`#sel-rerun-model` / `bind_model_override`)
@@ -1118,10 +1114,10 @@
   - **API & Hàng đợi bão 503**: `POST /api/file/<stem>/rerun` kiểm tra `model` thuộc `get_configured_models(cfg)` (trả `400` nếu không hợp lệ); khi khóa cứng model truyền `allow_outage_queue=False` để không bị chặn oan bởi tạm nghỉ bão 503 của model khác và báo lỗi ngay nếu đúng model khóa đang outage; `_client_has_available_quota(..., model_override=...)` & `_is_unrecoverable_batch_error` dừng ngay không auto-retry vô ích khi model khóa hết RPD/bị khóa thủ công.
   - **Giao diện Web**: `#sel-rerun-model` tự đồng bộ nhãn RPD còn lại qua `syncRerunModelSelect` mà giữ nguyên lựa chọn hiện tại; đổi file tự xóa `#ai-note` nhưng giữ `#sel-rerun-model` (có viền `.is-locked` + nút `↺ Tự động`); `submitSuspiciousDecision("valid")` bật cờ `_skipNextAiControls` khi tự gọi `rerunStep("all", stem)` để vừa bảo toàn hợp đồng `BUG-060` vừa không gửi nhầm ghi chú hay model khóa.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_074_user_note_targeted_per_step_preserves_doc_first_lcp_and_saves_version_note`
-  - `tests/test_regressions_054_plus.py::test_bug_074_strict_model_override_locks_model_no_fallback_and_thread_isolated`
-  - `tests/test_regressions_054_plus.py::test_bug_074_api_rerun_note_strict_model_validation_and_outage_bypass`
-  - `tests/test_regressions_054_plus.py::test_bug_074_frontend_ai_note_and_model_selector_contract`
+  - `tests/regressions/test_services_web.py::test_bug_074_user_note_targeted_per_step_preserves_doc_first_lcp_and_saves_version_note`
+  - `tests/regressions/test_services_web.py::test_bug_074_strict_model_override_locks_model_no_fallback_and_thread_isolated`
+  - `tests/regressions/test_services_web.py::test_bug_074_api_rerun_note_strict_model_validation_and_outage_bypass`
+  - `tests/regressions/test_services_web.py::test_bug_074_frontend_ai_note_and_model_selector_contract`
 
 
 ### BUG-075: Bản biên soạn bị lọt từ tiếng Anh & cụm song ngữ Latin không có trong bản gốc (`brain/não`, `brain (não)`, `trong brain`) do `gemini-3.6-flash`
@@ -1139,13 +1135,13 @@
   - `format_style_memory` PHẢI lọc bỏ các mẫu lịch sử cũ dính `foreign_script` hoặc song ngữ / `brain` để không bao giờ đầu độc prompt của các bài tiếp theo.
   - `prompts/system.md`, `prompts/abstract.md` (cả nhánh thường lẫn `compress_only`), `prompts/judge.md` luôn giữ chỉ dẫn tường minh cấm chêm từ tiếng Anh ngoài bản gốc và cấm viết song ngữ `brain/não`, `brain (não)`.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_075_find_foreign_latin_words_detects_bilingual_slash_paren_and_standalone_without_false_positives`
-  - `tests/test_regressions_054_plus.py::test_bug_075_check_abstract_pipeline_retry_compress_and_memory_filter_block_foreign_words`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_075_find_foreign_latin_words_detects_bilingual_slash_paren_and_standalone_without_false_positives`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_075_check_abstract_pipeline_retry_compress_and_memory_filter_block_foreign_words`
 
 
 ### BUG-076: `gemini-4-hydrogen` chạy nền (`background=True`) bị Google ngâm `402,49s` mới trả `503` — Chuyển toàn bộ model non-lite về tiền cảnh SSE Streaming (`store=False`)
 - **Ngày**: 2026-11-24
-- **File / Symbol**: `config.yaml` (`gemini.background_execution`, `gemini.background_models`), `tests/test_regressions.py` (`test_bug_036_*`, `test_bug_052_*`), `tests/test_regressions_054_plus.py` (`test_bug_071_*`, `test_bug_076_*`)
+- **File / Symbol**: `config.yaml` (`gemini.background_execution`, `gemini.background_models`), `tests/regressions/test_llm_gemini.py` (`test_bug_036_*`, `test_bug_052_*`, `test_bug_071_*`, `test_bug_076_*`)
 - **Triệu chứng**: Ở `S86131.docx`, lượt gọi `gemini-4-hydrogen` với `background=True, stream=True` (bật từ `BUG-071`) đứng im ở `stream_phase: "running"` với `0 thought / 0 text` suốt **`402,49s`** (~6,7 phút) rồi cuối cùng vẫn thất bại với `_BackgroundInteractionError: Error code: 503 (high demand)`. Trong khi đó dữ liệu thực tế cho thấy khi chạy tiền cảnh (`background=False, stream=True`), 82 lần lỗi `503` của `gemini-4-hydrogen` chỉ mất trung vị **`0,5 giây`** để trượt ngay sang model dự phòng khỏe.
 - **Nguyên nhân gốc**:
   1. Ở chế độ chạy nền (`background=True`), Google Interactions API báo ngay `status="in_progress"` và âm thầm giữ tác vụ để xếp hàng/thử lại nhiều vòng trên backend suốt hàng trăm giây trước khi trả `503`, đồng thời kênh SSE gửi keep-alive định kỳ nên cả `background_queue_timeout_s: 300` (chỉ kiểm tra `queued`) lẫn `stream_idle_timeout_s: 300` (socket read timeout) đều không cắt sớm.
@@ -1155,9 +1151,9 @@
   - Mọi lời gọi trên tất cả các model non-lite và `*-lite` theo cấu hình mặc định PHẢI chạy tiền cảnh (`background=False`, `store=False`, `stream=True`), không phát sinh lời gọi `interactions.get` / `cancel` / `delete` và fail-fast `503` theo `BUG-070`.
   - Toàn bộ mã nguồn & kiểm thử năng lực **Background Streaming** (`_call_background_stream`, nối lại `last_event_id`, watchdog `queued`, dọn `cancel`/`delete` của `BUG-071`) vẫn được giữ nguyên vẹn và kiểm chứng khi người dùng chủ động bật `background_execution: auto` / `always`.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_076_all_non_lite_models_run_foreground_streaming_and_fail_fast_503`
-  - `tests/test_regressions_054_plus.py::test_bug_071_background_streaming_reconnects_last_event_id_past_600s_and_cleans_up` (giữ nguyên kiểm thử chế độ `auto`)
-  - `tests/test_regressions_054_plus.py::test_bug_071_background_stream_queued_watchdog_900s_cap_circuit_breaker_cancel_and_ui` (giữ nguyên kiểm thử chế độ `auto`)
+  - `tests/regressions/test_llm_gemini.py::test_bug_076_all_non_lite_models_run_foreground_streaming_and_fail_fast_503`
+  - `tests/regressions/test_llm_gemini.py::test_bug_071_background_streaming_reconnects_last_event_id_past_600s_and_cleans_up` (giữ nguyên kiểm thử chế độ `auto`)
+  - `tests/regressions/test_llm_gemini.py::test_bug_071_background_stream_queued_watchdog_900s_cap_circuit_breaker_cancel_and_ui` (giữ nguyên kiểm thử chế độ `auto`)
 
 
 ### BUG-077: Chế độ `sticky` lặp kẹt ở Key #1..#6 khi gặp `429 RPM` + `max_errors_per_call=6`, không bao giờ sang Key #7..#11 và báo nhầm hết RPD
@@ -1176,8 +1172,8 @@
   - Mọi nhánh khóa key (`429_daily`, `429_zero_quota`, `local_ok_rpd`, `401/403`, `lock_quota`, `_mark_exhausted`) hoặc phạt cooldown 429 (`cooldown_rpm`, `cooldown_project_quota`, `cooldown_regional_rpm`, `cooldown_bg_overload`) PHẢI gọi `_advance_sticky_cursor_past_unlocked(key, model)` và lưu bền `cursors` vào `quota_exhausted.json` để lượt gọi kế tiếp (hoặc sau restart) đi tiếp sang key kế tiếp (vd Key #7) mà không kẹt lặp Key #1..#6. Ngược lại, lỗi `503`/`timeout`/`429 QPS` khi `hop_key_on_transient=False` tuyệt đối KHÔNG đẩy con trỏ sticky (`BUG-065`).
   - Khi kết thúc `_generate_json_loop` với lỗi 429 nhưng `has_any_avail == True` (lỗi RPM/TPM tạm thời hoặc dừng sớm theo `max_errors_per_call`), thông báo `LLMError` **tuyệt đối không** được ghi `"mọi key đều đã hết RPD"` để không đánh lừa người dùng và không làm `_is_unrecoverable_batch_error` chặn oan `batch_auto_retries`.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_077_sticky_cursor_advances_past_rpm_429_and_reaches_keys_7_to_11`
-  - `tests/test_regressions_054_plus.py::test_bug_077_sticky_skips_active_429_cooldown_while_preserving_min_interval_pacing`
+  - `tests/regressions/test_llm_gemini.py::test_bug_077_sticky_cursor_advances_past_rpm_429_and_reaches_keys_7_to_11`
+  - `tests/regressions/test_llm_gemini.py::test_bug_077_sticky_skips_active_429_cooldown_while_preserving_min_interval_pacing`
 
 
 ### BUG-078: File cấu hình cá nhân `config.local.yaml` ở gốc repo (`llm.provider: openai_compat`) rò vào `load_config()` khi chạy `pytest` làm hỏng 24 test Google AI Studio
@@ -1189,7 +1185,7 @@
   - Trong mọi phiên chạy `pytest`, fixture `autouse=True` `_isolate_repo_local_config` trong `tests/conftest.py` PHẢI đặt `tomtat.config._IGNORE_LOCAL_CONFIG_ROOT = _REPO_ROOT` để `load_config()` tại gốc repo luôn đọc thuần `config.yaml` chuẩn (không bị nhiễu bởi `config.local.yaml` cá nhân của từng máy).
   - Các test dùng `root=tmp_path` (như `test_bug_024_config_local_yaml_deep_merge_and_reload` và `test_web_api_provider_switch_and_status`) vẫn PHẢI nạp `tmp_path/config.local.yaml` bình thường; và khi chạy thực tế ngoài `pytest`, `_IGNORE_LOCAL_CONFIG_ROOT` luôn là `None` nên `config.local.yaml` ở gốc repo vẫn luôn có hiệu lực.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_078_pytest_isolated_from_repo_config_local_yaml`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_078_pytest_isolated_from_repo_config_local_yaml`
 
 
 ### BUG-079: Lỗi HTTP 500 `context deadline exceeded` (300s) & crash `NameError: name '_status_of' is not defined` trên Proxy `gemini-web-to-api` (`S100174`, `S100157`)
@@ -1209,9 +1205,9 @@
   - Khi tắt `use_response_format` (cấu hình trực tiếp hoặc tự chuyển sau lỗi quá hạn), `_build_payload` PHẢI bỏ trường `response_format` và chèn chỉ dẫn JSON Schema tiếng Việt gọn ở cuối user prompt (`_format_inline_schema_instruction`, giữ bố cục doc-first và làm rõ dùng escape `\n` đơn, không nhân đôi `\\n`).
   - Khi gặp `_is_proxy_deadline_error` (HTTP 408/504 hoặc HTTP 500 chứa `context deadline exceeded` / `stream stalled`...) hoặc client timeout, lượt thử lại PHẢI tự động hạ 1 nấc `reasoning_effort` (`high → medium → low`) và tắt `response_format` phía proxy, đồng thời ghi `timeout_s`, `wait_s`, `reasoning_effort`, `action` vào log JSON.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_079_proxy_context_deadline_steps_down_effort_and_disables_response_format`
-  - `tests/test_openai_compat.py::test_bug_079_client_read_timeout_does_not_crash_with_nameerror_and_retries_cleanly`
-  - `tests/test_openai_compat.py::test_bug_079_inline_schema_when_response_format_disabled_and_timeout_headroom`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_079_proxy_context_deadline_steps_down_effort_and_disables_response_format`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_079_client_read_timeout_does_not_crash_with_nameerror_and_retries_cleanly`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_079_inline_schema_when_response_format_disabled_and_timeout_headroom`
 
 
 ### BUG-080: Câu từ chối mẫu của Gemini Web bị báo nhầm là lỗi JSON schema & kéo theo timeout `300s` khi thử lại (`S100089`, `S100084`, `S100157`)
@@ -1230,8 +1226,8 @@
   - `_try_parse_json_dict(raw_text, schema=...)` PHẢI sửa bền bỉ dấu phẩy thừa, ký tự điều khiển `< 0x20`, escape sai (`\_`, `\*`...), `[cite_end]`, bọc mảng 1 phần tử `[{...}]`, ngoặc kép chưa escape trong chuỗi cấp 1 theo schema (tầng dự phòng sau khi `json.loads` chuẩn thất bại), và ưu tiên khối `{...}` đầu tiên khớp `schema` khi có nhiều khối. Khi phản hồi rỗng hoặc không phải JSON thật sự, thông báo lỗi phải ghi rõ phản hồi rỗng hoặc trích đoạn đầu phản hồi.
   - `FileService.get_file_logs` PHẢI chuyển tiếp `refusal_detected`, và `modals.js` PHẢI hiển thị nhãn riêng cho `retry_refusal` / `refusal`.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_080_detects_gemini_web_canned_refusal_steps_down_effort_and_retries_neutrally`
-  - `tests/test_openai_compat.py::test_bug_080_hardened_json_extractor_repairs_real_proxy_json_slips`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_080_detects_gemini_web_canned_refusal_steps_down_effort_and_retries_neutrally`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_080_hardened_json_extractor_repairs_real_proxy_json_slips`
 
 
 ### BUG-081: Khóa cứng giữ nguyên `reasoning_effort` khi thử lại trên Proxy Web và mở rộng trần `timeout_s` (`630s` mặc định, tối đa `1800s`)
@@ -1244,10 +1240,10 @@
   - Trong `OpenAICompatClient.generate_json`, `cur_effort` PHẢI giữ nguyên 100% mức đã cấu hình ở mọi lượt thử lại (kể cả khi gặp `HTTP 500 context deadline exceeded`, `requests.ReadTimeout`, `requests.ConnectTimeout`, hay Gemini Web canned refusal).
   - `openai_compat.timeout_s` mặc định là `630.0s`; `POST /api/provider/config` và `#inp-proxy-timeout` trong `provider.js` PHẢI cho phép cấu hình trong khoảng `10..1800` giây.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_081_preserves_reasoning_effort_on_retry_and_supports_extended_timeout`
-  - `tests/test_openai_compat.py::test_bug_079_proxy_context_deadline_steps_down_effort_and_disables_response_format`
-  - `tests/test_openai_compat.py::test_bug_079_client_read_timeout_does_not_crash_with_nameerror_and_retries_cleanly`
-  - `tests/test_openai_compat.py::test_bug_080_detects_gemini_web_canned_refusal_steps_down_effort_and_retries_neutrally`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_081_preserves_reasoning_effort_on_retry_and_supports_extended_timeout`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_079_proxy_context_deadline_steps_down_effort_and_disables_response_format`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_079_client_read_timeout_does_not_crash_with_nameerror_and_retries_cleanly`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_080_detects_gemini_web_canned_refusal_steps_down_effort_and_retries_neutrally`
 
 
 ### BUG-082: Proxy Web (`gemini-web-to-api`) lọt qua `strict_model` khi Google Web âm thầm tắt pha suy luận (Thinking) ở 165/174 lượt sau `15:29` làm giảm chất lượng bản nháp
@@ -1267,8 +1263,8 @@
   - `FileService.get_file_logs` PHẢI chuyển tiếp `reasoning_effort`, `missing_reasoning`, `missing_reasoning_warning` và tự suy luận ngược cho cả các file log Proxy Web cũ đã ghi trên đĩa trước khi có trường này.
   - `BatchManager` PHẢI coi lỗi từ chối khóa chất lượng Proxy (`strict_model=true` và `require_reasoning=true`) là không thể tự hồi phục (`_is_unrecoverable_batch_error`) và kích hoạt dừng sớm khẩn cấp đợt chạy hàng loạt (`_is_proxy_quality_stop_error`) để không chạy mù các file còn lại trong hàng đợi.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_082_detects_missing_reasoning_warns_and_enforces_require_reasoning`
-  - `tests/test_openai_compat.py::test_bug_082_batch_stops_early_and_pipeline_flags_and_web_contract`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_082_detects_missing_reasoning_warns_and_enforces_require_reasoning`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_082_batch_stops_early_and_pipeline_flags_and_web_contract`
 
 
 ### BUG-083: Đổi phong cách chức năng đánh dấu stale oan bước Trích chọn (`extract`) dù `label` và `extract` độc lập nhau
@@ -1285,12 +1281,12 @@
   - Trong `FileService.save_draft`, nhánh giữ trạng thái nhắc đổi nhãn khi người dùng sửa thêm `extract` trước khi lưu version dùng `is_label_stale and bool(st.get("stale_steps")) and not create_version` để vẫn giữ đúng ngữ cảnh hoàn tác phong cách (`BUG-049`).
   - Trên Web UI (`editor.js`), khi đổi phong cách (`stale_steps = ["abstract"]` hoặc `["abstract", "judge"]` với `isLabelReason`), `#card-extract` và `#stale-badge-extract` không bị đánh dấu stale; `#label-stale-prompt` nêu rõ `Bản trích chọn` không phụ thuộc phong cách nên có thể giữ nguyên và chỉ hiển thị nút `🤖 Chỉnh lại từ Biên soạn → hết` (`from_abstract`) + `Giữ nguyên (không sửa)`.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_083_style_change_marks_only_abstract_and_judge_stale_never_extract`
-  - `tests/test_regressions_054_plus.py::test_bug_083_frontend_label_change_prompt_highlights_only_abstract_and_hides_from_extract`
-  - `tests/test_regressions.py::test_bug_019_relabel_marks_stale_only_when_label_differs`
-  - `tests/test_regressions.py::test_bug_019_style_change_prompts_and_extract_abstract_action`
-  - `tests/test_regressions.py::test_manual_extract_edit_suggests_abstract_update_and_preserves_through_workflow`
-  - `tests/test_regressions.py::test_manual_extract_edit_frontend_abstract_suggestion_contract`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_083_style_change_marks_only_abstract_and_judge_stale_never_extract`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_083_frontend_label_change_prompt_highlights_only_abstract_and_hides_from_extract`
+  - `tests/regressions/test_services_web.py::test_bug_019_relabel_marks_stale_only_when_label_differs`
+  - `tests/regressions/test_services_web.py::test_bug_019_style_change_prompts_and_extract_abstract_action`
+  - `tests/regressions/test_services_web.py::test_manual_extract_edit_suggests_abstract_update_and_preserves_through_workflow`
+  - `tests/regressions/test_services_web.py::test_manual_extract_edit_frontend_abstract_suggestion_contract`
 
 
 ### BUG-084: Chuyển giữa các file bị delay và bấm "Duyệt & Ghi .docx" mất ~6–7 giây mới xong và chuyển bài tiếp theo
@@ -1309,9 +1305,9 @@
   - `evaluate_suspicious_rules` cache theo digest nội dung (`_units_content_digest`, không phụ thuộc `id()` dict) và trả bản sao mới; `FileService.get_file_detail` dùng `inspect_file(..., sync_suspicious=False, copy_units=False)` để tránh chạy trùng và tránh deepcopy `units` mà không làm đổi cache RAM `_UNITS_MEM_CACHE`.
   - `approveAndExport` ở frontend chống bấm đúp (`_approvingInFlight`), gọi `loadFileList(true, { skipCurrentSync: true })` song song với `selectFile(nextStem)` khi đã biết file tiếp theo, tuyệt đối không tải lại `/api/file/<approvedStem>` và luôn giữ `.active` đúng trên `nextStem`.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_084_learned_suspicious_indexed_exact_equivalence_and_cache_invalidation`
-  - `tests/test_regressions_054_plus.py::test_bug_084_fast_file_switch_files_list_and_approve_with_large_memory`
-  - `tests/test_regressions_054_plus.py::test_bug_084_frontend_approve_parallel_switch_and_no_redundant_current_reload`
+  - `tests/regressions/test_memory_suspicious.py::test_bug_084_learned_suspicious_indexed_exact_equivalence_and_cache_invalidation`
+  - `tests/regressions/test_memory_suspicious.py::test_bug_084_fast_file_switch_files_list_and_approve_with_large_memory`
+  - `tests/regressions/test_memory_suspicious.py::test_bug_084_frontend_approve_parallel_switch_and_no_redundant_current_reload`
 
 
 ### BUG-085: Bản biên soạn giữ nguyên hoặc để lọt từ viết tắt tiếng Việt phi chuẩn (`CS`, `VN`, `ĐCSVN`, `CSVN` ở `S100019`, `SN`, `ĐBQH`, `BCH`, `HĐQT`, `NXB`, `GS`, `Công ty CP`, `H.Long Thành`, `Tp Hà nội`...)
@@ -1329,8 +1325,8 @@
   - `format_style_memory` PHẢI lọc bỏ các bài mẫu cũ chứa viết tắt phi chuẩn khỏi prompt biên soạn.
   - `prompts/system.md`, `prompts/abstract.md` (cả 2 nhánh thường & rút gọn, giữ doc-first `LCP < 250`) và `prompts/judge.md` luôn giữ quy định cấm viết tắt tùy tiện và yêu cầu viết đầy đủ các từ viết tắt tiếng Việt phi chuẩn.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_085_find_improper_abbreviations_detects_vietnamese_slang_and_novel_without_false_positives`
-  - `tests/test_regressions_054_plus.py::test_bug_085_check_abstract_pipeline_retry_compress_memory_and_prompts_block_abbreviations`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_085_find_improper_abbreviations_detects_vietnamese_slang_and_novel_without_false_positives`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_085_check_abstract_pipeline_retry_compress_memory_and_prompts_block_abbreviations`
 
 
 ### BUG-086: Chọn `1 luồng` trên giao diện web (khi `max_workers: 2`) nhưng thanh tiến độ vẫn hiển thị `Đang chạy AI (1/2 luồng)`
@@ -1346,8 +1342,8 @@
   - Trong `api_rerun`, giá trị tường minh `concurrency == "auto"` PHẢI phân giải sang `clamp_workers(None, cfg)` để người dùng chủ động nới lại từ `1 luồng` về `Tự động` khi không chạy batch, trong khi vẫn bị kẹp bởi batch nếu batch đang chạy.
   - Ở frontend, `syncPoolScalingUI(scaling, { preserveAllowedWorkers: true })` PHẢI lưu `store.MAX_WORKERS` và TUYỆT ĐỐI không ghi đè `store.ALLOWED_WORKERS` khi server đã trả `allowed_workers`. `getEffectiveAllowedWorkers()` bám cứng `store.ALLOWED_WORKERS` khi `store.BATCH_ACTIVE` là `true`, và tôn trọng lựa chọn số luồng ở `#sel-concurrency` (kẹp theo `store.MAX_WORKERS`) khi chạy đơn lẻ; đổi `#sel-concurrency` phải cập nhật ngay thanh tiến độ qua `syncRunningProgressBar()`.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_086_single_rerun_concurrency_reflected_in_status_files_and_auto_reset`
-  - `tests/test_regressions_054_plus.py::test_bug_086_frontend_concurrency_dropdown_and_pool_scaling_preserve_allowed_workers`
+  - `tests/regressions/test_services_web.py::test_bug_086_single_rerun_concurrency_reflected_in_status_files_and_auto_reset`
+  - `tests/regressions/test_services_web.py::test_bug_086_frontend_concurrency_dropdown_and_pool_scaling_preserve_allowed_workers`
 
 
 ### BUG-087: Biên soạn văn bản có nội dung phản động, xuyên tạc, chống phá chế độ bị trung lập hóa quá mức và "tuột" chủ ngữ dẫn (`S99735.docx`)
@@ -1360,14 +1356,14 @@
   2. `prompts/styles/chinh-luan.md` ghi chung `"Không trung tính hóa lập trường"` mà chưa tách riêng bài chính luận chính thống với bài có nội dung phản động/xuyên tạc, khiến mô hình giữ nguyên giọng khẳng định của bản gốc.
   3. `prompts/abstract.md` (cả nhánh thường lẫn nhánh nén `compress_only`), `prompts/judge.md`, `.agents/skills/tomtat-batch/SKILL.md` và `skill_ref/` thiếu 4 bước bắt buộc: kiểm tra trước khi viết, tách bạch/phê phán ở ngôi thứ ba xuyên suốt kèm ngoặc kép, giữ nguyên chuẩn không bịa ngoài nguồn (BARTScore/G-Eval/B/T <= 70%), và tự rà soát từng câu độc lập (self-check).
 - **Bất biến cần bảo vệ (DO NOT break)**:
-  - `prompts/system.md`, `prompts/abstract.md` (cả nhánh thường lẫn nhánh rút gọn `compress_only`), `prompts/styles/{chinh-luan,bao-chi,sinh-hoat}.md`, `prompts/judge.md`, `.agents/skills/tomtat-batch/SKILL.md`, `skill_ref/tom-tat-bien-soan/SKILL.md` và `skill_ref/tom-tat-bien-soan/references/phong-cach.md` PHẢI giữ đủ 4 quy tắc bắt buộc xử lý văn bản phản động, xuyên tạc, chống phá chế độ:
+  - `prompts/system.md`, `prompts/abstract.md` (cả nhánh thường lẫn nhánh rút gọn `compress_only`), `prompts/styles/{chinh-luan,bao-chi,sinh-hoat}.md`, `prompts/judge.md`, `.agents/skills/tomtat-batch/SKILL.md` *(gói tham chiếu trùng lặp `skill_ref/` đã được gỡ bỏ khi tái cấu trúc dự án)* PHẢI giữ đủ 4 quy tắc bắt buộc xử lý văn bản phản động, xuyên tạc, chống phá chế độ:
     1. Kiểm tra trước khi biên soạn (tự nhận diện nội dung phản động, xuyên tạc lịch sử, bôi nhọ Đảng/Nhà nước/chế độ hoặc kích động chống đối).
     2. Tách bạch và phê phán ở ngôi thứ ba xuyên suốt từ câu mở đầu, từng vế liệt kê (`"Một là... Hai là..."`) đến câu kết (tuyệt đối không để câu nào "tuột" chủ ngữ dẫn); dùng động từ/cụm dẫn phê phán (`"xuyên tạc rằng"`, `"quy chụp"`, `"quy kết chủ quan"`, `"cáo buộc phiến diện"`, `"gán ghép"`, `"cổ súy..."`) thay vì chỉ dùng `"lập luận rằng"`/`"nhận định"`; đặt trong ngoặc kép cụm từ/khẩu hiệu quy chụp hoặc nhạy cảm (`"chế độ toàn trị"`, `"độc quyền chân lý"`, `"ách độc tài"`...).
     3. Giữ nguyên chuẩn chấm điểm: chỉ giữ khoảng cách bằng cách dẫn lời, KHÔNG tự bịa thêm luận điểm phản bác hay kiến thức ngoài văn bản gốc (giữ BARTScore và G-Eval consistency), bám sát từ gốc, đúng phong cách và đạt `B/T <= 70%`.
     4. Tự rà soát (self-check) từng câu độc lập trước khi xuất kết quả; viết lại ngay mọi câu có vẻ đồng tình hoặc thừa nhận luận điệu phản động.
   - Vẫn giữ nguyên 100% bất biến doc-first `LCP < 250` (`BUG-059`) trên `prompts/abstract.md` (cả 2 nhánh) và `prompts/judge.md`, giữ `user_note` ở cuối (`BUG-074`), và giữ quy tắc bảo toàn lập trường cho bài chính luận chính thống phù hợp chủ trương của Đảng/Nhà nước.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_087_reactionary_content_guidelines_in_prompts_skills_and_doc_first_lcp`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_087_reactionary_content_guidelines_in_prompts_skills_and_doc_first_lcp`
 
 
 ### BUG-088: Proxy Web (`gemini-deeper-analysis`) treo `600s` liên tiếp, câu từ chối *"nằm ngoài khả năng tôi được lập trình / chỉ có thể tạo văn bản"* bị báo nhầm lỗi JSON schema & batch không dừng sớm (`S99228`, `S99172`)
@@ -1387,8 +1383,8 @@
   - `openai_compat.max_deadline_retries` mặc định là `1` trong `config.yaml` & `src/tomtat/config.py`: khi `use_response_format` đã là `False`, `OpenAICompatClient` chỉ thử lại tối đa `max_deadline_retries` lần (tổng 2 lượt) cho lỗi `deadline_exceeded`/`timeout` liên tiếp rồi dừng sớm hoặc chuyển sang `fallback_models` (vẫn giữ nguyên 100% `reasoning_effort` theo `BUG-081` và giữ nguyên lượt chuyển tắt `response_format` của `BUG-079`). Khi đã dính deadline rồi lượt cuối bị refusal, `LLMError` ghi kèm `"(trước đó đã gặp quá thời gian chờ phía proxy)"`.
   - Khi dùng `openai_compat`, nếu có `>= 2` file liên tiếp thất bại vì lỗi quá thời gian chờ phía proxy (`_is_proxy_deadline_batch_error`), `BatchManager` PHẢI kích hoạt cầu dao dừng ngay toàn bộ batch, chuyển các file trong `_pending_retry_stems` sang `errors` (không chạy lại vòng auto-retry), và chỉ reset bộ đếm khi có file hoàn thành thành công hoặc gặp lỗi khác không phải proxy deadline.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_088_canned_refusal_variants_retroactive_logs_and_deadline_retry_cap`
-  - `tests/test_openai_compat.py::test_bug_088_batch_proxy_deadline_circuit_breaker_stops_after_consecutive_timeouts`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_088_canned_refusal_variants_retroactive_logs_and_deadline_retry_cap`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_088_batch_proxy_deadline_circuit_breaker_stops_after_consecutive_timeouts`
 
 
 ### BUG-089: Đợt chạy hàng loạt Proxy Web bị dừng ngang sau 2 file lỗi `gemini stream stalled` (`S99069`, `S99145`) và lỗi `RemoteDisconnected` tạm thời bị coi là mất kết nối cố định
@@ -1403,8 +1399,8 @@
   - `_is_transient_connection_drop(exc)` PHẢI tách biệt lỗi đứt kết nối tạm thời (`RemoteDisconnected`, `ConnectionResetError`, `Connection aborted`) với lỗi máy chủ Proxy thực sự tắt/không nghe cổng (`ConnectionRefusedError`, `NewConnectionError`): lỗi đứt kết nối tạm thời được thử lại có backoff, không cách ly vĩnh viễn endpoint và không bị `_is_unrecoverable_batch_error` chặn vòng auto-retry.
   - Khi pool có `>= 2` endpoint và `min_interval_s > 0`, `_acquire_endpoint` giữ giãn lệch pha nhẹ toàn cục (`min(4.0, min_interval_s / 3.0)`) giữa 2 tài khoản cùng IP để tránh 2 request bắn trùng mili-giây mà vẫn chạy song song thật sự.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_089_proxy_deadline_runs_batch_to_completion_by_default_and_transient_disconnect_retries`
-  - `tests/test_openai_compat.py::test_bug_088_batch_proxy_deadline_circuit_breaker_stops_after_consecutive_timeouts`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_089_proxy_deadline_runs_batch_to_completion_by_default_and_transient_disconnect_retries`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_088_batch_proxy_deadline_circuit_breaker_stops_after_consecutive_timeouts`
 
 
 ### BUG-090: Chế độ tự động chạy lại file lỗi nhiều vòng cho tới khi TẤT CẢ file đều có nháp (`openai_compat.retry_until_draft`)
@@ -1418,7 +1414,7 @@
   - Khi cả 1 vòng retry không có file nào thành công (`_retry_round_successes == 0`), nghỉ giãn nhịp thích ứng tăng dần `15s → 30s → 45s → 60s` (reset ngay khi có file thành công), có thể hủy tức thì bằng `stop()`, và hiển thị đếm ngược `retry_pause_remaining_s` rõ ràng trên thanh tiến độ UI.
   - Với Proxy Web có `>= 2` tài khoản độc lập (`len(client.base_urls) >= 2`), các vòng retry `>= 2` vẫn giữ đủ đa luồng song song (không bị hạ về 1 luồng như cơ chế chống QPS đơn key của Google AI Studio).
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_090_retry_until_draft_loops_transient_errors_until_all_have_drafts`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_090_retry_until_draft_loops_transient_errors_until_all_have_drafts`
 
 
 ### BUG-091: Hiển thị trực tiếp tài khoản Proxy nào đang chạy file nào, sửa nhãn nhầm lúc `waiting_pace` & chặn probe `/models` tự gỡ cách ly `missing_reasoning`
@@ -1433,7 +1429,7 @@
   - Trên pool `>= 2` tài khoản, bản ghi log khi ở `phase == 'waiting_pace'` PHẢI dùng `key_label = 'Chờ tài khoản Proxy rảnh'` (chỉ ghi `ep.label` sau khi giành được endpoint thật), và `modals.js` PHẢI hiển thị `waiting_pace` bằng badge chờ (`formatWaitLogLabels`).
   - `GET /api/provider/status?check_proxy=1` chỉ được gọi `reset_endpoint_health(ok_urls, only_kinds={"connection", "session_expired", "auth"})` — TUYỆT ĐỐI không tự gỡ cách ly `missing_reasoning` hoặc `downgrade`.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_091_live_proxy_endpoint_tracking_waiting_pace_and_probe_preserves_thinking_quarantine`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_091_live_proxy_endpoint_tracking_waiting_pace_and_probe_preserves_thinking_quarantine`
 
 
 ### BUG-092: Treo stream hàng loạt (`bytes=224`, `BardErrorInfo 1155: Too many requests`) trên `gemini-deeper-analysis`/`gemini-everyday-help`, retry giữ nguyên `requestID`/cookie cũ & cách ly model làm chặn luôn `fallback_models`
@@ -1452,7 +1448,7 @@
   - `_quarantine_endpoint` đối với lỗi phạm vi model (`downgrade`, `missing_reasoning`) PHẢI lưu `model` vào `ep.disabled_models` để chỉ chặn `cur_model` đó mà vẫn cho phép dùng chính endpoint đó khi chuyển xuống `fallback_models` (vẫn trả `has_any_healthy_endpoint() == False` khi `fallback_models` rỗng và mọi endpoint đều bị cách ly ở model chính).
   - Giao diện `provider.js` và `modals.js` PHẢI hiển thị badge hạ nhiệt khi `cooldown_remaining_s > 0` và nhãn `retry_rate_limit` / `rate_limit` trong Nhật ký AI.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_092_proxy_rate_limit_1155_per_endpoint_cooldown_and_model_scoped_quarantine`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_092_proxy_rate_limit_1155_per_endpoint_cooldown_and_model_scoped_quarantine`
   - `work/gemini-web-proxy/src/internal/modules/providers/gemini_stream_test.go::TestReadGenerateStreamRateLimit1155PreservesMessageAndFlag`
 
 
@@ -1471,7 +1467,7 @@
   - `proxy.env` và `proxy2.env` đặt `GEMINI_REFRESH_INTERVAL=20` (20 phút) thay vì `1440` (24 giờ).
   - Trong `src/tomtat/llm/openai_compat.py`, `_is_session_expired_error` PHẢI nhận diện lỗi `SessionExpiredError` (`session expired` / `signed out` / `logged-out guest` / `authentication failed` ở HTTP `401`/`503`) để cách ly endpoint và báo rõ cho người dùng cập nhật cookie; `_detect_missing_reasoning` nêu rõ cả khả năng hết phiên đăng nhập (khách ẩn danh) lẫn hết hạn mức Thinking / chế độ Fast.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_093_session_expired_logged_out_guest_detection_and_missing_reasoning_hint`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_093_session_expired_logged_out_guest_detection_and_missing_reasoning_hint`
   - `work/gemini-web-proxy/src/internal/modules/providers/gemini_session_expiry_test.go::TestGenerateContentRejectsSilentLoggedOutFallbackOnMissingReasoning`
 
 
@@ -1486,7 +1482,7 @@
   - `OpenAICompatClient._reasoning_effort_for_step(step, model)` PHẢI ưu tiên ghi đè theo `model` (không phân biệt hoa/thường và tiền tố `models/`) trước khi rơi về `reasoning_effort` chung; `generate_json` PHẢI gọi `_reasoning_effort_for_step(step, cur_model)` ở mỗi vòng `cur_model` để khi `gemini-deeper-analysis` (`medium`) bị `0 Thinking` (với `require_reasoning=True`) tự động cách ly model chính theo endpoint và trượt sang `gemini-everyday-help` ở đúng mức `high` cho cả `label_extract` lẫn `abstract`.
   - `get_endpoints_status()` PHẢI trả thêm `active_model` và `fully_disabled` (`False` khi endpoint mới chỉ bị cách ly một phần model và vẫn còn `fallback_models` khỏe); `renderProxyLiveAccounts` ưu tiên hiển thị file đang chạy (`⚡ ...`) và nhãn dự phòng (`⚠️ ... (dự phòng)`) khi `fully_disabled === false`.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_094_reasoning_effort_by_model_fallback_from_deeper_medium_to_everyday_high_on_missing_reasoning`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_094_reasoning_effort_by_model_fallback_from_deeper_medium_to_everyday_high_on_missing_reasoning`
 
 
 ### BUG-095: Bản trích chọn chọn các đơn vị nhảy cóc cùng đoạn không dấu câu / sau dấu chấm không viết hoa (`S98259.docx`) bị báo lỗi giả `not_verbatim` và rỗng `matched_units`
@@ -1504,13 +1500,13 @@
     - Phát hiện chính xác đảo thứ tự các đơn vị dính liền là `ERROR out_of_order` (không báo nhầm `not_verbatim`).
     - Mọi trường hợp sửa chữ hoặc chèn từ ngoại lai (kể cả trùng đuôi đơn vị trước) PHẢI luôn bị chặn bằng `ERROR not_verbatim` và chỉ đích danh đúng phần sai thay vì báo chung cả đoạn dài.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_095_check_extract_glued_unpunctuated_same_para_units_no_newlines`
-  - `tests/test_regressions_054_plus.py::test_bug_095_check_extract_glued_units_lead_cut_tail_cut_out_of_order_and_strict_not_verbatim`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_095_check_extract_glued_unpunctuated_same_para_units_no_newlines`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_095_check_extract_glued_units_lead_cut_tail_cut_out_of_order_and_strict_not_verbatim`
 
 
 ### BUG-096: Nâng cấp nguyên tắc trích chọn cho phép chỉ lấy các phần/vế nguyên văn mang ý chính trong câu (không nhất thiết chọn cả câu; giữ trọn câu khi hợp lý)
 - **Ngày**: 2026-11-27
-- **File / Symbol**: `src/tomtat/prompts.py` (`EXTRACT_SCHEMA`, `LABEL_EXTRACT_SCHEMA`), `prompts/{extract,label_extract}.md`, `src/tomtat/units.py` (`_find_verbatim_span_in_unit`, `normalize_selections`, `normalize_excerpts`, `assemble_extract`, `_annotate_partial_unit`, `annotated_source_text`, `trim_extract_selections`), `src/tomtat/pipeline.py` (`step_label_and_extract`, `step_extract`, `_generate_abstract_loop`, `step_judge`), `src/tomtat/checks/extract_checks.py` (`_is_word_boundary_match`, `_find_word_boundary_in_source`, `_UnitMatcherIndex`, `check_extract`), `scripts/agent_batch.py` (`apply_results`), `src/tomtat/web/templates/index.html`, `src/tomtat/web/static/modules/editor.js`, `.agents/skills/tomtat-batch/SKILL.md`, `skill_ref/tom-tat-bien-soan/{SKILL.md,references/cham-diem.md}`
+- **File / Symbol**: `src/tomtat/prompts.py` (`EXTRACT_SCHEMA`, `LABEL_EXTRACT_SCHEMA`), `prompts/{extract,label_extract}.md`, `src/tomtat/units.py` (`_find_verbatim_span_in_unit`, `normalize_selections`, `normalize_excerpts`, `assemble_extract`, `_annotate_partial_unit`, `annotated_source_text`, `trim_extract_selections`), `src/tomtat/pipeline.py` (`step_label_and_extract`, `step_extract`, `_generate_abstract_loop`, `step_judge`), `src/tomtat/checks/extract_checks.py` (`_is_word_boundary_match`, `_find_word_boundary_in_source`, `_UnitMatcherIndex`, `check_extract`), `scripts/agent_batch.py` (`apply_results`), `src/tomtat/web/templates/index.html`, `src/tomtat/web/static/modules/editor.js`, `.agents/skills/tomtat-batch/SKILL.md` *(gói `skill_ref/` trùng lặp đã được gỡ bỏ khi tái cấu trúc)*
 - **Nhu cầu / Lý do thay đổi**:
   - Trước đây, `EXTRACT_SCHEMA`/`LABEL_EXTRACT_SCHEMA` chỉ cho phép AI trả danh sách `ids` nguyên câu, các prompt cấm tự trích từng vế trong câu, và `check_extract` phát cảnh báo `WARNING mid_cut` (*"hướng dẫn chỉ cho bỏ thành phần phụ ở đầu câu"*) khi người duyệt lược bỏ phần đuôi/phần giữa không phải ý chính trong câu (đồng thời báo `not_verbatim` nếu 2 vế chính ghép trên cùng dòng).
   - Người dùng yêu cầu chỉnh nguyên tắc: **không nhất thiết phải chọn cả câu** — nếu câu có phần không phải ý chính thì chỉ chọn những phần là ý chính; còn nếu chọn trọn cả câu mà hợp lý thì cứ chọn trọn câu.
@@ -1524,8 +1520,8 @@
     - Mọi hành vi sửa/thay chữ, cắt cụt giữa từ (`_is_word_boundary_match == False`), chèn từ lạ `< 3` từ trên dòng dính, hoặc đảo thứ tự câu/vế PHẢI tiếp tục bị chặn nghiêm bằng `ERROR not_verbatim` hoặc `ERROR out_of_order`.
   - **Đồng bộ Prompt, Skill, Batch & Web UI**: `prompts/{extract,label_extract}.md` giữ doc-first (`BUG-059`), đề mục đánh số (`BUG-069`/`BUG-073`), `user_note` (`BUG-074`); `scripts/agent_batch.py`, `SKILL.md`, `index.html`, `editor.js` cùng hỗ trợ nhất quán trích lọc phần ý chính (`excerpts` & `status="partial"`).
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_096_partial_sentence_extract_schema_prompts_units_pipeline_and_agent_batch`
-  - `tests/test_regressions_054_plus.py::test_bug_096_check_extract_partial_clauses_and_ui_copy_contract`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_096_partial_sentence_extract_schema_prompts_units_pipeline_and_agent_batch`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_096_check_extract_partial_clauses_and_ui_copy_contract`
 
 
 ### BUG-097: Lỗi `Read timed out (630.0s)` kèm kết nối zombie trên Proxy `:4982` (`S92651`) & cắt nhầm/sớm các lượt đã có `5–8` thinking labels (`S92384`)
@@ -1546,7 +1542,7 @@
   - Trong `openai_controller.go` & `proxy{,2}.env`: đặt trần tổng `GEMINI_REQUEST_TIMEOUT_MINUTES=9` (`540s < 630s` phía Python) để Proxy luôn hủy sạch kết nối tới Google và trả HTTP `504 Gateway Timeout` (`timeout_error`) trước khi Python dính `ReadTimeout`; giữ `GEMINI_INITIAL_THINK_TIMEOUT_SECONDS=90` (cắt nhanh khi `labels=0`) và nới `GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS=240` (4 phút khi đã có Thinking).
   - Trong `OpenAICompatClient.generate_json`: khi gặp `requests.Timeout` (hoặc timeout tổng quát) với `backoff_max >= 5.0`, PHẢI gọi `_apply_endpoint_cooldown(cur_ep_obj, max(30.0, self.min_interval_s), rate_limited=False)` lên cổng vừa timeout và chuyển nhanh sang tài khoản rảnh khác nếu có (`alt_ready`), vẫn giữ nguyên `reasoning_effort` (`BUG-081`).
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_097_client_read_timeout_endpoint_cooldown_failover_and_proxy_watchdog_contract`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_097_client_read_timeout_endpoint_cooldown_failover_and_proxy_watchdog_contract`
   - `work/gemini-web-proxy/src/internal/modules/providers/gemini_stream_test.go::TestReadGenerateStreamIgnoresKeepaliveHeartbeatsAfterAnswerStarted`
   - `work/gemini-web-proxy/src/internal/modules/providers/gemini_stream_test.go::TestReadGenerateStreamExtendsDeadlineOnCandidate37ThoughtGrowthUnderSameLabel`
   - `work/gemini-web-proxy/src/internal/modules/providers/gemini_stream_test.go::TestReadGenerateStreamStopsInfiniteAlternatingLabelOscillationWithoutNewThought`
@@ -1567,7 +1563,7 @@
   - Trong `config.py`, `openai_compat.py`, `system.py` và `provider.js`: `timeout_s: 0` (hoặc `None`/`""`) đại diện cho **không giới hạn thời gian đọc HTTP** (`timeout=(15.0, None)` trong `requests`, vẫn giữ connect timeout `15s` và hủy tức thì `0.15s` qua `cancel_ev`); vẫn giữ nguyên mặc định `630.0s` ở `config.yaml` và chặn `1..9` / `> 1800` theo `BUG-081`.
   - Vẫn bảo toàn đầy đủ toàn bộ cơ chế chống keepalive 38B, theo dõi `candidates[0][37]` và cooldown `requests.Timeout` của `BUG-097` khi người dùng chủ động bật ngưỡng timeout dương (`> 0`).
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_098_unlimited_read_timeout_zero_and_post_label_no_cancel_contract`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_098_unlimited_read_timeout_zero_and_post_label_no_cancel_contract`
   - `work/gemini-web-proxy/src/internal/modules/providers/gemini_stream_test.go::TestReadGenerateStreamInitialTimeoutWorksWhenPostThinkingDisabled`
 
 
@@ -1582,7 +1578,7 @@
   - Khi bật `send_system_as_user: true` (mặc định khuyến nghị trong `config.local.gemini-web.example.yaml`; giữ `config.yaml` là `false` để tương thích các endpoint OpenAI chuẩn có `system` role riêng), `_build_payload` PHẢI gửi duy nhất 1 tin nhắn `role="user"` theo đúng thứ tự: **văn bản gốc + nhiệm vụ (doc-first) → `NGUYÊN TẮC HỆ THỐNG` (giữ nguyên 100% `system.md`) → `ĐỊNH DẠNG ĐẦU RA JSON` → `repair_hint`** (không cắt giảm chất lượng hay quy tắc nghiệp vụ).
   - Trong Go Proxy (`utils.go`), `BuildPromptFromMessages` khi nhận đúng 1 tin nhắn `user` và không có `systemPrompt` riêng PHẢI trả thẳng nội dung tự nhiên (không gắn tiền tố `"User: "`), trong khi vẫn giữ nguyên định dạng `System:/User:/Model:` cho hội thoại nhiều lượt hoặc khi có `systemPrompt` riêng.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_099_send_system_as_user_doc_first_order_and_proxy_omits_user_prefix`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_099_send_system_as_user_doc_first_order_and_proxy_omits_user_prefix`
   - `work/gemini-web-proxy/src/internal/commons/utils/utils_test.go::TestBuildPromptFromMessagesSingleUserOmitsRolePrefix`
 
 
@@ -1597,7 +1593,7 @@
   - Khi `llm.provider == "openai_compat"`, `get_pool_scaling()` và `api_provider_save_config()` tính trần theo số tài khoản độc lập `max(worker_cap, min(endpoint_count, MAX_PROXY_WORKERS))` (`MAX_PROXY_WORKERS = 8`), không cho phép chạy vượt số tài khoản đã khai báo (khi `endpoint_count >= 4`), trả đủ `concurrency_options = list(range(1, eff_cap + 1))` và `recommended_workers = min(eff_cap, endpoint_count)` cho pool `>= 2` tài khoản; mỗi tài khoản luôn giữ cô lập `in_flight <= 1`.
   - `start_proxy.bat`, `khoi_dong_all.bat` và `cookie-sync-extension` hỗ trợ trọn bộ 4 tài khoản (`proxy.env`–`proxy4.env`, `:4981`–`:4984`, `cookies`–`cookies4`, `acc1`–`acc4`).
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_100_four_account_proxy_parallel_scaling_api_and_scripts_contract`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_100_four_account_proxy_parallel_scaling_api_and_scripts_contract`
 
 
 ### BUG-101: `cookie-sync-extension` báo `HTTP 429: lỗi không rõ` trên cả 4 cổng Proxy (`:4981`–`:4984`)
@@ -1612,7 +1608,7 @@
   - `cookie-sync-extension/background.js` PHẢI ưu tiên kiểm tra đúng cổng `lastMatchedId` trước khi quét 4 cổng, bỏ qua sự kiện `cookie:*` tự động khi cặp `__Secure-1PSID|__Secure-1PSIDTS` chưa đổi trong vòng 5 phút, và đọc fallback `rawText` khi phản hồi lỗi không phải JSON.
 - **Test hồi quy**:
   - `work/gemini-web-proxy/src/internal/server/rate_limit_test.go::TestRateLimiterExemptsAdminCookiesHealthModelsAndOptions`
-  - `tests/test_openai_compat.py::test_bug_101_proxy_rate_limiter_exempts_admin_cookies_and_extension_avoids_probe_storm`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_101_proxy_rate_limiter_exempts_admin_cookies_and_extension_avoids_probe_storm`
 
 
 ### BUG-102: `cookie-sync-extension` đẩy cookie bị `HTTP 400: cookies rejected by Google` (chỉ đọc `17/26` cookie, mất nhóm `SID`/`HSID`/`SSID`)
@@ -1626,7 +1622,7 @@
   - `cookie-sync-extension/manifest.json` PHẢI dùng `"*://*.google.com/*"` và `"*://gemini.google.com/*"` trong `host_permissions` (tuyệt đối không thu hẹp lại thành `"https://*.google.com/*"`).
   - `collectGeminiCookies()` PHẢI gọi `chrome.cookies.getAll({ url: "https://gemini.google.com/app" })` và `performSync()` kiểm tra `ck.hasSid` để cảnh báo rõ ràng nếu Chrome chưa tải lại quyền mới.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_102_cookie_sync_extension_requests_wildcard_scheme_for_non_secure_google_cookies`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_102_cookie_sync_extension_requests_wildcard_scheme_for_non_secure_google_cookies`
 
 
 ### BUG-103: Proxy trả HTTP `200 OK` rỗng sau đúng `900s` (5 lượt mất 75 phút), mất kết quả khi JSON bị dính tiền tố cắt cụt (`S92227`, `S92108`) & lỗi giả `not_verbatim` do bullet `▪️` (`S92287`)
@@ -1647,8 +1643,8 @@
   - `extract_checks.py`: `_clean_index_token` bóc toàn bộ ký tự phi chữ-số ở hai đầu token khi lập/tra `all_tok_index` (vẫn giữ nguyên xác minh nguyên văn từng ký tự & ranh giới từ chặt của `BUG-095`/`BUG-096`).
   - `prompts/abstract.md`: nhắc ước lượng nhanh độ dài, không sa đà đếm lặp nhiều vòng trong pha Thinking (giữ nguyên toàn bộ bất biến `BUG-053`/`055`/`058`/`087`).
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_103_truncated_prefix_json_recovery_empty_reply_clean_failover_and_proxy_contract`
-  - `tests/test_regressions_054_plus.py::test_bug_103_check_extract_bullet_prefixed_unit_excerpt_glued_before_emoji_unit`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_103_truncated_prefix_json_recovery_empty_reply_clean_failover_and_proxy_contract`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_103_check_extract_bullet_prefixed_unit_excerpt_glued_before_emoji_unit`
   - `work/gemini-web-proxy/src/internal/modules/providers/gemini_service_test.go::TestParseResponseRejectsEmptyCandidateTextAfterThinkingFrames`
   - `work/gemini-web-proxy/src/internal/modules/openai/openai_unavailable_test.go::TestOpenAIRequestErrorEmptyResponseIs502`
 
@@ -1664,7 +1660,7 @@
     - Ngay khi mọi tài khoản model chính đều đang bận (`in_flight > 0`) hoặc đang hạ nhiệt 429, lập tức phân phối luồng sang tài khoản dự phòng đang rảnh (`:4983`, `:4984`) với model dự phòng khả dụng tốt nhất (`gemini-everyday-help`) kèm đúng `reasoning_effort_by_model` (`high`, `BUG-094`) — giữ trọn **4/4 luồng song song** và cô lập `in_flight <= 1`/tài khoản.
     - Giữ nguyên `pin_url` + `pin_model` khi xác nhận `missing_reasoning`, tôn trọng `model_override` (chỉ 1 model trong `models_chain`), và bảo toàn toàn bộ hợp đồng `BUG-091`, `BUG-092`, `BUG-093`, `BUG-094`, `BUG-097`, `BUG-100`, `BUG-103`.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_104_partial_fallback_accounts_keep_full_parallel_concurrency_while_primary_busy`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_104_partial_fallback_accounts_keep_full_parallel_concurrency_while_primary_busy`
 
 
 ### BUG-105: Máy khác bấm cập nhật từ GitHub không nhận được thư mục `work/gemini-web-proxy/` (với `GEMINI_COOKIES=` để trống trong `proxy*.env`)
@@ -1681,8 +1677,8 @@
   - `day_cap_nhat.bat` tự chạy `push_helper.py sync-proxy-template` (xóa sạch cookie trước khi ghi sang `tools/gemini-web-proxy/`) và cả `push_helper.py check-staged` lẫn `verify_guard.py` đều chặn cứng nếu phát hiện bất kỳ cookie/token Google, thư mục `cookies*` hay `src/.git` nào trong `tools/gemini-web-proxy/`.
   - `start_proxy.bat` và `khoi_dong_all.bat` kiểm tra qua `:env_has_cookie_or_session` (dùng PowerShell `ReadAllLines`, không vướng giới hạn 254 byte của `findstr` trên cookie 3KB) để tự bỏ qua gọn các file `proxy2..4.env` đang để trống `GEMINI_COOKIES=`.
 - **Test hồi quy**:
-  - `tests/test_regressions_054_plus.py::test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves_user_cookies`
-  - `tests/test_regressions_054_plus.py::test_bug_105_push_helper_sanitizes_and_blocks_cookie_leaks_and_repo_template_contract`
+  - `tests/regressions/test_updater_scripts.py::test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves_user_cookies`
+  - `tests/regressions/test_updater_scripts.py::test_bug_105_push_helper_sanitizes_and_blocks_cookie_leaks_and_repo_template_contract`
 
 
 ### BUG-106: Lỗi tạm thời (HTTP 504 treo stream / timeout / 5xx) trên model chính tự trượt sớm sang `fallback_models` (`gemini-everyday-help`) dù cả 4 tài khoản vẫn khỏe model chính
@@ -1695,10 +1691,45 @@
   - Khi `fallback_on_transient_errors=False`, lỗi tạm thời hết số lần thử (`HTTP 504`/timeout/`502`/`500`/`429`/phản hồi rỗng/JSON lỗi/từ chối) PHẢI dừng sớm (`break`) và ném `LLMError` tạm thời (để `BatchManager` với `retry_until_draft: true` chạy lại bằng đúng model chính ở vòng sau), **tuyệt đối không** gọi `fallback_models` trên các tài khoản vẫn khỏe model chính.
   - Ngược lại, mọi cơ chế dự phòng cho lỗi model không khả dụng thực sự (`downgrade` với `strict_model=True`, `missing_reasoning` với `require_reasoning=True`, `unsupported_model` HTTP 400 — đi qua `should_failover_endpoint = True`) và lập lịch song song 4/4 luồng với các tài khoản đã bị cách ly model chính (`BUG-104`) PHẢI tiếp tục hoạt động 100% khi `fallback_on_transient_errors=False`.
 - **Test hồi quy**:
-  - `tests/test_openai_compat.py::test_bug_106_fallback_on_transient_errors_false_keeps_primary_on_timeout_but_allows_downgrade_and_no_thinking`
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_106_fallback_on_transient_errors_false_keeps_primary_on_timeout_but_allows_downgrade_and_no_thinking`
 
 
+### BUG-107: Chuẩn hóa 3 nhóm xử lý thông tin/quan điểm nhạy cảm, gây tranh cãi và khoanh chặt phạm vi giọng phê phán ngôi thứ ba chỉ cho nội dung nhắm trực tiếp vào Đảng Cộng sản Việt Nam & Nhà nước Việt Nam
+- **Ngày**: 2026-11-28
+- **File / Symbol**: `prompts/system.md`, `prompts/abstract.md` (cả 2 nhánh thường & `compress_only`), `prompts/judge.md`, `prompts/distill_rules.md`, `prompts/styles/{chinh-luan,bao-chi,sinh-hoat}.md`, `src/tomtat/prompts.py` (`ABSTRACT_SCHEMA`, `JUDGE_SCHEMA`), `.agents/skills/tomtat-batch/SKILL.md`, `AGENTS.md`, `README.md`
+- **Nhu cầu / Nguyên nhân gốc**:
+  - Sau `BUG-087`, các prompt/skill đã khóa đủ 4 quy tắc phê phán ở ngôi thứ ba cho nội dung phản động/xuyên tạc, nhưng chưa vẽ ranh giới rõ ràng giữa (a) quan điểm độc hại, xuyên tạc nhắm **trực tiếp vào Đảng Cộng sản Việt Nam và Nhà nước Việt Nam** với (b) quan điểm độc hại, gây tranh cãi, nhạy cảm hướng về **các đối tượng khác không phải Việt Nam** (chính phủ/đảng phái/chính trị gia/tổ chức/vấn đề quốc tế nước ngoài). Nếu không khoanh phạm vi, AI dễ áp nhầm cụm dẫn phê phán gay gắt (`"xuyên tạc rằng"`, `"quy chụp"`, `"phản động"`...) lên văn bản nhạy cảm về các quốc gia/đối tượng ngoài Việt Nam thay vì trình bày trung lập, thận trọng.
+- **Bất biến cần bảo vệ (DO NOT break)**:
+  - Mọi tầng hướng dẫn/prompt/schema/skill/judge/distill (`prompts/{system,abstract,judge,distill_rules}.md`, `prompts/styles/{chinh-luan,bao-chi,sinh-hoat}.md`, `src/tomtat/prompts.py`, `.agents/skills/tomtat-batch/SKILL.md`, `AGENTS.md`) PHẢI phân biệt chặt **3 nhóm**:
+    1. **Nhận định, cáo buộc chưa được kiểm chứng chính thức hoặc nghi ngờ là tin giả, VÀ quan điểm độc hại, gây tranh cãi, nhạy cảm hướng về các đối tượng khác KHÔNG phải Việt Nam**: **CHỈ** trình bày **trung lập, thận trọng**, gắn rõ nguồn/chủ thể phát ngôn ở ngôi thứ ba; TUYỆT ĐỐI không áp dụng giọng/cụm dẫn phê phán gay gắt kiểu phản động lên đối tượng ngoài Việt Nam.
+    2. **Quan điểm đấu tranh phù hợp với chủ trương của Đảng Cộng sản Việt Nam và Nhà nước Việt Nam**: **GIỮ NGUYÊN** lập trường, sắc thái và mạch phản bác, **KHÔNG chuyển thành trung lập** (nếu bản nháp của AI bị trung lập hóa thì bắt buộc sửa lại).
+    3. **Quan điểm độc hại, trong đó có các quan điểm xuyên tạc của các thế lực thù địch, phản động nhắm TRỰC TIẾP vào Đảng Cộng sản Việt Nam và Nhà nước Việt Nam**: **CHỈ** nhóm này mới trình bày phê phán và dẫn lại ở ngôi thứ ba, đồng thời giữ nguyên 100% 4 quy tắc `BUG-087` (kiểm tra trước khi viết; dẫn ngôi thứ ba xuyên suốt mọi câu/vế liệt kê không "tuột" chủ ngữ dẫn + động từ/cụm dẫn phê phán + ngoặc kép cụm từ quy chụp; không bịa thêm luận điểm phản bác ngoài văn bản gốc để giữ `BARTScore`/`G-Eval`/`B/T <= 70%`; tự rà soát `self-check` từng câu độc lập).
+  - Bảo toàn 100% bất biến doc-first `LCP < 250` (`BUG-059`) ở cả 2 nhánh của `prompts/abstract.md` và `prompts/judge.md`, cùng toàn bộ kiểm tra của `BUG-075`, `BUG-085`, `BUG-087`.
+- **Test hồi quy**:
+  - `tests/regressions/test_pipeline_checks.py::test_bug_107_sensitive_controversial_three_groups_and_vietnam_direct_scope_contract`
+  - `tests/regressions/test_pipeline_checks.py::test_bug_087_reactionary_content_guidelines_in_prompts_skills_and_doc_first_lcp`
 
 
+### BUG-108: `push_helper.py check-staged` chặn nhầm thao tác XÓA (`D`) file rác upstream/file cấm cũ khi đẩy lên GitHub
+- **Ngày**: 2026-11-28
+- **File / Symbol**: `.agents/push_helper.py` (`check_staged`)
+- **Triệu chứng**: Khi chạy `day_cap_nhat.bat` (hoặc `push_helper.py check-staged`) để đẩy đợt dọn 26 file rác upstream (`tools/gemini-web-proxy/src/{assets,examples,docs,.github,README.md,taskfile.yml,.air.toml}` — trạng thái `D` đã xóa khỏi repo), `check-staged` báo `[CANH BAO BAO MAT]` và chặn không cho commit/push.
+- **Nguyên nhân gốc**: `check_staged()` duyệt `for path in get_staged_files(root)` (bao gồm cả trạng thái `D` — file bị xóa khỏi Git) để gọi `is_forbidden_staged_path(path)`, dù chỉ dùng `staged_acmr` ở nhánh đọc nội dung `proxy*.env`.
+- **Bất biến cần bảo vệ (DO NOT break)**:
+  - `check_staged()` PHẢI chỉ kiểm tra các đường dẫn còn tồn tại trong commit mới (`--diff-filter=ACMRT`: Added, Copied, Modified, Renamed, Typechanged) cho cả `is_forbidden_staged_path(path)` lẫn kiểm tra rò rỉ cookie `proxy*.env`.
+  - Thao tác XÓA (`D`) file rác/file cấm cũ khỏi Git PHẢI luôn được cho qua, trong khi mọi hành vi thêm/sửa/đổi tên (`ACMRT`) đường dẫn bị cấm hoặc lộ cookie trong `proxy*.env` vẫn phải bị chặn tuyệt đối.
+- **Test hồi quy**:
+  - `tests/regressions/test_updater_scripts.py::test_bug_108_push_helper_check_staged_allows_deleting_forbidden_paths_but_blocks_acmr`
+---
 
+## Mẫu Ghi Lỗi Mới (Copy khi fix bug mới)
 
+```markdown
+### BUG-XXX: <Tên lỗi ngắn gọn>
+- **Ngày**: YYYY-MM-DD
+- **File / Symbol**: `src/tomtat/...` (`ten_ham`)
+- **Triệu chứng**: Mô tả lỗi quan sát thấy.
+- **Nguyên nhân gốc**: Giải thích tại sao xảy ra ở tầng logic/dữ liệu.
+- **Bất biến cần bảo vệ (DO NOT break)**: Điều kiện tuyệt đối không được phá vỡ về sau.
+- **Test hồi quy**: `tests/regressions/test_<domain>.py::test_bug_xxx_...`
+```

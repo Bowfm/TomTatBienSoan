@@ -120,13 +120,13 @@ def test_check_update_endpoints(tmp_path, monkeypatch):
 
 
 def test_phase1_quick_wins_refactor():
-    from tomtat.suspicious import check_suspicious_document as susp_direct, BANK_KEYWORDS, VI_STOPWORDS
+    from tomtat.checks.suspicious import check_suspicious_document as susp_direct, BANK_KEYWORDS, VI_STOPWORDS
     from tomtat.checks import check_suspicious_document as susp_reexport
     assert susp_direct is susp_reexport
     assert isinstance(BANK_KEYWORDS, set)
     assert isinstance(VI_STOPWORDS, set)
 
-    from tomtat.web.batch import BatchManager as BatchManagerDirect
+    from tomtat.services.batch_service import BatchManager as BatchManagerDirect
     from tomtat.web import BatchManager as BatchManagerWeb
     from tomtat.web.app import BatchManager as BatchManagerApp
     assert BatchManagerDirect is BatchManagerWeb

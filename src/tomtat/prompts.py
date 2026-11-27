@@ -118,8 +118,11 @@ ABSTRACT_SCHEMA = {
             "type": "string",
             "description": (
                 "Ghi chú ngắn về cách biên soạn hoặc cách đã sửa lỗi "
-                "(nếu văn bản gốc có nội dung phản động/xuyên tạc/chống phá chế độ, ghi rõ đã dẫn ngôi thứ ba "
-                "mang sắc thái phê phán, đặt ngoặc kép cụm từ quy chụp và tự rà soát từng câu độc lập)."
+                "(nếu văn bản có quan điểm nhạy cảm/gây tranh cãi: nêu rõ thuộc nhóm trung lập thận trọng "
+                "cho cáo buộc chưa kiểm chứng hoặc đối tượng không phải Việt Nam, giữ nguyên lập trường đấu tranh "
+                "phù hợp chủ trương của Đảng, hay nhóm phản động/xuyên tạc nhắm trực tiếp vào Đảng Cộng sản Việt Nam "
+                "và Nhà nước Việt Nam — chỉ nhóm này mới dẫn ngôi thứ ba mang sắc thái phê phán, đặt ngoặc kép cụm từ "
+                "quy chụp và tự rà soát từng câu độc lập)."
             ),
         },
     },
@@ -135,8 +138,11 @@ JUDGE_SCHEMA = {
             "description": (
                 "Phải phân tích và liệt kê TRƯỚC mọi vấn đề cụ thể phát hiện được "
                 "(bịa ý/suy diễn hoặc tự bịa luận điểm phản bác ngoài nguồn, sai hoặc làm tròn số liệu, "
-                "đổi dấu phẩy thập phân, đổi lập trường — gồm trung lập hóa quá mức, 'tuột' chủ ngữ dẫn "
-                "hoặc thiếu ngoặc kép cụm từ quy chụp với nội dung phản động/xuyên tạc, lẫn phát ngôn với sự kiện, "
+                "đổi dấu phẩy thập phân, đổi lập trường — gồm trung lập hóa quan điểm đấu tranh phù hợp chủ trương của Đảng; "
+                "áp nhầm giọng phê phán gay gắt thay vì trung lập, thận trọng cho cáo buộc chưa kiểm chứng/tin giả hoặc "
+                "quan điểm độc hại/nhạy cảm hướng về đối tượng khác không phải Việt Nam; hoặc trung lập hóa quá mức, "
+                "'tuột' chủ ngữ dẫn, thiếu ngoặc kép cụm từ quy chụp với nội dung phản động/xuyên tạc nhắm trực tiếp vào "
+                "Đảng Cộng sản Việt Nam và Nhà nước Việt Nam — lẫn phát ngôn với sự kiện, "
                 "bỏ sót ý chính/query, lỗi mạch văn hoặc sai quy tắc phong cách). "
                 "Mỗi mục ghi rõ `[Tiêu chí] chỗ sai -> cách sửa ngắn gọn`; trả về [] nếu hoàn hảo."
             ),

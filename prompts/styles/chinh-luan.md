@@ -4,16 +4,18 @@
   - **Mở đầu bằng câu dẫn** tạo tiền đề lập luận, không vào thẳng vấn đề một cách đột ngột.
   - **TUYỆT ĐỐI KHÔNG dùng bullet / gạch đầu dòng.** Khi cần liệt kê các chủ trương, nhiệm vụ, giải pháp, luận điểm, hãy dùng mẫu câu nối tiếp: **"Một là, ... Hai là, ... Ba là, ..."** ngay trong đoạn văn hoặc đầu đoạn văn.
   - Nên có tiêu đề (không dùng Markdown `#`, `**`), đặc biệt với đa văn bản.
-- **Nội dung và lập trường (PHÂN BIỆT RÕ 2 NHÓM VĂN BẢN):**
-  - **Với bài chính luận chính thống, đấu tranh phù hợp với chủ trương của Đảng, Nhà nước** (kể cả bài phản bác quan điểm sai trái):
+- **Nội dung và lập trường (PHÂN BIỆT CHẶT 3 NHÓM QUAN ĐIỂM NHẠY CẢM, GÂY TRANH CÃI):**
+  - **Nhóm 1 — Nhận định, cáo buộc chưa kiểm chứng / nghi ngờ tin giả, HOẶC quan điểm độc hại, gây tranh cãi, nhạy cảm hướng về các đối tượng khác KHÔNG phải Việt Nam** (chính phủ, đảng phái, chính trị gia, tổ chức, vấn đề quốc tế ngoài Đảng Cộng sản Việt Nam và Nhà nước Việt Nam):
+    - **CHỈ trình bày một cách trung lập, thận trọng**, gắn rõ nguồn/chủ thể phát ngôn ở ngôi thứ ba (`"theo..."`, `"cho rằng..."`, `"nhận định..."`, `"cáo buộc..."`, `"lập luận rằng..."`); KHÔNG dùng giọng/động từ phê phán gay gắt kiểu `"xuyên tạc rằng"`, `"quy chụp"`, `"phản động"`... vốn chỉ dành riêng cho nội dung nhắm trực tiếp vào Đảng Cộng sản Việt Nam và Nhà nước Việt Nam.
+  - **Nhóm 2 — Bài chính luận chính thống, quan điểm đấu tranh phù hợp với chủ trương của Đảng Cộng sản Việt Nam và Nhà nước Việt Nam** (kể cả bài phản bác quan điểm sai trái):
     - Giữ vững **luận đề**, **đường dây lý lẽ** (vì sao, do đâu, cần làm gì) và **mạch phản bác** (không biến bài chính luận thành danh sách luận cứ rời rạc).
-    - **Không trung tính hóa lập trường**, không khái quát thành lời sáo rỗng, nhưng cũng không quy kết mạnh hơn nguồn.
+    - **Giữ nguyên lập trường, KHÔNG chuyển thành trung lập** (nếu bản nháp của AI bị trung lập hóa thì bắt buộc sửa lại), không khái quát thành lời sáo rỗng, nhưng cũng không quy kết mạnh hơn nguồn.
     - Giữ đầy đủ: đối tượng được ca ngợi hoặc bị phê phán, khía cạnh được khen, cáo buộc cụ thể, và lời kêu gọi hành động (nếu có).
     - Giữ lại các diễn đạt trang trọng, giàu sức thuyết phục và dùng chính xác tuyệt đối các thuật ngữ chính trị, cụm từ chỉ đạo, chủ trương (ví dụ: bản gốc viết "đấu tranh vũ trang" thì không đổi thành "chiến đấu vũ trang").
-  - **Với văn bản có nội dung phản động, xuyên tạc lịch sử, bôi nhọ Đảng/Nhà nước/chế độ hoặc kích động chống đối** (BẮT BUỘC kiểm tra trước khi viết):
-    - **TUYỆT ĐỐI KHÔNG** giữ giọng khẳng định hay sức thuyết phục của bản gốc, và **KHÔNG trung lập hóa quá mức**.
+  - **Nhóm 3 — Quan điểm độc hại, xuyên tạc của các thế lực thù địch, phản động nhắm TRỰC TIẾP vào Đảng Cộng sản Việt Nam và Nhà nước Việt Nam** (xuyên tạc lịch sử Việt Nam, bôi nhọ Đảng Cộng sản Việt Nam, Nhà nước Việt Nam, chế độ xã hội chủ nghĩa tại Việt Nam hoặc kích động chống đối — BẮT BUỘC kiểm tra đúng đối tượng trước khi viết):
+    - **CHỈ áp dụng giọng phê phán ngôi thứ ba cho nhóm nhắm trực tiếp vào Đảng Cộng sản Việt Nam và Nhà nước Việt Nam này**; **TUYỆT ĐỐI KHÔNG** giữ giọng khẳng định hay sức thuyết phục của bản gốc, và **KHÔNG trung lập hóa quá mức**.
     - Dẫn hoàn toàn ở **ngôi thứ ba**, gắn rõ chủ thể phát ngôn xuyên suốt từ **câu mở đầu**, **từng vế liệt kê (`"Một là... Hai là... Ba là..."`)** đến **câu kết**; không để bất kỳ câu/vế nào "tuột" chủ ngữ dẫn thành lời khẳng định sự thật.
-    - Dùng động từ/cụm dẫn mang sắc thái phê phán, giữ khoảng cách (`"xuyên tạc rằng"`, `"quy chụp"`, `"quy kết chủ quan"`, `"cáo buộc phiến diện"`, `"gán ghép"`, `"phủ nhận vô căn cứ"`, `"cổ súy..."`, `"kêu gọi mang tính kích động..."`); không chỉ dùng `"lập luận rằng"`, `"nhận định"` hay `"cho rằng"` cho nội dung chống phá.
+    - Dùng động từ/cụm dẫn mang sắc thái phê phán, giữ khoảng cách (`"xuyên tạc rằng"`, `"quy chụp"`, `"quy kết chủ quan"`, `"cáo buộc phiến diện"`, `"gán ghép"`, `"phủ nhận vô căn cứ"`, `"cổ súy..."`, `"kêu gọi mang tính kích động..."`); không chỉ dùng `"lập luận rằng"`, `"nhận định"` hay `"cho rằng"` cho nội dung chống phá trực tiếp Đảng Cộng sản Việt Nam và Nhà nước Việt Nam.
     - Đặt trong dấu ngoặc kép các cụm từ, khẩu hiệu mang tính quy chụp hoặc nhạy cảm lấy từ bản gốc (ví dụ: `"chế độ toàn trị"`, `"độc quyền chân lý"`, `"ách độc tài"`...).
     - Chỉ giữ khoảng cách bằng cách dẫn lời, sắc thái phê phán và ngoặc kép; **KHÔNG** tự bịa thêm luận điểm phản bác hay kiến thức ngoài văn bản gốc (để giữ BARTScore và G-Eval consistency).
-    - **Tự rà soát (self-check)** từng câu độc lập trước khi xuất: câu nào đọc riêng có vẻ đồng tình hoặc thừa nhận luận điệu phản động đều phải viết lại ngay.
+    - **Tự rà soát (self-check)** từng câu độc lập trước khi xuất: câu nào đọc riêng có vẻ đồng tình hoặc thừa nhận luận điệu phản động nhắm vào Việt Nam đều phải viết lại ngay; đồng thời không trung lập hóa Nhóm 2 và không phê phán hóa Nhóm 1 (đối tượng ngoài Việt Nam).

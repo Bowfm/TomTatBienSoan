@@ -209,7 +209,6 @@ abstract:
   ratio_limit: 0.70           # quy tắc 70%: B/T <= 0,70 (bản biên soạn bắt buộc ngắn hơn bản trích chọn)
   short_target_low: 0.48      # nhắm B/T trong [0,48; 0,60] để có biên độ an toàn xa trần cứng 0,70 ngay từ lần đầu
   short_target_high: 0.60
-  long_target_factor: 1.55    # không còn dùng (giữ lại để tương thích cấu hình cũ)
   allow_longer_below_words: 0 # 0 = luôn bắt buộc ngắn hơn bản trích chọn (B/T <= 70%)
   too_short_warn: 0.40        # B/T < 0,40 -> cảnh báo quá ngắn
   max_attempts: 2             # số lần gọi AI tối đa cho bước biên soạn (giảm từ 3 xuống 2 để tiết kiệm RPD)

@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 from docx import Document
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parents[1].resolve()
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+_REPO_ROOT = _TESTS_DIR.parent.resolve()
 
 
 @pytest.fixture(autouse=True)

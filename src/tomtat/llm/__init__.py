@@ -1,19 +1,14 @@
 """Package llm — LLM client abstraction layer.
 
-Re-exports tất cả symbol public để các module cũ import từ `tomtat.llm` vẫn hoạt động.
+Re-exports tất cả symbol public để mọi caller import từ `tomtat.llm` hoạt động thống nhất.
 """
 from .base import (
     BaseClient,
-    DEFAULT_MIN_INTERVAL_S,
-    DEFAULT_RPD_LIMITS,
-    DEFAULT_RPM_LIMITS,
-    DEFAULT_TIMEOUT_S,
     LLMAllModelsOutageError,
     LLMAntiSweepError,
     LLMCancelledError,
     LLMError,
     LLMResult,
-    _get_quota_cycle_date,
     _is_503_overload_error,
     _parse_json,
     _redact,
@@ -25,22 +20,29 @@ from .base import (
     get_active_model_override,
     get_configured_models,
     get_provider_summary,
-    get_model_min_interval_s,
-    get_model_rpd_per_key,
-    get_model_rpm_per_key,
-    get_model_timeout_s,
-    get_key_rpd_details,
-    get_rpd_status,
     is_transient,
-    lock_quota_on_disk,
     normalize_model_override,
     sleep_with_cancel,
-    unlock_quota_on_disk,
     write_log,
 )
 from .gemini import GeminiClient
 from .mock import MockClient
 from .openai_compat import OpenAICompatClient, probe_openai_compat
+from .quota import (
+    DEFAULT_MIN_INTERVAL_S,
+    DEFAULT_RPD_LIMITS,
+    DEFAULT_RPM_LIMITS,
+    DEFAULT_TIMEOUT_S,
+    _get_quota_cycle_date,
+    get_key_rpd_details,
+    get_model_min_interval_s,
+    get_model_rpd_per_key,
+    get_model_rpm_per_key,
+    get_model_timeout_s,
+    get_rpd_status,
+    lock_quota_on_disk,
+    unlock_quota_on_disk,
+)
 
 __all__ = [
     "BaseClient",

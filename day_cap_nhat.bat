@@ -149,15 +149,14 @@ for %%P in (
     .github_repo_url
     requirements.txt
     api_keys.example.txt
-    HUONG_DAN_CAI_DAT_NHANH.txt
     AGENTS.md
     README.md
     prompts
+    scripts
     src
     tools
     tests
     docs
-    skill_ref
     samples
     .agents
     .github

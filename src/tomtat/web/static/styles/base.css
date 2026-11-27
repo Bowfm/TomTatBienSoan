@@ -1,0 +1,30 @@
+:root {
+  --bg: #f4f6f9;
+  --card: #ffffff;
+  --border: #d8dee9;
+  --text: #1e293b;
+  --muted: #64748b;
+  --primary: #1d4ed8;
+  --primary-hover: #1e40af;
+  --err-bg: #fef2f2;
+  --err-fg: #b91c1c;
+  --warn-bg: #fffbeb;
+  --warn-fg: #b45309;
+  --ok-bg: #ecfdf5;
+  --ok-fg: #047857;
+  --hi-bg: #fef9c3;
+  --hi-border: #eab308;
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: "Segoe UI", Tahoma, sans-serif;
+  font-size: 14px;
+  color: var(--text);
+  background: var(--bg);
+}
+.hidden { display: none !important; }
+.muted { color: var(--muted); font-size: 12.5px; }
+.small-mt { margin-top: 6px; }
+

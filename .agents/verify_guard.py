@@ -19,14 +19,19 @@ IMPORT_RE = re.compile(
     r"import\s+\{([^}]+)\}\s+from\s+['\"](\.[^'\"]+)['\"]\s*;",
     re.MULTILINE,
 )
+REEXPORT_RE = re.compile(
+    r"export\s+\{([^}]+)\}\s+from\s+['\"](\.[^'\"]+)['\"]\s*;",
+    re.MULTILINE,
+)
 EXPORT_RE = re.compile(
     r"export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
 )
+CSS_IMPORT_RE = re.compile(r"@import\s+url\(['\"](\.[^'\"]+)['\"]\)\s*;")
 
 
 def check_python_compile() -> list[str]:
     errors: list[str] = []
-    for base in (ROOT / "src", ROOT / "tests", ROOT / ".agents"):
+    for base in (ROOT / "src", ROOT / "tests", ROOT / "scripts", ROOT / ".agents"):
         if not base.exists():
             continue
         for py_file in sorted(base.rglob("*.py")):
@@ -93,27 +98,43 @@ def check_frontend_js() -> list[str]:
     exports_by_file: dict[Path, set[str]] = {}
     for js_file in js_files:
         text = js_file.read_text(encoding="utf-8")
-        exports_by_file[js_file.resolve()] = set(EXPORT_RE.findall(text))
-
-    for js_file in js_files:
-        text = js_file.read_text(encoding="utf-8")
-        for names_raw, rel_target in IMPORT_RE.findall(text):
-            target = (js_file.parent / rel_target).resolve()
-            if not target.exists():
-                errors.append(
-                    f"Broken JS import in {js_file.relative_to(ROOT)}: '{rel_target}' does not exist"
-                )
-                continue
-            target_exports = exports_by_file.get(target, set())
+        syms = set(EXPORT_RE.findall(text))
+        for names_raw, _rel_target in REEXPORT_RE.findall(text):
             for item in names_raw.split(","):
                 item = item.strip()
                 if not item:
                     continue
-                orig_name = item.split(" as ")[0].strip()
-                if orig_name not in target_exports:
+                parts = item.split(" as ")
+                syms.add(parts[-1].strip())
+        exports_by_file[js_file.resolve()] = syms
+
+    for js_file in js_files:
+        text = js_file.read_text(encoding="utf-8")
+        for kind_lbl, pat in (("import", IMPORT_RE), ("re-export", REEXPORT_RE)):
+            for names_raw, rel_target in pat.findall(text):
+                target = (js_file.parent / rel_target).resolve()
+                if not target.exists():
                     errors.append(
-                        f"Missing JS export '{orig_name}' imported by {js_file.relative_to(ROOT)} from '{rel_target}'"
+                        f"Broken JS {kind_lbl} in {js_file.relative_to(ROOT)}: '{rel_target}' does not exist"
                     )
+                    continue
+                target_exports = exports_by_file.get(target, set())
+                for item in names_raw.split(","):
+                    item = item.strip()
+                    if not item:
+                        continue
+                    orig_name = item.split(" as ")[0].strip()
+                    if orig_name not in target_exports:
+                        errors.append(
+                            f"Missing JS export '{orig_name}' ({kind_lbl}) in {js_file.relative_to(ROOT)} from '{rel_target}'"
+                        )
+
+    app_css = static_dir / "app.css"
+    if app_css.exists():
+        css_txt = app_css.read_text(encoding="utf-8")
+        for rel_css in CSS_IMPORT_RE.findall(css_txt):
+            if not (app_css.parent / rel_css).resolve().exists():
+                errors.append(f"app.css references missing stylesheet '{rel_css}'")
 
     index_html = ROOT / "src" / "tomtat" / "web" / "templates" / "index.html"
     if index_html.exists():
@@ -127,9 +148,12 @@ def check_frontend_js() -> list[str]:
 
 def check_guard_files() -> list[str]:
     errors: list[str] = []
-    for rel in ("docs/KNOWN_BUGS.md", "tests/test_regressions.py", "AGENTS.md"):
+    for rel in ("docs/KNOWN_BUGS.md", "AGENTS.md"):
         if not (ROOT / rel).exists():
             errors.append(f"Missing required regression-guard file: {rel}")
+    reg_dir = ROOT / "tests" / "regressions"
+    if not reg_dir.is_dir() or not list(reg_dir.glob("test_*.py")):
+        errors.append("Missing required regression test suite directory: tests/regressions/test_*.py")
     return errors
 
 
@@ -160,6 +184,10 @@ def check_proxy_templates() -> list[str]:
 
     if (tpl_dir / "src" / ".git").exists():
         errors.append("Forbidden nested .git directory inside tools/gemini-web-proxy/src")
+
+    for bloat in ("assets", "examples", "docs", ".github", "README.md", "taskfile.yml", ".air.toml"):
+        if (tpl_dir / "src" / bloat).exists():
+            errors.append(f"Forbidden upstream bloat inside tools/gemini-web-proxy/src/{bloat}")
 
     for p in sorted(tpl_dir.rglob("*")):
         if p.name.lower() in {"pushed-session.json", ".template_sync_state.json", ".env"}:

@@ -4,19 +4,11 @@ from __future__ import annotations
 from flask import Blueprint, current_app, jsonify, request
 
 from ...docx_io import DocxError
-from ...services.file_service import FileService
 from ...state import DONE_STATUSES
 from ...textutil import nfc
+from ._helpers import get_cfg as _cfg, get_file_service as _service
 
 bp = Blueprint("review", __name__)
-
-
-def _cfg():
-    return current_app.config["TOMTAT_CFG"]
-
-
-def _service() -> FileService:
-    return FileService(_cfg())
 
 
 def _check_not_running(stem: str) -> str | None:

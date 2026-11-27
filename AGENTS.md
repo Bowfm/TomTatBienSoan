@@ -4,13 +4,13 @@ Mọi phiên làm việc, sửa lỗi (debug), hoặc nâng cấp trong repo `d:
 
 ## 1. Tài liệu & Bộ kiểm tra Bắt buộc
 - **Sổ lỗi & Invariant**: [docs/KNOWN_BUGS.md](docs/KNOWN_BUGS.md) — **Bắt buộc đọc** các mục liên quan trước khi sửa code ở module tương ứng.
-- **Bộ test hồi quy chuyên biệt**: [tests/test_regressions.py](tests/test_regressions.py) (cùng với `tests/test_*.py`).
-- **Script kiểm tra nhanh**: `.agents/verify_guard.py` (kiểm tra cú pháp Python, ES module imports/syntax JS, `config.yaml`, tham chiếu tĩnh HTML).
+- **Bộ test hồi quy chuyên biệt**: [tests/regressions/](tests/regressions/) (chia theo miền: `test_llm_gemini.py`, `test_llm_openai_compat.py`, `test_pipeline_checks.py`, `test_services_web.py`, `test_memory_suspicious.py`, `test_updater_scripts.py`, cùng với `tests/test_*.py`).
+- **Script kiểm tra nhanh**: `.agents/verify_guard.py` (kiểm tra cú pháp Python, ES module imports/syntax JS, CSS `@import`, `config.yaml`, tham chiếu tĩnh HTML, khuôn mẫu proxy).
 
 ## 2. Quy trình Bắt buộc Khi Fix Một Lỗi
 1. **Tìm nguyên nhân gốc (Root Cause) & Xác định Invariant**: Không vá triệu chứng tạm thời; phải xác định điều kiện bất biến cần giữ vĩnh viễn.
 2. **Viết Test Hồi Quy (Regression Test)**:
-   - Thêm test tái hiện đúng điều kiện gây lỗi vào `tests/test_regressions.py` (hoặc file test module tương ứng nếu phù hợp).
+   - Thêm test tái hiện đúng điều kiện gây lỗi vào file đúng miền trong `tests/regressions/` (hoặc file test module tương ứng nếu phù hợp).
    - Nếu lỗi nằm ở tầng config (`config.yaml`), batch (`.bat`), HTML/JS (`web/static`), hoặc `updater.py`, phải viết test hợp đồng / cú pháp / mô phỏng I/O thay vì bỏ qua test.
 3. **Cập nhật `docs/KNOWN_BUGS.md`**:
    - Ghi nhận mục `BUG-XXX` mới gồm: Ngày, File/Symbol, Triệu chứng, Nguyên nhân gốc, Bất biến cần bảo vệ (Invariant), và tên hàm test bảo vệ.
@@ -26,5 +26,5 @@ Mọi phiên làm việc, sửa lỗi (debug), hoặc nâng cấp trong repo `d:
 - `updater.py` không bao giờ báo có bản cập nhật mới khi commit local mới hơn `origin/main` (`_is_git_ancestor`), và ZIP update tuyệt đối bảo vệ `PROTECTED_ENTRIES` (`input`, `output`, `work`, `.venv`, `.env`, `api_keys.txt`).
 - `setup.bat` tránh bọc khối lệnh chứa biến đường dẫn trong `if (...)` dễ văng `cmd.exe` khi gặp dấu ngoặc; `khoi_dong.bat` không chặn khởi động bằng auto-update đồng bộ.
 - `B/T <= 70%` (`abstract.ratio_limit = 0.70`, `allow_longer_below_words = 0`) luôn là bất biến ở tầng kiểm tra độ dài biên soạn.
-- Quy trình và prompt biên soạn/chấm điểm/skill (`prompts/{system,abstract,judge,distill_rules}.md`, `prompts/styles/{chinh-luan,bao-chi,sinh-hoat}.md`, `.agents/skills/tomtat-batch/SKILL.md`, `skill_ref/tom-tat-bien-soan/`) luôn giữ đủ 4 quy tắc xử lý văn bản có nội dung phản động, xuyên tạc, chống phá chế độ (BUG-087): kiểm tra trước khi viết; tách bạch và phê phán ở ngôi thứ ba xuyên suốt mọi câu/vế liệt kê + đặt cụm từ quy chụp trong ngoặc kép; không bịa luận điểm phản bác ngoài văn bản gốc để giữ BARTScore/G-Eval và `B/T <= 70%`; tự rà soát (self-check) từng câu độc lập trước khi xuất.
+- Quy trình và prompt biên soạn/chấm điểm/skill (`prompts/{system,abstract,judge,distill_rules}.md`, `prompts/styles/{chinh-luan,bao-chi,sinh-hoat}.md`, `.agents/skills/tomtat-batch/SKILL.md`) luôn phân biệt chặt 3 nhóm thông tin/quan điểm nhạy cảm, gây tranh cãi (BUG-087, BUG-107): (1) nhận định/cáo buộc chưa kiểm chứng, nghi tin giả **và** quan điểm độc hại, gây tranh cãi, nhạy cảm hướng về các đối tượng khác **không phải Việt Nam** chỉ trình bày **trung lập, thận trọng** (không dùng giọng phê phán gay gắt); (2) quan điểm đấu tranh phù hợp chủ trương của Đảng **giữ nguyên**, không chuyển thành trung lập (nếu AI trung lập hóa thì phải sửa lại); (3) **CHỈ** các quan điểm độc hại, xuyên tạc của thế lực thù địch, phản động nhắm **trực tiếp vào Đảng Cộng sản Việt Nam và Nhà nước Việt Nam** mới trình bày phê phán và dẫn ở ngôi thứ ba đủ 4 quy tắc (kiểm tra trước khi viết; tách bạch và phê phán ở ngôi thứ ba xuyên suốt mọi câu/vế liệt kê + đặt cụm từ quy chụp trong ngoặc kép; không bịa luận điểm phản bác ngoài văn bản gốc để giữ BARTScore/G-Eval và `B/T <= 70%`; tự rà soát self-check từng câu độc lập trước khi xuất).
 - Xử lý song song tối đa `max_workers` (hiện là 3 trong `config.yaml` cho Google AI Studio Free Tier, chặn ở cả config/UI/API/CLI); riêng chế độ Multi-Account Proxy (`llm.provider: openai_compat`) được mở rộng theo số tài khoản độc lập thực tế tới `min(endpoint_count, MAX_PROXY_WORKERS=8)` với cô lập `in_flight <= 1`/tài khoản (BUG-100); pacing `(key, model)` đặt chỗ dưới `_key_lock` đảm bảo `<= 60/min_interval_s < rpm_limit` RPM/key bất kể số luồng (BUG-014), kèm giãn nhịp cổng toàn cục chống `429 QPS` và mạch ngắt bão `503` tiết kiệm RPD (BUG-027).

@@ -12,24 +12,12 @@ from ...checks import resolve_suspicious_status
 from ...config import get_pool_scaling, load_config
 from ...docx_io import DocxError
 from ...llm import get_configured_models, get_provider_summary, get_rpd_status
-from ...services.file_service import FileService
+from ...services.client_service import make_client
 from ...state import STATUS_VI
 from ...textutil import nfc
-from ..batch import make_client
+from ._helpers import get_cfg as _cfg, get_file_service as _service, is_mock_mode as _mock
 
 bp = Blueprint("files", __name__)
-
-
-def _cfg():
-    return current_app.config["TOMTAT_CFG"]
-
-
-def _mock():
-    return current_app.config.get("TOMTAT_MOCK", False)
-
-
-def _service() -> FileService:
-    return FileService(_cfg())
 
 
 def _ensure_orphans_cleaned(svc: FileService, running_stems: list[str] | set[str]) -> None:

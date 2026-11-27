@@ -1,0 +1,75 @@
+"""Sub-package `tomtat.memory` — Bộ nhớ tự học tích lũy (Dynamic Few-Shot, Suspicious Learning, Distilled Rules)."""
+from __future__ import annotations
+
+from ..units import units_content_digest as _units_content_digest
+from .backfill import backfill_memory_from_workspace
+from .retrieval import (
+    _build_representative_snippet,
+    _compute_tfidf_cosine_batch,
+    _full_text_from_units,
+    _structural_similarity,
+    _tokenize_vi,
+    extract_document_features,
+    format_label_memory,
+    format_style_memory,
+    record_approved_sample,
+)
+from .store import (
+    CALIBRATION_MAX_PRECISION,
+    CALIBRATION_MIN_SAMPLES,
+    HARD_SUSPICIOUS_RULES,
+    LEARNED_SUSP_CLUSTER_AVG_THRESHOLD,
+    LEARNED_SUSP_CLUSTER_SECOND_MIN,
+    LEARNED_SUSP_MIN_TEXT_SIM,
+    LEARNED_SUSP_SINGLE_THRESHOLD,
+    LEARNED_SUSP_VALID_MARGIN,
+    MAX_APPROVED_HISTORY,
+    MAX_LABEL_CORRECTIONS,
+    MAX_STYLE_EXAMPLES_PER_STYLE,
+    MAX_SUSPICIOUS_HISTORY,
+    MEMORY_SCHEMA_VERSION,
+    SUSPICIOUS_RULE_LABELS_VI,
+    TOP_K_LABEL_EXAMPLES,
+    TOP_K_STYLE_EXAMPLES,
+    _MEMORY_CACHE,
+    _MEMORY_LOCK,
+    _SUSP_CORPUS_INDEX_CACHE,
+    _TOKEN_TF_CACHE,
+    _default_memory,
+    _load_memory_snapshot_unlocked,
+    _save_memory_unlocked,
+    get_memory_compact_stats,
+    get_memory_summary,
+    load_memory,
+    memory_path,
+    recompute_suspicious_rule_stats,
+    update_distilled_rules,
+)
+from .suspicious_learning import (
+    delete_suspicious_history_item,
+    evaluate_learned_suspicious,
+    record_suspicious_feedback,
+    reset_suspicious_calibration,
+    set_suspicious_calibration_enabled,
+)
+
+__all__ = [
+    "MEMORY_SCHEMA_VERSION",
+    "SUSPICIOUS_RULE_LABELS_VI",
+    "memory_path",
+    "load_memory",
+    "extract_document_features",
+    "record_approved_sample",
+    "format_label_memory",
+    "format_style_memory",
+    "record_suspicious_feedback",
+    "evaluate_learned_suspicious",
+    "delete_suspicious_history_item",
+    "set_suspicious_calibration_enabled",
+    "reset_suspicious_calibration",
+    "recompute_suspicious_rule_stats",
+    "update_distilled_rules",
+    "backfill_memory_from_workspace",
+    "get_memory_summary",
+    "get_memory_compact_stats",
+]

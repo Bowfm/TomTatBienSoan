@@ -133,7 +133,7 @@ def collect_rows(cfg: dict, files: list[Path] | None = None, reverse: bool = Tru
         judge = st.get("judge") or {}
 
         # Kiểm tra file bất thường có thể bị hủy (kèm tầng tự học) và quyết định của người duyệt
-        from .suspicious import SUSPICIOUS_DECISION_VALID, resolve_suspicious_status
+        from .checks.suspicious import SUSPICIOUS_DECISION_VALID, resolve_suspicious_status
 
         susp_info = resolve_suspicious_status(st, units if units else None, work_dir=cfg.work_dir)
         susp_confirmed_valid = susp_info["suspicious_decision"] == SUSPICIOUS_DECISION_VALID

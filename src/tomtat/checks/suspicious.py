@@ -2,26 +2,16 @@
 from __future__ import annotations
 
 from collections import Counter
-import hashlib
 from pathlib import Path
 import re
 import threading
 
 from ..textutil import count_words, nfc, norm
+from ..units import units_content_digest as _units_content_digest
 
 _SUSP_RULES_LOCK = threading.RLock()
 _SUSP_RULES_CACHE: dict[bytes, tuple[dict, ...]] = {}
 _SUSP_RULES_CACHE_MAX = 1024
-
-
-def _units_content_digest(data: dict) -> bytes:
-    """Băm nhanh nội dung `docs`/`units` để tái sử dụng kết quả luật cơ học khi nội dung không đổi."""
-    parts: list[str] = []
-    for d in data.get("docs") or ():
-        parts.append("\x1e")
-        for u in d.get("units") or ():
-            parts.append(f"{u.get('words', 0)}\x1f{u.get('text', '')}")
-    return hashlib.blake2b("\x1d".join(parts).encode("utf-8"), digest_size=16).digest()
 
 SUSPICIOUS_DECISION_PENDING = ""
 SUSPICIOUS_DECISION_VALID = "valid"
