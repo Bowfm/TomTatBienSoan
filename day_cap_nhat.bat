@@ -102,9 +102,18 @@ set "GIT_UEMAIL="
 for /f "delims=" %%E in ('git config user.email 2^>nul') do set "GIT_UEMAIL=%%E"
 if not defined GIT_UEMAIL git config user.email "bowfm@users.noreply.github.com"
 
-:: 3. Kiem tra cu phap, Regression Guard va toan bo pytest truoc khi day
+:: 3. Dong bo khuon mau proxy sach (xoa rong cookie), kiem tra Guard va pytest truoc khi day
 echo.
 if not exist ".venv\Scripts\python.exe" goto :skip_venv_checks
+
+if exist ".agents\push_helper.py" (
+    echo Dang dong bo khuon mau tools\gemini-web-proxy ^(de trong GEMINI_COOKIES^)...
+    ".venv\Scripts\python.exe" .agents\push_helper.py sync-proxy-template
+    if errorlevel 1 (
+        echo [LOI] Dong bo khuon mau tools\gemini-web-proxy that bai. Huy day len GitHub!
+        goto :fail_exit
+    )
+)
 
 echo Dang kiem tra nhanh cu phap va Regression Guard truoc khi day...
 ".venv\Scripts\python.exe" .agents\verify_guard.py
@@ -145,6 +154,7 @@ for %%P in (
     README.md
     prompts
     src
+    tools
     tests
     docs
     skill_ref

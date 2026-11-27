@@ -133,12 +133,61 @@ def check_guard_files() -> list[str]:
     return errors
 
 
+def check_proxy_templates() -> list[str]:
+    """Ensure tools/gemini-web-proxy never leaks cookies, session caches, or nested .git."""
+    errors: list[str] = []
+    tpl_dir = ROOT / "tools" / "gemini-web-proxy"
+    if not tpl_dir.is_dir():
+        return errors
+
+    cookie_key_re = re.compile(
+        r"^\s*(?:export\s+)?(?:GEMINI_COOKIES|GEMINI_SECURE_1PSID|GEMINI_SECURE_1PSIDTS)\s*=(.*)$",
+        re.IGNORECASE,
+    )
+    cookie_token_re = re.compile(
+        r"(?:__Secure-1PSID|__Secure-1PSIDTS|__Secure-1PSIDCC|__Secure-3PSID|SAPISID|APISID|HSID|SSID)\s*=\s*[^\s;\"']+",
+        re.IGNORECASE,
+    )
+    cookies_dir_re = re.compile(r"^cookies\d*$", re.IGNORECASE)
+
+    for required in ("start_proxy.bat", "khoi_dong_all.bat", "proxy.env", "cookie-sync-extension/manifest.json", "src/Dockerfile"):
+        if not (tpl_dir / required).exists():
+            errors.append(f"tools/gemini-web-proxy missing required template file: {required}")
+
+    for child in tpl_dir.iterdir():
+        if child.is_dir() and cookies_dir_re.match(child.name):
+            errors.append(f"Forbidden cookie cache dir inside template: {child.relative_to(ROOT)}")
+
+    if (tpl_dir / "src" / ".git").exists():
+        errors.append("Forbidden nested .git directory inside tools/gemini-web-proxy/src")
+
+    for p in sorted(tpl_dir.rglob("*")):
+        if p.name.lower() in {"pushed-session.json", ".template_sync_state.json", ".env"}:
+            errors.append(f"Forbidden runtime/secret file inside template: {p.relative_to(ROOT)}")
+
+    for env_file in sorted(tpl_dir.glob("proxy*.env")):
+        text = env_file.read_text(encoding="utf-8-sig", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            m = cookie_key_re.match(line)
+            if m and m.group(1).strip():
+                errors.append(
+                    f"Cookie value MUST be empty in {env_file.relative_to(ROOT)} (line {lineno})"
+                )
+            elif cookie_token_re.search(line):
+                errors.append(
+                    f"Detected Google cookie token in {env_file.relative_to(ROOT)} (line {lineno})"
+                )
+
+    return errors
+
+
 def main() -> int:
     errors = []
     errors.extend(check_guard_files())
     errors.extend(check_python_compile())
     errors.extend(check_config())
     errors.extend(check_frontend_js())
+    errors.extend(check_proxy_templates())
     if errors:
         print("REGRESSION GUARD CHECK FAILED:")
         for e in errors:

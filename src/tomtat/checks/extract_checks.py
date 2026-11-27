@@ -17,6 +17,20 @@ _MIN_GLUED_PARTIAL_WORDS = 3
 _MAX_PARTIAL_STEPBACK = 4
 
 
+def _clean_index_token(tok: str) -> str:
+    """Gỡ dấu câu và ký hiệu trang trí (bullet/emoji như ▪️, •, ⚜️) ở hai đầu token để lập chỉ mục từ."""
+    n = len(tok)
+    start = 0
+    while start < n and not tok[start].isalnum():
+        start += 1
+    end = n
+    while end > start and not tok[end - 1].isalnum():
+        end -= 1
+    if start < end:
+        return tok[start:end]
+    return tok.strip(_EDGE_PUNCT)
+
+
 def _is_word_boundary_match(text: str, idx: int, end: int) -> bool:
     """Kiểm tra đoạn `[idx:end]` trong `text` không cắt cụt giữa một từ (cả hai đầu)."""
     if idx < 0 or end <= idx or end > len(text):
@@ -109,7 +123,7 @@ class _UnitMatcherIndex:
             for k, (_, _, _, _, u_text, _) in enumerate(self.entries):
                 seen_toks: set[str] = set()
                 for tok in u_text.split():
-                    clean = tok.strip(_EDGE_PUNCT)
+                    clean = _clean_index_token(tok)
                     if clean and clean not in seen_toks:
                         seen_toks.add(clean)
                         idx_map[clean].append(k)
@@ -178,7 +192,7 @@ class _UnitMatcherIndex:
                     anchor = s[offset:] if p3 < 0 else s[offset:p3]
                     anchor_len = len(anchor)
                     tok_map = self.all_tok_index
-                    keys = [t.strip(_EDGE_PUNCT) for t in (t1, t2, t3)]
+                    keys = [_clean_index_token(t) for t in (t1, t2, t3)]
                     keys = [k for k in keys if k]
                     lists = [tok_map.get(k) for k in keys]
                     if keys and all(lists):

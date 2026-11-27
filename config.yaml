@@ -40,6 +40,7 @@ openai_compat:
   max_deadline_retries: 1       # Trần số lần thử lại riêng cho lỗi quá hạn (context deadline exceeded / timeout) khi đã tắt response_format (tránh đốt 30 phút/bước khi Gemini Web treo)
   deadline_breaker_threshold: 0 # 0 = KHÔNG tự dừng ngang đợt chạy hàng loạt khi gặp lỗi quá hạn/stream stalled (chạy tiếp tới hết danh sách); đặt >= 2 để bật cầu dao dừng sớm sau N file quá hạn liên tiếp
   retry_until_draft: false      # true: khi chạy hàng loạt trên Proxy Web, tự động chạy bù nhiều vòng cho các file lỗi tạm thời cho tới khi TẤT CẢ file đều đạt Đã có nháp (chỉ dừng khi bấm Dừng hoặc hết phiên/Thinking ở mọi tài khoản)
+  fallback_on_transient_errors: true  # true (mặc định): trượt sang fallback_models cả khi model chính gặp lỗi tạm thời (504/timeout/5xx/JSON); false: chỉ dùng fallback_models khi tài khoản thực sự bị hạ cấp, mất Thinking hoặc không hỗ trợ model (lỗi tạm thời giữ nguyên model chính để retry_until_draft chạy lại)
   backoff_base_s: 3.0           # Thời gian nghỉ cơ sở khi thử lại (giây)
   backoff_max_s: 15.0           # Trần nghỉ tối đa khi thử lại (giây)
   max_workers: 1                # Trần luồng song song an toàn cho proxy 1 tài khoản Google (tránh CAPTCHA / block phiên)

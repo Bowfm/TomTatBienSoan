@@ -252,6 +252,7 @@ def api_provider_status():
             "strict_model": bool(oc["strict_model"]),
             "require_reasoning": bool(oc.get("require_reasoning", False)),
             "retry_until_draft": bool(oc.get("retry_until_draft", False)),
+            "fallback_on_transient_errors": bool(oc.get("fallback_on_transient_errors", True)),
             "min_interval_s": float(oc["min_interval_s"]),
             "max_workers": int(oc["max_workers"]),
             "timeout_s": float(oc["timeout_s"]),
@@ -339,6 +340,7 @@ def api_provider_save_config():
         "strict_model",
         "require_reasoning",
         "retry_until_draft",
+        "fallback_on_transient_errors",
         "min_interval_s",
         "max_workers",
         "timeout_s",
@@ -399,6 +401,8 @@ def api_provider_save_config():
             oc_patch["require_reasoning"] = bool(oc_merged["require_reasoning"])
         if "retry_until_draft" in oc_merged:
             oc_patch["retry_until_draft"] = bool(oc_merged["retry_until_draft"])
+        if "fallback_on_transient_errors" in oc_merged:
+            oc_patch["fallback_on_transient_errors"] = bool(oc_merged["fallback_on_transient_errors"])
         if "use_response_format" in oc_merged:
             oc_patch["use_response_format"] = bool(oc_merged["use_response_format"])
         if "send_system_as_user" in oc_merged:

@@ -459,10 +459,16 @@ def _repair_unescaped_quotes_for_schema(raw: str, schema: dict | None) -> str | 
 
 
 def _extract_top_level_json_objects(text: str) -> list[str]:
-    """Trích danh sách các đối tượng `{...}` ở mức ngoài cùng (tôn trọng chuỗi và escape)."""
+    """Trích danh sách các đối tượng `{...}` cân bằng ngoặc (tôn trọng chuỗi và escape).
+
+    Nếu dấu `{` đầu tiên thuộc bản nháp bị cắt cụt giữa chừng không đóng được (vd Gemini Web
+    nối JSON hoàn chỉnh ngay sau chuỗi nháp dở `{"label":...,"reason{"label":...}`), KHÔNG
+    dừng bỏ cuộc mà tiếp tục quét các dấu `{` kế tiếp để cứu khối JSON hoàn chỉnh phía sau.
+    """
     objs: list[str] = []
     n = len(text)
     i = 0
+    unmatched_starts = 0
     while i < n:
         start = text.find("{", i)
         if start < 0:
@@ -491,7 +497,11 @@ def _extract_top_level_json_objects(text: str) -> list[str]:
                         end = j + 1
                         break
         if end < 0:
-            break
+            unmatched_starts += 1
+            if unmatched_starts >= 64:
+                break
+            i = start + 1
+            continue
         objs.append(text[start:end])
         i = end
     return objs
@@ -532,6 +542,19 @@ def _try_parse_json_dict(raw_text: str, schema: dict | None = None) -> dict | No
             span = cand[first_b : last_b + 1].strip()
             if span and span not in candidates:
                 candidates.append(span)
+        # Dự phòng khi đầu phản hồi dính nháp JSON cắt cụt và phần JSON thật nằm sau nhưng vẫn cần sửa nhẹ
+        if last_b > 0 and isinstance(schema, dict):
+            req_keys = [str(k) for k in (schema.get("required") or []) if str(k)]
+            if req_keys:
+                key_pat = re.compile(
+                    r'\{\s*"(?:' + "|".join(re.escape(k) for k in req_keys) + r')"\s*:'
+                )
+                for km in key_pat.finditer(cand):
+                    pos_k = km.start()
+                    if 0 < pos_k < last_b:
+                        tail_span = cand[pos_k : last_b + 1].strip()
+                        if tail_span and tail_span not in candidates:
+                            candidates.append(tail_span)
 
     first_parsed: dict | None = None
     for cand in candidates:
@@ -1142,6 +1165,7 @@ class OpenAICompatClient(BaseClient):
         self.use_response_format: bool = bool(oc["use_response_format"])
         self.strict_model: bool = bool(oc["strict_model"])
         self.require_reasoning: bool = bool(oc.get("require_reasoning", False))
+        self.fallback_on_transient_errors: bool = bool(oc.get("fallback_on_transient_errors", True))
         self.send_system_as_user: bool = bool(oc["send_system_as_user"])
         self.temperature = oc.get("temperature")
         self.max_tokens = oc.get("max_tokens")
@@ -1332,6 +1356,33 @@ class OpenAICompatClient(BaseClient):
                 return True
             return False
 
+    def _has_candidate_for_models(
+        self,
+        candidate_models: list[str],
+        excluded_by_model: dict[str, set[str]],
+        *,
+        pin_url: str | None = None,
+        pin_model: str | None = None,
+    ) -> bool:
+        models_to_check = [pin_model] if pin_model is not None else [m for m in candidate_models if m]
+        if not models_to_check:
+            return False
+        with self._pool_lock:
+            n = len(self._endpoints)
+            if n == 0:
+                return False
+            for m in models_to_check:
+                ex = excluded_by_model.get(m) or set()
+                for ep in self._endpoints:
+                    if ep.base_url in ex:
+                        continue
+                    if pin_url is not None and ep.base_url != pin_url:
+                        continue
+                    if n > 1 and self._is_endpoint_disabled_for_model_unlocked(ep, m):
+                        continue
+                    return True
+            return False
+
     def _has_ready_alternate_endpoint(
         self,
         *,
@@ -1351,6 +1402,31 @@ class OpenAICompatClient(BaseClient):
                     continue
                 if ep.in_flight == 0 and ep.next_dispatch_ts <= now + 3.0:
                     return True
+            return False
+
+    def _has_ready_alternate_for_models(
+        self,
+        *,
+        candidate_models: list[str],
+        excluded_by_model: dict[str, set[str]],
+        other_than: str,
+    ) -> bool:
+        with self._pool_lock:
+            n = len(self._endpoints)
+            if n <= 1:
+                return False
+            now = time.monotonic()
+            for m in candidate_models:
+                if not m:
+                    continue
+                ex = excluded_by_model.get(m) or set()
+                for ep in self._endpoints:
+                    if ep.base_url == other_than or ep.base_url in ex:
+                        continue
+                    if self._is_endpoint_disabled_for_model_unlocked(ep, m):
+                        continue
+                    if ep.in_flight == 0 and ep.next_dispatch_ts <= now + 3.0:
+                        return True
             return False
 
     def _apply_endpoint_cooldown(
@@ -1381,37 +1457,131 @@ class OpenAICompatClient(BaseClient):
         active_step: str = "",
         for_model: str | None = None,
     ) -> tuple[_ProxyEndpointState | None, float]:
-        """Giành độc quyền 1 endpoint Proxy đang rảnh và đặt chỗ giãn nhịp riêng của endpoint đó.
+        """Giành độc quyền 1 endpoint Proxy đang rảnh cho 1 model cụ thể (giữ tương thích ngược)."""
+        m = str(for_model or self.model or "")
+        ep, _, wait_s = self._acquire_endpoint_for_models(
+            candidate_models=[m],
+            excluded_by_model={m: set(exclude_urls)},
+            pin_url=pin_url,
+            pin_model=m if pin_url is not None else None,
+            prefer_other_than=prefer_other_than,
+            cancel_ev=cancel_ev,
+            active_stem=active_stem,
+            active_step=active_step,
+        )
+        return ep, wait_s
 
-        Đảm bảo tại mỗi thời điểm mỗi tài khoản Google Web chỉ chạy tối đa 1 request (`in_flight <= 1`)
-        và giữ đúng `min_interval_s` độc lập cho từng tài khoản; khi có >= 2 tài khoản, 2 luồng sẽ tự
-        chọn 2 cổng khác nhau và chạy song song thật sự.
+    def _acquire_endpoint_for_models(
+        self,
+        *,
+        candidate_models: list[str],
+        excluded_by_model: dict[str, set[str]],
+        pin_url: str | None = None,
+        pin_model: str | None = None,
+        prefer_other_than: str | None = None,
+        cancel_ev: threading.Event | None = None,
+        active_stem: str = "",
+        active_step: str = "",
+    ) -> tuple[_ProxyEndpointState | None, str, float]:
+        """Giành độc quyền 1 endpoint Proxy đang rảnh kèm model tốt nhất khả dụng trên endpoint đó.
+
+        - Luôn ưu tiên tài khoản khỏe đang rảnh cho model chính (`candidate_models[0]`) trước.
+        - Khi mọi tài khoản model chính đều đang bận (`in_flight > 0`) hoặc đang hạ nhiệt 429,
+          ngay lập tức phân phối luồng sang tài khoản dự phòng đang rảnh (các cổng đã bị cách ly
+          model chính nhưng vẫn khỏe ở model dự phòng `candidate_models[1:]`) để giữ đủ 100% số
+          luồng song song (`BUG-104`).
+        - Tuyệt đối không hạ cấp oan một tài khoản còn khỏe ở model ưu tiên cao hơn xuống model dự phòng.
         """
         chosen: _ProxyEndpointState | None = None
+        chosen_model = ""
         wait_s = 0.0
         with self._pool_lock:
             while True:
                 check_not_cancelled(cancel_ev)
                 n = len(self._endpoints)
-                if n == 0:
-                    return None, 0.0
+                models_to_check = [pin_model] if pin_model is not None else [m for m in candidate_models if m]
+                if n == 0 or not models_to_check:
+                    return None, "", 0.0
                 start = self._rr_cursor % n
                 ordered = [self._endpoints[(start + i) % n] for i in range(n)]
-                eligible = [
-                    ep
-                    for ep in ordered
-                    if ep.base_url not in exclude_urls
-                    and (pin_url is None or ep.base_url == pin_url)
-                    and (n == 1 or not self._is_endpoint_disabled_for_model_unlocked(ep, for_model))
-                ]
-                if not eligible:
-                    return None, 0.0
-                idle = [ep for ep in eligible if ep.in_flight == 0]
-                if idle:
-                    now = time.monotonic()
-                    pool_pick = idle
-                    if prefer_other_than:
-                        alt_idle = [ep for ep in idle if ep.base_url != prefer_other_than]
+                now = time.monotonic()
+
+                any_eligible = False
+                seen_higher_model_urls: set[str] = set()
+                ready_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
+                cooldown_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
+
+                for m_idx, m in enumerate(models_to_check):
+                    ex = excluded_by_model.get(m) or set()
+                    eligible = [
+                        ep
+                        for ep in ordered
+                        if ep.base_url not in ex
+                        and (pin_url is None or ep.base_url == pin_url)
+                        and (n == 1 or not self._is_endpoint_disabled_for_model_unlocked(ep, m))
+                    ]
+                    if eligible:
+                        any_eligible = True
+                    # Chỉ lấy các tài khoản KHÔNG thuộc tầng model ưu tiên cao hơn ở các tầng dự phòng (m_idx > 0)
+                    tier_eps = (
+                        eligible
+                        if m_idx == 0
+                        else [ep for ep in eligible if ep.base_url not in seen_higher_model_urls]
+                    )
+                    for ep in eligible:
+                        seen_higher_model_urls.add(ep.base_url)
+                    idle_tier = [ep for ep in tier_eps if ep.in_flight == 0]
+                    if not idle_tier:
+                        continue
+                    ready_idle = [ep for ep in idle_tier if ep.rate_limited_until <= now]
+                    if ready_idle:
+                        ready_tiers.append((m, ready_idle))
+                    else:
+                        cooldown_tiers.append((m, idle_tier))
+
+                if not any_eligible:
+                    return None, "", 0.0
+
+                picked_pair: tuple[str, list[_ProxyEndpointState]] | None = None
+                if ready_tiers:
+                    # Ưu tiên tầng model cao nhất có tài khoản rảnh không dính rate-limit;
+                    # nếu tầng đó chỉ còn đúng cổng vừa lỗi đang hạ nhiệt >3s (prefer_other_than)
+                    # trong khi tầng dự phòng có cổng khác sẵn sàng ngay -> chuyển nhanh sang cổng rảnh.
+                    picked_pair = ready_tiers[0]
+                    if prefer_other_than and len(ready_tiers) > 1:
+                        t0_eps = ready_tiers[0][1]
+                        if all(
+                            e.base_url == prefer_other_than and e.next_dispatch_ts > now + 3.0
+                            for e in t0_eps
+                        ):
+                            for tm, teps in ready_tiers[1:]:
+                                alt_now = [
+                                    e
+                                    for e in teps
+                                    if e.base_url != prefer_other_than and e.next_dispatch_ts <= now + 3.0
+                                ]
+                                if alt_now:
+                                    picked_pair = (tm, alt_now)
+                                    break
+                elif cooldown_tiers:
+                    # Mọi tài khoản rảnh đều đang hạ nhiệt 429 -> chọn tài khoản hết cooldown sớm nhất
+                    best_ep_global: _ProxyEndpointState | None = None
+                    best_m_global = ""
+                    best_key: tuple[float, int] | None = None
+                    for t_idx, (tm, teps) in enumerate(cooldown_tiers):
+                        for ep in teps:
+                            k = (max(now, ep.next_dispatch_ts), t_idx)
+                            if best_key is None or k < best_key:
+                                best_key = k
+                                best_ep_global = ep
+                                best_m_global = tm
+                    if best_ep_global is not None:
+                        picked_pair = (best_m_global, [best_ep_global])
+
+                if picked_pair is not None:
+                    chosen_model, pool_pick = picked_pair
+                    if prefer_other_than and len(pool_pick) > 1:
+                        alt_idle = [ep for ep in pool_pick if ep.base_url != prefer_other_than]
                         if alt_idle:
                             pool_pick = alt_idle
                     # Ưu tiên endpoint sẵn sàng ngay (hoặc sắp hết cooldown sớm nhất), hòa thì giữ thứ tự round-robin
@@ -1421,7 +1591,7 @@ class OpenAICompatClient(BaseClient):
                     chosen.in_flight += 1
                     chosen.active_stem = active_stem
                     chosen.active_step = active_step
-                    chosen.active_model = str(for_model or "")
+                    chosen.active_model = str(chosen_model or "")
                     if self.min_interval_s <= 0.0 and (not self.jitter_s or self.jitter_s[1] <= 0.0):
                         wait_s = 0.0
                     else:
@@ -1443,7 +1613,7 @@ class OpenAICompatClient(BaseClient):
             except BaseException:
                 self._release_endpoint(chosen)
                 raise
-        return chosen, wait_s
+        return chosen, chosen_model, wait_s
 
     def _release_endpoint(self, ep: _ProxyEndpointState) -> None:
         with self._pool_lock:
@@ -1675,133 +1845,142 @@ class OpenAICompatClient(BaseClient):
         last_err: str = ""
         net_try = 0
 
-        for cur_model in models_chain:
-            excluded_urls_for_model: set[str] = set()
-            max_endpoint_failovers = max(1, len(self.base_urls))
-            failover_count = 0
+        excluded_by_model: dict[str, set[str]] = {m: set() for m in models_chain}
+        exhausted_models: set[str] = set()
+        max_failovers = max(1, len(self.base_urls) * len(models_chain) + len(models_chain))
+        failover_count = 0
 
-            while failover_count < max_endpoint_failovers:
-                failover_count += 1
-                if not self._has_candidate_endpoint(excluded_urls_for_model, for_model=cur_model):
+        while failover_count < max_failovers:
+            failover_count += 1
+            active_models = [m for m in models_chain if m not in exhausted_models]
+            if not active_models or not self._has_candidate_for_models(active_models, excluded_by_model):
+                if not last_err:
+                    last_err = self._summarize_disabled_endpoints_error(
+                        active_models[0] if active_models else models_chain[0]
+                    )
+                break
+
+            repair_hint = ""
+            cur_model = active_models[0]
+            cur_effort = self._reasoning_effort_for_step(step, cur_model)
+            cur_use_rf = self.use_response_format
+            deadline_without_rf_hits = 0
+            saw_deadline_this_model = False
+            max_attempts = 1 + self.max_retries
+            pin_url: str | None = None
+            pin_model: str | None = None
+            prefer_other_than: str | None = None
+            should_failover_endpoint = False
+            fatal_raise_err: str | None = None
+            fatal_cause: BaseException | None = None
+
+            for m_try in range(1, max_attempts + 1):
+                check_not_cancelled(cancel_ev)
+                if not self._has_candidate_for_models(
+                    active_models,
+                    excluded_by_model,
+                    pin_url=pin_url,
+                    pin_model=pin_model,
+                ):
                     if not last_err:
                         last_err = self._summarize_disabled_endpoints_error(cur_model)
                     break
 
-                repair_hint = ""
-                cur_effort = self._reasoning_effort_for_step(step, cur_model)
-                cur_use_rf = self.use_response_format
-                deadline_without_rf_hits = 0
-                saw_deadline_this_model = False
-                max_attempts = 1 + self.max_retries
-                pin_url: str | None = None
-                prefer_other_than: str | None = None
-                should_failover_endpoint = False
-                fatal_raise_err: str | None = None
-                fatal_cause: BaseException | None = None
+                net_try += 1
+                t_start = time.time()
+                stem_name = (
+                    log_dir.parent.name
+                    if (log_dir is not None and log_dir.name == "logs")
+                    else ""
+                )
+                initial_key_label = (
+                    "Chờ tài khoản Proxy rảnh"
+                    if len(self._endpoints) > 1
+                    else self.key_label
+                )
+                wait_model = pin_model or active_models[0]
+                wait_effort = self._reasoning_effort_for_step(step, wait_model)
+                record: dict = {
+                    "step": step,
+                    "attempt": attempt,
+                    "net_try": net_try,
+                    "provider": "openai_compat",
+                    "model": wait_model,
+                    "requested_model": wait_model,
+                    **({"model_override": strict_override} if strict_override else {}),
+                    "key_label": initial_key_label,
+                    "timeout_s": self.timeout_s,
+                    **({"reasoning_effort": wait_effort} if wait_effort else {}),
+                    "use_response_format": bool(cur_use_rf),
+                    "started_at": datetime.now().isoformat(timespec="seconds"),
+                    "started_epoch": round(t_start, 3),
+                    "in_progress": True,
+                    "phase": "waiting_pace",
+                    "status": "running",
+                    "system": system,
+                    "prompt": prompt,
+                    "schema": schema,
+                }
+                log_path = write_log(log_dir, record, secrets)
+                ep: _ProxyEndpointState | None = None
 
-                for m_try in range(1, max_attempts + 1):
-                    check_not_cancelled(cancel_ev)
-                    if not self._has_candidate_endpoint(
-                        excluded_urls_for_model,
+                try:
+                    ep, acquired_model, waited_s = self._acquire_endpoint_for_models(
+                        candidate_models=active_models,
+                        excluded_by_model=excluded_by_model,
                         pin_url=pin_url,
-                        for_model=cur_model,
-                    ):
+                        pin_model=pin_model,
+                        prefer_other_than=prefer_other_than,
+                        cancel_ev=cancel_ev,
+                        active_stem=stem_name,
+                        active_step=step,
+                    )
+                    if ep is None:
                         if not last_err:
-                            last_err = self._summarize_disabled_endpoints_error(cur_model)
-                        break
-
-                    net_try += 1
-                    t_start = time.time()
-                    stem_name = (
-                        log_dir.parent.name
-                        if (log_dir is not None and log_dir.name == "logs")
-                        else ""
-                    )
-                    initial_key_label = (
-                        "Chờ tài khoản Proxy rảnh"
-                        if len(self._endpoints) > 1
-                        else self.key_label
-                    )
-                    record: dict = {
-                        "step": step,
-                        "attempt": attempt,
-                        "net_try": net_try,
-                        "provider": "openai_compat",
-                        "model": cur_model,
-                        "requested_model": cur_model,
-                        **({"model_override": strict_override} if strict_override else {}),
-                        "key_label": initial_key_label,
-                        "timeout_s": self.timeout_s,
-                        **({"reasoning_effort": cur_effort} if cur_effort else {}),
-                        "use_response_format": bool(cur_use_rf),
-                        "started_at": datetime.now().isoformat(timespec="seconds"),
-                        "started_epoch": round(t_start, 3),
-                        "in_progress": True,
-                        "phase": "waiting_pace",
-                        "status": "running",
-                        "system": system,
-                        "prompt": prompt,
-                        "schema": schema,
-                    }
-                    log_path = write_log(log_dir, record, secrets)
-                    ep: _ProxyEndpointState | None = None
-
-                    try:
-                        ep, waited_s = self._acquire_endpoint(
-                            exclude_urls=excluded_urls_for_model,
-                            pin_url=pin_url,
-                            prefer_other_than=prefer_other_than,
-                            cancel_ev=cancel_ev,
-                            active_stem=stem_name,
-                            active_step=step,
-                            for_model=cur_model,
-                        )
-                        if ep is None:
-                            if not last_err:
-                                last_err = self._summarize_disabled_endpoints_error(cur_model)
-                            record.update(
-                                in_progress=False,
-                                phase="done",
-                                status="error",
-                                duration_s=round(time.time() - t_start, 3),
-                                error=last_err,
-                            )
-                            write_log(log_dir, record, secrets, log_path=log_path)
-                            break
-
-                        endpoint = f"{ep.base_url}/chat/completions"
+                            last_err = self._summarize_disabled_endpoints_error(wait_model)
                         record.update(
-                            key_label=ep.label,
-                            endpoint_url=ep.base_url,
-                            phase="calling_api",
-                            pace_wait_s=round(waited_s, 3),
-                            wait_s=round(waited_s, 3),
+                            in_progress=False,
+                            phase="done",
+                            status="error",
+                            duration_s=round(time.time() - t_start, 3),
+                            error=last_err,
                         )
                         write_log(log_dir, record, secrets, log_path=log_path)
+                        break
 
-                        payload = self._build_payload(
-                            model=cur_model,
-                            step=step,
-                            system=system,
-                            prompt=prompt,
-                            schema=schema,
-                            repair_hint=repair_hint,
-                            reasoning_effort=cur_effort,
-                            use_response_format=cur_use_rf,
-                        )
-                        t_call = time.time()
-                        try:
-                            sem = BaseClient._semaphore
-                            if sem is not None:
-                                with sem:
-                                    resp = self._http_post(
-                                        endpoint,
-                                        headers=headers,
-                                        payload=payload,
-                                        timeout_s=self.timeout_s,
-                                        cancel_ev=cancel_ev,
-                                    )
-                            else:
+                    cur_model = acquired_model or wait_model
+                    cur_effort = self._reasoning_effort_for_step(step, cur_model)
+                    endpoint = f"{ep.base_url}/chat/completions"
+                    record.update(
+                        model=cur_model,
+                        requested_model=cur_model,
+                        key_label=ep.label,
+                        endpoint_url=ep.base_url,
+                        phase="calling_api",
+                        pace_wait_s=round(waited_s, 3),
+                        wait_s=round(waited_s, 3),
+                    )
+                    if cur_effort:
+                        record["reasoning_effort"] = cur_effort
+                    else:
+                        record.pop("reasoning_effort", None)
+                    write_log(log_dir, record, secrets, log_path=log_path)
+
+                    payload = self._build_payload(
+                        model=cur_model,
+                        step=step,
+                        system=system,
+                        prompt=prompt,
+                        schema=schema,
+                        repair_hint=repair_hint,
+                        reasoning_effort=cur_effort,
+                        use_response_format=cur_use_rf,
+                    )
+                    t_call = time.time()
+                    try:
+                        sem = BaseClient._semaphore
+                        if sem is not None:
+                            with sem:
                                 resp = self._http_post(
                                     endpoint,
                                     headers=headers,
@@ -1809,145 +1988,81 @@ class OpenAICompatClient(BaseClient):
                                     timeout_s=self.timeout_s,
                                     cancel_ev=cancel_ev,
                                 )
-                        finally:
-                            self._release_endpoint(ep)
-                            ep = None
-                        # Ghi nhớ endpoint vừa gọi cho xử lý lỗi / failover phía dưới
-                        cur_ep_url = str(record.get("endpoint_url") or self.base_url)
-                        cur_ep_obj = next((e for e in self._endpoints if e.base_url == cur_ep_url), None)
-                        dur_s = round(time.time() - t_call, 3)
+                        else:
+                            resp = self._http_post(
+                                endpoint,
+                                headers=headers,
+                                payload=payload,
+                                timeout_s=self.timeout_s,
+                                cancel_ev=cancel_ev,
+                            )
+                    finally:
+                        self._release_endpoint(ep)
+                        ep = None
+                    # Ghi nhớ endpoint vừa gọi cho xử lý lỗi / failover phía dưới
+                    cur_ep_url = str(record.get("endpoint_url") or self.base_url)
+                    cur_ep_obj = next((e for e in self._endpoints if e.base_url == cur_ep_url), None)
+                    dur_s = round(time.time() - t_call, 3)
 
-                        if resp.status_code != 200:
-                            err_text = _extract_error_message(resp)
-                            sc = resp.status_code
+                    if resp.status_code != 200:
+                        err_text = _extract_error_message(resp)
+                        sc = resp.status_code
 
-                            if _is_session_expired_error(sc, err_text):
-                                msg = (
-                                    f"Cookie Gemini Web trên proxy đã hết hạn hoặc bị thu hồi "
-                                    f"({record['key_label']}, HTTP {sc}: {err_text}). "
-                                    "Hãy cập nhật GEMINI_COOKIES hoặc đẩy cookie mới qua /admin/cookies."
-                                )
-                                record.update(
-                                    in_progress=False,
-                                    phase="done",
-                                    status="error",
-                                    http_status=sc,
-                                    duration_s=dur_s,
-                                    error=msg,
-                                )
-                                write_log(log_dir, record, secrets, log_path=log_path)
-                                last_err = msg
-                                excluded_urls_for_model.add(cur_ep_url)
-                                if cur_ep_obj is not None and self._quarantine_endpoint(cur_ep_obj, "session_expired", msg):
-                                    should_failover_endpoint = True
-                                    break
-                                fatal_raise_err = msg
+                        if _is_session_expired_error(sc, err_text):
+                            msg = (
+                                f"Cookie Gemini Web trên proxy đã hết hạn hoặc bị thu hồi "
+                                f"({record['key_label']}, HTTP {sc}: {err_text}). "
+                                "Hãy cập nhật GEMINI_COOKIES hoặc đẩy cookie mới qua /admin/cookies."
+                            )
+                            record.update(
+                                in_progress=False,
+                                phase="done",
+                                status="error",
+                                http_status=sc,
+                                duration_s=dur_s,
+                                error=msg,
+                            )
+                            write_log(log_dir, record, secrets, log_path=log_path)
+                            last_err = msg
+                            for _m in models_chain:
+                                excluded_by_model.setdefault(_m, set()).add(cur_ep_url)
+                            if cur_ep_obj is not None:
+                                self._quarantine_endpoint(cur_ep_obj, "session_expired", msg)
+                            if self._has_candidate_for_models(active_models, excluded_by_model):
+                                should_failover_endpoint = True
                                 break
+                            fatal_raise_err = msg
+                            break
 
-                            if sc in (401, 403):
-                                msg = (
-                                    f"Lỗi xác thực (HTTP {sc}) tại {cur_ep_url}: {err_text}. "
-                                    "Hãy kiểm tra openai_compat.api_key hoặc phiên đăng nhập trên proxy."
-                                )
-                                record.update(
-                                    in_progress=False,
-                                    phase="done",
-                                    status="error",
-                                    http_status=sc,
-                                    duration_s=dur_s,
-                                    error=msg,
-                                )
-                                write_log(log_dir, record, secrets, log_path=log_path)
-                                last_err = msg
-                                excluded_urls_for_model.add(cur_ep_url)
-                                if cur_ep_obj is not None and self._quarantine_endpoint(cur_ep_obj, "auth", msg):
-                                    should_failover_endpoint = True
-                                    break
-                                fatal_raise_err = msg
+                        if sc in (401, 403):
+                            msg = (
+                                f"Lỗi xác thực (HTTP {sc}) tại {cur_ep_url}: {err_text}. "
+                                "Hãy kiểm tra openai_compat.api_key hoặc phiên đăng nhập trên proxy."
+                            )
+                            record.update(
+                                in_progress=False,
+                                phase="done",
+                                status="error",
+                                http_status=sc,
+                                duration_s=dur_s,
+                                error=msg,
+                            )
+                            write_log(log_dir, record, secrets, log_path=log_path)
+                            last_err = msg
+                            for _m in models_chain:
+                                excluded_by_model.setdefault(_m, set()).add(cur_ep_url)
+                            if cur_ep_obj is not None:
+                                self._quarantine_endpoint(cur_ep_obj, "auth", msg)
+                            if self._has_candidate_for_models(active_models, excluded_by_model):
+                                should_failover_endpoint = True
                                 break
+                            fatal_raise_err = msg
+                            break
 
-                            if _is_unsupported_model_error(sc, err_text):
-                                last_err = (
-                                    f"Model '{cur_model}' không được proxy hỗ trợ "
-                                    f"({record['key_label']}, HTTP {sc}): {err_text}"
-                                )
-                                record.update(
-                                    in_progress=False,
-                                    phase="done",
-                                    status="error",
-                                    http_status=sc,
-                                    duration_s=dur_s,
-                                    error=last_err,
-                                )
-                                write_log(log_dir, record, secrets, log_path=log_path)
-                                excluded_urls_for_model.add(cur_ep_url)
-                                if self._has_candidate_endpoint(excluded_urls_for_model, for_model=cur_model):
-                                    should_failover_endpoint = True
-                                break  # thử endpoint khác (nếu có) hoặc chuyển sang fallback model kế tiếp
-
-                            # 429 / 5xx / proxy deadline exceeded -> lỗi tạm thời, thử lại có backoff
-                            # BUG-081: ưu tiên chất lượng -> GIỮ NGUYÊN cur_effort khi thử lại (không hạ xuống low).
-                            # BUG-088: khi đã tắt response_format từ trước, giới hạn số lần retry deadline để tránh đốt 30p/bước.
-                            # BUG-092: nhận diện 429 / BardErrorInfo 1155 ("Too many requests") để đặt cooldown riêng cho endpoint
-                            # thay vì để luồng khác bắn bồi ngay lập tức, đồng thời chuyển nhanh sang tài khoản khỏe còn lại.
-                            is_rate_limit = _is_proxy_rate_limit_error(sc, err_text)
-                            is_deadline = (not is_rate_limit) and _is_proxy_deadline_error(sc, err_text)
-                            stopped_deadline_early = False
-                            if is_deadline:
-                                saw_deadline_this_model = True
-                                if not cur_use_rf:
-                                    deadline_without_rf_hits += 1
-                                can_retry_deadline = cur_use_rf or (
-                                    deadline_without_rf_hits <= self.max_deadline_retries
-                                )
-                                will_retry = m_try < max_attempts and can_retry_deadline
-                                stopped_deadline_early = (m_try < max_attempts) and (not can_retry_deadline)
-                            else:
-                                will_retry = m_try < max_attempts and (
-                                    is_rate_limit or sc in (408, 429, 500, 502, 503, 504)
-                                )
-                            retry_after = 0.0
-                            try:
-                                ra_hdr = resp.headers.get("Retry-After")
-                                if ra_hdr:
-                                    retry_after = max(0.0, float(ra_hdr))
-                            except (TypeError, ValueError):
-                                retry_after = 0.0
-                            if is_rate_limit:
-                                ep_cooldown_s = (
-                                    max(retry_after, 60.0)
-                                    if self.backoff_max >= 5.0
-                                    else min(self.backoff_max, max(retry_after, self.backoff_base))
-                                )
-                                self._apply_endpoint_cooldown(cur_ep_obj, ep_cooldown_s, rate_limited=True)
-                                last_err = (
-                                    f"Tài khoản Proxy ({record['key_label']}) bị Google Web giới hạn tốc độ "
-                                    f"(HTTP {sc}, {cur_model}, {dur_s:.1f}s): {err_text}"
-                                )
-                            elif is_deadline:
-                                if self.min_interval_s > 0.0 and self.backoff_max >= 5.0:
-                                    stall_cd = min(self.backoff_max, max(15.0, self.min_interval_s))
-                                    self._apply_endpoint_cooldown(cur_ep_obj, stall_cd, rate_limited=False)
-                                adapt_parts: list[str] = []
-                                if will_retry and cur_use_rf:
-                                    adapt_parts.append("tắt response_format phía proxy")
-                                adapt_note = f" (thử lại sẽ {', '.join(adapt_parts)})" if adapt_parts else ""
-                                if stopped_deadline_early:
-                                    adapt_note = " (đã dừng thử lại sớm sau các lần quá hạn liên tiếp)"
-                                last_err = (
-                                    f"Quá thời gian chờ phía proxy (HTTP {sc}, {cur_model}, {dur_s:.1f}s): "
-                                    f"{err_text}{adapt_note}"
-                                )
-                            else:
-                                last_err = f"Lỗi HTTP {sc} từ proxy ({cur_model}): {err_text}"
-                            err_action = (
-                                ("retry_rate_limit" if will_retry else "rate_limit")
-                                if is_rate_limit
-                                else (
-                                    ("retry_deadline_exceeded" if will_retry else "deadline_exceeded")
-                                    if is_deadline
-                                    else ""
-                                )
+                        if _is_unsupported_model_error(sc, err_text):
+                            last_err = (
+                                f"Model '{cur_model}' không được proxy hỗ trợ "
+                                f"({record['key_label']}, HTTP {sc}): {err_text}"
                             )
                             record.update(
                                 in_progress=False,
@@ -1956,163 +2071,168 @@ class OpenAICompatClient(BaseClient):
                                 http_status=sc,
                                 duration_s=dur_s,
                                 error=last_err,
-                                **({"action": err_action} if err_action else {}),
                             )
                             write_log(log_dir, record, secrets, log_path=log_path)
-                            if will_retry:
-                                if is_deadline:
-                                    cur_use_rf = False
-                                pin_url = None
-                                prefer_other_than = cur_ep_url
-                                alt_ready = self._has_ready_alternate_endpoint(
-                                    exclude_urls=excluded_urls_for_model,
-                                    other_than=cur_ep_url,
-                                    for_model=cur_model,
-                                )
-                                if is_rate_limit:
-                                    # Đã đặt cooldown riêng cho endpoint vừa dính 429/1155 -> nếu có tài khoản khác rảnh thì chuyển ngay
-                                    backoff = (
-                                        min(2.0, self.backoff_base)
-                                        if alt_ready
-                                        else (
-                                            0.0
-                                            if self.backoff_max >= 5.0
-                                            else min(self.backoff_max, max(retry_after, self.backoff_base))
-                                        )
+                            excluded_by_model.setdefault(cur_model, set()).add(cur_ep_url)
+                            if self._has_candidate_for_models(active_models, excluded_by_model):
+                                should_failover_endpoint = True
+                            break  # thử endpoint khác (nếu có) hoặc chuyển sang fallback model kế tiếp
+
+                        # 429 / 5xx / proxy deadline exceeded -> lỗi tạm thời, thử lại có backoff
+                        # BUG-081: ưu tiên chất lượng -> GIỮ NGUYÊN cur_effort khi thử lại (không hạ xuống low).
+                        # BUG-088: khi đã tắt response_format từ trước, giới hạn số lần retry deadline để tránh đốt 30p/bước.
+                        # BUG-092: nhận diện 429 / BardErrorInfo 1155 ("Too many requests") để đặt cooldown riêng cho endpoint
+                        # thay vì để luồng khác bắn bồi ngay lập tức, đồng thời chuyển nhanh sang tài khoản khỏe còn lại.
+                        is_rate_limit = _is_proxy_rate_limit_error(sc, err_text)
+                        is_deadline = (not is_rate_limit) and _is_proxy_deadline_error(sc, err_text)
+                        stopped_deadline_early = False
+                        if is_deadline:
+                            saw_deadline_this_model = True
+                            if not cur_use_rf:
+                                deadline_without_rf_hits += 1
+                            can_retry_deadline = cur_use_rf or (
+                                deadline_without_rf_hits <= self.max_deadline_retries
+                            )
+                            will_retry = m_try < max_attempts and can_retry_deadline
+                            stopped_deadline_early = (m_try < max_attempts) and (not can_retry_deadline)
+                        else:
+                            will_retry = m_try < max_attempts and (
+                                is_rate_limit or sc in (408, 429, 500, 502, 503, 504)
+                            )
+                        retry_after = 0.0
+                        try:
+                            ra_hdr = resp.headers.get("Retry-After")
+                            if ra_hdr:
+                                retry_after = max(0.0, float(ra_hdr))
+                        except (TypeError, ValueError):
+                            retry_after = 0.0
+                        if is_rate_limit:
+                            ep_cooldown_s = (
+                                max(retry_after, 60.0)
+                                if self.backoff_max >= 5.0
+                                else min(self.backoff_max, max(retry_after, self.backoff_base))
+                            )
+                            self._apply_endpoint_cooldown(cur_ep_obj, ep_cooldown_s, rate_limited=True)
+                            last_err = (
+                                f"Tài khoản Proxy ({record['key_label']}) bị Google Web giới hạn tốc độ "
+                                f"(HTTP {sc}, {cur_model}, {dur_s:.1f}s): {err_text}"
+                            )
+                        elif is_deadline:
+                            if self.min_interval_s > 0.0 and self.backoff_max >= 5.0:
+                                stall_cd = min(self.backoff_max, max(15.0, self.min_interval_s))
+                                self._apply_endpoint_cooldown(cur_ep_obj, stall_cd, rate_limited=False)
+                            adapt_parts: list[str] = []
+                            if will_retry and cur_use_rf:
+                                adapt_parts.append("tắt response_format phía proxy")
+                            adapt_note = f" (thử lại sẽ {', '.join(adapt_parts)})" if adapt_parts else ""
+                            if stopped_deadline_early:
+                                adapt_note = " (đã dừng thử lại sớm sau các lần quá hạn liên tiếp)"
+                            last_err = (
+                                f"Quá thời gian chờ phía proxy (HTTP {sc}, {cur_model}, {dur_s:.1f}s): "
+                                f"{err_text}{adapt_note}"
+                            )
+                        else:
+                            if sc in (502, 503, 504) and dur_s >= 60.0 and self.min_interval_s > 0.0 and self.backoff_max >= 5.0:
+                                stall_cd = min(self.backoff_max, max(15.0, self.min_interval_s))
+                                self._apply_endpoint_cooldown(cur_ep_obj, stall_cd, rate_limited=False)
+                            last_err = f"Lỗi HTTP {sc} từ proxy ({cur_model}): {err_text}"
+                        err_action = (
+                            ("retry_rate_limit" if will_retry else "rate_limit")
+                            if is_rate_limit
+                            else (
+                                ("retry_deadline_exceeded" if will_retry else "deadline_exceeded")
+                                if is_deadline
+                                else ""
+                            )
+                        )
+                        record.update(
+                            in_progress=False,
+                            phase="done",
+                            status="error",
+                            http_status=sc,
+                            duration_s=dur_s,
+                            error=last_err,
+                            **({"action": err_action} if err_action else {}),
+                        )
+                        write_log(log_dir, record, secrets, log_path=log_path)
+                        if will_retry:
+                            if is_deadline:
+                                cur_use_rf = False
+                            pin_url = None
+                            pin_model = None
+                            prefer_other_than = cur_ep_url
+                            alt_ready = self._has_ready_alternate_for_models(
+                                candidate_models=active_models,
+                                excluded_by_model=excluded_by_model,
+                                other_than=cur_ep_url,
+                            )
+                            if is_rate_limit:
+                                # Đã đặt cooldown riêng cho endpoint vừa dính 429/1155 -> nếu có tài khoản khác rảnh thì chuyển ngay
+                                backoff = (
+                                    min(2.0, self.backoff_base)
+                                    if alt_ready
+                                    else (
+                                        0.0
+                                        if self.backoff_max >= 5.0
+                                        else min(self.backoff_max, max(retry_after, self.backoff_base))
                                     )
-                                else:
-                                    backoff = min(
+                                )
+                            else:
+                                backoff = (
+                                    min(2.0, self.backoff_base)
+                                    if (alt_ready and retry_after <= 0.0)
+                                    else min(
                                         self.backoff_max,
                                         max(retry_after, self.backoff_base * (2 ** (m_try - 1))),
                                     )
-                                if backoff > 0:
-                                    sleep_with_cancel(backoff, cancel_ev)
-                                continue
-                            break
+                                )
+                            if backoff > 0:
+                                sleep_with_cancel(backoff, cancel_ev)
+                            continue
+                        break
 
-                        # HTTP 200 OK
-                        try:
-                            body = resp.json()
-                        except Exception as exc:
-                            last_err = f"Phản hồi HTTP 200 từ proxy không phải JSON hợp lệ: {exc}"
-                            record.update(
-                                in_progress=False,
-                                phase="done",
-                                status="error",
-                                http_status=200,
-                                duration_s=dur_s,
-                                response_text=(resp.text or "")[:4000],
-                                error=last_err,
-                            )
-                            write_log(log_dir, record, secrets, log_path=log_path)
-                            if m_try < max_attempts:
-                                pin_url = None
-                                prefer_other_than = cur_ep_url
-                                sleep_with_cancel(min(self.backoff_max, self.backoff_base), cancel_ev)
-                                continue
-                            break
-
-                        actual_model = str(body.get("model") or cur_model).strip() or cur_model
-                        requested_model = str(body.get("requested_model") or cur_model).strip() or cur_model
-                        content_text, reasoning_text = _extract_choice_content(body)
-                        usage = _normalize_usage(body.get("usage"))
-
-                        downgraded, downgrade_msg = _detect_model_downgrade(requested_model, actual_model)
+                    # HTTP 200 OK
+                    try:
+                        body = resp.json()
+                    except Exception as exc:
+                        last_err = f"Phản hồi HTTP 200 từ proxy không phải JSON hợp lệ: {exc}"
                         record.update(
-                            model=actual_model,
-                            requested_model=requested_model,
-                            model_downgraded=downgraded,
-                            usage=usage,
-                            response_text=content_text,
-                            **({"reasoning_text": reasoning_text} if reasoning_text else {}),
+                            in_progress=False,
+                            phase="done",
+                            status="error",
+                            http_status=200,
+                            duration_s=dur_s,
+                            response_text=(resp.text or "")[:4000],
+                            error=last_err,
                         )
-                        if downgraded:
-                            record["downgrade_warning"] = downgrade_msg
-                            if self.strict_model:
-                                last_err = (
-                                    f"{downgrade_msg} (đang bật strict_model=true nên từ chối kết quả hạ cấp)."
-                                )
-                                record.update(
-                                    in_progress=False,
-                                    phase="done",
-                                    status="error",
-                                    http_status=200,
-                                    duration_s=dur_s,
-                                    parsed_ok=False,
-                                    error=last_err,
-                                )
-                                write_log(log_dir, record, secrets, log_path=log_path)
-                                excluded_urls_for_model.add(cur_ep_url)
-                                if cur_ep_obj is not None and self._quarantine_endpoint(
-                                    cur_ep_obj, "downgrade", last_err, model=cur_model
-                                ):
-                                    should_failover_endpoint = True
-                                break  # chuyển sang tài khoản Proxy khỏe khác (nếu có) hoặc fallback model
+                        write_log(log_dir, record, secrets, log_path=log_path)
+                        if m_try < max_attempts:
+                            pin_url = None
+                            pin_model = None
+                            prefer_other_than = cur_ep_url
+                            sleep_with_cancel(min(self.backoff_max, self.backoff_base), cancel_ev)
+                            continue
+                        break
 
-                        parsed_obj = _try_parse_json_dict(content_text, schema=schema)
-                        is_empty_reply = parsed_obj is None and not (content_text or "").strip()
-                        is_refusal = parsed_obj is None and _is_canned_refusal(content_text)
-                        if parsed_obj is None:
-                            if is_empty_reply:
-                                val_err = "Phản hồi từ proxy bị rỗng (không có nội dung)."
-                            else:
-                                val_err = (
-                                    "Nội dung trả về không chứa JSON object hợp lệ "
-                                    f'(đầu phản hồi: "{_snippet(content_text, 120)}").'
-                                )
-                            validated = None
-                        else:
-                            validated, val_err = _validate_and_normalize_schema(parsed_obj, schema)
+                    actual_model = str(body.get("model") or cur_model).strip() or cur_model
+                    requested_model = str(body.get("requested_model") or cur_model).strip() or cur_model
+                    content_text, reasoning_text = _extract_choice_content(body)
+                    usage = _normalize_usage(body.get("usage"))
 
-                        if validated is None:
-                            will_retry = m_try < max_attempts
-                            req_keys = ", ".join((schema or {}).get("required") or [])
-                            if is_refusal:
-                                adapt_parts = []
-                                if will_retry and cur_use_rf:
-                                    adapt_parts.append("tắt response_format phía proxy")
-                                adapt_note = f" (thử lại sẽ {', '.join(adapt_parts)})" if adapt_parts else ""
-                                prior_deadline_note = (
-                                    " (trước đó đã gặp quá thời gian chờ phía proxy)"
-                                    if (not will_retry and saw_deadline_this_model)
-                                    else ""
-                                )
-                                last_err = (
-                                    f"Gemini Web từ chối trả lời ({actual_model}, nghi bộ lọc an toàn/bản quyền "
-                                    f'của Gemini Web): "{_snippet(content_text, 160)}"{adapt_note}{prior_deadline_note}'
-                                )
-                                record.update(
-                                    in_progress=False,
-                                    phase="done",
-                                    status="error",
-                                    http_status=200,
-                                    duration_s=dur_s,
-                                    parsed_ok=False,
-                                    refusal_detected=True,
-                                    action="retry_refusal" if will_retry else "refusal",
-                                    error=last_err,
-                                )
-                                write_log(log_dir, record, secrets, log_path=log_path)
-                                if will_retry:
-                                    cur_use_rf = False
-                                    pin_url = None
-                                    prefer_other_than = cur_ep_url
-                                    repair_hint = (
-                                        "BỐI CẢNH BIÊN TẬP TRUNG LẬP: Đây là tác vụ biên tập và rút gọn văn bản "
-                                        "tiếng Việt thuần túy từ tài liệu đầu vào do người dùng cung cấp (chỉ tóm tắt "
-                                        "khách quan các ý sẵn có, không bình luận và không phát sinh nội dung mới). "
-                                        "Hãy hoàn thành tác vụ một cách trung lập và trả về DUY NHẤT 1 đối tượng JSON "
-                                        f"hợp lệ (không bọc ```json) có đủ các khóa bắt buộc: {req_keys}."
-                                    )
-                                    sleep_with_cancel(min(self.backoff_max, self.backoff_base), cancel_ev)
-                                    continue
-                                break
-
-                            last_err = f"JSON trả về từ proxy ({actual_model}) chưa khớp schema: {val_err}"
-                            action_name = (
-                                ("retry_empty_output" if will_retry else "empty_output")
-                                if is_empty_reply
-                                else ("retry_invalid_json" if will_retry else "invalid_json")
+                    downgraded, downgrade_msg = _detect_model_downgrade(requested_model, actual_model)
+                    record.update(
+                        model=actual_model,
+                        requested_model=requested_model,
+                        model_downgraded=downgraded,
+                        usage=usage,
+                        response_text=content_text,
+                        **({"reasoning_text": reasoning_text} if reasoning_text else {}),
+                    )
+                    if downgraded:
+                        record["downgrade_warning"] = downgrade_msg
+                        if self.strict_model:
+                            last_err = (
+                                f"{downgrade_msg} (đang bật strict_model=true nên từ chối kết quả hạ cấp)."
                             )
                             record.update(
                                 in_progress=False,
@@ -2121,111 +2241,334 @@ class OpenAICompatClient(BaseClient):
                                 http_status=200,
                                 duration_s=dur_s,
                                 parsed_ok=False,
-                                action=action_name,
+                                error=last_err,
+                            )
+                            write_log(log_dir, record, secrets, log_path=log_path)
+                            excluded_by_model.setdefault(cur_model, set()).add(cur_ep_url)
+                            if cur_ep_obj is not None:
+                                self._quarantine_endpoint(
+                                    cur_ep_obj, "downgrade", last_err, model=cur_model
+                                )
+                            if self._has_candidate_for_models(active_models, excluded_by_model):
+                                should_failover_endpoint = True
+                            break  # chuyển sang tài khoản Proxy khỏe khác (nếu có) hoặc fallback model
+
+                    parsed_obj = _try_parse_json_dict(content_text, schema=schema)
+                    is_empty_reply = parsed_obj is None and not (content_text or "").strip()
+                    is_refusal = parsed_obj is None and _is_canned_refusal(content_text)
+                    if parsed_obj is None:
+                        if is_empty_reply:
+                            val_err = "Phản hồi từ proxy bị rỗng (không có nội dung)."
+                        else:
+                            val_err = (
+                                "Nội dung trả về không chứa JSON object hợp lệ "
+                                f'(đầu phản hồi: "{_snippet(content_text, 120)}").'
+                            )
+                        validated = None
+                    else:
+                        validated, val_err = _validate_and_normalize_schema(parsed_obj, schema)
+
+                    if validated is None:
+                        will_retry = m_try < max_attempts
+                        req_keys = ", ".join((schema or {}).get("required") or [])
+                        if is_refusal:
+                            adapt_parts = []
+                            if will_retry and cur_use_rf:
+                                adapt_parts.append("tắt response_format phía proxy")
+                            adapt_note = f" (thử lại sẽ {', '.join(adapt_parts)})" if adapt_parts else ""
+                            prior_deadline_note = (
+                                " (trước đó đã gặp quá thời gian chờ phía proxy)"
+                                if (not will_retry and saw_deadline_this_model)
+                                else ""
+                            )
+                            last_err = (
+                                f"Gemini Web từ chối trả lời ({actual_model}, nghi bộ lọc an toàn/bản quyền "
+                                f'của Gemini Web): "{_snippet(content_text, 160)}"{adapt_note}{prior_deadline_note}'
+                            )
+                            record.update(
+                                in_progress=False,
+                                phase="done",
+                                status="error",
+                                http_status=200,
+                                duration_s=dur_s,
+                                parsed_ok=False,
+                                refusal_detected=True,
+                                action="retry_refusal" if will_retry else "refusal",
                                 error=last_err,
                             )
                             write_log(log_dir, record, secrets, log_path=log_path)
                             if will_retry:
+                                cur_use_rf = False
                                 pin_url = None
+                                pin_model = None
                                 prefer_other_than = cur_ep_url
+                                repair_hint = (
+                                    "BỐI CẢNH BIÊN TẬP TRUNG LẬP: Đây là tác vụ biên tập và rút gọn văn bản "
+                                    "tiếng Việt thuần túy từ tài liệu đầu vào do người dùng cung cấp (chỉ tóm tắt "
+                                    "khách quan các ý sẵn có, không bình luận và không phát sinh nội dung mới). "
+                                    "Hãy hoàn thành tác vụ một cách trung lập và trả về DUY NHẤT 1 đối tượng JSON "
+                                    f"hợp lệ (không bọc ```json) có đủ các khóa bắt buộc: {req_keys}."
+                                )
+                                sleep_with_cancel(min(self.backoff_max, self.backoff_base), cancel_ev)
+                                continue
+                            break
+
+                        last_err = f"JSON trả về từ proxy ({actual_model}) chưa khớp schema: {val_err}"
+                        action_name = (
+                            ("retry_empty_output" if will_retry else "empty_output")
+                            if is_empty_reply
+                            else ("retry_invalid_json" if will_retry else "invalid_json")
+                        )
+                        record.update(
+                            in_progress=False,
+                            phase="done",
+                            status="error",
+                            http_status=200,
+                            duration_s=dur_s,
+                            parsed_ok=False,
+                            action=action_name,
+                            error=last_err,
+                        )
+                        write_log(log_dir, record, secrets, log_path=log_path)
+                        if will_retry:
+                            pin_url = None
+                            pin_model = None
+                            prefer_other_than = cur_ep_url
+                            if is_empty_reply:
+                                # BUG-103: Phản hồi rỗng không phải lỗi định dạng JSON -> không nhồi repair_hint
+                                # gây nhiễu prompt, đặt cooldown nhẹ nếu vừa treo lâu và failover nhanh sang cổng rảnh.
+                                repair_hint = ""
+                                if dur_s >= 60.0 and self.min_interval_s > 0.0 and self.backoff_max >= 5.0:
+                                    empty_cd = min(self.backoff_max, max(15.0, self.min_interval_s))
+                                    self._apply_endpoint_cooldown(cur_ep_obj, empty_cd, rate_limited=False)
+                                alt_ready = self._has_ready_alternate_for_models(
+                                    candidate_models=active_models,
+                                    excluded_by_model=excluded_by_model,
+                                    other_than=cur_ep_url,
+                                )
+                                empty_backoff = (
+                                    min(2.0, self.backoff_base)
+                                    if alt_ready
+                                    else min(self.backoff_max, self.backoff_base)
+                                )
+                                if empty_backoff > 0:
+                                    sleep_with_cancel(empty_backoff, cancel_ev)
+                            else:
                                 repair_hint = (
                                     f"LƯU Ý SỬA ĐỊNH DẠNG JSON: Câu trả lời trước bị lỗi ({val_err}). "
                                     f"Hãy trả về DUY NHẤT 1 đối tượng JSON hợp lệ (không thêm chữ giải thích ngoài JSON, "
                                     f"không dùng ```json), có đủ các khóa bắt buộc: {req_keys}."
                                 )
                                 sleep_with_cancel(min(self.backoff_max, self.backoff_base), cancel_ev)
+                            continue
+                        break
+
+                    missing_reasoning, missing_reasoning_msg = _detect_missing_reasoning(
+                        actual_model, cur_effort, reasoning_text
+                    )
+                    if missing_reasoning:
+                        record["missing_reasoning"] = True
+                        record["missing_reasoning_warning"] = missing_reasoning_msg
+                        if self.require_reasoning:
+                            will_retry = m_try < max_attempts
+                            last_err = (
+                                f"{missing_reasoning_msg} "
+                                "(đang bật require_reasoning=true nên từ chối kết quả không có Thinking)."
+                            )
+                            record.update(
+                                in_progress=False,
+                                phase="done",
+                                status="error",
+                                http_status=200,
+                                duration_s=dur_s,
+                                parsed_ok=False,
+                                action="retry_missing_reasoning" if will_retry else "missing_reasoning",
+                                error=last_err,
+                            )
+                            write_log(log_dir, record, secrets, log_path=log_path)
+                            if will_retry:
+                                # Giữ nguyên endpoint & model hiện tại khi thử lại để xác nhận dứt khoát tài khoản đó hết Thinking
+                                pin_url = cur_ep_url
+                                pin_model = cur_model
+                                prefer_other_than = None
+                                backoff = min(
+                                    self.backoff_max,
+                                    self.backoff_base * (2 ** (m_try - 1)),
+                                )
+                                if backoff > 0:
+                                    sleep_with_cancel(backoff, cancel_ev)
                                 continue
+                            excluded_by_model.setdefault(cur_model, set()).add(cur_ep_url)
+                            if cur_ep_obj is not None:
+                                self._quarantine_endpoint(
+                                    cur_ep_obj, "missing_reasoning", last_err, model=cur_model
+                                )
+                            if self._has_candidate_for_models(active_models, excluded_by_model):
+                                should_failover_endpoint = True
                             break
 
-                        missing_reasoning, missing_reasoning_msg = _detect_missing_reasoning(
-                            actual_model, cur_effort, reasoning_text
-                        )
-                        if missing_reasoning:
-                            record["missing_reasoning"] = True
-                            record["missing_reasoning_warning"] = missing_reasoning_msg
-                            if self.require_reasoning:
-                                will_retry = m_try < max_attempts
-                                last_err = (
-                                    f"{missing_reasoning_msg} "
-                                    "(đang bật require_reasoning=true nên từ chối kết quả không có Thinking)."
-                                )
-                                record.update(
-                                    in_progress=False,
-                                    phase="done",
-                                    status="error",
-                                    http_status=200,
-                                    duration_s=dur_s,
-                                    parsed_ok=False,
-                                    action="retry_missing_reasoning" if will_retry else "missing_reasoning",
-                                    error=last_err,
-                                )
-                                write_log(log_dir, record, secrets, log_path=log_path)
-                                if will_retry:
-                                    # Giữ nguyên endpoint hiện tại khi thử lại để xác nhận dứt khoát tài khoản đó hết Thinking
-                                    pin_url = cur_ep_url
-                                    prefer_other_than = None
-                                    backoff = min(
-                                        self.backoff_max,
-                                        self.backoff_base * (2 ** (m_try - 1)),
-                                    )
-                                    if backoff > 0:
-                                        sleep_with_cancel(backoff, cancel_ev)
-                                    continue
-                                excluded_urls_for_model.add(cur_ep_url)
-                                if cur_ep_obj is not None and self._quarantine_endpoint(
-                                    cur_ep_obj, "missing_reasoning", last_err, model=cur_model
-                                ):
-                                    should_failover_endpoint = True
-                                break
+                    record.update(
+                        in_progress=False,
+                        phase="done",
+                        status="completed",
+                        http_status=200,
+                        duration_s=dur_s,
+                        parsed_ok=True,
+                    )
+                    write_log(log_dir, record, secrets, log_path=log_path)
+                    return LLMResult(
+                        data=validated,
+                        text=content_text,
+                        usage=usage,
+                        duration_s=dur_s,
+                        model=actual_model,
+                        missing_reasoning=missing_reasoning,
+                        missing_reasoning_warning=missing_reasoning_msg,
+                    )
 
+                except LLMCancelledError:
+                    if ep is not None:
+                        self._release_endpoint(ep)
+                        ep = None
+                    record.update(
+                        in_progress=False,
+                        phase="done",
+                        status="cancelled",
+                        action="cancelled_in_flight",
+                        duration_s=round(time.time() - t_start, 3),
+                        error="Đã dừng theo yêu cầu của người dùng.",
+                    )
+                    write_log(log_dir, record, secrets, log_path=log_path)
+                    raise
+                except LLMError:
+                    if ep is not None:
+                        self._release_endpoint(ep)
+                        ep = None
+                    raise
+                except requests.Timeout as exc:
+                    if ep is not None:
+                        self._release_endpoint(ep)
+                        ep = None
+                    cur_ep_url = str(record.get("endpoint_url") or self.base_url)
+                    cur_ep_obj = next((e for e in self._endpoints if e.base_url == cur_ep_url), None)
+                    dur_s = round(time.time() - t_start, 3)
+                    if self.backoff_max >= 5.0:
+                        # BUG-097: đặt hạ nhiệt riêng cho cổng vừa dính client ReadTimeout để tránh bắn bồi
+                        # ngay sau 3s trong khi container proxy có thể vẫn đang dọn kết nối cũ với Google Web.
+                        timeout_cd = max(30.0, self.min_interval_s)
+                        self._apply_endpoint_cooldown(cur_ep_obj, timeout_cd, rate_limited=False)
+                    saw_deadline_this_model = True
+                    if not cur_use_rf:
+                        deadline_without_rf_hits += 1
+                    can_retry_deadline = cur_use_rf or (
+                        deadline_without_rf_hits <= self.max_deadline_retries
+                    )
+                    will_retry = m_try < max_attempts and can_retry_deadline
+                    stopped_deadline_early = (m_try < max_attempts) and (not can_retry_deadline)
+                    adapt_parts = []
+                    if will_retry and cur_use_rf:
+                        adapt_parts.append("tắt response_format phía proxy")
+                    adapt_note = f" (thử lại sẽ {', '.join(adapt_parts)})" if adapt_parts else ""
+                    if stopped_deadline_early:
+                        adapt_note = " (đã dừng thử lại sớm sau các lần quá hạn liên tiếp)"
+                    last_err = (
+                        f"Quá thời gian chờ ({self.timeout_s}s) khi gọi proxy ({cur_model}): {exc}{adapt_note}"
+                    )
+                    record.update(
+                        in_progress=False,
+                        phase="done",
+                        status="error",
+                        action="retry_timeout" if will_retry else "timeout",
+                        duration_s=dur_s,
+                        error=last_err,
+                    )
+                    write_log(log_dir, record, secrets, log_path=log_path)
+                    if will_retry:
+                        cur_use_rf = False
+                        pin_url = None
+                        pin_model = None
+                        prefer_other_than = cur_ep_url
+                        alt_ready = self._has_ready_alternate_for_models(
+                            candidate_models=active_models,
+                            excluded_by_model=excluded_by_model,
+                            other_than=cur_ep_url,
+                        )
+                        backoff = (
+                            min(2.0, self.backoff_base)
+                            if alt_ready
+                            else min(self.backoff_max, self.backoff_base * (2 ** (m_try - 1)))
+                        )
+                        if backoff > 0:
+                            sleep_with_cancel(backoff, cancel_ev)
+                        continue
+                    break
+                except requests.ConnectionError as exc:
+                    if ep is not None:
+                        self._release_endpoint(ep)
+                        ep = None
+                    cur_ep_url = str(record.get("endpoint_url") or self.base_url)
+                    cur_ep_obj = next((e for e in self._endpoints if e.base_url == cur_ep_url), None)
+                    dur_s = round(time.time() - t_start, 3)
+                    if _is_transient_connection_drop(exc):
+                        will_retry = m_try < max_attempts
+                        last_err = (
+                            f"Kết nối tới proxy ({record['key_label']}) bị ngắt đột ngột giữa chừng "
+                            f"({cur_model}): {exc}"
+                        )
                         record.update(
                             in_progress=False,
                             phase="done",
-                            status="completed",
-                            http_status=200,
+                            status="error",
+                            action="retry_connection_drop" if will_retry else "connection_drop",
                             duration_s=dur_s,
-                            parsed_ok=True,
+                            error=last_err,
                         )
                         write_log(log_dir, record, secrets, log_path=log_path)
-                        return LLMResult(
-                            data=validated,
-                            text=content_text,
-                            usage=usage,
-                            duration_s=dur_s,
-                            model=actual_model,
-                            missing_reasoning=missing_reasoning,
-                            missing_reasoning_warning=missing_reasoning_msg,
-                        )
-
-                    except LLMCancelledError:
-                        if ep is not None:
-                            self._release_endpoint(ep)
-                            ep = None
-                        record.update(
-                            in_progress=False,
-                            phase="done",
-                            status="cancelled",
-                            action="cancelled_in_flight",
-                            duration_s=round(time.time() - t_start, 3),
-                            error="Đã dừng theo yêu cầu của người dùng.",
-                        )
-                        write_log(log_dir, record, secrets, log_path=log_path)
-                        raise
-                    except LLMError:
-                        if ep is not None:
-                            self._release_endpoint(ep)
-                            ep = None
-                        raise
-                    except requests.Timeout as exc:
-                        if ep is not None:
-                            self._release_endpoint(ep)
-                            ep = None
-                        cur_ep_url = str(record.get("endpoint_url") or self.base_url)
-                        cur_ep_obj = next((e for e in self._endpoints if e.base_url == cur_ep_url), None)
-                        dur_s = round(time.time() - t_start, 3)
+                        if will_retry:
+                            pin_url = None
+                            pin_model = None
+                            prefer_other_than = cur_ep_url
+                            backoff = min(self.backoff_max, self.backoff_base * (2 ** (m_try - 1)))
+                            if backoff > 0:
+                                sleep_with_cancel(backoff, cancel_ev)
+                            continue
+                        break
+                    msg = (
+                        f"Không kết nối được tới máy chủ OpenAI-compatible tại {cur_ep_url} ({exc}). "
+                        "Hãy kiểm tra dịch vụ gemini-web-to-api đang chạy."
+                    )
+                    record.update(
+                        in_progress=False,
+                        phase="done",
+                        status="error",
+                        duration_s=dur_s,
+                        error=msg,
+                    )
+                    write_log(log_dir, record, secrets, log_path=log_path)
+                    last_err = msg
+                    for _m in models_chain:
+                        excluded_by_model.setdefault(_m, set()).add(cur_ep_url)
+                    if cur_ep_obj is not None:
+                        self._quarantine_endpoint(cur_ep_obj, "connection", msg)
+                    if self._has_candidate_for_models(active_models, excluded_by_model):
+                        should_failover_endpoint = True
+                        break
+                    fatal_raise_err = msg
+                    fatal_cause = exc
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if ep is not None:
+                        self._release_endpoint(ep)
+                        ep = None
+                    cur_ep_url = str(record.get("endpoint_url") or self.base_url)
+                    cur_ep_obj = next((e for e in self._endpoints if e.base_url == cur_ep_url), None)
+                    dur_s = round(time.time() - t_start, 3)
+                    sc = _status_of(exc)
+                    is_to = _is_timeout_error(exc, status_code=sc)
+                    is_conn = _is_connection_error(exc)
+                    stopped_deadline_early = False
+                    if is_to:
                         if self.backoff_max >= 5.0:
-                            # BUG-097: đặt hạ nhiệt riêng cho cổng vừa dính client ReadTimeout để tránh bắn bồi
-                            # ngay sau 3s trong khi container proxy có thể vẫn đang dọn kết nối cũ với Google Web.
                             timeout_cd = max(30.0, self.min_interval_s)
                             self._apply_endpoint_cooldown(cur_ep_obj, timeout_cd, rate_limited=False)
                         saw_deadline_this_model = True
@@ -2236,6 +2579,9 @@ class OpenAICompatClient(BaseClient):
                         )
                         will_retry = m_try < max_attempts and can_retry_deadline
                         stopped_deadline_early = (m_try < max_attempts) and (not can_retry_deadline)
+                    else:
+                        will_retry = m_try < max_attempts and is_conn
+                    if is_to:
                         adapt_parts = []
                         if will_retry and cur_use_rf:
                             adapt_parts.append("tắt response_format phía proxy")
@@ -2245,155 +2591,50 @@ class OpenAICompatClient(BaseClient):
                         last_err = (
                             f"Quá thời gian chờ ({self.timeout_s}s) khi gọi proxy ({cur_model}): {exc}{adapt_note}"
                         )
-                        record.update(
-                            in_progress=False,
-                            phase="done",
-                            status="error",
-                            action="retry_timeout" if will_retry else "timeout",
-                            duration_s=dur_s,
-                            error=last_err,
-                        )
-                        write_log(log_dir, record, secrets, log_path=log_path)
-                        if will_retry:
+                    else:
+                        last_err = f"Lỗi khi gọi proxy ({cur_model}): {exc}"
+                    record.update(
+                        in_progress=False,
+                        phase="done",
+                        status="error",
+                        duration_s=dur_s,
+                        error=last_err,
+                        **({"action": "retry_timeout" if will_retry else "timeout"} if is_to else {}),
+                    )
+                    write_log(log_dir, record, secrets, log_path=log_path)
+                    if will_retry:
+                        if is_to:
                             cur_use_rf = False
-                            pin_url = None
-                            prefer_other_than = cur_ep_url
-                            alt_ready = self._has_ready_alternate_endpoint(
-                                exclude_urls=excluded_urls_for_model,
-                                other_than=cur_ep_url,
-                                for_model=cur_model,
-                            )
-                            backoff = (
-                                min(2.0, self.backoff_base)
-                                if alt_ready
-                                else min(self.backoff_max, self.backoff_base * (2 ** (m_try - 1)))
-                            )
-                            if backoff > 0:
-                                sleep_with_cancel(backoff, cancel_ev)
-                            continue
-                        break
-                    except requests.ConnectionError as exc:
-                        if ep is not None:
-                            self._release_endpoint(ep)
-                            ep = None
-                        cur_ep_url = str(record.get("endpoint_url") or self.base_url)
-                        cur_ep_obj = next((e for e in self._endpoints if e.base_url == cur_ep_url), None)
-                        dur_s = round(time.time() - t_start, 3)
-                        if _is_transient_connection_drop(exc):
-                            will_retry = m_try < max_attempts
-                            last_err = (
-                                f"Kết nối tới proxy ({record['key_label']}) bị ngắt đột ngột giữa chừng "
-                                f"({cur_model}): {exc}"
-                            )
-                            record.update(
-                                in_progress=False,
-                                phase="done",
-                                status="error",
-                                action="retry_connection_drop" if will_retry else "connection_drop",
-                                duration_s=dur_s,
-                                error=last_err,
-                            )
-                            write_log(log_dir, record, secrets, log_path=log_path)
-                            if will_retry:
-                                pin_url = None
-                                prefer_other_than = cur_ep_url
-                                backoff = min(self.backoff_max, self.backoff_base * (2 ** (m_try - 1)))
-                                if backoff > 0:
-                                    sleep_with_cancel(backoff, cancel_ev)
-                                continue
-                            break
-                        msg = (
-                            f"Không kết nối được tới máy chủ OpenAI-compatible tại {cur_ep_url} ({exc}). "
-                            "Hãy kiểm tra dịch vụ gemini-web-to-api đang chạy."
+                        pin_url = None
+                        pin_model = None
+                        prefer_other_than = cur_ep_url
+                        alt_ready = self._has_ready_alternate_for_models(
+                            candidate_models=active_models,
+                            excluded_by_model=excluded_by_model,
+                            other_than=cur_ep_url,
                         )
-                        record.update(
-                            in_progress=False,
-                            phase="done",
-                            status="error",
-                            duration_s=dur_s,
-                            error=msg,
+                        backoff = (
+                            min(2.0, self.backoff_base)
+                            if (is_to and alt_ready)
+                            else min(self.backoff_max, self.backoff_base * (2 ** (m_try - 1)))
                         )
-                        write_log(log_dir, record, secrets, log_path=log_path)
-                        last_err = msg
-                        excluded_urls_for_model.add(cur_ep_url)
-                        if cur_ep_obj is not None and self._quarantine_endpoint(cur_ep_obj, "connection", msg):
-                            should_failover_endpoint = True
-                            break
-                        fatal_raise_err = msg
-                        fatal_cause = exc
-                        break
-                    except Exception as exc:  # noqa: BLE001
-                        if ep is not None:
-                            self._release_endpoint(ep)
-                            ep = None
-                        cur_ep_url = str(record.get("endpoint_url") or self.base_url)
-                        cur_ep_obj = next((e for e in self._endpoints if e.base_url == cur_ep_url), None)
-                        dur_s = round(time.time() - t_start, 3)
-                        sc = _status_of(exc)
-                        is_to = _is_timeout_error(exc, status_code=sc)
-                        is_conn = _is_connection_error(exc)
-                        stopped_deadline_early = False
-                        if is_to:
-                            if self.backoff_max >= 5.0:
-                                timeout_cd = max(30.0, self.min_interval_s)
-                                self._apply_endpoint_cooldown(cur_ep_obj, timeout_cd, rate_limited=False)
-                            saw_deadline_this_model = True
-                            if not cur_use_rf:
-                                deadline_without_rf_hits += 1
-                            can_retry_deadline = cur_use_rf or (
-                                deadline_without_rf_hits <= self.max_deadline_retries
-                            )
-                            will_retry = m_try < max_attempts and can_retry_deadline
-                            stopped_deadline_early = (m_try < max_attempts) and (not can_retry_deadline)
-                        else:
-                            will_retry = m_try < max_attempts and is_conn
-                        if is_to:
-                            adapt_parts = []
-                            if will_retry and cur_use_rf:
-                                adapt_parts.append("tắt response_format phía proxy")
-                            adapt_note = f" (thử lại sẽ {', '.join(adapt_parts)})" if adapt_parts else ""
-                            if stopped_deadline_early:
-                                adapt_note = " (đã dừng thử lại sớm sau các lần quá hạn liên tiếp)"
-                            last_err = (
-                                f"Quá thời gian chờ ({self.timeout_s}s) khi gọi proxy ({cur_model}): {exc}{adapt_note}"
-                            )
-                        else:
-                            last_err = f"Lỗi khi gọi proxy ({cur_model}): {exc}"
-                        record.update(
-                            in_progress=False,
-                            phase="done",
-                            status="error",
-                            duration_s=dur_s,
-                            error=last_err,
-                            **({"action": "retry_timeout" if will_retry else "timeout"} if is_to else {}),
-                        )
-                        write_log(log_dir, record, secrets, log_path=log_path)
-                        if will_retry:
-                            if is_to:
-                                cur_use_rf = False
-                            pin_url = None
-                            prefer_other_than = cur_ep_url
-                            alt_ready = self._has_ready_alternate_endpoint(
-                                exclude_urls=excluded_urls_for_model,
-                                other_than=cur_ep_url,
-                                for_model=cur_model,
-                            )
-                            backoff = (
-                                min(2.0, self.backoff_base)
-                                if (is_to and alt_ready)
-                                else min(self.backoff_max, self.backoff_base * (2 ** (m_try - 1)))
-                            )
-                            if backoff > 0:
-                                sleep_with_cancel(backoff, cancel_ev)
-                            continue
-                        break
+                        if backoff > 0:
+                            sleep_with_cancel(backoff, cancel_ev)
+                        continue
+                    break
 
-                if fatal_raise_err is not None:
-                    if fatal_cause is not None:
-                        raise LLMError(fatal_raise_err) from fatal_cause
-                    raise LLMError(fatal_raise_err)
-                if should_failover_endpoint:
-                    continue
+            if fatal_raise_err is not None:
+                if fatal_cause is not None:
+                    raise LLMError(fatal_raise_err) from fatal_cause
+                raise LLMError(fatal_raise_err)
+            if should_failover_endpoint:
+                continue
+            if not self.fallback_on_transient_errors:
                 break
+            exhausted_models.add(cur_model)
+            remaining_after = [m for m in models_chain if m not in exhausted_models]
+            if remaining_after and self._has_candidate_for_models(remaining_after, excluded_by_model):
+                continue
+            break
 
         raise LLMError(last_err or f"Không gọi được model trên máy chủ OpenAI-compatible ({self.base_url}).")

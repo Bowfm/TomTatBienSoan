@@ -75,6 +75,15 @@ def create_app(cfg: Config, mock: bool = False) -> Flask:
     sc = cfg.get("sentence_split", {})
     configure_textutil(sc.get("abbreviations"), sc.get("heading_words"))
 
+    # Tự động khởi tạo/đồng bộ khuôn mẫu work/gemini-web-proxy (với GEMINI_COOKIES= trống)
+    # sau khi người dùng cập nhật từ phiên bản cũ (updater cũ bỏ qua thư mục work/).
+    try:
+        from ..updater import sync_gemini_web_proxy
+
+        sync_gemini_web_proxy(cfg.root, force_update_code=False)
+    except Exception:  # noqa: BLE001
+        pass
+
     @app.after_request
     def _no_cache_static(resp):
         if "Cache-Control" not in resp.headers or request.path.startswith("/static/"):

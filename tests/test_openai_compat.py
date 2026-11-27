@@ -2892,6 +2892,582 @@ def test_bug_102_cookie_sync_extension_requests_wildcard_scheme_for_non_secure_g
     assert "hasSid" in btxt
 
 
+def test_bug_103_truncated_prefix_json_recovery_empty_reply_clean_failover_and_proxy_contract(tmp_path: Path):
+    """BUG-103:
+    1. `_try_parse_json_dict` phải cứu được 100% đối tượng JSON hợp lệ bị Google Web nối ngay sau
+       bản nháp JSON cắt cụt ở đầu chuỗi (tái hiện đúng log thực tế S92227 và S92108, kể cả khi
+       JSON phía sau có thêm lỗi xuống dòng thô hoặc dấu ngoặc kép chưa escape).
+    2. Khi proxy trả HTTP 200 rỗng (`content: ""`), `OpenAICompatClient.generate_json` KHÔNG được
+       nhồi `repair_hint` sửa định dạng JSON gây nhiễu lượt chạy lại, đồng thời chuyển nhanh sang
+       tài khoản rảnh khác (`prefer_other_than`) mà không ngủ dài.
+    3. Hợp đồng Go Proxy (`gemini_service.go`, `openai_controller.go`), `prompts/abstract.md`
+       và `proxy*.env` (giữ `REQUEST_TIMEOUT=0`, dùng watchdog tiến độ thực `70/240/60`)."""
+    from tomtat.prompts import LABEL_EXTRACT_SCHEMA
+
+    # 1a. Mẫu thật S92227: 88 ký tự nháp bị cắt ngay giữa tên khóa `"reason` nối liền JSON đầy đủ
+    raw_s92227 = (
+        '{"label":"báo chí - công luận","per_doc":[{"doc":1,"label":"báo chí - công luận","reason'
+        '{"label":"báo chí - công luận","per_doc":[{"doc":1,"label":"báo chí - công luận",'
+        '"reason":"Bài viết đưa tin thời sự quốc tế về Nord Stream 2."}],'
+        '"confidence":"cao","reason":"Tin thời sự quốc tế.",'
+        '"selections":[{"doc":1,"ids":[2,3,5,11]}],"note":"OK"}'
+    )
+    parsed_227 = _try_parse_json_dict(raw_s92227, schema=LABEL_EXTRACT_SCHEMA)
+    assert parsed_227 is not None
+    val_227, err_227 = _validate_and_normalize_schema(parsed_227, LABEL_EXTRACT_SCHEMA)
+    assert err_227 is None and val_227 is not None
+    assert val_227["label"] == "báo chí - công luận"
+    assert val_227["selections"] == [{"doc": 1, "ids": [2, 3, 5, 11]}]
+
+    # 1b. Mẫu thật S92108: 70 ký tự nháp bị cắt giữa giá trị `"sinh` nối liền JSON định dạng nhiều dòng có `excerpts`
+    raw_s92108 = (
+        '{"label": "sinh hoạt hằng ngày", "per_doc": [{"doc": 1, "label": "sinh{\n'
+        '  "label": "sinh hoạt hằng ngày",\n'
+        '  "per_doc": [\n'
+        '    {"doc": 1, "label": "sinh hoạt hằng ngày", "reason": "Quan điểm cá nhân (\\"tôi\\", \\"bạn\\")."}\n'
+        '  ],\n'
+        '  "confidence": "cao",\n'
+        '  "reason": "Ngôn ngữ đời thường.",\n'
+        '  "selections": [{"doc": 1, "ids": [1, 2, 10], "excerpts": [{"id": 10, "spans": ["ý chính"]}]}],\n'
+        '  "note": "OK"\n'
+        '}'
+    )
+    parsed_108 = _try_parse_json_dict(raw_s92108, schema=LABEL_EXTRACT_SCHEMA)
+    assert parsed_108 is not None
+    val_108, err_108 = _validate_and_normalize_schema(parsed_108, LABEL_EXTRACT_SCHEMA)
+    assert err_108 is None and val_108 is not None
+    assert val_108["label"] == "sinh hoạt hằng ngày"
+    assert val_108["selections"][0]["excerpts"] == [{"id": 10, "spans": ["ý chính"]}]
+
+    # 1c. Nháp cắt cụt + JSON phía sau bị dính dấu ngoặc kép chưa escape trong `abstract`
+    raw_prefix_plus_quotes = (
+        '{"abstract": "Bản nháp bị ngắt{"abstract": "Tác giả gọi đây là "thách thức" lớn.\n'
+        'Đoạn hai rõ ràng.", "note": "OK"}'
+    )
+    parsed_q = _try_parse_json_dict(raw_prefix_plus_quotes, schema=ABSTRACT_SCHEMA)
+    assert parsed_q is not None
+    val_q, err_q = _validate_and_normalize_schema(parsed_q, ABSTRACT_SCHEMA)
+    assert err_q is None and val_q is not None
+    assert '"thách thức"' in val_q["abstract"]
+
+    # 2. Phản hồi HTTP 200 rỗng: KHÔNG nhồi repair_hint JSON và failover nhanh sang EP2 rảnh
+    ep1 = "http://127.0.0.1:4981/openai/v1"
+    ep2 = "http://127.0.0.1:4982/openai/v1"
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=ep1,
+        base_urls=[ep1, ep2],
+        model="gemini-deeper-analysis",
+        use_response_format=False,
+        send_system_as_user=True,
+        require_reasoning=True,
+        max_retries=1,
+        backoff_base_s=0.05,
+        backoff_max_s=15.0,
+        min_interval_s=0.0,
+    )
+    client = OpenAICompatClient(cfg)
+    seen_reqs: list[tuple[str, str]] = []
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        seen_reqs.append((url, payload["messages"][-1]["content"]))
+        if len(seen_reqs) == 1:
+            return _FakeResp(
+                200,
+                {
+                    "model": "gemini-deeper-analysis",
+                    "requested_model": "gemini-deeper-analysis",
+                    "choices": [{"message": {"content": "", "reasoning_content": "Label 1"}}],
+                },
+            )
+        return _FakeResp(
+            200,
+            {
+                "model": "gemini-deeper-analysis",
+                "requested_model": "gemini-deeper-analysis",
+                "choices": [{
+                    "message": {
+                        "content": '{"abstract": "Thành công sau phản hồi rỗng.", "note": "OK"}',
+                        "reasoning_content": "Thinking on EP2",
+                    }
+                }],
+            },
+        )
+
+    client._http_post = fake_post  # type: ignore[method-assign]
+    res = client.generate_json("abstract", "Sys", "Prompt gốc", ABSTRACT_SCHEMA)
+    assert res.data["abstract"] == "Thành công sau phản hồi rỗng."
+    assert len(seen_reqs) == 2
+    assert ":4981/" in seen_reqs[0][0] and ":4982/" in seen_reqs[1][0]
+    assert "LƯU Ý SỬA ĐỊNH DẠNG JSON" not in seen_reqs[1][1]
+
+    # 3. Hợp đồng prompt abstract.md & mã nguồn Go Proxy cục bộ
+    repo_root = Path(__file__).resolve().parents[1]
+    abs_prompt = (repo_root / "prompts" / "abstract.md").read_text(encoding="utf-8")
+    assert "KHÔNG sa đà đếm lặp đi lặp lại từng tiếng" in abs_prompt
+
+    go_srv = repo_root / "work" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_service.go"
+    if go_srv.exists():
+        gtxt = go_srv.read_text(encoding="utf-8")
+        assert "errEmptyGenerateResponse" in gtxt
+        assert "IsEmptyResponseError" in gtxt
+        assert 'if ok && strings.TrimSpace(resText) != ""' in gtxt
+
+    go_ctrl = repo_root / "work" / "gemini-web-proxy" / "src" / "internal" / "modules" / "openai" / "openai_controller.go"
+    if go_ctrl.exists():
+        ctxt = go_ctrl.read_text(encoding="utf-8")
+        assert "IsEmptyResponseError" in ctxt
+        assert "StatusBadGateway" in ctxt
+
+
+def test_bug_104_partial_fallback_accounts_keep_full_parallel_concurrency_while_primary_busy(tmp_path: Path):
+    """BUG-104:
+    1. Với 4 tài khoản Proxy (:4981–:4984), khi TK #3 và #4 bị cách ly riêng model chính
+       `gemini-deeper-analysis` (chế độ dự phòng, vẫn khỏe `gemini-everyday-help` ở `high`) trong khi
+       TK #1 và #2 vẫn khỏe model chính (`medium`), 4 luồng song song PHẢI chạy đồng thời cả 4 tài khoản
+       (`Barrier(4)`, `max_active_total == 4`, `in_flight <= 1`/tài khoản): 2 luồng chạy `deeper-analysis`
+       (`medium`) trên `:4981`/`:4982` và 2 luồng chạy `everyday-help` (`high`) trên `:4983`/`:4984`
+       (không bị kẹt 2 luồng `waiting_pace` làm tụt xuống 2 luồng).
+    2. Khi TK #1/#2 (model chính) đang rảnh, 1 luồng đơn PHẢI luôn ưu tiên chọn model chính trên `:4981`/`:4982`,
+       tuyệt đối không hạ cấp oan tài khoản khỏe model chính sang model dự phòng (kể cả lúc đang giãn nhịp ngắn).
+    3. Khi truyền `model_override='gemini-deeper-analysis'`, chỉ dùng các tài khoản khỏe model đó (`:4981`/`:4982`)."""
+    eps = [f"http://127.0.0.1:{p}/openai/v1" for p in (4981, 4982, 4983, 4984)]
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=eps[0],
+        base_urls=eps,
+        model="gemini-deeper-analysis",
+        fallback_models=["gemini-everyday-help"],
+        strict_model=True,
+        require_reasoning=True,
+        max_workers=4,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        reasoning_effort={"label_extract": "medium", "abstract": "medium"},
+        reasoning_effort_by_model={
+            "gemini-deeper-analysis": {"label_extract": "medium", "abstract": "medium"},
+            "gemini-everyday-help": {"label_extract": "high", "abstract": "high"},
+        },
+    )
+    client = OpenAICompatClient(cfg)
+
+    # Giả lập đúng trạng thái thực tế: TK #3 (:4983) và TK #4 (:4984) bị hạ cấp `gemini-deeper-analysis` -> dự phòng
+    client._quarantine_endpoint(client._endpoints[2], "downgrade", "Hạ cấp TK#3", model="gemini-deeper-analysis")
+    client._quarantine_endpoint(client._endpoints[3], "downgrade", "Hạ cấp TK#4", model="gemini-deeper-analysis")
+
+    # 1. Chạy 4 luồng song song -> cả 4 phải vào Barrier(4) đồng thời (4/4 luồng thực sự!)
+    state_lock = threading.Lock()
+    active_total = 0
+    max_active_total = 0
+    active_by_ep: dict[str, int] = {}
+    max_by_ep: dict[str, int] = {}
+    seen_dispatch: list[tuple[str, str, str | None]] = []
+    all_four_entered = threading.Barrier(4, timeout=3.0)
+
+    def fake_post_4(url, *, headers, payload, timeout_s, cancel_ev):
+        nonlocal active_total, max_active_total
+        ep_key = url.rsplit("/chat/completions", 1)[0]
+        m = payload["model"]
+        eff = payload.get("reasoning_effort")
+        with state_lock:
+            seen_dispatch.append((ep_key, m, eff))
+            active_total += 1
+            max_active_total = max(max_active_total, active_total)
+            active_by_ep[ep_key] = active_by_ep.get(ep_key, 0) + 1
+            max_by_ep[ep_key] = max(max_by_ep.get(ep_key, 0), active_by_ep[ep_key])
+        try:
+            all_four_entered.wait()
+            time.sleep(0.02)
+            return _FakeResp(
+                200,
+                {
+                    "model": m,
+                    "requested_model": m,
+                    "choices": [{
+                        "message": {
+                            "content": json.dumps({"abstract": f"OK {ep_key} {m}", "note": "OK"}),
+                            "reasoning_content": f"Thinking on {m} ({eff})",
+                        }
+                    }],
+                },
+            )
+        finally:
+            with state_lock:
+                active_total -= 1
+                active_by_ep[ep_key] -= 1
+
+    client._http_post = fake_post_4  # type: ignore[method-assign]
+    results: list = []
+    errors: list = []
+    log_dir = tmp_path / "logs_bug_104"
+
+    def worker(idx: int):
+        try:
+            r = client.generate_json("abstract", "Sys", f"Prompt {idx}", ABSTRACT_SCHEMA, log_dir=log_dir, attempt=idx)
+            results.append(r)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(1, 5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert not errors, f"Unexpected errors: {errors}"
+    assert len(results) == 4
+    assert max_active_total == 4
+    for ep in eps:
+        assert max_by_ep.get(ep) == 1
+
+    by_ep = {ep: (m, eff) for ep, m, eff in seen_dispatch}
+    assert by_ep[eps[0]] == ("gemini-deeper-analysis", "medium")
+    assert by_ep[eps[1]] == ("gemini-deeper-analysis", "medium")
+    assert by_ep[eps[2]] == ("gemini-everyday-help", "high")
+    assert by_ep[eps[3]] == ("gemini-everyday-help", "high")
+
+    # 2. Khi tất cả 4 tài khoản đang rảnh -> 1 luồng đơn PHẢI luôn ưu tiên model chính trên :4981 hoặc :4982
+    single_calls: list[tuple[str, str, str | None]] = []
+
+    def fake_post_single(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_key = url.rsplit("/chat/completions", 1)[0]
+        m = payload["model"]
+        eff = payload.get("reasoning_effort")
+        single_calls.append((ep_key, m, eff))
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{
+                    "message": {
+                        "content": '{"abstract": "Primary preferred.", "note": "OK"}',
+                        "reasoning_content": "Thinking...",
+                    }
+                }],
+            },
+        )
+
+    client._http_post = fake_post_single  # type: ignore[method-assign]
+    r_single = client.generate_json("abstract", "Sys", "Single prompt", ABSTRACT_SCHEMA)
+    assert r_single.model == "gemini-deeper-analysis"
+    assert single_calls[0][0] in (eps[0], eps[1])
+    assert single_calls[0][1] == "gemini-deeper-analysis"
+    assert single_calls[0][2] == "medium"
+
+    # 3. Khi khóa cứng model_override='gemini-deeper-analysis' -> tuyệt đối chỉ gọi :4981/:4982
+    single_calls.clear()
+    r_ov = client.generate_json(
+        "abstract",
+        "Sys",
+        "Override prompt",
+        ABSTRACT_SCHEMA,
+        model_override="gemini-deeper-analysis",
+    )
+    assert r_ov.model == "gemini-deeper-analysis"
+    assert all(ep in (eps[0], eps[1]) for ep, _, _ in single_calls)
+
+
+def test_bug_106_fallback_on_transient_errors_false_keeps_primary_on_timeout_but_allows_downgrade_and_no_thinking(
+    tmp_path: Path,
+):
+    """BUG-106:
+    1. Mặc định `fallback_on_transient_errors` là `True` (tương thích ngược); `config.yaml` giữ `true`,
+       `config.local.gemini-web.example.yaml` đặt sẵn `false`.
+    2. Khi đặt `fallback_on_transient_errors=False`:
+       - 2 lần `HTTP 504` (`gemini stream stalled`) liên tiếp chạm `max_deadline_retries=1` hoặc
+         3 lần `HTTP 502` rỗng PHẢI ném `LLMError` tạm thời trên model chính, tuyệt đối KHÔNG trượt sang
+         `fallback_models` (`gemini-everyday-help`) trên các tài khoản vẫn khỏe model chính.
+       - Ngược lại, khi `fallback_on_transient_errors=True`, cùng tình huống `HTTP 504` vẫn trượt sang
+         `gemini-everyday-help` như hành vi cũ.
+    3. Khi đặt `fallback_on_transient_errors=False`, các trường hợp không khả dụng model thực sự
+       (`downgrade` với `strict_model=True`, `missing_reasoning` với `require_reasoning=True`,
+       `unsupported_model` HTTP 400) VÀ lập lịch 4/4 luồng với tài khoản đã cách ly model chính (`BUG-104`)
+       PHẢI vẫn chuyển sang `gemini-everyday-help` (`high`) bình thường.
+    4. `/api/provider/config` và `/api/provider/status` lưu & trả đúng `fallback_on_transient_errors`."""
+    import yaml
+    from tomtat.config import get_openai_compat_config
+    from tomtat.web import create_app
+
+    # 1. Mặc định & hợp đồng file cấu hình
+    assert get_openai_compat_config({})["fallback_on_transient_errors"] is True
+    repo_root = Path(__file__).resolve().parents[1]
+    base_cfg = yaml.safe_load((repo_root / "config.yaml").read_text(encoding="utf-8"))
+    ex_cfg = yaml.safe_load((repo_root / "config.local.gemini-web.example.yaml").read_text(encoding="utf-8"))
+    assert base_cfg["openai_compat"]["fallback_on_transient_errors"] is True
+    assert ex_cfg["openai_compat"]["fallback_on_transient_errors"] is False
+
+    eps4 = [f"http://127.0.0.1:{p}/openai/v1" for p in (4981, 4982, 4983, 4984)]
+    stall_504_body = {
+        "error": {
+            "message": (
+                "after 2 attempts: gemini stream stalled: no initial thinking or answer "
+                "for 1m10s before the answer started (bytes=224, labels=0)"
+            )
+        }
+    }
+
+    # 2a. fallback_on_transient_errors=False + HTTP 504 x2 -> giữ nguyên model chính, KHÔNG gọi everyday-help
+    cfg_strict_fb = _make_proxy_cfg(
+        tmp_path,
+        base_url=eps4[0],
+        base_urls=eps4,
+        model="gemini-deeper-analysis",
+        fallback_models=["gemini-everyday-help"],
+        use_response_format=False,
+        strict_model=True,
+        require_reasoning=True,
+        fallback_on_transient_errors=False,
+        max_retries=2,
+        max_deadline_retries=1,
+        backoff_base_s=0.0,
+        backoff_max_s=0.0,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        reasoning_effort={"abstract": "medium"},
+        reasoning_effort_by_model={
+            "gemini-deeper-analysis": {"abstract": "medium"},
+            "gemini-everyday-help": {"abstract": "high"},
+        },
+    )
+    client_no_fb = OpenAICompatClient(cfg_strict_fb)
+    seen_504: list[str] = []
+
+    def fake_504(url, *, headers, payload, timeout_s, cancel_ev):
+        seen_504.append(payload["model"])
+        return _FakeResp(504, stall_504_body)
+
+    client_no_fb._http_post = fake_504  # type: ignore[method-assign]
+    with pytest.raises(LLMError) as ei:
+        client_no_fb.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert "504" in str(ei.value) and "gemini-deeper-analysis" in str(ei.value)
+    assert seen_504 == ["gemini-deeper-analysis", "gemini-deeper-analysis"]
+
+    # 2b. HTTP 502 rỗng x3 với fallback_on_transient_errors=False -> KHÔNG gọi everyday-help
+    seen_502: list[str] = []
+
+    def fake_502(url, *, headers, payload, timeout_s, cancel_ev):
+        seen_502.append(payload["model"])
+        return _FakeResp(502, {"error": {"message": "empty generate response from Gemini"}})
+
+    client_no_fb._http_post = fake_502  # type: ignore[method-assign]
+    with pytest.raises(LLMError):
+        client_no_fb.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert seen_502 == ["gemini-deeper-analysis"] * 3
+
+    # 2c. Tương thích ngược: fallback_on_transient_errors=True -> sau 2 lần 504 vẫn trượt sang everyday-help
+    cfg_legacy_fb = copy.deepcopy(cfg_strict_fb)
+    cfg_legacy_fb["openai_compat"]["fallback_on_transient_errors"] = True
+    client_legacy = OpenAICompatClient(cfg_legacy_fb)
+    seen_legacy: list[str] = []
+
+    def fake_legacy(url, *, headers, payload, timeout_s, cancel_ev):
+        m = payload["model"]
+        seen_legacy.append(m)
+        if m == "gemini-deeper-analysis":
+            return _FakeResp(504, stall_504_body)
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{
+                    "message": {
+                        "content": '{"abstract": "Legacy fallback OK.", "note": "OK"}',
+                        "reasoning_content": "Thinking...",
+                    }
+                }],
+            },
+        )
+
+    client_legacy._http_post = fake_legacy  # type: ignore[method-assign]
+    res_legacy = client_legacy.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert res_legacy.model == "gemini-everyday-help"
+    assert seen_legacy == ["gemini-deeper-analysis", "gemini-deeper-analysis", "gemini-everyday-help"]
+
+    # 3a. Downgrade trên mọi tài khoản + fallback_on_transient_errors=False -> VẪN trượt sang everyday-help (high)
+    eps2 = eps4[:2]
+    cfg_dg = copy.deepcopy(cfg_strict_fb)
+    cfg_dg["openai_compat"]["base_urls"] = eps2
+    client_dg = OpenAICompatClient(cfg_dg)
+    dg_calls: list[tuple[str, str | None]] = []
+
+    def fake_dg(url, *, headers, payload, timeout_s, cancel_ev):
+        m = payload["model"]
+        eff = payload.get("reasoning_effort")
+        dg_calls.append((m, eff))
+        if m == "gemini-deeper-analysis":
+            return _FakeResp(
+                200,
+                {
+                    "model": "gemini-3.5-flash",
+                    "requested_model": m,
+                    "choices": [{"message": {"content": '{"abstract": "Downgraded", "note": "OK"}'}}],
+                },
+            )
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{
+                    "message": {
+                        "content": '{"abstract": "Fallback after downgrade OK.", "note": "OK"}',
+                        "reasoning_content": "Deep thinking on everyday-help",
+                    }
+                }],
+            },
+        )
+
+    client_dg._http_post = fake_dg  # type: ignore[method-assign]
+    res_dg = client_dg.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert res_dg.model == "gemini-everyday-help"
+    assert dg_calls == [
+        ("gemini-deeper-analysis", "medium"),
+        ("gemini-deeper-analysis", "medium"),
+        ("gemini-everyday-help", "high"),
+    ]
+
+    # 3b. Missing reasoning trên mọi tài khoản + fallback_on_transient_errors=False -> VẪN trượt sang everyday-help (high)
+    cfg_nr = copy.deepcopy(cfg_dg)
+    cfg_nr["openai_compat"]["max_retries"] = 1
+    client_nr = OpenAICompatClient(cfg_nr)
+    nr_calls: list[tuple[str, str | None]] = []
+
+    def fake_nr(url, *, headers, payload, timeout_s, cancel_ev):
+        m = payload["model"]
+        eff = payload.get("reasoning_effort")
+        nr_calls.append((m, eff))
+        if m == "gemini-deeper-analysis":
+            return _FakeResp(
+                200,
+                {
+                    "model": m,
+                    "requested_model": m,
+                    "choices": [{
+                        "message": {
+                            "content": '{"abstract": "No thinking", "note": "OK"}',
+                            "reasoning_content": "",
+                        }
+                    }],
+                },
+            )
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{
+                    "message": {
+                        "content": '{"abstract": "Fallback after missing thinking OK.", "note": "OK"}',
+                        "reasoning_content": "High thinking active",
+                    }
+                }],
+            },
+        )
+
+    client_nr._http_post = fake_nr  # type: ignore[method-assign]
+    res_nr = client_nr.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert res_nr.model == "gemini-everyday-help"
+    assert nr_calls[-1] == ("gemini-everyday-help", "high")
+
+    # 3c. Unsupported model (HTTP 400) trên 1 tài khoản + fallback_on_transient_errors=False -> VẪN trượt sang everyday-help
+    cfg_unsup = copy.deepcopy(cfg_dg)
+    cfg_unsup["openai_compat"]["base_urls"] = [eps4[0]]
+    client_unsup = OpenAICompatClient(cfg_unsup)
+
+    def fake_unsup(url, *, headers, payload, timeout_s, cancel_ev):
+        m = payload["model"]
+        if m == "gemini-deeper-analysis":
+            return _FakeResp(400, {"error": {"message": "model 'gemini-deeper-analysis' is not supported"}})
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{
+                    "message": {
+                        "content": '{"abstract": "Fallback after unsupported OK.", "note": "OK"}',
+                        "reasoning_content": "Thinking OK",
+                    }
+                }],
+            },
+        )
+
+    client_unsup._http_post = fake_unsup  # type: ignore[method-assign]
+    res_unsup = client_unsup.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert res_unsup.model == "gemini-everyday-help"
+
+    # 3d. Lập lịch 4/4 luồng song song (BUG-104) khi 2 tài khoản ở dự phòng + fallback_on_transient_errors=False
+    client_p4 = OpenAICompatClient(cfg_strict_fb)
+    client_p4._quarantine_endpoint(client_p4._endpoints[2], "downgrade", "Hạ cấp TK#3", model="gemini-deeper-analysis")
+    client_p4._quarantine_endpoint(client_p4._endpoints[3], "downgrade", "Hạ cấp TK#4", model="gemini-deeper-analysis")
+    barrier = threading.Barrier(4, timeout=3.0)
+    dispatched: dict[str, tuple[str, str | None]] = {}
+    d_lock = threading.Lock()
+
+    def fake_p4(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_key = url.rsplit("/chat/completions", 1)[0]
+        m = payload["model"]
+        with d_lock:
+            dispatched[ep_key] = (m, payload.get("reasoning_effort"))
+        barrier.wait()
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{
+                    "message": {
+                        "content": '{"abstract": "Parallel 4/4 OK.", "note": "OK"}',
+                        "reasoning_content": "Thinking...",
+                    }
+                }],
+            },
+        )
+
+    client_p4._http_post = fake_p4  # type: ignore[method-assign]
+    errs: list[Exception] = []
+
+    def _run_w(i: int):
+        try:
+            client_p4.generate_json("abstract", "Sys", f"P{i}", ABSTRACT_SCHEMA)
+        except Exception as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    ts = [threading.Thread(target=_run_w, args=(i,)) for i in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=5.0)
+    assert not errs
+    assert dispatched[eps4[0]] == ("gemini-deeper-analysis", "medium")
+    assert dispatched[eps4[1]] == ("gemini-deeper-analysis", "medium")
+    assert dispatched[eps4[2]] == ("gemini-everyday-help", "high")
+    assert dispatched[eps4[3]] == ("gemini-everyday-help", "high")
+
+    # 4. API round-trip /api/provider/config & /api/provider/status
+    app = create_app(cfg_strict_fb, mock=True)
+    tc = app.test_client()
+    r_save = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "probe": False,
+            "openai_compat": {"fallback_on_transient_errors": False},
+        },
+    )
+    assert r_save.status_code == 200
+    assert r_save.get_json()["provider_info"]["fallback_on_transient_errors"] is False
+
+    r_st = tc.get("/api/provider/status")
+    assert r_st.status_code == 200
+    st_json = r_st.get_json()
+    assert st_json["provider_info"]["fallback_on_transient_errors"] is False
+    assert st_json["openai_compat"]["fallback_on_transient_errors"] is False
+
+
+
 
 
 

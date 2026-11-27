@@ -93,7 +93,7 @@ Hãy viết bản tóm tắt biên soạn (`abstract`) cho (các) văn bản g�
   - **Cách đếm số từ:** Hệ thống đếm theo từng **tiếng (âm tiết) cách nhau bằng khoảng trắng** (ví dụ cụm *"phương pháp dưỡng sinh Ohsawa"* là **5 từ**, KHÔNG phải 2–3 từ ghép).
   - Tối đa không được vượt quá: **{{ targets.short_max }} từ** (kể cả dòng tiêu đề nếu có).
   - **Khoảng số từ mục tiêu an toàn (nhắm đúng khoảng này để đạt ngay lần đầu): từ {{ targets.short_low }} đến {{ targets.short_high }} từ.**
-  - Nếu viết xong thấy gần hoặc vượt {{ targets.short_high }} từ, hãy cô đọng câu chữ, bỏ chi tiết phụ/ví dụ rườm rà trước khi trả lời.
+  - Nếu viết xong thấy gần hoặc vượt {{ targets.short_high }} từ, hãy cô đọng câu chữ, bỏ chi tiết phụ/ví dụ rườm rà trước khi trả lời. Ước lượng nhanh độ dài tổng thể để nằm thoải mái dưới trần {{ targets.short_max }} từ; KHÔNG sa đà đếm lặp đi lặp lại từng tiếng nhiều vòng trong quá trình suy nghĩ — chỉ cần viết cô đọng, rà soát nội dung 1 lần rồi xuất JSON ngay.
   {% if extract_words >= 1500 %}
   - **LƯU Ý BÀI RẤT DÀI ({{ extract_words }} tiếng trích chọn):** Mô hình thường ước lượng thấp hơn số tiếng tiếng Việt thực tế khoảng 40–50%. Hãy chủ động **nén mạnh hơn cảm giác trực quan** (giữ tổng độ dài khoảng **45%–55%** bản trích chọn, tuyệt đối không vượt **{{ targets.short_max }} tiếng**): **BẮT BUỘC gom nhóm** các danh mục, bài thuốc, quy trình hoặc ví dụ lặp lại theo chủ đề/công dụng; mỗi mục con chỉ nêu tóm tắt cốt lõi trong 1 câu ngắn (~15–30 tiếng), TUYỆT ĐỐI KHÔNG tường thuật chi tiết từng bước pha chế/công đoạn lặp đi lặp lại.
   {% elif extract_words >= 800 %}

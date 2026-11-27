@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "TomTatBienSoan — Gemini Cookie Sync",
+  "version": "1.0.1",
+  "description": "Tự động đồng bộ Cookie Gemini Web (kể cả Chrome DBSC __Secure-1PSIDTS và nhóm SID/HSID/SSID) sang container Proxy cục bộ (127.0.0.1:4981–:4984) qua /admin/cookies.",
+  "permissions": [
+    "cookies",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "*://*.google.com/*",
+    "*://gemini.google.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Gemini Cookie Sync (TomTatBienSoan)",
+    "default_popup": "popup.html"
+  }
+}

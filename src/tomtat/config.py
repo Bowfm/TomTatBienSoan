@@ -37,6 +37,7 @@ _DEFAULT_OPENAI_COMPAT: dict = {
     "max_deadline_retries": 1,
     "deadline_breaker_threshold": 0,
     "retry_until_draft": False,
+    "fallback_on_transient_errors": True,
     "backoff_base_s": 3.0,
     "backoff_max_s": 15.0,
     "max_workers": 1,
@@ -217,6 +218,7 @@ def get_openai_compat_config(cfg: dict | None) -> dict:
     out["strict_model"] = bool(out.get("strict_model", True))
     out["require_reasoning"] = bool(out.get("require_reasoning", False))
     out["retry_until_draft"] = bool(out.get("retry_until_draft", False))
+    out["fallback_on_transient_errors"] = bool(out.get("fallback_on_transient_errors", True))
     out["send_system_as_user"] = bool(out.get("send_system_as_user", False))
     return out
 

@@ -349,6 +349,7 @@ def get_provider_summary(cfg: dict) -> dict:
             "strict_model": bool(oc["strict_model"]),
             "require_reasoning": bool(oc.get("require_reasoning", False)),
             "retry_until_draft": bool(oc.get("retry_until_draft", False)),
+            "fallback_on_transient_errors": bool(oc.get("fallback_on_transient_errors", True)),
             "min_interval_s": float(oc["min_interval_s"]),
             "max_workers": int(oc["max_workers"]),
             "timeout_s": float(oc["timeout_s"]),

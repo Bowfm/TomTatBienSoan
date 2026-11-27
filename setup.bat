@@ -128,6 +128,7 @@ exit /b 1
 if not exist "%~dp0input" mkdir "%~dp0input"
 if not exist "%~dp0output" mkdir "%~dp0output"
 if not exist "%~dp0work" mkdir "%~dp0work"
+"%~dp0.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'%~dp0src'); from tomtat.updater import sync_gemini_web_proxy; sync_gemini_web_proxy(r'%~dp0', force_update_code=False)" >nul 2>nul
 
 :: 4. Kiem tra khoa API va mo Notepad neu chua co key
 echo.

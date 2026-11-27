@@ -32,6 +32,10 @@ openai_compat:
   # Bật true để tự động chạy lại các file gặp lỗi tạm thời (treo stream, timeout, phản hồi rỗng...)
   # qua nhiều vòng cho tới khi TẤT CẢ file đều đạt trạng thái Đã có nháp.
   retry_until_draft: true
+  # Đặt false (khuyến nghị khi bật retry_until_draft: true) để giữ nguyên model chính khi gặp
+  # lỗi tạm thời (HTTP 504 treo stream, timeout, 5xx, phản hồi rỗng...) thay vì trượt sớm sang
+  # fallback_models; fallback_models chỉ dùng khi tài khoản thực sự bị hạ cấp / mất Thinking / không hỗ trợ model.
+  fallback_on_transient_errors: false
   max_workers: 1
   min_interval_s: 12.0
   jitter_s: [0.5, 2.0]

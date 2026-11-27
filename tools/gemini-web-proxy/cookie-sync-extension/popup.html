@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <title>Gemini Cookie Sync</title>
+  <style>
+    body {
+      font-family: "Segoe UI", system-ui, sans-serif;
+      width: 340px;
+      margin: 0;
+      padding: 12px 14px;
+      background: #f8fafc;
+      color: #0f172a;
+      font-size: 13px;
+    }
+    h1 {
+      font-size: 14px;
+      margin: 0 0 8px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .pill-ok { background: #dcfce7; color: #166534; }
+    .pill-warn { background: #fef3c7; color: #92400e; }
+    .pill-err { background: #fee2e2; color: #991b1b; }
+    .card {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      gap: 8px;
+    }
+    .row:last-child { margin-bottom: 0; }
+    label { font-weight: 600; color: #334155; font-size: 12px; }
+    select {
+      padding: 4px 6px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      font-size: 12px;
+      background: #fff;
+    }
+    .msg {
+      font-size: 12px;
+      line-height: 1.45;
+      color: #334155;
+      word-break: break-word;
+    }
+    .meta {
+      font-size: 11px;
+      color: #64748b;
+      margin-top: 6px;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+    }
+    button {
+      flex: 1;
+      padding: 7px 10px;
+      border: none;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-primary:hover { background: #1d4ed8; }
+    .btn-secondary { background: #e2e8f0; color: #0f172a; }
+    .btn-secondary:hover { background: #cbd5e1; }
+    button:disabled { opacity: 0.6; cursor: wait; }
+    .ep-list { font-size: 11px; color: #475569; margin-top: 4px; }
+    .ep-item { display: flex; justify-content: space-between; padding: 2px 0; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>🔄 Gemini Cookie Sync</span>
+    <span id="badge-status" class="pill pill-warn">Đang tải...</span>
+  </h1>
+
+  <div class="card">
+    <div class="row">
+      <label for="sel-mode">Cổng Proxy đích</label>
+      <select id="sel-mode">
+        <option value="auto">Tự khớp tài khoản (Khuyên dùng)</option>
+        <option value="acc1">Cố định TK #1 (:4981)</option>
+        <option value="acc2">Cố định TK #2 (:4982)</option>
+        <option value="acc3">Cố định TK #3 (:4983)</option>
+        <option value="acc4">Cố định TK #4 (:4984)</option>
+      </select>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="chk-enabled" checked /> Tự động gia hạn mỗi 15 phút</label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div id="status-msg" class="msg">Đang kiểm tra trạng thái...</div>
+    <div id="status-meta" class="meta"></div>
+    <div id="ep-list" class="ep-list"></div>
+  </div>
+
+  <div class="actions">
+    <button id="btn-sync" class="btn-secondary">Đẩy cookie ngay</button>
+    <button id="btn-refresh-sync" class="btn-primary">Làm mới DBSC + Đẩy</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

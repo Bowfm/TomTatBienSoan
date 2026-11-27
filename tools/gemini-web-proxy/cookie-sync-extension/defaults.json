@@ -1,0 +1,26 @@
+{
+  "apiKey": "6fdb2adcda9957f89ae9737943c3fe478841013088123b90",
+  "endpoints": [
+    {
+      "id": "acc1",
+      "label": "TK #1 (:4981)",
+      "url": "http://127.0.0.1:4981"
+    },
+    {
+      "id": "acc2",
+      "label": "TK #2 (:4982)",
+      "url": "http://127.0.0.1:4982"
+    },
+    {
+      "id": "acc3",
+      "label": "TK #3 (:4983)",
+      "url": "http://127.0.0.1:4983"
+    },
+    {
+      "id": "acc4",
+      "label": "TK #4 (:4984)",
+      "url": "http://127.0.0.1:4984"
+    }
+  ],
+  "keepaliveMinutes": 15
+}
