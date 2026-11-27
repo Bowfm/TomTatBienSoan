@@ -1515,7 +1515,7 @@ def test_bug_093_session_expired_logged_out_guest_detection_and_missing_reasonin
     assert eps[0]["disabled"] is True and eps[0]["disabled_kind"] == "session_expired"
     assert eps[1]["disabled"] is False
     # Kiểm tra mã nguồn Go proxy cục bộ giữ đúng guard SessionExpiredError (nếu tồn tại trên máy)
-    go_srv = PROJECT_ROOT / "work" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_service.go"
+    go_srv = PROJECT_ROOT / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_service.go"
     if go_srv.exists():
         go_txt = go_srv.read_text(encoding="utf-8")
         assert "verifySessionAfterMissingReasoning" in go_txt
@@ -1751,7 +1751,7 @@ def test_bug_097_client_read_timeout_endpoint_cooldown_failover_and_proxy_watchd
 
     # Kiểm tra hợp đồng bản vá Go Proxy cục bộ (nếu tồn tại trên máy)
     repo_root = PROJECT_ROOT
-    go_stream = repo_root / "work" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_stream.go"
+    go_stream = repo_root / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_stream.go"
     if go_stream.exists():
         st_txt = go_stream.read_text(encoding="utf-8")
         assert "extractThoughtText" in st_txt
@@ -1759,7 +1759,7 @@ def test_bug_097_client_read_timeout_endpoint_cooldown_failover_and_proxy_watchd
         assert "seenLabels" in st_txt
         assert "|| len(r.chunk) > 0" not in st_txt
 
-    go_ctrl = repo_root / "work" / "gemini-web-proxy" / "src" / "internal" / "modules" / "openai" / "openai_controller.go"
+    go_ctrl = repo_root / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules" / "openai" / "openai_controller.go"
     if go_ctrl.exists():
         ctrl_txt = go_ctrl.read_text(encoding="utf-8")
         assert "StatusGatewayTimeout" in ctrl_txt
@@ -1840,7 +1840,7 @@ def test_bug_098_unlimited_read_timeout_zero_and_post_label_no_cancel_contract(t
     prov_js = (repo_root / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
     assert 'min="0" max="1800"' in prov_js
 
-    go_stream = repo_root / "work" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_stream.go"
+    go_stream = repo_root / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_stream.go"
     if go_stream.exists():
         st_txt = go_stream.read_text(encoding="utf-8")
         assert "firstResponse <= 0 || initialThink < firstResponse" in st_txt
@@ -1886,7 +1886,7 @@ def test_bug_099_send_system_as_user_doc_first_order_and_proxy_omits_user_prefix
     ex_data = yaml.safe_load((repo_root / "config.local.gemini-web.example.yaml").read_text(encoding="utf-8"))
     assert ex_data["openai_compat"]["send_system_as_user"] is True
 
-    go_utils = repo_root / "work" / "gemini-web-proxy" / "src" / "internal" / "commons" / "utils" / "utils.go"
+    go_utils = repo_root / "tools" / "gemini-web-proxy" / "src" / "internal" / "commons" / "utils" / "utils.go"
     if go_utils.exists():
         u_txt = go_utils.read_text(encoding="utf-8")
         assert 'len(messages) == 1' in u_txt
@@ -2047,15 +2047,15 @@ def test_bug_100_four_account_proxy_parallel_scaling_api_and_scripts_contract(tm
     prov_js = (repo_root / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
     assert 'id="inp-proxy-workers" type="number" min="1" max="8"' in prov_js
 
-    start_bat = repo_root / "work" / "gemini-web-proxy" / "start_proxy.bat"
+    start_bat = repo_root / "tools" / "gemini-web-proxy" / "start_proxy.bat"
     if start_bat.exists():
         sb = start_bat.read_text(encoding="utf-8")
         assert "proxy4.env" in sb and "cookies4" in sb and '"4984"' in sb
-    all_bat = repo_root / "work" / "gemini-web-proxy" / "khoi_dong_all.bat"
+    all_bat = repo_root / "tools" / "gemini-web-proxy" / "khoi_dong_all.bat"
     if all_bat.exists():
         ab = all_bat.read_text(encoding="utf-8")
         assert "4983" in ab and "4984" in ab and "proxy4.env" in ab
-    ext_dir = repo_root / "work" / "gemini-web-proxy" / "cookie-sync-extension"
+    ext_dir = repo_root / "tools" / "gemini-web-proxy" / "cookie-sync-extension"
     if ext_dir.exists():
         defs = json.loads((ext_dir / "defaults.json").read_text(encoding="utf-8"))
         assert any(e.get("id") == "acc4" and ":4984" in str(e.get("url")) for e in (defs.get("endpoints") or []))
@@ -2073,14 +2073,14 @@ def test_bug_101_proxy_rate_limiter_exempts_admin_cookies_and_extension_avoids_p
        khi quét cả 4 cổng, bỏ qua sự kiện `cookie:*` trùng cặp `psid|psidts` trong 5 phút,
        và đọc fallback `rawText` thay vì báo `'lỗi không rõ'` khi proxy trả plain-text."""
     repo_root = PROJECT_ROOT
-    srv_go = repo_root / "work" / "gemini-web-proxy" / "src" / "internal" / "server" / "server.go"
+    srv_go = repo_root / "tools" / "gemini-web-proxy" / "src" / "internal" / "server" / "server.go"
     if srv_go.exists():
         txt = srv_go.read_text(encoding="utf-8")
         assert "isRateLimitExempt" in txt
         assert "Next:" in txt and '"/admin/cookies"' in txt and '"/openai/v1/models"' in txt
         assert "fiber.MethodOptions" in txt
 
-    bg_js = repo_root / "work" / "gemini-web-proxy" / "cookie-sync-extension" / "background.js"
+    bg_js = repo_root / "tools" / "gemini-web-proxy" / "cookie-sync-extension" / "background.js"
     if bg_js.exists():
         btxt = bg_js.read_text(encoding="utf-8")
         assert "lastSyncedPair" in btxt
@@ -2096,7 +2096,7 @@ def test_bug_102_cookie_sync_extension_requests_wildcard_scheme_for_non_secure_g
     1. `manifest.json` PHẢI khai báo `*://*.google.com/*` và `*://gemini.google.com/*`.
     2. `background.js` PHẢI đọc theo `https://gemini.google.com/app` và kiểm tra có `SID`."""
     repo_root = PROJECT_ROOT
-    ext_dir = repo_root / "work" / "gemini-web-proxy" / "cookie-sync-extension"
+    ext_dir = repo_root / "tools" / "gemini-web-proxy" / "cookie-sync-extension"
     if not ext_dir.exists():
         return
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -2224,14 +2224,14 @@ def test_bug_103_truncated_prefix_json_recovery_empty_reply_clean_failover_and_p
     abs_prompt = (repo_root / "prompts" / "abstract.md").read_text(encoding="utf-8")
     assert "KHÔNG sa đà đếm lặp đi lặp lại từng tiếng" in abs_prompt
 
-    go_srv = repo_root / "work" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_service.go"
+    go_srv = repo_root / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_service.go"
     if go_srv.exists():
         gtxt = go_srv.read_text(encoding="utf-8")
         assert "errEmptyGenerateResponse" in gtxt
         assert "IsEmptyResponseError" in gtxt
         assert 'if ok && strings.TrimSpace(resText) != ""' in gtxt
 
-    go_ctrl = repo_root / "work" / "gemini-web-proxy" / "src" / "internal" / "modules" / "openai" / "openai_controller.go"
+    go_ctrl = repo_root / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules" / "openai" / "openai_controller.go"
     if go_ctrl.exists():
         ctxt = go_ctrl.read_text(encoding="utf-8")
         assert "IsEmptyResponseError" in ctxt

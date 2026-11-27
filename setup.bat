@@ -124,15 +124,15 @@ pause
 exit /b 1
 
 :pip_ok
-:: Tao cac thu muc can thiet
+:: Tao cac thu muc can thiet va khoi tao tools\gemini-web-proxy\proxy.env (di tru cookie cu neu co)
 if not exist "%~dp0input" mkdir "%~dp0input"
 if not exist "%~dp0output" mkdir "%~dp0output"
 if not exist "%~dp0work" mkdir "%~dp0work"
-"%~dp0.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'%~dp0src'); from tomtat.updater import sync_gemini_web_proxy; sync_gemini_web_proxy(r'%~dp0', force_update_code=False)" >nul 2>nul
+"%~dp0.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'%~dp0src'); from tomtat.updater import ensure_proxy_setup; ensure_proxy_setup(r'%~dp0')" >nul 2>nul
 
-:: 4. Kiem tra khoa API va mo Notepad neu chua co key
+:: 4. Kiem tra cau hinh nguon AI (Google AI Studio hoac Gemini Web Proxy)
 echo.
-echo [4/4] Kiem tra cau hinh khoa Gemini API trong file api_keys.txt...
+echo [4/4] Kiem tra cau hinh nguon AI (AI Studio / Gemini Web Proxy)...
 
 if not exist "%~dp0api_keys.txt" if exist "%~dp0api_keys.example.txt" copy /Y "%~dp0api_keys.example.txt" "%~dp0api_keys.txt" >nul
 if not exist "%~dp0api_keys.txt" > "%~dp0api_keys.txt" echo # Dan cac API Key vao day - moi dong 1 key, bat dau bang AIzaSy...
@@ -140,27 +140,57 @@ if not exist "%~dp0api_keys.txt" > "%~dp0api_keys.txt" echo # Dan cac API Key va
 "%~dp0.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'%~dp0src'); from tomtat.config import get_api_keys; sys.exit(0 if get_api_keys() else 1)" >nul 2>nul
 if not errorlevel 1 goto :keys_already_valid
 
+"%~dp0.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'%~dp0src'); from tomtat.config import load_config, get_llm_provider; cfg = load_config(root=r'%~dp0'); sys.exit(0 if get_llm_provider(cfg) == 'openai_compat' else 1)" >nul 2>nul
+if not errorlevel 1 goto :proxy_already_configured
+
 echo.
 echo ============================================================================
-echo   BUOC CUOI CUNG: DAN GEMINI API KEYS VAO FILE api_keys.txt
+echo   BUOC CUOI CUNG: CHON CHE DO AI BAN MUON DUNG
 echo ============================================================================
+echo   [1] Google AI Studio (Free Tier 0 dong - nhanh nhat, dung api_keys.txt)
+echo   [2] Gemini Web Proxy (Docker + tai khoan Gemini Web / AI Pro)
+echo   [3] Bo qua - cau hinh sau tren giao dien Web (http://127.0.0.1:8765)
+echo ============================================================================
+choice /C 123 /N /M "Nhap lua chon cua ban [1/2/3]: "
+if errorlevel 3 goto :finish_setup
+if errorlevel 2 goto :setup_proxy_mode
+
+:setup_ai_studio_mode
+echo.
 echo Cua so Notepad se mo file "api_keys.txt" ngay bay gio.
-echo Hay dan cac Gemini API Key cua ban vao day - moi dong 1 key, bat dau bang AIzaSy...
-echo Ban co the dan tu 1 key den 20, 30, 40 keys tuy y de chay song song sieu nhanh!
-echo Bam Ctrl+S de luu lai roi dong Notepad de tiep tuc!
-echo ============================================================================
+echo   - Lay API Key mien phi tai: https://aistudio.google.com/apikey
+echo   - Dan moi key tren 1 dong (bat dau bang AIzaSy...), bam Ctrl+S roi dong Notepad!
 echo.
 notepad "%~dp0api_keys.txt"
+goto :keys_already_valid
+
+:setup_proxy_mode
+if not exist "%~dp0config.local.yaml" if exist "%~dp0config.local.gemini-web.example.yaml" copy /Y "%~dp0config.local.gemini-web.example.yaml" "%~dp0config.local.yaml" >nul
+if not exist "%~dp0tools\gemini-web-proxy\proxy.env" if exist "%~dp0tools\gemini-web-proxy\proxy.env.example" copy /Y "%~dp0tools\gemini-web-proxy\proxy.env.example" "%~dp0tools\gemini-web-proxy\proxy.env" >nul
+echo.
+echo Da chuan bi san "config.local.yaml" va "tools\gemini-web-proxy\proxy.env".
+echo Cua so Notepad se mo file "tools\gemini-web-proxy\proxy.env":
+echo   - Dan Cookie tu gemini.google.com vao sau "GEMINI_COOKIES=" (hoac de trong va dung extension)
+echo   - Bam Ctrl+S roi dong Notepad; xem huong dan chi tiet tai docs\GEMINI_WEB_PROXY.md
+echo.
+if exist "%~dp0tools\gemini-web-proxy\proxy.env" notepad "%~dp0tools\gemini-web-proxy\proxy.env"
+goto :finish_setup
+
+:proxy_already_configured
+echo -^> Da nhan dien cau hinh che do Gemini Web Proxy trong config.local.yaml!
+goto :finish_setup
 
 :keys_already_valid
-"%~dp0.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'%~dp0src'); from tomtat.config import get_api_keys; keys = get_api_keys(); print(f'-> Da nhan dien thanh cong: {len(keys)} API keys san sang su dung!') if keys else print('-> Chu y: Chua nhap API key. Ban co the mo file api_keys.txt va them key bat cu luc nao!')" 2>nul
+"%~dp0.venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'%~dp0src'); from tomtat.config import get_api_keys; keys = get_api_keys(); print(f'-> Da nhan dien thanh cong: {len(keys)} API keys san sang su dung!') if keys else print('-> Chu y: Chua nhap API key. Ban co the mo api_keys.txt hoac cau hinh Proxy tren Web bat cu luc nao!')" 2>nul
 
+:finish_setup
 echo.
 echo ============================================================================
 echo   CAI DAT HOAN TAT THANH CONG!
-echo   - De mo giao dien web lam viec : Nhap dup vao file "khoi_dong.bat"
-echo   - De tat server khi nghi       : Nhap dup vao file "tat_server.bat"
-echo   - De cap nhat ban moi nhat     : Nhap dup vao file "cap_nhat.bat"
+echo   - Che do AI Studio (mac dinh)  : Nhap dup "khoi_dong.bat"
+echo   - Che do Gemini Web Proxy      : Nhap dup "tools\gemini-web-proxy\khoi_dong_all.bat"
+echo   - Tat server khi nghi          : Nhap dup "tat_server.bat"
+echo   - Cap nhat ban moi tu GitHub   : Nhap dup "cap_nhat.bat"
 echo ============================================================================
 echo.
 pause

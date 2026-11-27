@@ -752,18 +752,16 @@ def test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves
     tmp_path: Path,
     monkeypatch,
 ):
-    """BUG-105:
-    1. Cập nhật ZIP qua `run_update_detailed()` tạo đầy đủ `work/gemini-web-proxy/` từ
-       `tools/gemini-web-proxy/`, buộc `GEMINI_COOKIES=` để trống trong mọi `proxy*.env`
-       (kể cả khi file nguồn lỡ chứa cookie), vẫn bảo vệ nguyên vẹn `PROTECTED_ENTRIES`
-       và mọi file khác trong `work/`.
-    2. Cập nhật lần sau (cả ZIP lẫn Git) cập nhật mã nguồn/script/extension và dọn file mã cũ,
-       nhưng tuyệt đối KHÔNG ghi đè `work/gemini-web-proxy/proxy*.env` đã có cookie người dùng
-       và KHÔNG đụng thư mục `cookies*`.
-    3. Chuyển tiếp từ bản updater cũ (chỉ giải nén `tools/gemini-web-proxy/`, bỏ qua `work/`):
-       khi `create_app(cfg)` khởi động, `sync_gemini_web_proxy` tự động tạo `work/gemini-web-proxy/`
-       ngay lập tức; đồng thời không ghi đè `work/gemini-web-proxy/src/` nếu máy local đang có
-       repo `src/.git`."""
+    """BUG-105 -> BUG-109 (kiến trúc 1 thư mục duy nhất `tools/gemini-web-proxy/`):
+    1. Cập nhật ZIP qua `run_update_detailed()` cập nhật trực tiếp `tools/gemini-web-proxy/`,
+       tự tạo `tools/gemini-web-proxy/proxy.env` rỗng từ `proxy.env.example` (không tạo bản
+       trùng lặp `work/gemini-web-proxy/`), bảo vệ nguyên vẹn `PROTECTED_ENTRIES`.
+    2. Cập nhật lần sau (cả khi ZIP lỡ chứa `proxy.env` hay manifest cũ từng liệt kê `proxy.env`)
+       cập nhật code/script và dọn file mã cũ, nhưng tuyệt đối KHÔNG ghi đè hay xóa
+       `tools/gemini-web-proxy/proxy*.env` và `tools/gemini-web-proxy/cookies*/`.
+    3. Di trú 1 lần từ bản `BUG-105` cũ (`work/gemini-web-proxy/`): khi `create_app(cfg)` hoặc
+       `ensure_proxy_setup` chạy, tự chép nguyên vẹn cookie thật + `cookies*/` sang
+       `tools/gemini-web-proxy/` và dọn gọn `work/gemini-web-proxy/` trùng lặp (bảo vệ nếu có `src/.git`)."""
     import io
     import shutil
     import subprocess
@@ -771,9 +769,10 @@ def test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves
     from tomtat.config import load_config
     from tomtat.updater import (
         PROTECTED_ENTRIES,
+        ensure_proxy_setup,
+        is_protected_update_path,
         run_update_detailed,
         sanitize_proxy_env_text,
-        sync_gemini_web_proxy,
     )
     from tomtat.web import create_app
 
@@ -792,7 +791,7 @@ def test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves
     assert "GEMINI_REFRESH_INTERVAL=1440\r\n" in cleaned_env
     assert "RATE_LIMIT_MAX_REQUESTS=60\r\n" in cleaned_env
 
-    # 2. ZIP update lần 1 trên máy người dùng mới (chưa có work/gemini-web-proxy/)
+    # 2. ZIP update lần 1 trên máy người dùng mới -> chỉ có 1 thư mục tools/gemini-web-proxy/
     zip_ws = tmp_path / "zip_user"
     zip_ws.mkdir()
     (zip_ws / ".github_repo_url").write_text("https://github.com/Bowfm/TomTatBienSoan.git", encoding="utf-8")
@@ -827,8 +826,7 @@ def test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves
             "work/user_state.json": '{"OVERWRITTEN": true}',
             "tools/gemini-web-proxy/start_proxy.bat": "@echo off\r\necho v1\r\n",
             "tools/gemini-web-proxy/khoi_dong_all.bat": "@echo off\r\necho all v1\r\n",
-            "tools/gemini-web-proxy/proxy.env": "GEMINI_COOKIES=LEAKED_SHOULD_STRIP\nGEMINI_REFRESH_INTERVAL=1440\n",
-            "tools/gemini-web-proxy/proxy2.env": "GEMINI_COOKIES=\nGEMINI_REFRESH_INTERVAL=1440\n",
+            "tools/gemini-web-proxy/proxy.env.example": "GEMINI_COOKIES=LEAKED_SHOULD_STRIP\nGEMINI_REFRESH_INTERVAL=1440\n",
             "tools/gemini-web-proxy/cookie-sync-extension/manifest.json": '{"version":"1.0.1"}\n',
             "tools/gemini-web-proxy/src/main.go": "package main // v1\n",
             "tools/gemini-web-proxy/src/old.go": "package main // old\n",
@@ -839,22 +837,34 @@ def test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves
     assert d1["ok"] is True
     assert PROTECTED_ENTRIES == {"input", "output", "work", ".venv", ".env", "api_keys.txt"}
     assert (zip_ws / "work" / "user_state.json").read_text(encoding="utf-8") == '{"keep": true}'
+    assert not (zip_ws / "work" / "gemini-web-proxy").exists(), "Không được tạo thư mục trùng work/gemini-web-proxy/"
 
-    pdir = zip_ws / "work" / "gemini-web-proxy"
+    pdir = zip_ws / "tools" / "gemini-web-proxy"
     assert pdir.is_dir()
-    assert (pdir / "start_proxy.bat").read_text(encoding="utf-8") == "@echo off\necho v1\n" or "echo v1" in (pdir / "start_proxy.bat").read_text(encoding="utf-8")
+    assert "echo v1" in (pdir / "start_proxy.bat").read_text(encoding="utf-8")
     assert (pdir / "src" / "main.go").read_text(encoding="utf-8") == "package main // v1\n"
     assert (pdir / "src" / "old.go").exists()
     p1_txt = (pdir / "proxy.env").read_text(encoding="utf-8")
     assert "LEAKED_SHOULD_STRIP" not in p1_txt
     assert "GEMINI_COOKIES=\n" in p1_txt and "GEMINI_REFRESH_INTERVAL=1440" in p1_txt
-    assert "GEMINI_COOKIES=\n" in (pdir / "proxy2.env").read_text(encoding="utf-8")
 
-    # 3. Người dùng điền cookie thật vào proxy.env + có thư mục cookies/ -> cập nhật lần 2 PHẢI giữ nguyên 100%
+    # 3. Người dùng điền cookie thật vào tools/gemini-web-proxy/proxy.env + cookies/
+    #    (giả lập thêm manifest cũ từng liệt kê proxy.env & ZIP mới lỡ nhét proxy.env/cookies/) -> PHẢI giữ nguyên 100%
     user_cookie_env = "GEMINI_COOKIES=SID=my_real_sid; __Secure-1PSID=my_psid\nGEMINI_REFRESH_INTERVAL=1440\n"
     (pdir / "proxy.env").write_text(user_cookie_env, encoding="utf-8")
+    (pdir / "proxy2.env").write_text(user_cookie_env, encoding="utf-8")
     (pdir / "cookies").mkdir()
     (pdir / "cookies" / "pushed-session.json").write_text('{"live": true}', encoding="utf-8")
+
+    mf_path = zip_ws / "work" / ".updater_manifest.json"
+    mf_data = json.loads(mf_path.read_text(encoding="utf-8"))
+    mf_data["files"].append("tools/gemini-web-proxy/proxy.env")
+    mf_path.write_text(json.dumps(mf_data), encoding="utf-8")
+
+    assert is_protected_update_path("tools/gemini-web-proxy/proxy.env") is True
+    assert is_protected_update_path("tools/gemini-web-proxy/proxy4.env") is True
+    assert is_protected_update_path("tools/gemini-web-proxy/cookies2/pushed-session.json") is True
+    assert is_protected_update_path("tools/gemini-web-proxy/proxy.env.example") is False
 
     z2 = _make_zip(
         b"2222222222222222222222222222222222222222",
@@ -862,9 +872,9 @@ def test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves
             "README.md": "v2\n",
             "tools/gemini-web-proxy/start_proxy.bat": "@echo off\r\necho v2\r\n",
             "tools/gemini-web-proxy/khoi_dong_all.bat": "@echo off\r\necho all v2\r\n",
-            "tools/gemini-web-proxy/proxy.env": "GEMINI_COOKIES=\nGEMINI_REFRESH_INTERVAL=9999\n",
-            "tools/gemini-web-proxy/proxy2.env": "GEMINI_COOKIES=\nGEMINI_REFRESH_INTERVAL=9999\n",
-            "tools/gemini-web-proxy/proxy3.env": "GEMINI_COOKIES=\nGEMINI_REFRESH_INTERVAL=1440\n",
+            "tools/gemini-web-proxy/proxy.env.example": "GEMINI_COOKIES=\nGEMINI_REFRESH_INTERVAL=9999\n",
+            "tools/gemini-web-proxy/proxy.env": "GEMINI_COOKIES=OVERWRITTEN_BY_ZIP\n",
+            "tools/gemini-web-proxy/cookies/pushed-session.json": '{"OVERWRITTEN": true}',
             "tools/gemini-web-proxy/cookie-sync-extension/manifest.json": '{"version":"1.0.2"}\n',
             "tools/gemini-web-proxy/src/main.go": "package main // v2\n",
         },
@@ -876,32 +886,39 @@ def test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves
     assert (pdir / "src" / "main.go").read_text(encoding="utf-8") == "package main // v2\n"
     assert not (pdir / "src" / "old.go").exists()  # dọn file mã nguồn cũ
     assert (pdir / "proxy.env").read_text(encoding="utf-8") == user_cookie_env  # bảo toàn cookie người dùng
+    assert (pdir / "proxy2.env").read_text(encoding="utf-8") == user_cookie_env
     assert (pdir / "cookies" / "pushed-session.json").read_text(encoding="utf-8") == '{"live": true}'
-    assert (pdir / "proxy3.env").exists() and "GEMINI_COOKIES=\n" in (pdir / "proxy3.env").read_text(encoding="utf-8")
+    assert not (zip_ws / "work" / "gemini-web-proxy").exists()
 
-    # 4. Chuyển tiếp từ bản updater cũ: chỉ mới có tools/gemini-web-proxy/, chưa có work/gemini-web-proxy/
-    #    -> create_app(cfg) tự động đồng bộ ngay khi server khởi động lại (exit 42)
-    old_ws = tmp_path / "old_updater_transition"
+    # 4. Di trú 1 lần từ bản BUG-105 cũ (còn work/gemini-web-proxy/ chứa cookie thật) khi create_app khởi động
+    old_ws = tmp_path / "legacy_work_migration"
     old_ws.mkdir()
     shutil.copy2(PROJECT_ROOT / "config.yaml", old_ws / "config.yaml")
     (old_ws / "tools" / "gemini-web-proxy" / "src").mkdir(parents=True)
     (old_ws / "tools" / "gemini-web-proxy" / "start_proxy.bat").write_text("@echo off\r\n", encoding="utf-8")
-    (old_ws / "tools" / "gemini-web-proxy" / "proxy.env").write_text("GEMINI_COOKIES=\nAPP_ENV=production\n", encoding="utf-8")
+    (old_ws / "tools" / "gemini-web-proxy" / "proxy.env.example").write_text("GEMINI_COOKIES=\nAPP_ENV=production\n", encoding="utf-8")
     (old_ws / "tools" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM alpine\n", encoding="utf-8")
+    (old_ws / "work" / "gemini-web-proxy" / "cookies").mkdir(parents=True)
+    (old_ws / "work" / "gemini-web-proxy" / "proxy.env").write_text(user_cookie_env, encoding="utf-8")
+    (old_ws / "work" / "gemini-web-proxy" / "cookies" / "pushed-session.json").write_text('{"migrated": true}', encoding="utf-8")
 
     cfg_old = load_config(root=old_ws)
     create_app(cfg_old, mock=True)
-    assert (old_ws / "work" / "gemini-web-proxy" / "proxy.env").read_text(encoding="utf-8") == "GEMINI_COOKIES=\nAPP_ENV=production\n"
-    assert (old_ws / "work" / "gemini-web-proxy" / "src" / "Dockerfile").exists()
+    assert (old_ws / "tools" / "gemini-web-proxy" / "proxy.env").read_text(encoding="utf-8") == user_cookie_env
+    assert (old_ws / "tools" / "gemini-web-proxy" / "cookies" / "pushed-session.json").read_text(encoding="utf-8") == '{"migrated": true}'
+    assert not (old_ws / "work" / "gemini-web-proxy").exists(), "Sau di trú an toàn phải dọn gọn work/gemini-web-proxy cũ"
 
-    # 5. Nếu máy phát triển có work/gemini-web-proxy/src/.git -> không ghi đè code trong src/
-    (old_ws / "work" / "gemini-web-proxy" / "src" / ".git").mkdir()
-    (old_ws / "work" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM local-dev-edit\n", encoding="utf-8")
-    (old_ws / "tools" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM remote-overwrite\n", encoding="utf-8")
-    sync_gemini_web_proxy(old_ws, force_update_code=True)
-    assert (old_ws / "work" / "gemini-web-proxy" / "src" / "Dockerfile").read_text(encoding="utf-8") == "FROM local-dev-edit\n"
+    # 5. Nếu máy phát triển có work/gemini-web-proxy/src/.git -> chỉ chép cookie thiếu, không xóa repo dev
+    dev_ws = tmp_path / "dev_git_preserve"
+    (dev_ws / "tools" / "gemini-web-proxy").mkdir(parents=True)
+    (dev_ws / "tools" / "gemini-web-proxy" / "proxy.env.example").write_text("GEMINI_COOKIES=\n", encoding="utf-8")
+    (dev_ws / "work" / "gemini-web-proxy" / "src" / ".git").mkdir(parents=True)
+    (dev_ws / "work" / "gemini-web-proxy" / "proxy.env").write_text(user_cookie_env, encoding="utf-8")
+    ensure_proxy_setup(dev_ws)
+    assert (dev_ws / "tools" / "gemini-web-proxy" / "proxy.env").read_text(encoding="utf-8") == user_cookie_env
+    assert (dev_ws / "work" / "gemini-web-proxy" / "src" / ".git").is_dir()
 
-    # 6. Git pull update path: đồng bộ work/gemini-web-proxy và giữ nguyên proxy.env đã điền cookie
+    # 6. Git pull update path: giữ nguyên 1 thư mục tools/gemini-web-proxy/ và tự tạo proxy.env rỗng
     bare = tmp_path / "bare_proxy.git"
     subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
     seed = tmp_path / "seed_proxy"
@@ -918,9 +935,8 @@ def test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves
     git_user = tmp_path / "git_user"
     subprocess.run(["git", "clone", "-b", "main", str(bare), str(git_user)], check=True, capture_output=True)
 
-    # Push bản mới có tools/gemini-web-proxy/ lên bare remote
     (seed / "tools" / "gemini-web-proxy" / "src").mkdir(parents=True)
-    (seed / "tools" / "gemini-web-proxy" / "proxy.env").write_text("GEMINI_COOKIES=\nAPP_ENV=production\n", encoding="utf-8")
+    (seed / "tools" / "gemini-web-proxy" / "proxy.env.example").write_text("GEMINI_COOKIES=\nAPP_ENV=production\n", encoding="utf-8")
     (seed / "tools" / "gemini-web-proxy" / "src" / "app.go").write_text("package main // git-v1\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=str(seed), check=True)
     subprocess.run(["git", "commit", "-m", "add proxy"], cwd=str(seed), check=True, capture_output=True)
@@ -932,65 +948,36 @@ def test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves
     monkeypatch.setattr("tomtat.updater.get_remote_commit", lambda _r=None: remote_head)
     g1 = run_update_detailed(git_user)
     assert g1["ok"] is True and g1["method"] == "git"
-    assert (git_user / "work" / "gemini-web-proxy" / "proxy.env").read_text(encoding="utf-8") == "GEMINI_COOKIES=\nAPP_ENV=production\n"
-    assert (git_user / "work" / "gemini-web-proxy" / "src" / "app.go").read_text(encoding="utf-8") == "package main // git-v1\n"
+    assert (git_user / "tools" / "gemini-web-proxy" / "proxy.env").read_text(encoding="utf-8") == "GEMINI_COOKIES=\nAPP_ENV=production\n"
+    assert (git_user / "tools" / "gemini-web-proxy" / "src" / "app.go").read_text(encoding="utf-8") == "package main // git-v1\n"
+    assert not (git_user / "work" / "gemini-web-proxy").exists()
 
 
 def test_bug_105_push_helper_sanitizes_and_blocks_cookie_leaks_and_repo_template_contract(tmp_path: Path):
-    """BUG-105:
-    1. `push_helper.sync_proxy_template` đồng bộ `work/gemini-web-proxy` -> `tools/gemini-web-proxy`,
-       xóa sạch cookie trong mọi `proxy*.env`, bỏ qua `cookies*`, `pushed-session.json` và `src/.git`.
-    2. `push_helper.check_staged` PHẢI chặn mọi file `proxy*.env` đang stage có chứa giá trị
-       cookie hoặc token Google, cũng như mọi file trong `tools/gemini-web-proxy/cookies*` / `src/.git`.
-    3. Hợp đồng tĩnh trên kho thật: `tools/gemini-web-proxy/` đầy đủ mã nguồn/script/extension/4 file
-       `proxy*.env` đều để trống `GEMINI_COOKIES=`, không có `cookies*`/`src/.git`; và kiểm tra thực thi
-       subroutine kiểm tra cookie trong `start_proxy.bat` (trống -> skip, có cookie -> chạy)."""
+    """BUG-105 -> BUG-109 (hợp đồng bảo mật & 1 thư mục duy nhất `tools/gemini-web-proxy/`):
+    1. `push_helper.check_staged` cho phép `proxy.env.example` sạch và CHẶN TUYỆT ĐỐI mọi
+       `proxy*.env`, `cookies*`, `src/.git` cũng như `proxy.env.example` bị lộ cookie.
+    2. Hợp đồng tĩnh kho thật: `tools/gemini-web-proxy/` đủ mã nguồn/script/extension/`proxy.env.example`
+       (để trống `GEMINI_COOKIES=`), `.gitignore` chặn `proxy*.env` & `cookies*/`, Git không track
+       `proxy*.env`/`cookies*`, và kiểm tra thực thi `:env_has_cookie_or_session` trên `start_proxy.bat`."""
     import importlib.util
     import subprocess
 
     helper_path = PROJECT_ROOT / ".agents" / "push_helper.py"
-    spec = importlib.util.spec_from_file_location("push_helper_bug105", helper_path)
+    spec = importlib.util.spec_from_file_location("push_helper_bug109", helper_path)
     assert spec is not None and spec.loader is not None
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
 
-    # 1. Mô phỏng sync_proxy_template & check_staged trên repo tạm
+    # 1. Kiểm tra check_staged cho phép bản sạch (proxy.env.example) và CHẶN mọi proxy*.env / cookie leak
     repo = tmp_path / "repo"
-    (repo / "work" / "gemini-web-proxy" / "src" / ".git").mkdir(parents=True)
-    (repo / "work" / "gemini-web-proxy" / "cookies").mkdir(parents=True)
-    (repo / "work" / "gemini-web-proxy" / "cookies2").mkdir(parents=True)
-    (repo / "work" / "gemini-web-proxy" / "cookie-sync-extension").mkdir(parents=True)
-
-    (repo / "work" / "gemini-web-proxy" / "proxy.env").write_text(
-        "GEMINI_COOKIES=SID=abc; __Secure-1PSID=supersecret1; __Secure-1PSIDTS=supersecret2\n"
-        "GEMINI_REFRESH_INTERVAL=1440\n",
-        encoding="utf-8",
-    )
-    (repo / "work" / "gemini-web-proxy" / "proxy2.env").write_text(
-        "GEMINI_COOKIES=SID=xyz; SAPISID=secret3\nGEMINI_REFRESH_INTERVAL=1440\n",
-        encoding="utf-8",
-    )
-    (repo / "work" / "gemini-web-proxy" / "cookies" / "pushed-session.json").write_text('{"c":"secret"}', encoding="utf-8")
-    (repo / "work" / "gemini-web-proxy" / "cookies2" / "cache.txt").write_text("secret", encoding="utf-8")
-    (repo / "work" / "gemini-web-proxy" / "src" / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-    (repo / "work" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM alpine\n", encoding="utf-8")
-    (repo / "work" / "gemini-web-proxy" / "cookie-sync-extension" / "manifest.json").write_text("{}\n", encoding="utf-8")
-
-    sync_res = helper.sync_proxy_template(repo)
-    assert sync_res["synced"] is True
-    assert sync_res["sanitized_envs"] == ["proxy.env", "proxy2.env"]
     tpl = repo / "tools" / "gemini-web-proxy"
-    assert (tpl / "src" / "Dockerfile").exists()
-    assert not (tpl / "src" / ".git").exists()
-    assert not (tpl / "cookies").exists()
-    assert not (tpl / "cookies2").exists()
-    for fname in ("proxy.env", "proxy2.env"):
-        txt = (tpl / fname).read_text(encoding="utf-8")
-        assert helper.find_proxy_env_cookie_leaks(txt) == []
-        assert "GEMINI_COOKIES=\n" in txt
-        assert "secret" not in txt
+    (tpl / "src").mkdir(parents=True)
+    (tpl / "cookie-sync-extension").mkdir(parents=True)
+    (tpl / "src" / "Dockerfile").write_text("FROM alpine\n", encoding="utf-8")
+    (tpl / "cookie-sync-extension" / "manifest.json").write_text("{}\n", encoding="utf-8")
+    (tpl / "proxy.env.example").write_text("GEMINI_COOKIES=\nGEMINI_REFRESH_INTERVAL=1440\n", encoding="utf-8")
 
-    # 2. Kiểm tra check_staged cho phép bản sạch và CHẶN bản lộ cookie / cookies* / src/.git
     subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
@@ -998,28 +985,35 @@ def test_bug_105_push_helper_sanitizes_and_blocks_cookie_leaks_and_repo_template
     ok_clean, bad_clean = helper.check_staged(repo)
     assert ok_clean is True and bad_clean == []
 
-    # Cố tình chèn cookie vào tools/gemini-web-proxy/proxy.env và stage -> PHẢI CHẶN
-    (tpl / "proxy.env").write_text("GEMINI_COOKIES=SID=real; __Secure-1PSID=leaked\n", encoding="utf-8")
-    subprocess.run(["git", "add", "tools/gemini-web-proxy/proxy.env"], cwd=str(repo), check=True)
+    # Cố tình chèn cookie vào proxy.env.example -> PHẢI CHẶN
+    (tpl / "proxy.env.example").write_text("GEMINI_COOKIES=SID=real; __Secure-1PSID=leaked\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tools/gemini-web-proxy/proxy.env.example"], cwd=str(repo), check=True)
     ok_leak, bad_leak = helper.check_staged(repo)
     assert ok_leak is False
-    assert any(p == "tools/gemini-web-proxy/proxy.env" for p, _ in bad_leak)
+    assert any(p == "tools/gemini-web-proxy/proxy.env.example" for p, _ in bad_leak)
 
+    # Cố tình stage proxy.env (kể cả rỗng) -> PHẢI CHẶN (vì proxy*.env là file cá nhân)
+    (tpl / "proxy.env.example").write_text("GEMINI_COOKIES=\n", encoding="utf-8")
+    (tpl / "proxy.env").write_text("GEMINI_COOKIES=\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-f", "tools/gemini-web-proxy/proxy.env.example", "tools/gemini-web-proxy/proxy.env"], cwd=str(repo), check=True)
+    ok_env, bad_env = helper.check_staged(repo)
+    assert ok_env is False
+    assert any(p == "tools/gemini-web-proxy/proxy.env" for p, _ in bad_env)
+
+    assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/proxy.env") is not None
+    assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/proxy4.env") is not None
     assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/cookies/abc.txt") is not None
     assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/cookies4/pushed-session.json") is not None
     assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/src/.git/HEAD") is not None
-    assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/proxy.env") is None
+    assert helper.is_forbidden_staged_path("tools/gemini-web-proxy/proxy.env.example") is None
 
-    # 3. Hợp đồng tĩnh của thư mục khuôn mẫu tools/gemini-web-proxy/ thật trên repo
+    # 2. Hợp đồng tĩnh của thư mục duy nhất tools/gemini-web-proxy/ thật trên repo
     real_tpl = PROJECT_ROOT / "tools" / "gemini-web-proxy"
     assert real_tpl.is_dir()
     for req in (
         "start_proxy.bat",
         "khoi_dong_all.bat",
-        "proxy.env",
-        "proxy2.env",
-        "proxy3.env",
-        "proxy4.env",
+        "proxy.env.example",
         "cookie-sync-extension/manifest.json",
         "cookie-sync-extension/background.js",
         "src/Dockerfile",
@@ -1028,26 +1022,50 @@ def test_bug_105_push_helper_sanitizes_and_blocks_cookie_leaks_and_repo_template
     assert not (real_tpl / "src" / ".git").exists()
     for bloat in ("assets", "examples", "docs", ".github", "README.md", "taskfile.yml", ".air.toml"):
         assert not (real_tpl / "src" / bloat).exists(), f"Rác upstream không được nằm trong tools/gemini-web-proxy/src/{bloat}"
-    for child in real_tpl.iterdir():
-        assert not child.name.lower().startswith("cookies"), f"Không được đưa {child.name} vào tools/gemini-web-proxy"
-    for env_f in sorted(real_tpl.glob("proxy*.env")):
-        txt = env_f.read_text(encoding="utf-8")
-        assert helper.find_proxy_env_cookie_leaks(txt) == [], f"{env_f.name} bị lộ cookie!"
-        assert any(line.strip() == "GEMINI_COOKIES=" for line in txt.splitlines())
 
-    # 4. Hợp đồng script đẩy/cập nhật/đóng gói/cài đặt
-    assert "sync-proxy-template" in (PROJECT_ROOT / "day_cap_nhat.bat").read_text(encoding="ascii")
-    assert "tools" in (PROJECT_ROOT / "day_cap_nhat.bat").read_text(encoding="ascii")
-    assert "tools\\gemini-web-proxy" in (PROJECT_ROOT / "cap_nhat.bat").read_text(encoding="utf-8")
-    assert "tools\\gemini-web-proxy" in (PROJECT_ROOT / "dong_goi_chia_se.bat").read_text(encoding="utf-8")
-    assert "sync_gemini_web_proxy" in (PROJECT_ROOT / "setup.bat").read_text(encoding="utf-8")
+    ex_txt = (real_tpl / "proxy.env.example").read_text(encoding="utf-8")
+    assert helper.find_proxy_env_cookie_leaks(ex_txt) == [], "proxy.env.example bị lộ cookie!"
+    assert any(line.strip() == "GEMINI_COOKIES=" for line in ex_txt.splitlines())
 
-    # 5. Kiểm tra thực thi logic :env_has_cookie_or_session của start_proxy.bat trên cmd.exe
-    #    (bỏ qua proxy*.env rỗng và nhận diện đúng chuỗi cookie 3KB có ký tự đặc biệt)
+    gi_txt = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "tools/gemini-web-proxy/proxy*.env" in gi_txt
+    assert "tools/gemini-web-proxy/cookies*/" in gi_txt
+
+    if (PROJECT_ROOT / ".git").exists():
+        tracked = subprocess.run(
+            ["git", "ls-files", "--", "tools/gemini-web-proxy"],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        assert "tools/gemini-web-proxy/proxy.env.example" in tracked or not tracked
+        for t in tracked:
+            assert not re.fullmatch(r"tools/gemini-web-proxy/proxy\d*\.env", t), f"Không được track {t}"
+            assert not re.match(r"tools/gemini-web-proxy/cookies\d*/", t), f"Không được track {t}"
+
+    # 3. Hợp đồng script đẩy/cập nhật/đóng gói/cài đặt & hướng dẫn GitHub
+    day_txt = (PROJECT_ROOT / "day_cap_nhat.bat").read_text(encoding="ascii")
+    assert "tools" in day_txt
+    assert "sync-proxy-template" not in day_txt, "Không cần đồng bộ 2 chiều trong day_cap_nhat.bat nữa"
+    cap_txt = (PROJECT_ROOT / "cap_nhat.bat").read_text(encoding="utf-8")
+    assert "tools/gemini-web-proxy" in cap_txt and "work\\gemini-web-proxy" not in cap_txt
+    pack_txt = (PROJECT_ROOT / "dong_goi_chia_se.bat").read_text(encoding="utf-8")
+    assert "proxy.env.example" in pack_txt and "work\\gemini-web-proxy" not in pack_txt
+    setup_txt = (PROJECT_ROOT / "setup.bat").read_text(encoding="utf-8")
+    assert "ensure_proxy_setup" in setup_txt and "tools\\gemini-web-proxy\\khoi_dong_all.bat" in setup_txt
+    assert "choice /C 123" in setup_txt
+    readme_txt = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "Download ZIP" in readme_txt and "tools\\gemini-web-proxy\\khoi_dong_all.bat" in readme_txt
+    assert "work\\gemini-web-proxy" not in readme_txt
+
+    # 4. Kiểm tra thực thi logic :env_has_cookie_or_session của start_proxy.bat trên cmd.exe
     for bat_name in ("start_proxy.bat", "khoi_dong_all.bat"):
         raw_bat = (real_tpl / bat_name).read_bytes()
         assert raw_bat.count(b"\n") == raw_bat.count(b"\r\n"), f"{bat_name} phải dùng CRLF cho cmd.exe"
     start_bat_txt = (real_tpl / "start_proxy.bat").read_text(encoding="utf-8")
+    assert "proxy.env.example" in start_bat_txt
+    assert "work\\gemini-web-proxy" not in start_bat_txt
     marker = "\n:env_has_cookie_or_session"
     assert marker in start_bat_txt
     sub_code = start_bat_txt[start_bat_txt.index(marker) + 1 :]
@@ -1076,6 +1094,55 @@ def test_bug_105_push_helper_sanitizes_and_blocks_cookie_leaks_and_repo_template
     assert rc_empty == 1, "proxy*.env có GEMINI_COOKIES= rỗng phải bị bỏ qua (errorlevel 1)"
     assert rc_filled == 0, "proxy*.env có cookie 3KB phải được nhận diện (errorlevel 0)"
     assert rc_session == 0, "proxy*.env rỗng nhưng có pushed-session.json phải được nhận diện (errorlevel 0)"
+
+
+def test_bug_109_single_folder_proxy_protection_migration_push_guard_and_setup_contract(tmp_path: Path):
+    """BUG-109: Xác minh `verify_guard.check_proxy_templates()` cho phép `proxy*.env` (có cookie thật)
+    và `cookies*/` tồn tại cục bộ (untracked) trong `tools/gemini-web-proxy/`, nhưng chặn ngay nếu
+    `proxy.env.example` bị lộ cookie, thiếu quy tắc `.gitignore` hoặc `proxy*.env` bị track trong Git."""
+    import importlib.util
+
+    vg_path = PROJECT_ROOT / ".agents" / "verify_guard.py"
+    spec = importlib.util.spec_from_file_location("verify_guard_bug109", vg_path)
+    assert spec is not None and spec.loader is not None
+    vg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vg)
+
+    # Repo giả lập có cookie thật + cookies*/ trên đĩa (untracked) + proxy.env.example sạch + .gitignore chuẩn -> PASS
+    fake_root = tmp_path / "ws_ok"
+    pdir = fake_root / "tools" / "gemini-web-proxy"
+    (pdir / "src").mkdir(parents=True)
+    (pdir / "cookie-sync-extension").mkdir(parents=True)
+    (pdir / "cookies").mkdir(parents=True)
+    (pdir / "start_proxy.bat").write_text("@echo off\r\n", encoding="utf-8")
+    (pdir / "khoi_dong_all.bat").write_text("@echo off\r\n", encoding="utf-8")
+    (pdir / "proxy.env.example").write_text("GEMINI_COOKIES=\nAPP_ENV=production\n", encoding="utf-8")
+    (pdir / "proxy.env").write_text("GEMINI_COOKIES=SID=real_local_cookie; __Secure-1PSID=local_tok\n", encoding="utf-8")
+    (pdir / "cookies" / "pushed-session.json").write_text('{"local": true}', encoding="utf-8")
+    (pdir / "cookie-sync-extension" / "manifest.json").write_text("{}\n", encoding="utf-8")
+    (pdir / "src" / "Dockerfile").write_text("FROM alpine\n", encoding="utf-8")
+    (fake_root / ".gitignore").write_text(
+        "tools/gemini-web-proxy/proxy*.env\ntools/gemini-web-proxy/cookies*/\n",
+        encoding="utf-8",
+    )
+
+    orig_root = vg.ROOT
+    try:
+        vg.ROOT = fake_root
+        assert vg.check_proxy_templates() == [], "verify_guard phải cho phép proxy*.env/cookies* cục bộ chưa track"
+
+        # Lộ cookie trong proxy.env.example -> PHẢI báo lỗi
+        (pdir / "proxy.env.example").write_text("GEMINI_COOKIES=SID=leak\n", encoding="utf-8")
+        errs_leak = vg.check_proxy_templates()
+        assert any("proxy.env.example" in e for e in errs_leak)
+
+        # Khôi phục proxy.env.example nhưng xóa dòng bảo vệ trong .gitignore -> PHẢI báo lỗi
+        (pdir / "proxy.env.example").write_text("GEMINI_COOKIES=\n", encoding="utf-8")
+        (fake_root / ".gitignore").write_text("work/\n", encoding="utf-8")
+        errs_gi = vg.check_proxy_templates()
+        assert any(".gitignore" in e for e in errs_gi)
+    finally:
+        vg.ROOT = orig_root
 
 
 def test_bug_108_push_helper_check_staged_allows_deleting_forbidden_paths_but_blocks_acmr(tmp_path: Path):

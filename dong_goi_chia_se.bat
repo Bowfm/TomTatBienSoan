@@ -26,18 +26,22 @@ powershell -NoProfile -Command ^
   "foreach ($d in @('input','output','work')) { New-Item -ItemType Directory -Force -Path (Join-Path $stage $d) | Out-Null }; " ^
   "$mem = Join-Path $root 'work\learned_memory.json'; " ^
   "if (Test-Path $mem) { Copy-Item -Path $mem -Destination (Join-Path $stage 'work\learned_memory.json') -Force }; " ^
-  "$ptpl = Join-Path $stage 'tools\gemini-web-proxy'; " ^
-  "if (Test-Path $ptpl) { " ^
-  "  $pdst = Join-Path $stage 'work\gemini-web-proxy'; " ^
-  "  Copy-Item -Path $ptpl -Destination $pdst -Recurse -Force; " ^
-  "  Get-ChildItem -Path $pdst -Filter 'proxy*.env' -File | ForEach-Object { " ^
-  "    $raw = Get-Content -Path $_.FullName -Raw -Encoding UTF8; " ^
+  "$pdir = Join-Path $stage 'tools\gemini-web-proxy'; " ^
+  "if (Test-Path $pdir) { " ^
+  "  Get-ChildItem -Path $pdir -Filter 'proxy*.env' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; " ^
+  "  Get-ChildItem -Path $pdir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^cookies\d*$' } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; " ^
+  "  Remove-Item -Path (Join-Path $pdir '.template_sync_state.json') -Force -ErrorAction SilentlyContinue; " ^
+  "  Remove-Item -Path (Join-Path $pdir 'src\.git') -Recurse -Force -ErrorAction SilentlyContinue; " ^
+  "  $pex = Join-Path $pdir 'proxy.env.example'; " ^
+  "  if (Test-Path $pex) { " ^
+  "    $raw = Get-Content -Path $pex -Raw -Encoding UTF8; " ^
   "    $clean = [regex]::Replace($raw, '(?im)^(\s*(?:export\s+)?(?:GEMINI_COOKIES|GEMINI_SECURE_1PSID|GEMINI_SECURE_1PSIDTS)\s*=)[^\r\n]*', '$1'); " ^
-  "    [System.IO.File]::WriteAllText($_.FullName, $clean, (New-Object System.Text.UTF8Encoding($false))); " ^
+  "    [System.IO.File]::WriteAllText($pex, $clean, (New-Object System.Text.UTF8Encoding($false))); " ^
+  "    [System.IO.File]::WriteAllText((Join-Path $pdir 'proxy.env'), $clean, (New-Object System.Text.UTF8Encoding($false))); " ^
   "  }; " ^
   "}; " ^
   "Get-ChildItem -Path $stage -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; " ^
-  "try { $mfiles = Get-ChildItem -Path $stage -Recurse -File | ForEach-Object { $_.FullName.Substring($stage.Length + 1).Replace('\','/') } | Where-Object { $_ -notmatch '^(input|output|work)/' -and $_ -notin @('.env','api_keys.txt','config.local.yaml') }; $mf = @{ commit = [string]$head; files = @($mfiles | Sort-Object) } | ConvertTo-Json; [System.IO.File]::WriteAllText((Join-Path $stage 'work\.updater_manifest.json'), $mf, (New-Object System.Text.UTF8Encoding($false))) } catch {}; " ^
+  "try { $mfiles = Get-ChildItem -Path $stage -Recurse -File | ForEach-Object { $_.FullName.Substring($stage.Length + 1).Replace('\','/') } | Where-Object { $_ -notmatch '^(input|output|work)/' -and $_ -notmatch '^tools/gemini-web-proxy/(proxy\d*\.env|cookies\d*/)' -and $_ -notin @('.env','api_keys.txt','config.local.yaml') }; $mf = @{ commit = [string]$head; files = @($mfiles | Sort-Object) } | ConvertTo-Json; [System.IO.File]::WriteAllText((Join-Path $stage 'work\.updater_manifest.json'), $mf, (New-Object System.Text.UTF8Encoding($false))) } catch {}; " ^
   "Compress-Archive -Path $stage -DestinationPath $outZip -Force; " ^
   "Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue;"
 

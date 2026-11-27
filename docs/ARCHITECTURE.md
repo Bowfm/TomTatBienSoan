@@ -10,7 +10,7 @@ Tài liệu này mô tả kiến trúc thực tế hiện tại của `TomTatBie
 - **Tech Stack:**
   - **Backend:** Python 3.11+ (`google-genai` SDK Interactions API, `requests` cho OpenAI-compatible Proxy, Flask + SSE, `python-docx`, `openpyxl`, `Jinja2`, `PyYAML`).
   - **Frontend:** Vanilla ES Modules (`type="module"`), CSS phân tách theo tầng, không cần bundler.
-  - **Proxy (tùy chọn):** Go proxy `gemini-web-to-api` đóng gói trong Docker (`tools/gemini-web-proxy/` → đồng bộ sang `work/gemini-web-proxy/`) kèm Chrome MV3 Cookie Sync Extension.
+  - **Proxy (tùy chọn):** Go proxy `gemini-web-to-api` đóng gói trong Docker đặt gọn tại một thư mục duy nhất `tools/gemini-web-proxy/` (`src/`, `cookie-sync-extension/`, `start_proxy.bat`, `khoi_dong_all.bat`, `proxy.env.example`; dữ liệu cá nhân `proxy*.env` & `cookies*/` được `.gitignore` và `updater.py` bảo vệ tuyệt đối).
 - **Quy mô sau tái cấu trúc:**
   - **Backend Python (`src/tomtat/`):** 65 file (31.016 LOC) — không còn file "god-object" trộn nhiều tầng trách nhiệm.
   - **Frontend (`src/tomtat/web/static/`):** 22 file JS ES modules (6.787 LOC), 5 file CSS (2.056 LOC), 1 template `index.html` (425 LOC).
@@ -186,7 +186,7 @@ Tất cả symbol công khai được re-export qua `tomtat.llm`, `tomtat.llm.ba
 | `web/` (`app.py`, `routes/{files,process,review,system,_helpers}.py`) | 8 | 1.195 | Lớp HTTP mỏng (Blueprint) xác thực input và ủy quyền hoàn toàn xuống `services/`. |
 | `web/static/modules/` (`editor/`, `modals/`, `batch`, `sidebar`, `provider`, `state`, `utils`) + `app.js` | 22 | 6.787 | SPA ES Modules chia theo miền (`editor.js` và `modals.js` là barrel mỏng re-export từ 7 submodule mỗi thư mục). |
 | `web/static/styles/` (`base`, `layout`, `editor`, `modals`) + `app.css` | 5 | 2.056 | Giao diện tách 4 stylesheet theo phạm vi, nạp tập trung qua `@import` trong `app.css`. |
-| `updater.py` & `proxy_sync.py` | 2 | 1.231 | Cập nhật OTA từ GitHub (Git/ZIP, bảo vệ `PROTECTED_ENTRIES`) và một nguồn duy nhất (`proxy_sync.py`) cho việc đồng bộ/làm sạch khuôn mẫu `tools/gemini-web-proxy/` ↔ `work/gemini-web-proxy/` (dùng chung cho `updater.py`, `web/app.py` và `.agents/push_helper.py`). |
+| `updater.py` & `proxy_sync.py` | 2 | ~1.060 | Cập nhật OTA từ GitHub (Git/ZIP, bảo vệ `PROTECTED_ENTRIES` cùng `tools/gemini-web-proxy/{proxy*.env,cookies*/}`) và quản lý thư mục Proxy đơn nhất `tools/gemini-web-proxy/` (tự tạo `proxy.env` từ `proxy.env.example`, di trú 1 lần cookie cũ từ `work/gemini-web-proxy/`, kiểm tra chống lộ cookie dùng chung cho `updater.py`, `web/app.py`, `.agents/push_helper.py` và `.agents/verify_guard.py`). |
 | `config.py`, `cli.py`, `report.py` | 3 | 1.508 | Tải/hợp nhất `config.yaml` + `config.local.yaml` + `api_keys.txt`, lệnh CLI `tomtat`, xuất báo cáo Excel/CSV theo yêu cầu. |
 
 ---
@@ -210,7 +210,7 @@ Tất cả symbol công khai được re-export qua `tomtat.llm`, `tomtat.llm.ba
 
 ## 6. Các Bất Biến Kiến Trúc Cốt Lõi
 
-- **An toàn dữ liệu người dùng:** `input/`, `output/`, `work/`, `.venv/`, `.env`, `api_keys.txt`, `config.local.yaml` nằm ngoài kiểm soát Git và được `PROTECTED_ENTRIES` + `proxy_sync.py` bảo vệ tuyệt đối khi cập nhật/đồng bộ.
+- **An toàn dữ liệu người dùng:** `input/`, `output/`, `work/`, `.venv/`, `.env`, `api_keys.txt`, `config.local.yaml`, `tools/gemini-web-proxy/proxy*.env` và `tools/gemini-web-proxy/cookies*/` nằm ngoài kiểm soát Git và được `PROTECTED_ENTRIES` + `is_protected_update_path` bảo vệ tuyệt đối khi cập nhật.
 - **Tương thích monkeypatch & API nội bộ:** Các package tách mới (`llm/`, `llm/gemini/`, `llm/openai_compat/`, `textutil/`, `units/`, `memory/`, `pipeline/`, `services/`) đều re-export đầy đủ symbol tại `__init__.py` và đọc động các hook cần thiết từ package gốc (`_g()` trong `llm/gemini/`, `_cache_holder()` trong `services/client_service.py`, `sys.modules[__package__].process_file` trong `pipeline/orchestrator.py`).
 - **Tách bạch hai chế độ Provider:** Google AI Studio Free Tier luôn giữ trần cứng `max_workers: 3`, `sticky`, `15:00 VN` reset, khóa ngay `429 RPD ngày` ở lần đầu (`BUG-066`); Multi-Account Proxy mở rộng theo số endpoint thực tế tối đa `MAX_PROXY_WORKERS = 8` với cô lập `in_flight <= 1`/tài khoản (`BUG-100`, `BUG-104`).
 - **Chuẩn nghiệp vụ gán nhãn:** `B/T <= 70%` tuyệt đối; trích chọn nguyên văn hỗ trợ `excerpts` (`BUG-096`); quy tắc 4 bước cho nội dung phản động/xuyên tạc (`BUG-087`); chặn tự động file `nghi hủy` tới khi người duyệt xác nhận (`BUG-047`).

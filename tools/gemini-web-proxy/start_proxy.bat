@@ -69,6 +69,7 @@ goto :fail
 echo [OK] Docker Desktop da san sang sau %WAIT_SEC% giay!
 
 :docker_ready
+if not exist "%ENV_FILE%" if exist "%DIR%proxy.env.example" copy /Y "%DIR%proxy.env.example" "%ENV_FILE%" >nul
 if exist "%ENV_FILE%" goto :env_ok
 echo [LOI] Khong tim thay file cau hinh: %ENV_FILE%
 goto :fail
@@ -98,8 +99,9 @@ goto :check_acc2
 
 :missing_acc1_cookie
 echo [CHUA CO COOKIE] File proxy.env dang de trong GEMINI_COOKIES=.
-echo   Hay mo work\gemini-web-proxy\proxy.env, dan gia tri Cookie tu gemini.google.com
+echo   Hay mo tools\gemini-web-proxy\proxy.env, dan gia tri Cookie tu gemini.google.com
 echo   vao sau dau "=" o dong GEMINI_COOKIES= roi chay lai start_proxy.bat!
+echo   (Muon chay song song 2-4 tai khoan: copy proxy.env.example thanh proxy2.env..proxy4.env)
 set "ANY_FAILED=1"
 
 :check_acc2

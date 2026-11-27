@@ -158,7 +158,7 @@ def check_guard_files() -> list[str]:
 
 
 def check_proxy_templates() -> list[str]:
-    """Ensure tools/gemini-web-proxy never leaks cookies, session caches, or nested .git."""
+    """Ensure tools/gemini-web-proxy keeps a clean tracked template and never leaks cookies into Git."""
     errors: list[str] = []
     tpl_dir = ROOT / "tools" / "gemini-web-proxy"
     if not tpl_dir.is_dir():
@@ -172,15 +172,18 @@ def check_proxy_templates() -> list[str]:
         r"(?:__Secure-1PSID|__Secure-1PSIDTS|__Secure-1PSIDCC|__Secure-3PSID|SAPISID|APISID|HSID|SSID)\s*=\s*[^\s;\"']+",
         re.IGNORECASE,
     )
+    proxy_env_re = re.compile(r"^proxy\d*\.env$", re.IGNORECASE)
     cookies_dir_re = re.compile(r"^cookies\d*$", re.IGNORECASE)
 
-    for required in ("start_proxy.bat", "khoi_dong_all.bat", "proxy.env", "cookie-sync-extension/manifest.json", "src/Dockerfile"):
+    for required in (
+        "start_proxy.bat",
+        "khoi_dong_all.bat",
+        "proxy.env.example",
+        "cookie-sync-extension/manifest.json",
+        "src/Dockerfile",
+    ):
         if not (tpl_dir / required).exists():
-            errors.append(f"tools/gemini-web-proxy missing required template file: {required}")
-
-    for child in tpl_dir.iterdir():
-        if child.is_dir() and cookies_dir_re.match(child.name):
-            errors.append(f"Forbidden cookie cache dir inside template: {child.relative_to(ROOT)}")
+            errors.append(f"tools/gemini-web-proxy missing required file: {required}")
 
     if (tpl_dir / "src" / ".git").exists():
         errors.append("Forbidden nested .git directory inside tools/gemini-web-proxy/src")
@@ -189,22 +192,56 @@ def check_proxy_templates() -> list[str]:
         if (tpl_dir / "src" / bloat).exists():
             errors.append(f"Forbidden upstream bloat inside tools/gemini-web-proxy/src/{bloat}")
 
-    for p in sorted(tpl_dir.rglob("*")):
-        if p.name.lower() in {"pushed-session.json", ".template_sync_state.json", ".env"}:
-            errors.append(f"Forbidden runtime/secret file inside template: {p.relative_to(ROOT)}")
-
-    for env_file in sorted(tpl_dir.glob("proxy*.env")):
-        text = env_file.read_text(encoding="utf-8-sig", errors="replace")
+    # Kiểm tra file mẫu proxy.env.example luôn để trống cookie
+    env_example = tpl_dir / "proxy.env.example"
+    if env_example.is_file():
+        text = env_example.read_text(encoding="utf-8-sig", errors="replace")
         for lineno, line in enumerate(text.splitlines(), start=1):
             m = cookie_key_re.match(line)
             if m and m.group(1).strip():
                 errors.append(
-                    f"Cookie value MUST be empty in {env_file.relative_to(ROOT)} (line {lineno})"
+                    f"Cookie value MUST be empty in {env_example.relative_to(ROOT)} (line {lineno})"
                 )
             elif cookie_token_re.search(line):
                 errors.append(
-                    f"Detected Google cookie token in {env_file.relative_to(ROOT)} (line {lineno})"
+                    f"Detected Google cookie token in {env_example.relative_to(ROOT)} (line {lineno})"
                 )
+
+    # Kiểm tra .gitignore bảo vệ tuyệt đối proxy*.env và cookies*/ trong tools/gemini-web-proxy/
+    gi_path = ROOT / ".gitignore"
+    if gi_path.is_file():
+        gi_lines = {ln.strip() for ln in gi_path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()}
+        for required_gi in ("tools/gemini-web-proxy/proxy*.env", "tools/gemini-web-proxy/cookies*/"):
+            if required_gi not in gi_lines:
+                errors.append(f".gitignore missing required proxy protection rule: '{required_gi}'")
+
+    # Kiểm tra Git không bao giờ track/stage proxy*.env, cookies*/, pushed-session.json trong tools/gemini-web-proxy/
+    if (ROOT / ".git").exists() and shutil.which("git"):
+        res = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-files", "--", "tools/gemini-web-proxy"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(ROOT),
+            timeout=10,
+        )
+        if res.returncode == 0:
+            prefix = "tools/gemini-web-proxy/"
+            for rel in res.stdout.splitlines():
+                norm = rel.strip().replace("\\", "/")
+                if not norm.lower().startswith(prefix):
+                    continue
+                sub = norm[len(prefix) :]
+                parts = [p for p in sub.split("/") if p]
+                if not parts:
+                    continue
+                if len(parts) == 1 and proxy_env_re.match(parts[0]):
+                    errors.append(f"Forbidden tracked proxy env file in Git: {norm}")
+                elif cookies_dir_re.match(parts[0]):
+                    errors.append(f"Forbidden tracked proxy cookie dir in Git: {norm}")
+                elif parts[-1].lower() in {"pushed-session.json", ".template_sync_state.json", ".env"}:
+                    errors.append(f"Forbidden tracked runtime/secret file in Git: {norm}")
 
     return errors
 

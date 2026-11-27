@@ -19,13 +19,14 @@ from tomtat.proxy_sync import (
     PROXY_COOKIE_KEYS_RE,
     PROXY_COOKIE_TOKEN_LEAK_RE,
     PROXY_COOKIES_DIR_RE,
+    PROXY_DIR_REL,
+    PROXY_ENV_EXAMPLE_NAME,
     PROXY_ENV_FILE_RE,
     PROXY_TEMPLATE_REL,
     PROXY_WORK_REL,
     find_proxy_env_cookie_leaks,
     is_skipped_proxy_rel as _is_skipped_proxy_rel,
     sanitize_proxy_env_text,
-    sync_proxy_template_from_work as sync_proxy_template,
 )
 
 FORBIDDEN_EXACT_NAMES = frozenset({
@@ -91,7 +92,7 @@ def is_forbidden_staged_path(rel_path: str) -> str | None:
     if low.startswith(f"{PROXY_TEMPLATE_REL}/"):
         sub = norm[len(PROXY_TEMPLATE_REL) + 1 :]
         if _is_skipped_proxy_rel(sub):
-            return "file/thu muc bi cam trong khuon mau gemini-web-proxy (cookies/.git/binary)"
+            return "file/thu muc bi cam trong tools/gemini-web-proxy (proxy*.env/cookies*/.git/rac)"
     if low.endswith(FORBIDDEN_SUFFIXES):
         return "file nen / bytecode tam"
     return None
@@ -133,11 +134,11 @@ def check_staged(root: Path) -> tuple[bool, list[tuple[str, str]]]:
             continue
         low = path.lower()
         basename = low.rsplit("/", 1)[-1]
-        if PROXY_ENV_FILE_RE.match(basename):
+        if PROXY_ENV_FILE_RE.match(basename) or basename == PROXY_ENV_EXAMPLE_NAME:
             staged_content = _run_git(root, ["show", f":{path}"])
             leaks = find_proxy_env_cookie_leaks(staged_content)
             if leaks:
-                bad.append((path, f"file proxy*.env dang chua cookie ({'; '.join(leaks[:3])})"))
+                bad.append((path, f"file env proxy dang chua cookie ({'; '.join(leaks[:3])})"))
     return len(bad) == 0, bad
 
 
@@ -251,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
     p_chk = sub.add_parser("check-staged", help="Kiem tra khong lo file nhay cam")
     p_chk.add_argument("--root", default=str(ROOT))
 
-    p_sync = sub.add_parser("sync-proxy-template", help="Dong bo khuon mau tools/gemini-web-proxy (xoa rong cookie)")
+    p_sync = sub.add_parser("sync-proxy-template", help="(Tuong thich nguoc) Kiem tra thu muc don nhat tools/gemini-web-proxy")
     p_sync.add_argument("--root", default=str(ROOT))
 
     p_msg = sub.add_parser("commit-message", help="Sinh commit message tu thay doi dang stage")
@@ -271,13 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "sync-proxy-template":
-        res = sync_proxy_template(root)
-        if res["synced"]:
-            print(
-                f"Da dong bo tools/gemini-web-proxy ({res['copied']} moi, "
-                f"{res['updated']} cap nhat, {res['removed']} don cu; "
-                f"lam sach cookie: {', '.join(res['sanitized_envs']) or 'none'})."
-            )
+        print("tools/gemini-web-proxy la thu muc duy nhat (khong can dong bo 2 chieu voi work/).")
         return 0
 
     if args.cmd == "commit-message":

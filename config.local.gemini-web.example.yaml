@@ -13,7 +13,7 @@ llm:
 
 openai_compat:
   base_url: "http://127.0.0.1:4981/openai/v1"
-  # Nếu chạy nhiều tài khoản Proxy (mỗi container 1 cổng & 1 cookie riêng, vd proxy.env..proxy4.env :4981–:4984),
+  # Nếu chạy nhiều tài khoản Proxy (mỗi container 1 cổng & 1 cookie riêng trong tools/gemini-web-proxy/proxy.env..proxy4.env :4981–:4984),
   # bỏ chú thích khối base_urls bên dưới và nâng max_workers tương ứng (1 luồng / tài khoản, tối đa 8):
   # base_urls:
   #   - "http://127.0.0.1:4981/openai/v1"

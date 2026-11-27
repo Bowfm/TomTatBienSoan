@@ -19,13 +19,15 @@ from pathlib import Path
 from .proxy_sync import (
     PROXY_COOKIE_KEYS_RE as _PROXY_COOKIE_KEYS_RE,
     PROXY_COOKIES_DIR_RE as _PROXY_COOKIES_DIR_RE,
+    PROXY_DIR_REL,
     PROXY_ENV_FILE_RE as _PROXY_ENV_FILE_RE,
     PROXY_SYNC_STATE_FILE as _PROXY_SYNC_STATE_FILE,
     PROXY_TEMPLATE_REL,
     PROXY_WORK_REL,
+    ensure_proxy_setup,
     is_proxy_env_rel as _is_proxy_env_rel,
+    is_proxy_user_data_rel,
     is_skipped_proxy_rel as _is_skipped_proxy_rel,
-    iter_proxy_template_files as _iter_proxy_template_files,
     sanitize_proxy_env_text,
     sync_gemini_web_proxy,
 )
@@ -44,6 +46,17 @@ PROTECTED_ENTRIES = {
 LOCAL_ONLY_FILES = {
     "config.local.yaml",
 }
+
+
+def is_protected_update_path(norm_rel: str) -> bool:
+    """Trả về True nếu đường dẫn là dữ liệu/cấu hình cục bộ của người dùng không được ghi đè hay xóa khi cập nhật."""
+    clean = str(norm_rel or "").replace("\\", "/").lstrip("/")
+    if not clean:
+        return False
+    first_part = clean.split("/")[0]
+    if first_part in (PROTECTED_ENTRIES | LOCAL_ONLY_FILES):
+        return True
+    return is_proxy_user_data_rel(clean)
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
@@ -538,9 +551,9 @@ def run_update_detailed(root_dir: Path | str | None = None) -> dict:
                 or (v_commit and v_commit[:7].lower() == remote_sha[:7].lower())
             ):
                 cur_disp = current_sha[:7] if current_sha else v_commit[:7]
-                proxy_res = sync_gemini_web_proxy(root, force_update_code=False)
+                proxy_res = ensure_proxy_setup(root)
                 extra_proxy = (
-                    f" (đã đồng bộ {proxy_res['created_files'] + proxy_res['updated_files']} file vào work/gemini-web-proxy)"
+                    f" (đã chuẩn bị tools/gemini-web-proxy: {proxy_res['created_files']} mới, {proxy_res['updated_files']} di trú)"
                     if proxy_res.get("synced")
                     else ""
                 )
@@ -595,9 +608,9 @@ def run_update_detailed(root_dir: Path | str | None = None) -> dict:
 
                     if need_pip:
                         _update_pip(root)
-                    proxy_res = sync_gemini_web_proxy(root, force_update_code=updated)
+                    proxy_res = ensure_proxy_setup(root)
                     extra_proxy = (
-                        f"\nĐã đồng bộ work/gemini-web-proxy ({proxy_res['created_files']} mới, {proxy_res['updated_files']} cập nhật)."
+                        f"\nĐã chuẩn bị tools/gemini-web-proxy ({proxy_res['created_files']} mới, {proxy_res['updated_files']} di trú)."
                         if proxy_res.get("synced")
                         else ""
                     )
@@ -717,7 +730,6 @@ def run_update_detailed(root_dir: Path | str | None = None) -> dict:
         prefix = namelist[0].split("/")[0] + "/"
         prev_manifest = _read_manifest(root)
         new_manifest: set[str] = set()
-        protected_top = PROTECTED_ENTRIES | LOCAL_ONLY_FILES
 
         updated_files = 0
         changed_python = False
@@ -730,8 +742,7 @@ def run_update_detailed(root_dir: Path | str | None = None) -> dict:
                 continue
 
             norm_rel = rel_name.replace("\\", "/").lstrip("/")
-            first_part = norm_rel.split("/")[0]
-            if first_part in protected_top:
+            if is_protected_update_path(norm_rel):
                 continue
 
             dest_path = (root / norm_rel).resolve()
@@ -759,8 +770,7 @@ def run_update_detailed(root_dir: Path | str | None = None) -> dict:
         for old_rel in prev_manifest:
             if old_rel in new_manifest or old_rel == "version.json":
                 continue
-            first_part = old_rel.split("/")[0]
-            if first_part in protected_top:
+            if is_protected_update_path(old_rel):
                 continue
             old_path = (root / old_rel).resolve()
             if not old_path.is_relative_to(root_resolved) or not old_path.is_file():
@@ -794,13 +804,13 @@ def run_update_detailed(root_dir: Path | str | None = None) -> dict:
 
         _save_version(root, zip_commit)
         _write_manifest(root, new_manifest, zip_commit)
-        proxy_res = sync_gemini_web_proxy(root, force_update_code=True)
+        proxy_res = ensure_proxy_setup(root)
         if need_pip:
             _update_pip(root)
         cur_short = zip_commit[:7] if zip_commit else "mới nhất"
         extra_rm = f", dọn {len(removed_files)} file cũ" if removed_files else ""
         extra_proxy = (
-            f", đồng bộ work/gemini-web-proxy ({proxy_res['created_files']} mới, {proxy_res['updated_files']} cập nhật)"
+            f", chuẩn bị tools/gemini-web-proxy ({proxy_res['created_files']} mới, {proxy_res['updated_files']} di trú)"
             if proxy_res.get("synced")
             else ""
         )

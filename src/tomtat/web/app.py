@@ -75,12 +75,12 @@ def create_app(cfg: Config, mock: bool = False) -> Flask:
     sc = cfg.get("sentence_split", {})
     configure_textutil(sc.get("abbreviations"), sc.get("heading_words"))
 
-    # Tự động khởi tạo/đồng bộ khuôn mẫu work/gemini-web-proxy (với GEMINI_COOKIES= trống)
-    # sau khi người dùng cập nhật từ phiên bản cũ (updater cũ bỏ qua thư mục work/).
+    # Tự động khởi tạo tools/gemini-web-proxy/proxy.env từ proxy.env.example (nếu chưa có)
+    # và di trú 1 lần dữ liệu cookie cũ từ work/gemini-web-proxy/ (nếu nâng cấp từ bản cũ).
     try:
-        from ..updater import sync_gemini_web_proxy
+        from ..updater import ensure_proxy_setup
 
-        sync_gemini_web_proxy(cfg.root, force_update_code=False)
+        ensure_proxy_setup(cfg.root)
     except Exception:  # noqa: BLE001
         pass
 

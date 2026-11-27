@@ -13,4 +13,8 @@ input/*.docx
 !work/.gitkeep
 *.zip
 ~$*
+tools/gemini-web-proxy/proxy*.env
+tools/gemini-web-proxy/cookies*/
+tools/gemini-web-proxy/.template_sync_state.json
+tools/gemini-web-proxy/src/.git/
 

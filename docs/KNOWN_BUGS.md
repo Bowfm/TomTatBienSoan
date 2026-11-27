@@ -114,6 +114,7 @@
 | BUG-106 | 2026-11-28 | `config.yaml`, `config.py`, `llm/{base,openai_compat}/`, `web/routes/system.py`, `docs/GEMINI_WEB_PROXY.md` | Thêm cờ `openai_compat.fallback_on_transient_errors` để khi tắt (`false`), lỗi tạm thời (504/timeout/5xx) giữ nguyên model chính cho `retry_until_draft` mà vẫn cho fallback khi hạ cấp/mất Thinking | `tests/regressions/test_llm_openai_compat.py::test_bug_106_fallback_on_transient_errors_false_keeps_primary_on_timeout_but_allows_downgrade_and_no_thinking` |
 | BUG-107 | 2026-11-28 | `prompts/{system,abstract,judge,distill_rules}.md`, `prompts/styles/{chinh-luan,bao-chi,sinh-hoat}.md`, `src/tomtat/prompts.py`, `.agents/skills/tomtat-batch/SKILL.md`, `AGENTS.md`, `README.md` | Làm rõ 3 nhóm xử lý thông tin, quan điểm nhạy cảm/gây tranh cãi và khoanh chặt phạm vi giọng phê phán ở ngôi thứ ba: CHỈ áp dụng cho quan điểm độc hại, xuyên tạc nhắm trực tiếp vào Đảng Cộng sản Việt Nam và Nhà nước Việt Nam; các quan điểm độc hại/nhạy cảm/gây tranh cãi hướng về đối tượng khác không phải Việt Nam (cũng như tin giả/cáo buộc chưa kiểm chứng) chỉ trình bày trung lập, thận trọng; quan điểm đấu tranh phù hợp chủ trương của Đảng giữ nguyên, không chuyển thành trung lập | `tests/regressions/test_pipeline_checks.py::test_bug_107_sensitive_controversial_three_groups_and_vietnam_direct_scope_contract` |
 | BUG-108 | 2026-11-28 | `.agents/push_helper.py` | `check_staged()` duyệt cả file bị xóa (`D`) khiến thao tác dọn rác upstream (`tools/gemini-web-proxy/src/{examples,assets,.air.toml...}`) hoặc gỡ file cấm cũ bị chặn nhầm không thể push lên GitHub | `tests/regressions/test_updater_scripts.py::test_bug_108_push_helper_check_staged_allows_deleting_forbidden_paths_but_blocks_acmr` |
+| BUG-109 | 2026-11-28 | `src/tomtat/{proxy_sync,updater,web/app}.py`, `.gitignore`, `.agents/{push_helper,verify_guard}.py`, `tools/gemini-web-proxy/{proxy.env.example,start_proxy.bat}`, `{setup,cap_nhat,day_cap_nhat,dong_goi_chia_se}.bat`, `README.md`, `docs/{GEMINI_WEB_PROXY,ARCHITECTURE}.md` | Gộp kiến trúc 2 thư mục trùng lặp (`tools/` + `work/` từ `BUG-105`) về **1 thư mục duy nhất `tools/gemini-web-proxy/`** theo yêu cầu người dùng (`proxy.env.example` lên Git; `proxy*.env` & `cookies*/` được `.gitignore` + `updater.py` + `push_helper.py` + `verify_guard.py` bảo vệ tuyệt đối, kèm tự di trú 1 lần cookie cũ từ `work/gemini-web-proxy/` và nâng cấp `setup.bat` + hướng dẫn GitHub) | `tests/regressions/test_updater_scripts.py::test_bug_109_single_folder_proxy_protection_migration_push_guard_and_setup_contract` |
 
 ---
 
@@ -1720,6 +1721,27 @@
   - Thao tác XÓA (`D`) file rác/file cấm cũ khỏi Git PHẢI luôn được cho qua, trong khi mọi hành vi thêm/sửa/đổi tên (`ACMRT`) đường dẫn bị cấm hoặc lộ cookie trong `proxy*.env` vẫn phải bị chặn tuyệt đối.
 - **Test hồi quy**:
   - `tests/regressions/test_updater_scripts.py::test_bug_108_push_helper_check_staged_allows_deleting_forbidden_paths_but_blocks_acmr`
+
+
+### BUG-109: Gộp kiến trúc 2 thư mục Proxy trùng lặp (`tools/` + `work/` từ `BUG-105`) về **1 thư mục duy nhất `tools/gemini-web-proxy/`** và nâng cấp trải nghiệm cài đặt từ GitHub
+- **Ngày**: 2026-11-28
+- **File / Symbol**: `src/tomtat/proxy_sync.py` (`PROXY_DIR_REL`, `PROXY_ENV_EXAMPLE_NAME`, `is_proxy_user_data_rel`, `ensure_proxy_setup`, `sync_gemini_web_proxy`), `src/tomtat/updater.py` (`is_protected_update_path`, `run_update_detailed`), `src/tomtat/web/app.py` (`create_app`), `.gitignore`, `.agents/push_helper.py` (`is_forbidden_staged_path`, `check_staged`), `.agents/verify_guard.py` (`check_proxy_templates`), `tools/gemini-web-proxy/{proxy.env.example,start_proxy.bat}`, `{setup,cap_nhat,day_cap_nhat,dong_goi_chia_se}.bat`, `README.md`, `docs/{GEMINI_WEB_PROXY,ARCHITECTURE}.md`, `AGENTS.md`, `config.local.gemini-web.example.yaml`
+- **Nhu cầu / Lý do thay đổi có chủ đích**:
+  - Theo thiết kế cũ ở `BUG-105`, cả máy tác giả lẫn máy người nhận đều bị nhân đôi toàn bộ mã nguồn Go (`src/`), `cookie-sync-extension/` và script `.bat` ở cả `tools/gemini-web-proxy/` lẫn `work/gemini-web-proxy/`, phải duy trì cơ chế đồng bộ 2 chiều (~380 dòng).
+  - Người dùng yêu cầu chuyển sang **Phương án 1 (1 thư mục duy nhất `tools/gemini-web-proxy/`)**, đồng thời nâng cấp `setup.bat`, `README.md` và `docs/GEMINI_WEB_PROXY.md` để người dùng mới tải từ GitHub cài đặt dễ dàng nhất.
+- **Bất biến cần bảo vệ (DO NOT break)**:
+  - Chỉ còn **1 thư mục duy nhất `tools/gemini-web-proxy/`** (không tạo `work/gemini-web-proxy/` nữa): trên GitHub chỉ theo dõi mã nguồn, extension, script `.bat` và đúng 1 tệp mẫu `proxy.env.example` (bắt buộc `GEMINI_COOKIES=` rỗng); toàn bộ `tools/gemini-web-proxy/proxy*.env` và `tools/gemini-web-proxy/cookies*/` là dữ liệu cục bộ của người dùng.
+  - **Bảo vệ 4 lớp chống lộ & chống ghi đè cookie**:
+    1. `.gitignore` chặn `tools/gemini-web-proxy/proxy*.env`, `tools/gemini-web-proxy/cookies*/`, `.template_sync_state.json`, `src/.git/`.
+    2. `updater.py` (`is_protected_update_path`) bỏ qua ghi đè VÀ bỏ qua xóa theo manifest cũ mọi `tools/gemini-web-proxy/{proxy*.env,cookies*/}` (cùng `PROTECTED_ENTRIES` và `LOCAL_ONLY_FILES`); `cap_nhat.bat` (PowerShell fallback) và `dong_goi_chia_se.bat` cũng lọc sạch `proxy*.env`/`cookies*/` khỏi gói chia sẻ.
+    3. `push_helper.py` (`is_forbidden_staged_path` + `check_staged`) chặn tuyệt đối stage (`ACMRT`) mọi `proxy*.env`, `cookies*/`, `src/.git`, rác upstream và mọi cookie bị lọt vào `proxy.env.example`.
+    4. `verify_guard.py` (`check_proxy_templates`) cho phép `proxy*.env` (có cookie thật) và `cookies*/` tồn tại cục bộ (untracked) để chạy thực tế, nhưng chặn cứng nếu `proxy.env.example` có cookie, `.gitignore` thiếu quy tắc bảo vệ, có rác upstream/`src/.git`, hoặc `git ls-files` thấy bất kỳ `proxy*.env`/`cookies*` nào bị track.
+  - `ensure_proxy_setup()` tự khởi tạo `tools/gemini-web-proxy/proxy.env` từ `proxy.env.example` (nếu thiếu) và tự di trú 1 lần cookie/`cookies*/` từ `work/gemini-web-proxy/` cũ sang `tools/gemini-web-proxy/` (dọn gọn `work/gemini-web-proxy/` sau khi di trú an toàn nếu không có `src/.git`).
+  - `setup.bat` giữ nguyên bất biến tuyến tính `goto` (`BUG-007`), cho chọn chế độ AI (`[1]` AI Studio / `[2]` Proxy Web / `[3]` Bỏ qua) và gọi `ensure_proxy_setup`.
+- **Test hồi quy**:
+  - `tests/regressions/test_updater_scripts.py::test_bug_105_updater_syncs_gemini_web_proxy_with_empty_cookies_and_preserves_user_cookies`
+  - `tests/regressions/test_updater_scripts.py::test_bug_105_push_helper_sanitizes_and_blocks_cookie_leaks_and_repo_template_contract`
+  - `tests/regressions/test_updater_scripts.py::test_bug_109_single_folder_proxy_protection_migration_push_guard_and_setup_contract`
 ---
 
 ## Mẫu Ghi Lỗi Mới (Copy khi fix bug mới)

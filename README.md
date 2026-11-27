@@ -1,62 +1,109 @@
-# Công cụ tự động hóa dự án gán nhãn "Tóm tắt – Biên soạn" văn bản tiếng Việt (`tomtat`)
+# TomTatBienSoan — Công cụ tự động hóa "Tóm tắt – Biên soạn" văn bản tiếng Việt (`.docx`)
 
-Công cụ chạy cục bộ trên Windows giúp tự động hóa quy trình hoàn thiện các file `.docx` của dự án gán nhãn **Tóm tắt – Biên soạn** văn bản tiếng Việt. Hỗ trợ **2 chế độ AI** (**Google AI Studio Free Tier** qua pool `api_keys.txt` và **Gemini Web Proxy** đa tài khoản chuẩn OpenAI-compatible), kèm **giao diện Web Review** (`127.0.0.1:8765`), **CLI** (`tomtat.bat`) và **chế độ Agent Batch không tốn API** (`scripts/agent_batch.py`).
+Công cụ chạy cục bộ trên **Windows 10/11** giúp tự động hóa quy trình gán nhãn, trích chọn và biên soạn tóm tắt các file `.docx` tiếng Việt (đơn văn bản `S*` và đa văn bản `M*`).
 
----
-
-## 1. Cài đặt nhanh trong 3 bước (Windows 10/11)
-
-### Bước 1: Chuẩn bị Python 3.11+
-Mở **Command Prompt (cmd)** và kiểm tra `python --version`.
-- Nếu máy chưa có Python, `setup.bat` có thể tự động cài qua `winget`, hoặc tải trực tiếp bản 64-bit tại https://www.python.org/downloads/windows/ (**nhớ tick `Add python.exe to PATH`**).
-
-### Bước 2: Chạy `setup.bat` và nạp khóa API (hoặc thiết lập Proxy Web)
-1. Nhấp đúp chuột vào `setup.bat`. Script tự tạo môi trường ảo `.venv`, cài thư viện trong `requirements.txt`, đồng bộ khuôn mẫu `work\gemini-web-proxy\` (nếu chưa có) và mở `api_keys.txt`.
-2. **Cách A — Google AI Studio (mặc định, Free Tier 0 đồng):**
-   - Tạo API key tại https://aistudio.google.com/apikey (khuyến nghị 1–3 key từ các project độc lập; hỗ trợ thêm nhiều key hơn khi cần).
-   - Dán mỗi key trên 1 dòng vào `api_keys.txt` (`AIzaSy...`, hỗ trợ ghi chú `# ...` cuối dòng), bấm `Ctrl + S` rồi đóng Notepad. (`api_keys.txt` luôn được ưu tiên hơn biến môi trường `.env`.)
-3. **Cách B — Gemini Web Proxy (đa tài khoản Docker, không giới hạn RPD Free Tier):**
-   - Xem hướng dẫn chi tiết tại [docs/GEMINI_WEB_PROXY.md](docs/GEMINI_WEB_PROXY.md) và file mẫu `config.local.gemini-web.example.yaml`.
-   - Có thể cấu hình và chuyển đổi trực tiếp ngay trên thanh Provider trong giao diện Web (lưu vào `config.local.yaml`, không bị ghi đè khi cập nhật mã nguồn).
-
-### Bước 3: Khởi động và làm việc
-- Nhấp đúp `khoi_dong.bat` → trình duyệt tự mở **http://127.0.0.1:8765**.
-- Khi kết thúc ca làm việc, nhấp đúp `tat_server.bat` để tắt máy chủ sạch sẽ.
-- Khi có bản mới trên GitHub, nhấp đúp `cap_nhat.bat` (hoặc bấm nút **Cập nhật** ngay trên giao diện Web; dữ liệu trong `input/`, `output/`, `work/`, `api_keys.txt`, `.env`, `config.local.yaml` luôn được bảo vệ tuyệt đối).
+- **Giao diện Web duyệt trực quan:** `http://127.0.0.1:8765` (xem song song bản gốc – trích chọn – biên soạn, kiểm tra cơ học thời gian thực, lịch sử phiên bản, xuất `.docx` & tải ZIP theo ngày).
+- **2 chế độ AI chuyển đổi 1-click:**
+  1. **🔑 Google AI Studio (Free Tier — 0 đồng, khuyên dùng khi mới bắt đầu):** chỉ cần dán API Key vào `api_keys.txt`.
+  2. **🔌 Gemini Web Proxy (Docker — 1–4 tài khoản song song):** tận dụng hạn mức tài khoản Gemini Web / Google AI Pro, không giới hạn RPD Free Tier (tất cả nằm gọn trong duy nhất `tools\gemini-web-proxy\`).
+- **Hỗ trợ thêm:** Dòng lệnh CLI (`tomtat.bat`) và chế độ Agent Batch không tốn API (`scripts/agent_batch.py`).
 
 ---
 
-## 2. Cấu trúc thư mục dự án
+## 1. Hướng dẫn cài đặt từ GitHub (4 bước cho người mới)
+
+### Yêu cầu tối thiểu
+- **Hệ điều hành:** Windows 10 hoặc Windows 11 (64-bit).
+- **Python 3.11+:** Nếu chưa có, `setup.bat` có thể tự động cài Python 3.12 qua `winget` (hoặc mở trang tải chính thức).
+- **Docker Desktop *(tùy chọn)*:** Chỉ cần cài nếu bạn chọn **Chế độ B (Gemini Web Proxy)**. Nếu dùng **Chế độ A (Google AI Studio Free Tier)** thì **không cần Docker**.
+
+### Bước 1 — Tải dự án về máy
+Chọn **1 trong 2 cách**:
+- **Cách 1 (Đơn giản nhất — không cần Git):**
+  1. Trên trang GitHub này, bấm nút xanh **`<> Code`** → chọn **`Download ZIP`**.
+  2. Chuột phải vào file `.zip` vừa tải → chọn **`Extract All...`** (Giải nén tất cả) ra một thư mục ngắn gọn không dấu, ví dụ: `D:\TomTatBienSoan`.
+  > [!IMPORTANT]
+  > **Bắt buộc giải nén xong mới chạy `setup.bat`.** Không nhấp đúp chạy trực tiếp bên trong file `.zip`.
+- **Cách 2 (Dùng Git):**
+  ```bat
+  git clone https://github.com/Bowfm/TomTatBienSoan.git
+  cd TomTatBienSoan
+  ```
+
+### Bước 2 — Chạy cài đặt tự động (chỉ làm 1 lần đầu)
+1. Mở thư mục `TomTatBienSoan`, nhấp đúp vào **`setup.bat`**.
+   - *(Nếu Windows SmartScreen hiện cảnh báo màu xanh "Windows protected your PC", bấm **More info** → **Run anyway**.)*
+2. `setup.bat` sẽ tự động:
+   - Tìm (hoặc tự cài qua `winget`) Python 3.11+.
+   - Tạo môi trường ảo `.venv` và cài toàn bộ thư viện trong `requirements.txt`.
+   - Tạo các thư mục làm việc (`input\`, `output\`, `work\`), tệp `api_keys.txt` và tệp cấu hình mẫu `tools\gemini-web-proxy\proxy.env`.
+3. Ở cuối `setup.bat`, chọn chế độ AI bạn muốn dùng ngay (`[1]` AI Studio, `[2]` Gemini Web Proxy, hoặc `[3]` Bỏ qua để cấu hình sau trên Web).
+
+### Bước 3 — Nạp khóa AI & Khởi động
+
+#### Cách A — Dùng Google AI Studio (Nhanh nhất, miễn phí 0 đồng)
+1. Truy cập https://aistudio.google.com/apikey → đăng nhập Google → bấm **Create API key** (khuyến nghị tạo 1–3 key từ các project độc lập; hỗ trợ thêm nhiều key).
+2. Mở file **`api_keys.txt`** ở thư mục gốc, dán mỗi key trên 1 dòng (bắt đầu bằng `AIzaSy...`, có thể ghi chú `# ...` cuối dòng) rồi bấm `Ctrl + S`.
+3. Nhấp đúp **`khoi_dong.bat`** → trình duyệt tự mở **`http://127.0.0.1:8765`**.
+
+#### Cách B — Dùng Gemini Web Proxy (Docker, 1–4 tài khoản song song)
+1. Cài [Docker Desktop for Windows](https://www.docker.com/products/docker-desktop/) và mở sẵn.
+2. Copy file `config.local.gemini-web.example.yaml` thành `config.local.yaml` (hoặc cấu hình trực tiếp bằng nút **`⚙️ Cấu hình Proxy`** trên giao diện Web; nếu đã chọn `[2]` trong `setup.bat` thì bước này đã tự làm sẵn).
+3. Mở **`tools\gemini-web-proxy\proxy.env`**, dán Cookie từ `gemini.google.com` vào sau `GEMINI_COOKIES=` (xem hướng dẫn chi tiết từng bước & cách cài tiện ích tự đồng bộ cookie cho 1–4 tài khoản tại **[docs/GEMINI_WEB_PROXY.md](docs/GEMINI_WEB_PROXY.md)**).
+4. Nhấp đúp **`tools\gemini-web-proxy\khoi_dong_all.bat`** → script tự build/chạy Docker Proxy và mở luôn giao diện Web **`http://127.0.0.1:8765`**.
+
+### Bước 4 — Sử dụng hằng ngày & Cập nhật
+- **Nạp bài cần làm:** Chép các file `.docx` vào thư mục `input\` hoặc kéo thả trực tiếp lên giao diện Web (`+ Thêm file .docx`).
+- **Chạy AI & duyệt:** Bấm chạy hàng loạt (hoặc từng file), soát trích chọn/biên soạn và bấm **Duyệt & Ghi .docx** → thành phẩm lưu tại `output\`.
+- **Tắt server khi nghỉ:** Nhấp đúp **`tat_server.bat`**.
+- **Cập nhật phiên bản mới từ GitHub:** Nhấp đúp **`cap_nhat.bat`** hoặc bấm nút **Cập nhật** ngay trên thanh công cụ Web.
+  - Mọi dữ liệu cá nhân (`input\`, `output\`, `work\`, `api_keys.txt`, `.env`, `config.local.yaml`, `tools\gemini-web-proxy\proxy*.env` và `tools\gemini-web-proxy\cookies*\`) đều được **bảo vệ tuyệt đối**, không bị ghi đè khi cập nhật.
+
+---
+
+## 2. Khắc phục nhanh sự cố khi cài đặt
+
+| Sự cố | Cách xử lý |
+| :--- | :--- |
+| `setup.bat` báo **"CHUA GIAI NEN FILE ZIP"** | Đóng cửa sổ, chuột phải vào file `.zip` chọn **Extract All...**, sau đó mở thư mục vừa giải nén rồi mới chạy `setup.bat`. |
+| Windows SmartScreen chặn chạy `.bat` | Bấm **More info** (Thông tin thêm) → **Run anyway** (Vẫn chạy). |
+| Máy chưa cài Python hoặc không nhận `python` | Chạy `setup.bat` để tự cài Python 3.12 qua `winget`; nếu cài thủ công từ python.org, nhớ tick **`Add python.exe to PATH`**, rồi mở lại `setup.bat`. |
+| Giao diện Web báo chưa có API key | Mở `api_keys.txt`, kiểm tra key bắt đầu bằng `AIzaSy...` (không bọc dấu ngoặc kép, không dư ký tự lạ), lưu lại và tải lại trang. |
+| Lỗi Docker / Cookie hết hạn ở chế độ Proxy | Xem mục **Xử lý các lỗi thường gặp** tại [docs/GEMINI_WEB_PROXY.md](docs/GEMINI_WEB_PROXY.md). |
+
+---
+
+## 3. Cấu trúc thư mục dự án
 
 ```text
-D:\TomTatBienSoan\
-├─ config.yaml                        # Cấu hình mặc định (provider, fallback chain, ngưỡng kiểm tra...)
-├─ config.local.yaml                  # (Tùy chọn, gitignored) Ghi đè cấu hình cá nhân trên từng máy
+TomTatBienSoan\
+├─ setup.bat                            # Cài đặt tự động (.venv, thư viện, chọn chế độ AI)
+├─ khoi_dong.bat                        # Khởi động giao diện Web Review (http://127.0.0.1:8765)
+├─ tat_server.bat                       # Tắt máy chủ Web Review
+├─ cap_nhat.bat                         # Cập nhật phiên bản mới từ GitHub (bảo vệ 100% dữ liệu)
+├─ tomtat.bat                           # Lối tắt dòng lệnh CLI
+├─ day_cap_nhat.bat                     # (Dành cho tác giả) Kiểm tra guard/test và đẩy lên GitHub
+├─ dong_goi_chia_se.bat                 # Đóng gói bản chia sẻ ZIP sạch (không kèm key/cookie/dữ liệu)
+├─ config.yaml                          # Cấu hình mặc định (provider, fallback chain, ngưỡng kiểm tra...)
+├─ config.local.yaml                    # (Tùy chọn, gitignored) Ghi đè cấu hình cá nhân trên từng máy
 ├─ config.local.gemini-web.example.yaml # Mẫu cấu hình chế độ Gemini Web Proxy đa tài khoản
-├─ api_keys.txt / api_keys.example.txt # Danh sách Gemini API keys (api_keys.txt được .gitignore bảo vệ)
-├─ requirements.txt                   # Thư viện Python
-├─ setup.bat                          # Cài đặt môi trường .venv và chuẩn bị file cấu hình
-├─ khoi_dong.bat                      # Khởi động máy chủ Web Review (127.0.0.1:8765)
-├─ tat_server.bat                     # Tắt máy chủ Web Review
-├─ cap_nhat.bat                       # Cập nhật mã nguồn & prompt từ GitHub
-├─ day_cap_nhat.bat                   # Đồng bộ khuôn mẫu proxy sạch, kiểm tra guard và đẩy lên GitHub
-├─ dong_goi_chia_se.bat               # Đóng gói bản chia sẻ ZIP (không kèm dữ liệu cá nhân/cookie/keys)
-├─ tomtat.bat                         # Lối tắt dòng lệnh CLI
-├─ input\                             # File .docx đầu vào
-├─ output\                            # File .docx đã duyệt & file ZIP tải theo ngày
-├─ work\                              # Dữ liệu làm việc theo từng file (state, units, drafts, logs, learned_memory.json, gemini-web-proxy)
-├─ prompts\                           # Mẫu prompt Jinja2 (system, label, extract, label_extract, abstract, judge, distill_rules, styles/)
-├─ scripts\                           # Công cụ xử lý bổ trợ (agent_batch.py — chạy hàng loạt Zero-API bằng Agent)
-├─ tools\gemini-web-proxy\            # Khuôn mẫu sạch cho Gemini Web Proxy (mã Go, extension đồng bộ cookie, proxy*.env để trống cookie)
-├─ src\tomtat\                        # Mã nguồn chính (llm/, pipeline/, checks/, units/, textutil/, memory/, services/, web/)
-├─ tests\                             # Bộ test tự động & tests/regressions/ chia theo miền chức năng
-├─ docs\                              # Tài liệu kiến trúc (ARCHITECTURE.md), sổ lỗi (KNOWN_BUGS.md), hướng dẫn Proxy & tài liệu nghiệp vụ (.docx)
-└─ samples\                           # File mẫu M54629.docx
+├─ api_keys.txt / api_keys.example.txt  # Danh sách Gemini API keys (api_keys.txt luôn ưu tiên hơn .env)
+├─ requirements.txt                     # Thư viện Python
+├─ input\                               # File .docx đầu vào
+├─ output\                              # File .docx đã duyệt & file ZIP tải theo ngày
+├─ work\                                # Dữ liệu làm việc theo từng file (state, units, drafts, logs, learned_memory.json)
+├─ tools\gemini-web-proxy\              # Thư mục DUY NHẤT cho Gemini Web Proxy (src/, extension, start_proxy.bat, khoi_dong_all.bat, proxy.env.example; proxy*.env & cookies*/ cục bộ được gitignore/updater bảo vệ)
+├─ prompts\                             # Mẫu prompt Jinja2 (system, label, extract, label_extract, abstract, judge, distill_rules, styles/)
+├─ scripts\                             # Công cụ xử lý bổ trợ (agent_batch.py — chạy hàng loạt Zero-API bằng Agent)
+├─ src\tomtat\                          # Mã nguồn chính (llm/, pipeline/, checks/, units/, textutil/, memory/, services/, web/)
+├─ tests\                               # Bộ test tự động & tests/regressions/ chia theo miền chức năng
+├─ docs\                                # Kiến trúc (ARCHITECTURE.md), sổ lỗi (KNOWN_BUGS.md), hướng dẫn Proxy (GEMINI_WEB_PROXY.md) & tài liệu nghiệp vụ
+└─ samples\                             # File mẫu M54629.docx
 ```
 
 ---
 
-## 3. Tính năng nổi bật trên giao diện Web
+## 4. Tính năng nổi bật trên giao diện Web
 
 ### Chạy AI & Điều phối luồng an toàn
 - **Nạp file & sắp xếp linh hoạt:** Kéo thả hoặc bấm `+ Thêm file .docx`; đảo chiều danh sách `🔻 Cuối lên đầu` / `🔺 Đầu lên trước`; chạy cuốn chiếu tự động hoặc theo danh sách đang lọc.
@@ -77,7 +124,7 @@ D:\TomTatBienSoan\
 
 ---
 
-## 4. Dòng lệnh (CLI) & Chế độ Zero-API
+## 5. Dòng lệnh (CLI) & Chế độ Zero-API
 
 ### Lệnh CLI (`tomtat.bat`)
 ```bat
@@ -90,7 +137,7 @@ tomtat.bat report                           REM Xuất báo cáo Excel/CSV (ch�
 ```
 
 ### Chế độ Agent Batch không dùng API (`scripts/agent_batch.py`)
-Dành cho quy trình xử lý hàng loạt trực tiếp bằng Agent (xem `.agents/skills/tomtat-batch/SKILL.md`):
+Dành cho quy trình xử lý hàng loạt trực tiếp bằng Agent (xem [.agents/skills/tomtat-batch/SKILL.md](.agents/skills/tomtat-batch/SKILL.md)):
 ```bat
 .venv\Scripts\python.exe scripts\agent_batch.py status
 .venv\Scripts\python.exe scripts\agent_batch.py list-pending
@@ -98,7 +145,7 @@ Dành cho quy trình xử lý hàng loạt trực tiếp bằng Agent (xem `.age
 
 ---
 
-## 5. Kiểm thử & Bảo vệ chống tái diễn lỗi
+## 6. Kiểm thử & Bảo vệ chống tái diễn lỗi
 
 Mọi thay đổi mã nguồn nên kiểm chứng bằng bộ Regression Guard và toàn bộ test suite (chi tiết bất biến xem tại [docs/KNOWN_BUGS.md](docs/KNOWN_BUGS.md) và [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 

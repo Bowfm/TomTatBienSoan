@@ -102,18 +102,9 @@ set "GIT_UEMAIL="
 for /f "delims=" %%E in ('git config user.email 2^>nul') do set "GIT_UEMAIL=%%E"
 if not defined GIT_UEMAIL git config user.email "bowfm@users.noreply.github.com"
 
-:: 3. Dong bo khuon mau proxy sach (xoa rong cookie), kiem tra Guard va pytest truoc khi day
+:: 3. Kiem tra Guard va pytest truoc khi day
 echo.
 if not exist ".venv\Scripts\python.exe" goto :skip_venv_checks
-
-if exist ".agents\push_helper.py" (
-    echo Dang dong bo khuon mau tools\gemini-web-proxy ^(de trong GEMINI_COOKIES^)...
-    ".venv\Scripts\python.exe" .agents\push_helper.py sync-proxy-template
-    if errorlevel 1 (
-        echo [LOI] Dong bo khuon mau tools\gemini-web-proxy that bai. Huy day len GitHub!
-        goto :fail_exit
-    )
-)
 
 echo Dang kiem tra nhanh cu phap va Regression Guard truoc khi day...
 ".venv\Scripts\python.exe" .agents\verify_guard.py
@@ -173,7 +164,7 @@ if exist "work\learned_memory.json" git add -f -- "work\learned_memory.json"
 :: Khoa an toan kep: go bo moi file bi mat/ca nhan neu lo bi stage
 git rev-parse --verify --quiet HEAD >nul 2>nul
 if not errorlevel 1 (
-    git reset -q HEAD -- api_keys.txt .env config.local.yaml "work\quota_exhausted.json" "work\.startup_update_cache.json" "work\.updater_manifest.json" 2>nul
+    git reset -q HEAD -- api_keys.txt .env config.local.yaml "tools\gemini-web-proxy\proxy.env" "tools\gemini-web-proxy\proxy2.env" "tools\gemini-web-proxy\proxy3.env" "tools\gemini-web-proxy\proxy4.env" "work\quota_exhausted.json" "work\.startup_update_cache.json" "work\.updater_manifest.json" 2>nul
 )
 if not exist ".venv\Scripts\python.exe" goto :skip_staged_helper
 if not exist ".agents\push_helper.py" goto :skip_staged_helper
