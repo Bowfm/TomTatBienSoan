@@ -1,0 +1,62 @@
+# =====================================================================
+# File mẫu cấu hình cục bộ để dùng TomTatBienSoan với gemini-web-to-api.
+# Cách dùng:
+#   1. Copy file này thành `config.local.yaml` ngay tại thư mục gốc dự án
+#      (file `config.local.yaml` đã được .gitignore và updater.py bảo vệ).
+#   2. Chạy server gemini-web-to-api tại http://127.0.0.1:4981.
+#   3. Sửa `model` theo tên thực tế trả về từ http://127.0.0.1:4981/openai/v1/models
+#      (hoặc bấm nút "Kiểm tra kết nối Proxy" / "Cấu hình Proxy" trên giao diện Web).
+# =====================================================================
+
+llm:
+  provider: openai_compat
+
+openai_compat:
+  base_url: "http://127.0.0.1:4981/openai/v1"
+  # Nếu chạy nhiều tài khoản Proxy (mỗi container 1 cổng & 1 cookie riêng, vd proxy.env..proxy4.env :4981–:4984),
+  # bỏ chú thích khối base_urls bên dưới và nâng max_workers tương ứng (1 luồng / tài khoản, tối đa 8):
+  # base_urls:
+  #   - "http://127.0.0.1:4981/openai/v1"
+  #   - "http://127.0.0.1:4982/openai/v1"
+  #   - "http://127.0.0.1:4983/openai/v1"
+  #   - "http://127.0.0.1:4984/openai/v1"
+  api_key: ""
+  # Thay bằng ID model chính xác tài khoản Google AI Pro của bạn hiển thị trên proxy
+  # (ví dụ: gemini-4-neon, gemini-3.1-pro, gemini-pro, hoặc gemini-auto)
+  model: "gemini-pro"
+  fallback_models: []
+  strict_model: true
+  # Bật true khi dùng model Thinking (vd gemini-deeper-analysis) để từ chối kết quả
+  # và dừng đợt chạy hàng loạt ngay nếu Google Web tự tắt pha suy luận (reasoning_text trống).
+  require_reasoning: true
+  # Bật true để tự động chạy lại các file gặp lỗi tạm thời (treo stream, timeout, phản hồi rỗng...)
+  # qua nhiều vòng cho tới khi TẤT CẢ file đều đạt trạng thái Đã có nháp.
+  retry_until_draft: true
+  max_workers: 1
+  min_interval_s: 12.0
+  jitter_s: [0.5, 2.0]
+  timeout_s: 630
+  # Tắt response_format phía proxy để tránh gemini-web-to-api gọi ngầm lượt sửa JSON thứ 2
+  # trong cùng ngữ cảnh 5 phút (300s) dễ gây "context deadline exceeded"; TomTatBienSoan tự
+  # chèn chỉ dẫn JSON Schema tiếng Việt gọn ở cuối prompt và kiểm tra/sửa JSON cục bộ.
+  use_response_format: false
+  # Gộp nguyên tắc hệ thống (system.md) xuống sau văn bản gốc trong 1 tin nhắn user duy nhất
+  # (tránh tiền tố giả "System: ... User: ..." ở đầu prompt dễ kích hoạt bộ lọc an toàn của Gemini Web).
+  send_system_as_user: true
+  reasoning_effort:
+    label: low
+    extract: medium
+    label_extract: medium
+    abstract: medium
+    judge: low
+    distill_rules: low
+  # Tùy chọn đặt mức Thinking riêng cho từng model khi rơi sang fallback_models:
+  # reasoning_effort_by_model:
+  #   gemini-deeper-analysis:
+  #     label_extract: medium
+  #     extract: medium
+  #     abstract: medium
+  #   gemini-everyday-help:
+  #     label_extract: high
+  #     extract: high
+  #     abstract: high

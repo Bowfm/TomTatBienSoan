@@ -2,10 +2,26 @@
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
 from pathlib import Path
 import re
+import threading
 
 from ..textutil import count_words, nfc, norm
+
+_SUSP_RULES_LOCK = threading.RLock()
+_SUSP_RULES_CACHE: dict[bytes, tuple[dict, ...]] = {}
+_SUSP_RULES_CACHE_MAX = 1024
+
+
+def _units_content_digest(data: dict) -> bytes:
+    """Băm nhanh nội dung `docs`/`units` để tái sử dụng kết quả luật cơ học khi nội dung không đổi."""
+    parts: list[str] = []
+    for d in data.get("docs") or ():
+        parts.append("\x1e")
+        for u in d.get("units") or ():
+            parts.append(f"{u.get('words', 0)}\x1f{u.get('text', '')}")
+    return hashlib.blake2b("\x1d".join(parts).encode("utf-8"), digest_size=16).digest()
 
 SUSPICIOUS_DECISION_PENDING = ""
 SUSPICIOUS_DECISION_VALID = "valid"
@@ -42,7 +58,7 @@ VI_STOPWORDS = {
 }
 
 
-def evaluate_suspicious_rules(data: dict) -> list[dict]:
+def _evaluate_suspicious_rules_uncached(data: dict) -> list[dict]:
     """Đánh giá chi tiết từng luật kiểm tra file nghi hủy, trả về danh sách `{rule_id, message, severity}`."""
     hits: list[dict] = []
     docs = data.get("docs") or []
@@ -198,6 +214,26 @@ def evaluate_suspicious_rules(data: dict) -> list[dict]:
     return hits
 
 
+def _evaluate_suspicious_rules_cached(data: dict, digest: bytes | None = None) -> list[dict]:
+    key = digest if digest is not None else _units_content_digest(data)
+    with _SUSP_RULES_LOCK:
+        cached = _SUSP_RULES_CACHE.get(key)
+    if cached is not None:
+        return [dict(h) for h in cached]
+    hits = _evaluate_suspicious_rules_uncached(data)
+    frozen = tuple(dict(h) for h in hits)
+    with _SUSP_RULES_LOCK:
+        if len(_SUSP_RULES_CACHE) >= _SUSP_RULES_CACHE_MAX:
+            _SUSP_RULES_CACHE.clear()
+        _SUSP_RULES_CACHE[key] = frozen
+    return hits
+
+
+def evaluate_suspicious_rules(data: dict) -> list[dict]:
+    """Đánh giá chi tiết từng luật kiểm tra file nghi hủy (có cache theo digest nội dung)."""
+    return _evaluate_suspicious_rules_cached(data)
+
+
 def _evaluate_suspicious_with_learning(
     data: dict,
     *,
@@ -205,13 +241,16 @@ def _evaluate_suspicious_with_learning(
     exclude_stem: str = "",
 ) -> tuple[list[str], list[str]]:
     """Chạy luật cơ bản và (nếu truyền `work_dir`) kết hợp hiệu chỉnh luật + cảnh báo tự học."""
-    rule_hits = evaluate_suspicious_rules(data)
+    digest = _units_content_digest(data)
+    rule_hits = _evaluate_suspicious_rules_cached(data, digest=digest)
     if work_dir is None:
         return [h["message"] for h in rule_hits], [h["rule_id"] for h in rule_hits]
 
     from ..memory import evaluate_learned_suspicious
 
-    learned = evaluate_learned_suspicious(work_dir, data, exclude_stem=exclude_stem)
+    learned = evaluate_learned_suspicious(
+        work_dir, data, exclude_stem=exclude_stem, _units_digest=digest
+    )
     suppressed = set(learned.get("suppressed_rules") or ())
     learned_reasons = list(learned.get("learned_reasons") or ())
 

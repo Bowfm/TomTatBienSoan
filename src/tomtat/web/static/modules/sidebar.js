@@ -1,5 +1,6 @@
 // Quản lý cột bên trái: danh sách Chờ duyệt & Đã duyệt, lọc, sắp xếp, xóa file
-import { isStemBusy, isStemQueued, isStemRunning, store } from "./state.js";
+import { formatProxyBadgeText, renderProxyLiveAccounts, syncProviderBarUI } from "./provider.js";
+import { formatPauseVi, isStemBusy, isStemOutageQueued, isStemQueued, isStemRunning, store } from "./state.js";
 import { $, api, escapeHtml, setText, showToast, withPreservedScroll } from "./utils.js";
 
 let _selectFileHandler = null;
@@ -29,6 +30,23 @@ export function registerSyncRerunButtonsHandler(fn) {
 
 export function registerStopFileHandler(fn) {
   _stopFileHandler = fn;
+}
+
+export function getEffectiveAllowedWorkers(serverAllowed = null) {
+  const srv = Number(serverAllowed || store.ALLOWED_WORKERS || 0);
+  if (store.BATCH_ACTIVE) {
+    return srv > 0 ? srv : Number(store.MAX_WORKERS || 1);
+  }
+  const sel = $("sel-concurrency");
+  const raw = sel ? String(sel.value || "auto") : "auto";
+  if (raw && raw !== "auto") {
+    const picked = Number(raw);
+    if (Number.isFinite(picked) && picked > 0) {
+      const cap = Number(store.MAX_WORKERS || 0);
+      return cap > 0 ? Math.min(picked, cap) : picked;
+    }
+  }
+  return srv;
 }
 
 export function syncRunningProgressBar(batchProgressText = null) {
@@ -62,7 +80,9 @@ export function syncRunningProgressBar(batchProgressText = null) {
     const runningList = Array.from(runningSet).map((s) => {
       const sc = (store.RUNNING_STEPS || {})[s] || "";
       const sv = STEP_SHORT_VI[sc] || sc || "";
-      return sv ? `${s}.docx (${sv})` : `${s}.docx`;
+      const epTag = (store.RUNNING_ENDPOINTS || {})[s] || "";
+      const meta = [sv, epTag].filter(Boolean).join(" · ");
+      return meta ? `${s}.docx (${meta})` : `${s}.docx`;
     });
     const queuedList = Array.from(queuedSet)
       .sort((a, b) => Number((store.QUEUED_POSITIONS || {})[a] || 999) - Number((store.QUEUED_POSITIONS || {})[b] || 999))
@@ -70,15 +90,24 @@ export function syncRunningProgressBar(batchProgressText = null) {
         const sc = (store.QUEUED_STEPS || {})[s] || "";
         const sv = STEP_SHORT_VI[sc] || sc || "";
         const pos = (store.QUEUED_POSITIONS || {})[s];
-        const meta = [sv, pos ? `#${pos}` : ""].filter(Boolean).join(", ");
+        const isOutQ = store.QUEUED_OUTAGE_STEMS.has(s);
+        const remQ = Number((store.QUEUED_OUTAGE_S || {})[s] || 0);
+        const outTag = isOutQ ? (remQ > 0 ? `chờ 503 ${formatPauseVi(remQ)}` : "chờ thăm dò 503") : "";
+        const meta = [sv, outTag || (pos ? `#${pos}` : "")].filter(Boolean).join(", ");
         return meta ? `${s}.docx (${meta})` : `${s}.docx`;
       });
     const busyList = [...runningSet, ...queuedSet];
     const allStopping = busyList.length > 0 && busyList.every((s) => store.STOPPING_STEMS.has(s));
-    const maxW = Number(store.ALLOWED_WORKERS || 0);
+    const maxW = getEffectiveAllowedWorkers();
     const slotDesc = maxW > 0 ? `${runningList.length}/${maxW} luồng` : `${runningList.length} file`;
+    const hasOutageQueued = Array.from(queuedSet).some((s) => store.QUEUED_OUTAGE_STEMS.has(s));
+    const outagePauseS = Number(store.OUTAGE_PAUSE_REMAINING_S || 0);
     if (allStopping) {
       box.textContent = `⏳ Đang dừng AI: ${runningList.concat(queuedList).join(", ")}...`;
+    } else if (runningList.length === 0 && hasOutageQueued) {
+      box.textContent = outagePauseS > 0
+        ? `⏸ Tạm nghỉ bão 503 Google (còn ${formatPauseVi(outagePauseS)}) để bảo toàn RPD — sẽ tự thăm dò lại khi hết hạ nhiệt: ${queuedList.join(", ")}`
+        : `⏸ Đang chờ tự thăm dò lại sau bão 503 Google: ${queuedList.join(", ")}`;
     } else if (runningList.length > 0 && queuedList.length > 0) {
       box.textContent = `⏳ Đang chạy AI (${slotDesc}): ${runningList.join(", ")} · Chờ lượt: ${queuedList.join(", ")}`;
     } else if (runningList.length > 0) {
@@ -146,6 +175,10 @@ export function filteredFiles() {
 export function renderRpdStatus(rpdList) {
   const container = $("rpd-models-list");
   if (!container || !Array.isArray(rpdList)) return;
+  if (store.LLM_PROVIDER === "openai_compat" && rpdList.length === 0) {
+    store.RPD_STATUS = [];
+    return;
+  }
   store.RPD_STATUS = rpdList;
   container.innerHTML = "";
   for (const item of rpdList) {
@@ -184,11 +217,80 @@ export function renderRpdStatus(rpdList) {
     span.title = `${model}: Đã gửi ${used}/${limit} requests (Thành công: ${okUsed} · Lỗi 503/Timeout/Hủy: ${trUsed}${regNote}${disNote}${manualNote} · Còn ${availKeys}/${keyCount} key · ${perKey} RPD/key · Bấm để xem chi tiết từng key)`;
     container.appendChild(span);
   }
+  syncRerunModelSelect(rpdList);
 }
 
-export function syncPoolScalingUI(scaling) {
+export function syncRerunModelSelect(rpdList = null, configuredModels = null) {
+  const sel = $("sel-rerun-model");
+  if (!sel) return;
+  const prevVal = sel.value || "auto";
+  const rpdArr = Array.isArray(rpdList) ? rpdList : Array.isArray(store.RPD_STATUS) ? store.RPD_STATUS : [];
+  const rpdMap = new Map();
+  for (const item of rpdArr) {
+    if (item && item.model) rpdMap.set(String(item.model), item);
+  }
+
+  const orderedModels = [];
+  const addModel = (m) => {
+    const s = String(m || "").trim();
+    if (s && s !== "auto" && !orderedModels.includes(s)) orderedModels.push(s);
+  };
+  if (Array.isArray(configuredModels)) {
+    configuredModels.forEach(addModel);
+  }
+  for (const item of rpdArr) {
+    if (item && item.model) addModel(item.model);
+  }
+  if (!orderedModels.length && sel.options) {
+    Array.from(sel.options).forEach((o) => addModel(o.value));
+  }
+  if (!orderedModels.length) return;
+
+  sel.innerHTML = "";
+  const autoOpt = document.createElement("option");
+  autoOpt.value = "auto";
+  autoOpt.textContent = "Tự động (theo cấu hình)";
+  sel.appendChild(autoOpt);
+
+  for (const m of orderedModels) {
+    const opt = document.createElement("option");
+    opt.value = m;
+    const info = rpdMap.get(m);
+    if (info) {
+      const used = Number(info.used ?? 0);
+      const limit = Number(info.limit ?? 0);
+      const rem = Math.max(0, limit - used);
+      const keyCount = Number(info.key_count ?? 1);
+      const exhKeys = Number(info.exhausted_keys ?? 0);
+      const availKeys = info.available_keys != null ? Number(info.available_keys) : Math.max(0, keyCount - exhKeys);
+      if ((limit > 0 && used >= limit) || (keyCount > 0 && availKeys <= 0)) {
+        opt.textContent = `${m} (hết RPD · 0/${keyCount} key)`;
+      } else if (limit > 0) {
+        opt.textContent = `${m} (còn ${rem}/${limit} · ${availKeys}/${keyCount} key)`;
+      } else {
+        opt.textContent = m;
+      }
+    } else {
+      opt.textContent = m;
+    }
+    sel.appendChild(opt);
+  }
+
+  const hasPrev = prevVal && orderedModels.includes(prevVal);
+  sel.value = hasPrev ? prevVal : "auto";
+  const isLocked = Boolean(sel.value && sel.value !== "auto");
+  if (sel.classList) sel.classList.toggle("is-locked", isLocked);
+  const resetBtn = $("btn-reset-rerun-model");
+  if (resetBtn && resetBtn.classList) resetBtn.classList.toggle("hidden", !isLocked);
+}
+
+export function syncPoolScalingUI(scaling, opts = {}) {
   if (!scaling) return;
-  if (scaling.recommended_workers) {
+  const capVal = Number(scaling.max_workers || scaling.recommended_workers || 0);
+  if (capVal > 0) {
+    store.MAX_WORKERS = capVal;
+  }
+  if (!opts.preserveAllowedWorkers && scaling.recommended_workers) {
     store.ALLOWED_WORKERS = Number(scaling.recommended_workers);
   }
   const sel = $("sel-concurrency");
@@ -197,7 +299,14 @@ export function syncPoolScalingUI(scaling) {
     const kCount = Number(scaling.key_count || 0);
     const autoOpt = sel.querySelector('option[value="auto"]');
     if (autoOpt) {
-      autoOpt.textContent = kCount > 0 ? `Tự động: ${rec} luồng (${kCount} keys)` : `Tự động (${rec} luồng)`;
+      if (scaling.provider === "openai_compat") {
+        const epN = Number(scaling.endpoint_count || 0);
+        autoOpt.textContent = epN > 1
+          ? `Tự động: ${rec} luồng (${epN} tài khoản Proxy)`
+          : `Tự động: ${rec} luồng (Proxy)`;
+      } else {
+        autoOpt.textContent = kCount > 0 ? `Tự động: ${rec} luồng (${kCount} keys)` : `Tự động (${rec} luồng)`;
+      }
     }
     // Bổ sung các mức luồng được gợi ý vào dropdown nếu chưa có
     const opts = Array.isArray(scaling.concurrency_options) ? scaling.concurrency_options : [];
@@ -226,7 +335,7 @@ export function syncPoolScalingUI(scaling) {
   }
 }
 
-export async function loadFileList(keepCurrent = true) {
+export async function loadFileList(keepCurrent = true, opts = {}) {
   const data = await api("/api/files");
   store.FILES = data.files || [];
   if (data.allowed_workers) {
@@ -238,17 +347,31 @@ export async function loadFileList(keepCurrent = true) {
     const srvQueued = Array.isArray(data.queued_rerun_stems) ? data.queued_rerun_stems : [];
     const srvQueuedSteps = data.queued_rerun_steps || {};
     const srvQueuedPos = data.queued_rerun_positions || {};
+    const srvQueuedOutage = new Set(Array.isArray(data.queued_rerun_outage_stems) ? data.queued_rerun_outage_stems : []);
+    const srvQueuedOutageS = data.queued_rerun_outage_s || {};
     store.QUEUED_STEMS = new Set(
       [...srvQueued, ...store.LOCAL_QUEUED_STEMS].filter((s) => !store.RUNNING_STEMS.has(s))
     );
     const nextQueuedSteps = {};
     const nextQueuedPos = {};
+    const nextQueuedOutage = new Set();
+    const nextQueuedOutageS = {};
     for (const s of store.QUEUED_STEMS) {
       nextQueuedSteps[s] = srvQueuedSteps[s] || store.QUEUED_STEPS[s] || "";
       if (srvQueuedPos[s]) nextQueuedPos[s] = Number(srvQueuedPos[s]);
+      if (srvQueuedOutage.has(s)) {
+        nextQueuedOutage.add(s);
+        nextQueuedOutageS[s] = Number(srvQueuedOutageS[s] || 0);
+      }
     }
     store.QUEUED_STEPS = nextQueuedSteps;
     store.QUEUED_POSITIONS = nextQueuedPos;
+    store.QUEUED_OUTAGE_STEMS = nextQueuedOutage;
+    store.QUEUED_OUTAGE_S = nextQueuedOutageS;
+    if (data.outage_pause_remaining_s !== undefined) {
+      store.OUTAGE_PAUSE_REMAINING_S = Number(data.outage_pause_remaining_s || 0);
+      store.OUTAGE_PAUSE_REASON = data.outage_pause_reason || "";
+    }
     const srvStopping = new Set(data.stopping_stems || []);
     for (const s of Array.from(store.STOPPING_STEMS)) {
       if (!store.RUNNING_STEMS.has(s) && !store.QUEUED_STEMS.has(s)) store.STOPPING_STEMS.delete(s);
@@ -261,11 +384,31 @@ export async function loadFileList(keepCurrent = true) {
       nextSteps[s] = srvSteps[s] || store.RUNNING_STEPS[s] || "";
     }
     store.RUNNING_STEPS = nextSteps;
+    const srvEndpoints = data.running_endpoints || {};
+    const nextEndpoints = {};
+    for (const s of store.RUNNING_STEMS) {
+      if (srvEndpoints[s]) nextEndpoints[s] = srvEndpoints[s];
+    }
+    store.RUNNING_ENDPOINTS = nextEndpoints;
   }
+  if (Array.isArray(data.proxy_endpoints)) {
+    store.PROXY_ENDPOINTS = data.proxy_endpoints;
+  }
+  const llmProvider = data.llm_provider || "gemini";
+  store.LLM_PROVIDER = llmProvider;
+  store.PROVIDER_INFO = data.provider_info || null;
+  syncProviderBarUI(llmProvider, store.PROVIDER_INFO, store.PROXY_PROBE);
+  renderProxyLiveAccounts(store.PROXY_ENDPOINTS);
+
   if (data.pool_scaling) {
-    syncPoolScalingUI(data.pool_scaling);
+    syncPoolScalingUI(data.pool_scaling, { preserveAllowedWorkers: Boolean(data.allowed_workers) });
   }
-  if (Array.isArray(data.rpd_status) && data.rpd_status.length > 0) {
+  if (data.allowed_workers) {
+    store.ALLOWED_WORKERS = Number(data.allowed_workers);
+  }
+  if (llmProvider === "openai_compat") {
+    store.RPD_STATUS = [];
+  } else if (Array.isArray(data.rpd_status) && data.rpd_status.length > 0) {
     renderRpdStatus(data.rpd_status);
   } else {
     const primary = data.primary_model || "gemini-4-hydrogen";
@@ -285,6 +428,9 @@ export async function loadFileList(keepCurrent = true) {
     });
     renderRpdStatus(fallbackRpd);
   }
+  if (Array.isArray(data.configured_models) && data.configured_models.length > 0) {
+    syncRerunModelSelect(store.RPD_STATUS, data.configured_models);
+  }
   const memBtn = $("btn-memory-modal");
   if (memBtn) {
     const ms = data.memory_stats || {};
@@ -296,8 +442,18 @@ export async function loadFileList(keepCurrent = true) {
   }
   const badge = $("mode-badge");
   if (badge) {
-    if (data.mock || !data.has_api_key) {
-      badge.textContent = data.has_api_key ? "Chế độ giả lập (--mock)" : "Chưa có GEMINI_API_KEY (dùng --mock)";
+    if (data.mock) {
+      badge.textContent = "Chế độ giả lập (--mock)";
+      badge.style.background = "";
+      badge.style.color = "";
+    } else if (llmProvider === "openai_compat") {
+      badge.textContent = formatProxyBadgeText(data);
+      badge.style.background = "#0f766e";
+      badge.style.color = "#ffffff";
+    } else if (!data.has_api_key) {
+      badge.textContent = "Chưa có GEMINI_API_KEY (dùng --mock hoặc đổi sang Proxy Web)";
+      badge.style.background = "";
+      badge.style.color = "";
     } else {
       const fb = (data.fallback_models || []).slice(0, 2).join(" → ");
       const keysCount = data.api_key_count ? ` · 🔑 ${data.api_key_count} keys` : "";
@@ -316,7 +472,7 @@ export async function loadFileList(keepCurrent = true) {
     if (store.FILES.length > 0 && _selectFileHandler) {
       await _selectFileHandler(store.FILES[0].file.replace(/\.docx$/i, ""));
     }
-  } else if (store.CURRENT_STEM && _selectFileHandler) {
+  } else if (store.CURRENT_STEM && _selectFileHandler && !opts.skipCurrentSync) {
     const curRow = store.FILES.find((r) => r.file.replace(/\.docx$/i, "") === store.CURRENT_STEM);
     const st = store.CURRENT_STATE;
     if (curRow && st) {
@@ -365,13 +521,22 @@ function buildFileItemState(r, defaultPillText) {
   let pillClass = isRunning ? "st-running" : isQueued ? "st-queued" : `st-${r.status}`;
   let pillText = defaultPillText;
   if (isRunning) {
-    pillText = isStopping ? "⏳ Đang dừng..." : (stepVi ? `⏳ Đang chạy (${stepVi})...` : "⏳ Đang chạy AI...");
+    const epTag = (store.RUNNING_ENDPOINTS && store.RUNNING_ENDPOINTS[stem]) || "";
+    const runMeta = [stepVi, epTag].filter(Boolean).join(" · ");
+    pillText = isStopping ? "⏳ Đang dừng..." : (runMeta ? `⏳ Đang chạy (${runMeta})...` : "⏳ Đang chạy AI...");
   } else if (isQueued) {
-    pillText = isStopping
-      ? "⏳ Đang dừng..."
-      : stepVi
+    if (isStopping) {
+      pillText = "⏳ Đang dừng...";
+    } else if (isStemOutageQueued(stem)) {
+      const remS = Number((store.QUEUED_OUTAGE_S || {})[stem] || 0);
+      pillText = remS > 0
+        ? `⏸ Chờ bão 503 (${formatPauseVi(remS)})`
+        : (stepVi ? `⏸ Chờ thăm dò 503 (${stepVi})` : "⏸ Chờ thăm dò 503");
+    } else {
+      pillText = stepVi
         ? `⏳ Chờ lượt${qPos ? ` #${qPos}` : ""} (${stepVi})`
         : `⏳ Chờ lượt${qPos ? ` #${qPos}` : ""}...`;
+    }
   } else if (suspDecision === "invalid" && !isApprovedStatus(r.status)) {
     pillClass = "st-suspicious-invalid";
     pillText = "⛔ Đã hủy";
@@ -451,6 +616,8 @@ export function renderFileList() {
     if (!list.length) {
       ul.innerHTML = `<li class="muted" style="padding:10px 12px">Không có file nào trong mục này.</li>`;
     } else {
+      const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+      const target = frag || ul;
       for (const r of list) {
         const { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge } = buildFileItemState(r, r.status_vi);
         const li = document.createElement("li");
@@ -485,8 +652,9 @@ export function renderFileList() {
         li.addEventListener("click", () => {
           if (_selectFileHandler) _selectFileHandler(stem);
         });
-        ul.appendChild(li);
+        target.appendChild(li);
       }
+      if (frag) ul.appendChild(frag);
     }
   });
   renderDoneList();
@@ -501,6 +669,8 @@ export function renderDoneList() {
     if (!doneFiles.length) {
       doneUl.innerHTML = `<li class="muted" style="padding:10px 12px">Chưa có file nào đã duyệt.</li>`;
     } else {
+      const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+      const target = frag || doneUl;
       for (const r of doneFiles) {
         const { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge } = buildFileItemState(r, "Đã duyệt");
         const li = document.createElement("li");
@@ -537,8 +707,9 @@ export function renderDoneList() {
         li.addEventListener("click", () => {
           if (_selectFileHandler) _selectFileHandler(stem);
         });
-        doneUl.appendChild(li);
+        target.appendChild(li);
       }
+      if (frag) doneUl.appendChild(frag);
     }
   });
 }

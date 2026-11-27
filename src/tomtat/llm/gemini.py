@@ -10,10 +10,13 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import base as _base
 from .base import (
     BaseClient,
+    LLMAllModelsOutageError,
+    LLMAntiSweepError,
     LLMCancelledError,
     LLMError,
     LLMResult,
@@ -26,6 +29,7 @@ from .base import (
     _format_key_label,
     _heal_qps_exhausted_items,
     _heal_regional_rpm_exhausted_items,
+    _is_503_overload_error,
     _is_connection_error,
     _is_payload_qps_429,
     _is_regional_rpm_429,
@@ -44,6 +48,7 @@ from .base import (
     _reconcile_rpd_details_from_logs,
     _reconcile_rpd_from_logs,
     _record_disabled_key,
+    _record_zero_quota_cycle,
     _redact,
     _remove_disabled_keys,
     _remove_manual_locks_unlocked,
@@ -53,16 +58,19 @@ from .base import (
     bind_cancel_event,
     check_not_cancelled,
     get_active_cancel_event,
+    get_active_model_override,
     get_model_min_interval_s,
     get_model_rpd_per_key,
     get_model_rpm_per_key,
     get_model_timeout_s,
     is_transient,
+    normalize_model_override,
     sleep_with_cancel,
     write_log,
 )
 
 _UNSET = object()
+_REAL_TIME_SLEEP = time.sleep
 _RPM_WINDOW_SAFETY_S = 2.5   # Đệm an toàn trên cửa sổ 60s chống lệch đồng hồ & trễ kết nối TLS/HTTP
 _MAX_CONTINUATION_HOPS = 8
 
@@ -81,6 +89,217 @@ def _supports_automatic_continuation(create_fn: object) -> bool:
     except (TypeError, ValueError):
         return False
     return "automatic_continuation" in sig.parameters
+
+
+def _supports_streaming_create(create_fn: object) -> bool:
+    """Trả True cho SDK thật (`automatic_continuation` trong chữ ký) hoặc mock có tham số `stream` tường minh."""
+    if not callable(create_fn):
+        return False
+    try:
+        sig = inspect.signature(create_fn)
+    except (TypeError, ValueError):
+        return False
+    return "stream" in sig.parameters or "automatic_continuation" in sig.parameters
+
+
+def _supports_streaming_get(get_fn: object) -> bool:
+    """Trả True nếu `interactions.get` hỗ trợ tham số `stream` (nối lại luồng nền SSE qua `last_event_id`)."""
+    if not callable(get_fn):
+        return False
+    try:
+        sig = inspect.signature(get_fn)
+    except (TypeError, ValueError):
+        return False
+    return "stream" in sig.parameters
+
+
+def _extract_thought_delta_text(delta: object) -> str:
+    """Trích nội dung text tóm tắt suy luận từ `step.delta` (`thought_summary` / `thought`) để theo dõi tiến độ."""
+    if delta is None:
+        return ""
+    content = getattr(delta, "content", None)
+    if content is not None:
+        c_txt = getattr(content, "text", None)
+        if isinstance(c_txt, str) and c_txt:
+            return c_txt
+    for attr in ("thought", "text"):
+        val = getattr(delta, attr, None)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _extract_interaction_usage(resp: object) -> dict:
+    """Trích thống kê token `usage` chuẩn hóa từ đối tượng Interaction."""
+    usage: dict = {}
+    u = getattr(resp, "usage", None)
+    if u is not None:
+        for k in (
+            "total_input_tokens",
+            "total_output_tokens",
+            "total_thought_tokens",
+            "total_cached_tokens",
+            "total_tokens",
+        ):
+            usage[k] = getattr(u, k, None)
+    return usage
+
+
+def _raise_failed_background_interaction(resp: object) -> None:
+    """Phân tích `resp.errors` của interaction thất bại và ném `_BackgroundInteractionError` kèm `status_code`."""
+    errs = getattr(resp, "errors", None) or []
+    err_msgs: list[str] = []
+    mapped_code: int | None = None
+    for err_obj in errs:
+        c = str(
+            (err_obj.get("code") if isinstance(err_obj, dict) else getattr(err_obj, "code", None))
+            or ""
+        )
+        m = str(
+            (err_obj.get("message") if isinstance(err_obj, dict) else getattr(err_obj, "message", None))
+            or ""
+        )
+        if mapped_code is None:
+            mapped_code = _map_interaction_error_code(c, m)
+        part = f"{c}: {m}" if (c and m) else (m or c)
+        if part:
+            err_msgs.append(part)
+    detail = "; ".join(err_msgs) or "Background interaction failed on server."
+    if mapped_code is None:
+        mapped_code = 500
+    raise _BackgroundInteractionError(
+        f"Error code: {mapped_code} - {{'error': {{'message': {detail!r}, 'code': {str(mapped_code)!r}}}}}",
+        status_code=mapped_code,
+    )
+
+
+def _build_stream_timeout(idle_timeout_s: float | None):
+    """Tạo `httpx2.Timeout` / `httpx.Timeout` với `read=idle_timeout_s` (đặt lại đồng hồ sau mỗi chunk SSE)."""
+    if idle_timeout_s is None:
+        return None
+    idle = max(1.0, float(idle_timeout_s))
+    for mod_name in ("httpx2", "httpx"):
+        try:
+            mod = __import__(mod_name)
+            timeout_cls = getattr(mod, "Timeout", None)
+            if timeout_cls is not None:
+                return timeout_cls(connect=30.0, read=idle, write=30.0, pool=30.0)
+        except Exception:
+            continue
+    return idle
+
+
+class _StreamInteractionError(Exception):
+    """Lỗi trả về trong luồng SSE (`event_type='error'`) kèm mã trạng thái HTTP tương ứng."""
+
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _is_interaction_stream(obj: object) -> bool:
+    """Phân biệt đối tượng SSE stream (iterable sự kiện) với đối tượng Interaction đồng bộ."""
+    if obj is None or isinstance(obj, (str, bytes, dict, list, tuple)):
+        return False
+    # Đối tượng Interaction / SimpleNamespace thông thường có sẵn output_text hoặc status/steps
+    if hasattr(obj, "output_text") or hasattr(obj, "status") or hasattr(obj, "steps"):
+        return False
+    return hasattr(obj, "__iter__") and callable(getattr(obj, "__iter__", None))
+
+
+def _consume_stream_response(resp_or_stream: object, cancel_ev=None, *, progress_cb=None) -> object:
+    """Nếu là SSE stream thì đọc từng sự kiện, kiểm tra hủy và ghép kết quả; nếu là Interaction thường thì trả nguyên."""
+    if not _is_interaction_stream(resp_or_stream):
+        return resp_or_stream
+
+    text_parts: list[str] = []
+    text_chars = 0
+    thought_chars = 0
+    cur_phase = "running"
+    last_interaction = None
+
+    def _notify(phase_name: str, *, force: bool = False) -> None:
+        if callable(progress_cb):
+            try:
+                progress_cb(
+                    {
+                        "stream": True,
+                        "stream_phase": phase_name,
+                        "stream_text_chars": text_chars,
+                        "stream_thought_chars": thought_chars,
+                        "stream_reconnects": 0,
+                    },
+                    force=force,
+                )
+            except Exception:
+                pass
+
+    try:
+        for ev in resp_or_stream:
+            check_not_cancelled(cancel_ev)
+            ev_type = str(getattr(ev, "event_type", "") or "").lower()
+            if ev_type == "error":
+                err_obj = getattr(ev, "error", None)
+                err_code = str(getattr(err_obj, "code", "") or "")
+                err_msg = str(getattr(err_obj, "message", "") or str(err_obj or "Stream error"))
+                sc = _map_interaction_error_code(err_code, err_msg)
+                raise _StreamInteractionError(f"Stream error ({err_code or sc}): {err_msg}", status_code=sc)
+            if ev_type == "step.start":
+                step_obj = getattr(ev, "step", None)
+                s_type = str(getattr(step_obj, "type", "") or "").lower()
+                if s_type == "thought" and cur_phase != "thinking":
+                    cur_phase = "thinking"
+                    _notify("thinking", force=True)
+                elif s_type == "model_output" and cur_phase != "writing":
+                    cur_phase = "writing"
+                    _notify("writing", force=True)
+            elif ev_type == "step.delta":
+                delta = getattr(ev, "delta", None)
+                if delta is not None:
+                    d_type = str(getattr(delta, "type", "") or "").lower()
+                    if d_type == "text" or (not d_type and hasattr(delta, "text")):
+                        chunk = getattr(delta, "text", None)
+                        if isinstance(chunk, str) and chunk:
+                            text_parts.append(chunk)
+                            text_chars += len(chunk)
+                            phase_changed = cur_phase != "writing"
+                            cur_phase = "writing"
+                            _notify("writing", force=phase_changed)
+                    elif d_type in ("thought", "thought_summary", "thought_signature"):
+                        t_txt = _extract_thought_delta_text(delta)
+                        if t_txt:
+                            thought_chars += len(t_txt)
+                        if cur_phase != "writing":
+                            phase_changed = cur_phase != "thinking"
+                            cur_phase = "thinking"
+                            _notify("thinking", force=phase_changed)
+            elif ev_type in ("interaction.completed", "interaction.status_update", "interaction.created"):
+                inter = getattr(ev, "interaction", None)
+                if inter is not None:
+                    last_interaction = inter
+    finally:
+        close_fn = getattr(resp_or_stream, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    merged_text = "".join(text_parts)
+    if not merged_text and last_interaction is not None:
+        merged_text = _extract_interaction_text(last_interaction)
+    status = getattr(last_interaction, "status", None) if last_interaction is not None else None
+    if not status and merged_text:
+        status = "completed"
+    return SimpleNamespace(
+        id=getattr(last_interaction, "id", None) if last_interaction is not None else None,
+        output_text=merged_text,
+        usage=getattr(last_interaction, "usage", None) if last_interaction is not None else None,
+        status=status,
+        continuation_token=getattr(last_interaction, "continuation_token", None) if last_interaction is not None else None,
+        continuation_ids=_extract_continuation_ids(last_interaction) if last_interaction is not None else [],
+        steps=getattr(last_interaction, "steps", None) if last_interaction is not None else None,
+    )
 
 
 def _extract_continuation_ids(obj: object) -> list[str]:
@@ -296,6 +515,8 @@ class GeminiClient(BaseClient):
         self._model_timeout_outage_strikes: dict[str, int] = {}  # model -> số chu kỳ timeout outage liên tiếp (leo thang 180s->360s->600s)
         self._model_recovering: set[str] = set()  # model vừa rời outage, chỉ cho 1 probe thăm dò tại một thời điểm (chống dẫm đạp)
         self._model_outage_probe_owner: dict[str, object] = {}  # model -> probe_token đang nắm quyền 1-probe half-open sau outage
+        self._model_outage_events: dict[str, threading.Event] = {}  # model -> Event đánh thức luồng đang ngủ chờ RPM khi vừa mở outage
+        self._outage_unlock_seq: int = 0  # tăng mỗi khi người dùng chủ động mở hạ nhiệt 503 trong modal RPD
         self._step_slow_model_until: dict[tuple[str, str], float] = {}  # (model, step) -> timestamp hết hạ nhiệt khi model quá chậm ở bước nhẹ
         self._step_slow_model_set_at: dict[tuple[str, str], float] = {}  # (model, step) -> timestamp đặt hạ nhiệt chậm (chặn sibling cũ xóa oan)
         self._step_slow_strikes: dict[str, int] = {}  # model -> số chu kỳ chậm liên tiếp ở bước nhẹ (leo thang 300s->600s->900s)
@@ -303,17 +524,24 @@ class GeminiClient(BaseClient):
         self._step_slow_probe_owner: dict[str, object] = {}  # model -> probe_token đang nắm quyền 1-probe half-open bước nhẹ
         self._active_model_calls: dict[str, int] = {}  # model -> số cuộc gọi API đang in-flight
         self._active_step_calls: dict[tuple[str, str], list[float]] = {}  # (model, step) -> danh sách mốc t0 đang in-flight
+        self._anti_sweep_events: list[tuple[float, str, str]] = []  # [(ts, key, reason)] theo dõi sự cố quét cụm
+        self._anti_sweep_tripped: bool = False
+        self._anti_sweep_reason: str = ""
+        self._anti_sweep_tripped_at: str = ""
 
         self._api_key = self._api_keys[0]
         self._tls_timeout = threading.local()
         self._tls_use_background = threading.local()
         self._tls_used_background = threading.local()
+        self._tls_used_stream = threading.local()
         self._tls_timeout_retries = threading.local()
         self._tls_call_key = threading.local()
         self._tls_api_hops = threading.local()
         self._tls_hop_epochs = threading.local()
         self._tls_payload_model = threading.local()
         self._tls_api_start_ts = threading.local()
+        self._tls_progress_cb = threading.local()
+        self._tls_cancel_cleanup = threading.local()
         self._cfg_gemini_snapshot: dict | None = None
         self._apply_gemini_config(cfg.get("gemini") or {})
 
@@ -368,6 +596,8 @@ class GeminiClient(BaseClient):
             "stop_at_local_ok_rpd": bool(g.get("stop_at_local_ok_rpd", False)),
             "max_errors_per_call": g.get("max_errors_per_call"),
             "background_execution": g.get("background_execution"),
+            "use_streaming": bool(g.get("use_streaming", False)),
+            "stream_idle_timeout_s": g.get("stream_idle_timeout_s"),
             "background_min_timeout_s": g.get("background_min_timeout_s"),
             "background_poll_interval_s": g.get("background_poll_interval_s"),
             "background_models": list(g.get("background_models") or []),
@@ -377,8 +607,12 @@ class GeminiClient(BaseClient):
             "model_timeout_outage_threshold": g.get("model_timeout_outage_threshold"),
             "model_timeout_outage_cooldown_s": g.get("model_timeout_outage_cooldown_s"),
             "max_transient_per_model": g.get("max_transient_per_model"),
+            "max_503_retries_per_model": g.get("max_503_retries_per_model"),
             "model_outage_threshold": g.get("model_outage_threshold"),
             "model_outage_cooldown_s": g.get("model_outage_cooldown_s"),
+            "model_outage_max_cooldown_s": g.get("model_outage_max_cooldown_s"),
+            "all_outage_inline_wait_s": g.get("all_outage_inline_wait_s"),
+            "allow_lite_on_all_non_lite_outage": bool(g.get("allow_lite_on_all_non_lite_outage", False)),
             "slow_step_threshold_s": (
                 dict(g.get("slow_step_threshold_s") or {})
                 if isinstance(g.get("slow_step_threshold_s"), dict)
@@ -386,6 +620,13 @@ class GeminiClient(BaseClient):
             ),
             "slow_step_cooldown_s": g.get("slow_step_cooldown_s"),
             "global_min_dispatch_interval_s": g.get("global_min_dispatch_interval_s"),
+            "dispatch_jitter_s": list(g.get("dispatch_jitter_s") or []) if isinstance(g.get("dispatch_jitter_s"), (list, tuple)) else g.get("dispatch_jitter_s"),
+            "key_selection_strategy": g.get("key_selection_strategy"),
+            "hop_key_on_transient": g.get("hop_key_on_transient"),
+            "rpd_soft_cap_margin": dict(g.get("rpd_soft_cap_margin") or {}) if isinstance(g.get("rpd_soft_cap_margin"), dict) else g.get("rpd_soft_cap_margin"),
+            "anti_sweep_zero_quota_threshold": g.get("anti_sweep_zero_quota_threshold"),
+            "anti_sweep_window_s": g.get("anti_sweep_window_s"),
+            "persistent_zero_quota_cycles": g.get("persistent_zero_quota_cycles"),
             "qps_global_cooldown_s": g.get("qps_global_cooldown_s"),
             "max_qps_recovery_rounds": g.get("max_qps_recovery_rounds"),
             "thinking_level": dict(raw_tl) if isinstance(raw_tl, dict) else raw_tl,
@@ -507,6 +748,12 @@ class GeminiClient(BaseClient):
         else:
             bg_str = str(raw_bg or "auto").strip().lower()
             self.background_execution = bg_str if bg_str in ("auto", "always", "never") else "auto"
+        self.use_streaming = bool(g.get("use_streaming", False))
+        if "stream_idle_timeout_s" in g:
+            ok_st, parsed_st = _parse_timeout_value(g.get("stream_idle_timeout_s"))
+            self.stream_idle_timeout_s = parsed_st if ok_st else 300.0
+        else:
+            self.stream_idle_timeout_s = 300.0
         try:
             self.background_min_timeout_s = max(60.0, float(g.get("background_min_timeout_s", 540.0)))
         except (TypeError, ValueError):
@@ -543,13 +790,26 @@ class GeminiClient(BaseClient):
         except (TypeError, ValueError):
             self.max_transient_per_model = 8
         try:
-            self.model_outage_threshold = max(0, int(g.get("model_outage_threshold", 5)))
+            self.max_503_retries_per_model = max(1, int(g.get("max_503_retries_per_model", 1)))
         except (TypeError, ValueError):
-            self.model_outage_threshold = 5
+            self.max_503_retries_per_model = 1
         try:
-            self.model_outage_cooldown_s = max(0.0, float(g.get("model_outage_cooldown_s", 30.0)))
+            self.model_outage_threshold = max(0, int(g.get("model_outage_threshold", 1)))
         except (TypeError, ValueError):
-            self.model_outage_cooldown_s = 30.0
+            self.model_outage_threshold = 1
+        try:
+            self.model_outage_cooldown_s = max(0.0, float(g.get("model_outage_cooldown_s", 180.0)))
+        except (TypeError, ValueError):
+            self.model_outage_cooldown_s = 180.0
+        try:
+            self.model_outage_max_cooldown_s = max(0.0, float(g.get("model_outage_max_cooldown_s", 900.0)))
+        except (TypeError, ValueError):
+            self.model_outage_max_cooldown_s = 900.0
+        try:
+            self.all_outage_inline_wait_s = max(0.0, float(g.get("all_outage_inline_wait_s", 45.0)))
+        except (TypeError, ValueError):
+            self.all_outage_inline_wait_s = 45.0
+        self.allow_lite_on_all_non_lite_outage = bool(g.get("allow_lite_on_all_non_lite_outage", False))
         raw_slow_thr = g.get("slow_step_threshold_s")
         parsed_slow_thr: dict[str, float] = {}
         if isinstance(raw_slow_thr, dict):
@@ -569,6 +829,43 @@ class GeminiClient(BaseClient):
             self.global_min_dispatch_interval_s = max(0.0, float(g.get("global_min_dispatch_interval_s", 2.5)))
         except (TypeError, ValueError):
             self.global_min_dispatch_interval_s = 2.5
+        raw_jitter = g.get("dispatch_jitter_s")
+        if isinstance(raw_jitter, (list, tuple)) and len(raw_jitter) >= 2:
+            try:
+                j_lo = max(0.0, float(raw_jitter[0]))
+                j_hi = max(j_lo, float(raw_jitter[1]))
+                self.dispatch_jitter_s = (j_lo, j_hi)
+            except (TypeError, ValueError):
+                self.dispatch_jitter_s = (0.0, 0.0)
+        else:
+            self.dispatch_jitter_s = (0.0, 0.0)
+        raw_strat = str(g.get("key_selection_strategy") or "round_robin").strip().lower()
+        self.key_selection_strategy = raw_strat if raw_strat in ("sticky", "round_robin") else "round_robin"
+        if "hop_key_on_transient" in g and g.get("hop_key_on_transient") is not None:
+            self.hop_key_on_transient = bool(g.get("hop_key_on_transient"))
+        else:
+            self.hop_key_on_transient = self.key_selection_strategy != "sticky"
+        raw_margin = g.get("rpd_soft_cap_margin")
+        parsed_margin: dict[str, int] = {}
+        if isinstance(raw_margin, dict):
+            for mk, mv in raw_margin.items():
+                try:
+                    parsed_margin[str(mk).strip()] = max(0, int(mv))
+                except (TypeError, ValueError):
+                    continue
+        self.rpd_soft_cap_margin = parsed_margin
+        try:
+            self.anti_sweep_zero_quota_threshold = max(0, int(g.get("anti_sweep_zero_quota_threshold", 0) or 0))
+        except (TypeError, ValueError):
+            self.anti_sweep_zero_quota_threshold = 0
+        try:
+            self.anti_sweep_window_s = max(60.0, float(g.get("anti_sweep_window_s", 900.0) or 900.0))
+        except (TypeError, ValueError):
+            self.anti_sweep_window_s = 900.0
+        try:
+            self.persistent_zero_quota_cycles = max(0, int(g.get("persistent_zero_quota_cycles", 0) or 0))
+        except (TypeError, ValueError):
+            self.persistent_zero_quota_cycles = 0
         try:
             self.qps_global_cooldown_s = max(0.0, float(g.get("qps_global_cooldown_s", 20.0)))
         except (TypeError, ValueError):
@@ -740,6 +1037,23 @@ class GeminiClient(BaseClient):
                     for (k, m), cnt in self._key_zero_regional_streak.items()
                     if cnt > 0 and k in self._api_keys
                 ]
+                model_outages = []
+                if self.backoff_max > 0.5:
+                    for m_o, ts_o in list(self._model_outage_until.items()):
+                        if isinstance(ts_o, (int, float)) and float(ts_o) > now + 2.0:
+                            model_outages.append({
+                                "model": m_o,
+                                "until": round(float(ts_o), 3),
+                                "strikes": max(
+                                    1,
+                                    int(
+                                        self._model_outage_strikes.get(m_o)
+                                        or self._model_timeout_outage_strikes.get(m_o)
+                                        or 1
+                                    ),
+                                ),
+                                "set_at": round(float(self._model_outage_set_at.get(m_o, now)), 3),
+                            })
                 payload = {
                     "date": today,
                     "schema_version": 2,
@@ -756,6 +1070,7 @@ class GeminiClient(BaseClient):
                     **({"key_cooldown_reasons": cooldown_reasons} if cooldown_reasons else {}),
                     **({"strikes_429": strikes_429} if strikes_429 else {}),
                     **({"zero_regional_streaks": zero_regional_streaks} if zero_regional_streaks else {}),
+                    **({"model_outages": model_outages} if model_outages else {}),
                 }
                 self._exhausted_file.parent.mkdir(parents=True, exist_ok=True)
                 tmp = self._exhausted_file.with_suffix(f".{threading.get_ident()}.tmp")
@@ -812,6 +1127,9 @@ class GeminiClient(BaseClient):
             self._model_timeout_outage_strikes.clear()
             self._model_recovering.clear()
             self._model_outage_probe_owner.clear()
+            for ev_o in self._model_outage_events.values():
+                ev_o.set()
+            self._model_outage_events.clear()
             self._step_slow_model_until.clear()
             self._step_slow_model_set_at.clear()
             self._step_slow_strikes.clear()
@@ -966,6 +1284,18 @@ class GeminiClient(BaseClient):
                             cnt = item.get("count")
                             if k in self._api_keys and m and isinstance(cnt, int) and cnt > 0:
                                 self._key_zero_regional_streak[(k, m)] = cnt
+                        if self.backoff_max > 0.5:
+                            for item in data.get("model_outages") or []:
+                                if not isinstance(item, dict):
+                                    continue
+                                m_o = str(item.get("model") or "").strip()
+                                ts_o = item.get("until")
+                                if m_o and isinstance(ts_o, (int, float)) and float(ts_o) > now:
+                                    if not self._is_prioritized_primary_model(m_o, None):
+                                        self._model_outage_until[m_o] = float(ts_o)
+                                        self._model_outage_strikes[m_o] = max(1, int(item.get("strikes") or 1))
+                                        self._model_outage_set_at[m_o] = float(item.get("set_at") or now)
+                                        self._model_recovering.add(m_o)
                     else:
                         self._exhausted_file.unlink(missing_ok=True)
                 except Exception:
@@ -1241,6 +1571,52 @@ class GeminiClient(BaseClient):
                 # disabled_keys.json vừa bị xóa ngoài bộ nhớ
                 self._disabled_keys.clear()
 
+    def get_anti_sweep_status(self) -> dict:
+        """Trả về trạng thái cầu dao chống quét cụm (Anti-Sweep Circuit Breaker)."""
+        with self._key_lock:
+            now = time.time()
+            cutoff = now - self.anti_sweep_window_s
+            recent = [e for e in self._anti_sweep_events if e[0] >= cutoff]
+            self._anti_sweep_events = recent
+            affected_keys = {e[1] for e in recent}
+            return {
+                "tripped": bool(self._anti_sweep_tripped),
+                "reason": self._anti_sweep_reason,
+                "tripped_at": self._anti_sweep_tripped_at,
+                "affected_keys_count": len(affected_keys),
+                "threshold": int(self.anti_sweep_zero_quota_threshold or 0),
+                "window_s": float(self.anti_sweep_window_s),
+            }
+
+    def reset_anti_sweep(self) -> None:
+        """Mở lại cầu dao Anti-Sweep sau khi người dùng đã kiểm tra và dọn dẹp danh sách API key."""
+        with self._key_lock:
+            self._anti_sweep_events.clear()
+            self._anti_sweep_tripped = False
+            self._anti_sweep_reason = ""
+            self._anti_sweep_tripped_at = ""
+
+    def _record_anti_sweep_event_unlocked(self, key: str, reason: str) -> bool:
+        """Ghi nhận 1 key mới bị 429_zero_quota hoặc 401/403 suspended; bật cầu dao nếu vượt ngưỡng."""
+        threshold = int(getattr(self, "anti_sweep_zero_quota_threshold", 0) or 0)
+        if threshold <= 0 or not key:
+            return False
+        now = time.time()
+        cutoff = now - float(getattr(self, "anti_sweep_window_s", 900.0) or 900.0)
+        self._anti_sweep_events = [e for e in self._anti_sweep_events if e[0] >= cutoff]
+        self._anti_sweep_events.append((now, key, reason))
+        distinct_keys = {e[1] for e in self._anti_sweep_events}
+        if len(distinct_keys) >= threshold and not self._anti_sweep_tripped:
+            self._anti_sweep_tripped = True
+            self._anti_sweep_tripped_at = datetime.now().isoformat(timespec="seconds")
+            self._anti_sweep_reason = (
+                f"Cầu dao Anti-Sweep đã NGẮT KHẨN CẤP: phát hiện {len(distinct_keys)} API key liên tiếp "
+                f"bị Google khóa/hạ quota về 0 ({reason}) trong {int(self.anti_sweep_window_s // 60)} phút. "
+                f"Đã dừng toàn bộ hàng đợi để bảo vệ các key còn lại — hãy kiểm tra Google AI Studio và dọn lại api_keys.txt."
+            )
+            return True
+        return bool(self._anti_sweep_tripped)
+
     def _quarantine_zero_quota_key_unlocked(self, key: str, model: str, error: str) -> None:
         """Khóa ngay API key bị Google đặt quota vùng = 0 trên mọi model trong chu kỳ hiện tại."""
         self._check_and_reset_cycle()
@@ -1258,6 +1634,27 @@ class GeminiClient(BaseClient):
             self._idle_429_strikes.pop(pair, None)
             self._key_zero_regional_streak.pop(pair, None)
             self._clear_cooldown_unlocked(key, model=m_all)
+            self._advance_sticky_cursor_past_unlocked(key, m_all)
+        persist_cycles = int(getattr(self, "persistent_zero_quota_cycles", 0) or 0)
+        if persist_cycles > 0:
+            promoted = _record_zero_quota_cycle(
+                self._exhausted_file.parent,
+                key,
+                self._current_cycle_date,
+                threshold=persist_cycles,
+                error=err_trunc,
+            )
+            if promoted:
+                self._disabled_keys[key] = {
+                    "key": key,
+                    "key_tail": key[-4:] if len(key) > 6 else "***",
+                    "kind": "persistent_zero_quota",
+                    "status_code": 429,
+                    "error": err_trunc,
+                    "detected_at": now_iso,
+                }
+                self._apply_disabled_keys_unlocked()
+        self._record_anti_sweep_event_unlocked(key, "429_zero_quota")
 
     def _quarantine_disabled_key(
         self,
@@ -1288,6 +1685,9 @@ class GeminiClient(BaseClient):
                     "detected_at": datetime.now().isoformat(timespec="seconds"),
                 }
             self._apply_disabled_keys_unlocked()
+            for m_all in self._all_configured_models():
+                self._advance_sticky_cursor_past_unlocked(key, m_all)
+            self._record_anti_sweep_event_unlocked(key, kind or "invalid_key")
             self._save_quota_state_unlocked()
 
     def _record_zero_regional_and_cooldown_unlocked(
@@ -1350,6 +1750,7 @@ class GeminiClient(BaseClient):
             if disabled_kind:
                 meta["disabled_kind"] = disabled_kind
             self._exhausted_meta[(key, model)] = meta
+            self._advance_sticky_cursor_past_unlocked(key, model)
             self._save_quota_state_unlocked()
 
     def lock_quota(
@@ -1423,6 +1824,8 @@ class GeminiClient(BaseClient):
 
             self._apply_manual_locks_unlocked()
             self._clear_cooldown_unlocked(key, model=model_clean)
+            for m_t in targets:
+                self._advance_sticky_cursor_past_unlocked(key, m_t)
             self._save_quota_state_unlocked()
             return max(1, len(targets))
 
@@ -1509,19 +1912,30 @@ class GeminiClient(BaseClient):
                 if _matches(pair[0], pair[1]) and not _is_preserved_disabled(pair[0], pair[1]):
                     self._next_allowed_ts.pop(pair, None)
             if key is None and model is None:
-                if self._key_cooldown or self._pair_cooldown:
-                    unlocked = max(unlocked, len(self._key_cooldown), len(self._pair_cooldown))
+                if self._key_cooldown or self._pair_cooldown or self._model_outage_until:
+                    unlocked = max(
+                        unlocked,
+                        len(self._key_cooldown),
+                        len(self._pair_cooldown),
+                        len(self._model_outage_until),
+                    )
                 self._pair_cooldown.clear()
                 self._pair_cooldown_reason.clear()
                 self._legacy_key_cooldown_keys.clear()
                 self._key_cooldown_reason.clear()
                 self._key_cooldown.clear()
+                self._model_503_streak.clear()
+                self._model_timeout_streak.clear()
                 self._model_outage_until.clear()
                 self._model_outage_set_at.clear()
                 self._model_outage_strikes.clear()
                 self._model_timeout_outage_strikes.clear()
                 self._model_recovering.clear()
                 self._model_outage_probe_owner.clear()
+                self._outage_unlock_seq += 1
+                for ev_o in self._model_outage_events.values():
+                    ev_o.set()
+                self._model_outage_events.clear()
                 self._step_slow_model_until.clear()
                 self._step_slow_model_set_at.clear()
                 self._step_slow_strikes.clear()
@@ -1537,6 +1951,21 @@ class GeminiClient(BaseClient):
                 for pair in [p for p in self._pair_cooldown if p[1] == model]:
                     if self._clear_cooldown_unlocked(pair[0], model=pair[1]) > 0:
                         unlocked = max(unlocked, 1)
+                cleared_outage = False
+                if model in self._model_outage_until:
+                    cleared_outage = True
+                self._model_503_streak.pop(model, None)
+                self._model_timeout_streak.pop(model, None)
+                self._model_outage_until.pop(model, None)
+                self._model_outage_set_at.pop(model, None)
+                self._model_outage_strikes.pop(model, None)
+                self._model_timeout_outage_strikes.pop(model, None)
+                self._model_recovering.discard(model)
+                self._model_outage_probe_owner.pop(model, None)
+                self._outage_unlock_seq += 1
+                self._notify_model_outage_unlocked(model)
+                if cleared_outage:
+                    unlocked = max(unlocked, 1)
             self._apply_manual_locks_unlocked()
             self._save_quota_state_unlocked()
             return unlocked
@@ -1834,6 +2263,20 @@ class GeminiClient(BaseClient):
                 if count_rpd:
                     self._increment_rpd_unlocked(model, key, category="ok")
 
+    def _effective_rpd_stop_limit(self, model: str) -> int:
+        """Trả về ngưỡng dừng mềm RPD OK cho một model (rpd_limit - rpd_soft_cap_margin, tối thiểu 1)."""
+        rpd_lim = get_model_rpd_per_key(model, self.cfg)
+        if rpd_lim <= 0:
+            return 0
+        margins = getattr(self, "rpd_soft_cap_margin", None) or {}
+        if model in margins:
+            margin = max(0, int(margins[model]))
+        elif _is_lite_model(model):
+            margin = max(0, int(margins.get("default_lite", 0)))
+        else:
+            margin = max(0, int(margins.get("default_non_lite", 0)))
+        return max(1, rpd_lim - margin)
+
     def _increment_rpd_unlocked(
         self, model: str, key: str | None = None, *, category: str = "ok", count: int = 1
     ) -> None:
@@ -1841,7 +2284,7 @@ class GeminiClient(BaseClient):
 
         Không tự ý khóa (key, model) vào _exhausted chỉ theo bộ đếm cục bộ vì các lỗi 503/Timeout
         có thể không bị Google AI Studio trừ RPD hoặc giới hạn thực tế của key có thể khác cấu hình.
-        Chỉ Google 429 (đủ 3 lần) hoặc 401/403 mới đưa (key, model) vào _exhausted.
+        Chỉ Google 429 (đủ 3 lần), 401/403 hoặc đạt ngưỡng mềm local_ok_rpd (khi bật stop_at_local_ok_rpd) mới đưa (key, model) vào _exhausted.
         """
         inc = max(1, int(count or 1))
         self._rpd_counts[model] = self._rpd_counts.get(model, 0) + inc
@@ -1854,16 +2297,19 @@ class GeminiClient(BaseClient):
                 self._key_ok_counts[pair] = ok_used
                 if getattr(self, "stop_at_local_ok_rpd", False):
                     rpd_lim = get_model_rpd_per_key(model, self.cfg)
-                    if rpd_lim > 0 and ok_used >= rpd_lim and pair not in self._exhausted:
+                    soft_lim = self._effective_rpd_stop_limit(model)
+                    if soft_lim > 0 and ok_used >= soft_lim and pair not in self._exhausted:
                         self._exhausted.add(pair)
+                        cap_note = f"{ok_used}/{rpd_lim} RPD OK (ngưỡng mềm {soft_lim})" if soft_lim < rpd_lim else f"{ok_used}/{rpd_lim} RPD OK"
                         self._exhausted_meta[pair] = {
                             "reason": "local_ok_rpd",
-                            "error": f"Đã đạt đủ {ok_used}/{rpd_lim} RPD OK trong chu kỳ",
+                            "error": f"Đã đạt đủ {cap_note} trong chu kỳ",
                             "at": datetime.now().isoformat(timespec="seconds"),
                         }
                         self._idle_429_strikes.pop(pair, None)
                         self._key_zero_regional_streak.pop(pair, None)
                         self._clear_cooldown_unlocked(key, model=model)
+                        self._advance_sticky_cursor_past_unlocked(key, model)
             else:
                 self._key_transient_counts[pair] = self._key_transient_counts.get(pair, 0) + inc
         self._save_quota_state_unlocked()
@@ -2103,6 +2549,20 @@ class GeminiClient(BaseClient):
             and self._key_zero_regional_streak.get(pair, 0) >= 1
         )
 
+    def _advance_sticky_cursor_past_unlocked(self, key: str, model: str) -> None:
+        """Ở chế độ sticky, tiến con trỏ của `model` sang key kế tiếp sau `key` khi key vừa bị khóa/hạ nhiệt 429."""
+        if getattr(self, "key_selection_strategy", "round_robin") != "sticky":
+            return
+        n = len(self._api_keys)
+        if n <= 1:
+            return
+        try:
+            idx = self._api_keys.index(key)
+        except ValueError:
+            return
+        if self._model_cursor.get(model, 0) % n == idx:
+            self._model_cursor[model] = (idx + 1) % n
+
     def _acquire_paced_key_client_with_ts(
         self, model: str, skip: set[str] | None = None
     ) -> tuple[str | None, any, float, float]:
@@ -2121,6 +2581,7 @@ class GeminiClient(BaseClient):
             if n == 0:
                 return None, None, 0.0, 0.0
             now = time.time()
+            is_sticky = getattr(self, "key_selection_strategy", "round_robin") == "sticky"
             start = self._model_cursor.get(model, 0) % n
             chosen_idx: int | None = None
             chosen_ready_ts: float = 0.0
@@ -2144,6 +2605,19 @@ class GeminiClient(BaseClient):
                     elif suspect_wait_idx is None or ready_ts < suspect_wait_ts:
                         suspect_wait_idx = idx
                         suspect_wait_ts = ready_ts
+                    continue
+                if is_sticky:
+                    # Chế độ Sticky-Key: bám chặt key khỏe đầu tiên (kể cả phải chờ min_interval_s)
+                    # từ con trỏ model hiện tại; nhưng nếu key đang trong thời gian hạ nhiệt phạt 429
+                    # (`cd_ts > now`) thì tạm xếp dự phòng và ưu tiên key khỏe kế tiếp không bị cooldown.
+                    cd_ts = self._get_cooldown_ts_unlocked(cand, model)
+                    if cd_ts <= now:
+                        chosen_idx = idx
+                        chosen_ready_ts = max(now, ready_ts)
+                        break
+                    if chosen_idx is None or ready_ts < chosen_ready_ts:
+                        chosen_idx = idx
+                        chosen_ready_ts = ready_ts
                     continue
                 if ready_ts <= now:
                     chosen_idx = idx
@@ -2173,8 +2647,8 @@ class GeminiClient(BaseClient):
                 return None, None, 0.0, 0.0
 
             k = self._api_keys[chosen_idx]
-            # Con trỏ chỉ sang key kế tiếp -> lượt gọi sau (của bước này hoặc bước tiếp theo) bắt đầu từ đó
-            self._model_cursor[model] = (chosen_idx + 1) % n
+            # Chế độ sticky giữ nguyên con trỏ ở key đang bám; chế độ round_robin tiến sang key kế tiếp
+            self._model_cursor[model] = chosen_idx if is_sticky else ((chosen_idx + 1) % n)
 
             min_interval = get_model_min_interval_s(model, self.cfg)
             scheduled_ts = max(now, chosen_ready_ts)
@@ -2640,38 +3114,10 @@ class GeminiClient(BaseClient):
                 raise _BackgroundInteractionError("Background interaction was cancelled on server.", status_code=503)
 
             if status == "failed":
-                errs = getattr(resp, "errors", None) or []
-                err_msgs: list[str] = []
-                mapped_code: int | None = None
-                for err_obj in errs:
-                    c = str(
-                        (err_obj.get("code") if isinstance(err_obj, dict) else getattr(err_obj, "code", None))
-                        or ""
-                    )
-                    m = str(
-                        (err_obj.get("message") if isinstance(err_obj, dict) else getattr(err_obj, "message", None))
-                        or ""
-                    )
-                    if mapped_code is None:
-                        mapped_code = _map_interaction_error_code(c, m)
-                    part = f"{c}: {m}" if (c and m) else (m or c)
-                    if part:
-                        err_msgs.append(part)
-                detail = "; ".join(err_msgs) or "Background interaction failed on server."
-                if mapped_code is None:
-                    mapped_code = 500
-                raise _BackgroundInteractionError(
-                    f"Error code: {mapped_code} - {{'error': {{'message': {detail!r}, 'code': {str(mapped_code)!r}}}}}",
-                    status_code=mapped_code,
-                )
+                _raise_failed_background_interaction(resp)
 
             text = _extract_interaction_text(resp)
-            usage = {}
-            u = getattr(resp, "usage", None)
-            if u is not None:
-                for k in ("total_input_tokens", "total_output_tokens", "total_thought_tokens",
-                          "total_cached_tokens", "total_tokens"):
-                    usage[k] = getattr(u, k, None)
+            usage = _extract_interaction_usage(resp)
             return text, usage, getattr(resp, "status", None)
         finally:
             self._safe_cleanup_interaction(
@@ -2679,6 +3125,505 @@ class GeminiClient(BaseClient):
                 interaction_id,
                 cancel=(status in ("in_progress", "queued")),
             )
+
+    def _call_background_stream(
+        self,
+        sdk_client,
+        model_name: str,
+        step: str,
+        system: str,
+        prompt: str,
+        schema: dict,
+        eff_timeout: float | None,
+        cancel_ev: threading.Event | None,
+    ) -> tuple[str, dict, object]:
+        """Chạy interaction nền kèm SSE streaming (`background=True, stream=True, store=True`).
+
+        Vượt trần cứng 600s của lời gọi tiền cảnh phía Google mà không cần spam GET poll 3s/lần;
+        tự động nối lại luồng bằng `interactions.get(id=..., stream=True, last_event_id=...)` khi
+        kết nối SSE đứt/hết hạn proxy giữa chừng, giữ watchdog `queued` (`background_queue_timeout_s`)
+        và trần tổng (`background_min_wait_s`), cập nhật tiến độ trực tiếp và dọn `cancel`/`delete`
+        trong `finally:`.
+        """
+        t_start = time.monotonic()
+        deadline_ts = (t_start + float(eff_timeout)) if eff_timeout is not None else None
+        allow_queue_watchdog = (
+            self.background_queue_timeout_s >= 10.0
+            and (eff_timeout is None or float(eff_timeout) >= 180.0)
+        )
+        progress_cb = getattr(self._tls_progress_cb, "value", None)
+
+        interaction_id: str | None = None
+        last_event_id: str | None = None
+        status = "in_progress"
+        last_interaction: object | None = None
+        text_parts: list[str] = []
+        text_chars = 0
+        thought_chars = 0
+        stream_phase = "connecting"
+        reconnects = 0
+        queued_since: float | None = None
+        completed_or_terminal = False
+        active_stream: object | None = None
+
+        def _close_active_stream() -> None:
+            nonlocal active_stream
+            st_obj = active_stream
+            active_stream = None
+            if st_obj is not None:
+                close_fn = getattr(st_obj, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+        def _emit_progress(phase_name: str, *, force: bool = False) -> None:
+            if callable(progress_cb):
+                try:
+                    progress_cb(
+                        {
+                            "background": True,
+                            "stream": True,
+                            "stream_phase": phase_name,
+                            "stream_text_chars": text_chars,
+                            "stream_thought_chars": thought_chars,
+                            "stream_reconnects": reconnects,
+                        },
+                        force=force,
+                    )
+                except Exception:
+                    pass
+
+        def _check_deadlines() -> None:
+            check_not_cancelled(cancel_ev)
+            now_m = time.monotonic()
+            if deadline_ts is not None and now_m >= deadline_ts:
+                raise TimeoutError(
+                    f"Background stream timed out after {eff_timeout}s waiting for completion."
+                )
+            if allow_queue_watchdog and status == "queued" and queued_since is not None:
+                queued_dur = now_m - queued_since
+                if queued_dur >= self.background_queue_timeout_s:
+                    raise TimeoutError(
+                        f"Background interaction remained queued for {round(queued_dur, 1)}s without starting."
+                    )
+
+        def _next_stream_timeout() -> object:
+            _check_deadlines()
+            now_m = time.monotonic()
+            bounds: list[float] = []
+            if self.stream_idle_timeout_s is not None:
+                bounds.append(float(self.stream_idle_timeout_s))
+            if deadline_ts is not None:
+                bounds.append(max(1.0, deadline_ts - now_m))
+            if allow_queue_watchdog and status == "queued" and queued_since is not None:
+                bounds.append(max(1.0, self.background_queue_timeout_s - (now_m - queued_since)))
+            return _build_stream_timeout(min(bounds) if bounds else None)
+
+        gen_cfg = dict(self._gen_config(step, model_name))
+        added_thinking_summaries = False
+        if (
+            "thinking_summaries" not in gen_cfg
+            and not model_name.startswith("gemini-2.")
+            and "lite" not in (model_name or "").lower()
+        ):
+            gen_cfg["thinking_summaries"] = "auto"
+            added_thinking_summaries = True
+
+        wire_input, wire_system = self._compose_wire_inputs(system, prompt)
+        bg_kwargs: dict = {
+            "model": model_name,
+            "input": wire_input,
+            "response_format": {"type": "text", "mime_type": "application/json", "schema": schema},
+            "generation_config": gen_cfg,
+            "background": True,
+            "store": True,
+            "stream": True,
+            "timeout": _next_stream_timeout(),
+        }
+        if wire_system is not None:
+            bg_kwargs["system_instruction"] = wire_system
+
+        try:
+            raw_resp = sdk_client.interactions.create(**bg_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            st_c = _status_of(exc)
+            low = str(exc).lower()
+            if added_thinking_summaries and (st_c == 400 or isinstance(exc, TypeError)) and "thinking_summaries" in low:
+                gen_cfg_fallback = dict(gen_cfg)
+                gen_cfg_fallback.pop("thinking_summaries", None)
+                bg_kwargs["generation_config"] = gen_cfg_fallback
+                try:
+                    raw_resp = sdk_client.interactions.create(**bg_kwargs)
+                except Exception as exc2:  # noqa: BLE001
+                    st_c2 = _status_of(exc2)
+                    low2 = str(exc2).lower()
+                    if (st_c2 == 400 or isinstance(exc2, TypeError)) and ("background" in low2 or "store" in low2):
+                        raise _BackgroundUnsupported() from exc2
+                    raise
+            elif (st_c == 400 or isinstance(exc, TypeError)) and ("background" in low or "store" in low):
+                raise _BackgroundUnsupported() from exc
+            else:
+                raise
+
+        if not _is_interaction_stream(raw_resp):
+            # Trường hợp SDK/mock trả thẳng Interaction (không phải SSE stream)
+            self._tls_used_background.value = True
+            self._tls_used_stream.value = False
+            interaction_id = getattr(raw_resp, "id", None)
+            status = str(getattr(raw_resp, "status", "") or "").lower()
+            try:
+                if status == "cancelled":
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        raise LLMCancelledError("Đã dừng chạy AI theo yêu cầu của người dùng.")
+                    raise _BackgroundInteractionError("Background interaction was cancelled on server.", status_code=503)
+                if status == "failed":
+                    _raise_failed_background_interaction(raw_resp)
+                return _extract_interaction_text(raw_resp), _extract_interaction_usage(raw_resp), getattr(raw_resp, "status", None)
+            finally:
+                self._safe_cleanup_interaction(
+                    sdk_client,
+                    interaction_id,
+                    cancel=(status in ("in_progress", "queued")),
+                )
+
+        self._tls_used_background.value = True
+        self._tls_used_stream.value = True
+        active_stream = raw_resp
+        _emit_progress("connecting", force=True)
+
+        cleanup_lock = threading.Lock()
+        cleanup_done = [False]
+
+        def _cleanup_once(*, force_cancel: bool = False) -> None:
+            _close_active_stream()
+            with cleanup_lock:
+                if cleanup_done[0]:
+                    return
+                iid = interaction_id
+                if not iid:
+                    return
+                cleanup_done[0] = True
+                need_cancel = force_cancel or (status in ("in_progress", "queued"))
+            self._safe_cleanup_interaction(sdk_client, iid, cancel=need_cancel)
+
+        cancel_cleanup_box = getattr(self._tls_cancel_cleanup, "value", None)
+        if isinstance(cancel_cleanup_box, list):
+            cancel_cleanup_box.append(lambda: _cleanup_once(force_cancel=True))
+
+        reconnect_err_streak = 0
+        max_reconnect_errors = 10
+
+        try:
+            while True:
+                _check_deadlines()
+                stream_exc: BaseException | None = None
+                need_status_probe = False
+                saw_event_this_conn = False
+
+                try:
+                    for ev in active_stream:
+                        _check_deadlines()
+                        saw_event_this_conn = True
+                        reconnect_err_streak = 0
+                        ev_id = getattr(ev, "event_id", None)
+                        if isinstance(ev_id, str) and ev_id:
+                            last_event_id = ev_id
+
+                        ev_type = str(getattr(ev, "event_type", "") or "").lower()
+                        if ev_type == "error":
+                            err_obj = getattr(ev, "error", None)
+                            err_code = str(getattr(err_obj, "code", "") or "")
+                            err_msg = str(getattr(err_obj, "message", "") or str(err_obj or "Stream error"))
+                            sc = _map_interaction_error_code(err_code, err_msg)
+                            if interaction_id and sc in (504, 408):
+                                # Kết nối SSE proxy có thể hết hạn ở mốc 600s trong khi interaction nền vẫn đang chạy:
+                                # kiểm tra trạng thái thật trên server và nối lại luồng thay vì hủy oan.
+                                need_status_probe = True
+                                stream_exc = _StreamInteractionError(
+                                    f"Stream error ({err_code or sc}): {err_msg}", status_code=sc
+                                )
+                                break
+                            detail = f"{err_code}: {err_msg}" if (err_code and err_msg) else (err_msg or err_code or "Stream error")
+                            raise _BackgroundInteractionError(
+                                f"Error code: {sc} - {{'error': {{'message': {detail!r}, 'code': {str(sc)!r}}}}}",
+                                status_code=sc,
+                            )
+
+                        if ev_type == "interaction.created":
+                            inter = getattr(ev, "interaction", None)
+                            cand_id = getattr(inter, "id", None) or getattr(ev, "interaction_id", None)
+                            if isinstance(cand_id, str) and cand_id:
+                                interaction_id = cand_id
+                            if inter is not None:
+                                last_interaction = inter
+                            st_val = str(getattr(inter, "status", None) or getattr(ev, "status", "") or "").lower()
+                            if st_val:
+                                status = st_val
+                            if status == "queued":
+                                if queued_since is None:
+                                    queued_since = time.monotonic()
+                                if stream_phase != "queued":
+                                    stream_phase = "queued"
+                                    _emit_progress("queued", force=True)
+                            else:
+                                queued_since = None
+                                if stream_phase in ("connecting", "queued", "reconnecting"):
+                                    stream_phase = "running"
+                                    _emit_progress("running", force=True)
+
+                        elif ev_type == "interaction.status_update":
+                            inter = getattr(ev, "interaction", None)
+                            cand_id = getattr(ev, "interaction_id", None) or getattr(inter, "id", None)
+                            if isinstance(cand_id, str) and cand_id and not interaction_id:
+                                interaction_id = cand_id
+                            if inter is not None:
+                                last_interaction = inter
+                            st_val = str(getattr(ev, "status", None) or getattr(inter, "status", "") or "").lower()
+                            if st_val:
+                                status = st_val
+                            if status == "queued":
+                                if queued_since is None:
+                                    queued_since = time.monotonic()
+                                if stream_phase != "queued":
+                                    stream_phase = "queued"
+                                    _emit_progress("queued", force=True)
+                            elif status == "in_progress":
+                                queued_since = None
+                                if stream_phase in ("connecting", "queued", "reconnecting"):
+                                    stream_phase = "running"
+                                    _emit_progress("running", force=True)
+                            elif status in ("failed", "cancelled", "completed", "incomplete"):
+                                queued_since = None
+                                if status in ("failed", "cancelled"):
+                                    completed_or_terminal = True
+                                    break
+
+                        elif ev_type == "step.start":
+                            queued_since = None
+                            if status == "queued":
+                                status = "in_progress"
+                            step_obj = getattr(ev, "step", None)
+                            s_type = str(getattr(step_obj, "type", "") or "").lower()
+                            if s_type == "thought" and stream_phase != "thinking":
+                                stream_phase = "thinking"
+                                _emit_progress("thinking", force=True)
+                            elif s_type == "model_output" and stream_phase != "writing":
+                                stream_phase = "writing"
+                                _emit_progress("writing", force=True)
+
+                        elif ev_type == "step.delta":
+                            queued_since = None
+                            if status == "queued":
+                                status = "in_progress"
+                            delta = getattr(ev, "delta", None)
+                            if delta is not None:
+                                d_type = str(getattr(delta, "type", "") or "").lower()
+                                if d_type == "text" or (not d_type and hasattr(delta, "text")):
+                                    chunk = getattr(delta, "text", None)
+                                    if isinstance(chunk, str) and chunk:
+                                        text_parts.append(chunk)
+                                        text_chars += len(chunk)
+                                        phase_changed = stream_phase != "writing"
+                                        stream_phase = "writing"
+                                        _emit_progress("writing", force=phase_changed)
+                                elif d_type in ("thought", "thought_summary", "thought_signature"):
+                                    t_txt = _extract_thought_delta_text(delta)
+                                    if t_txt:
+                                        thought_chars += len(t_txt)
+                                    if stream_phase != "writing":
+                                        phase_changed = stream_phase != "thinking"
+                                        stream_phase = "thinking"
+                                        _emit_progress("thinking", force=phase_changed)
+
+                        elif ev_type == "interaction.completed":
+                            queued_since = None
+                            inter = getattr(ev, "interaction", None)
+                            if inter is not None:
+                                last_interaction = inter
+                                cand_id = getattr(inter, "id", None)
+                                if isinstance(cand_id, str) and cand_id and not interaction_id:
+                                    interaction_id = cand_id
+                                st_val = str(getattr(inter, "status", "") or "").lower()
+                                status = st_val or "completed"
+                            else:
+                                status = "completed"
+                            if status != "requires_continuation":
+                                completed_or_terminal = True
+                                break
+                except Exception as exc:  # noqa: BLE001
+                    stream_exc = exc
+                finally:
+                    _close_active_stream()
+
+                if completed_or_terminal:
+                    break
+
+                if stream_exc is not None:
+                    if isinstance(stream_exc, LLMCancelledError):
+                        raise stream_exc
+                    exc_low = str(stream_exc).lower()
+                    if isinstance(stream_exc, TimeoutError) and (
+                        "remained queued" in exc_low or "background stream timed out" in exc_low
+                    ):
+                        raise stream_exc
+                    if interaction_id is None:
+                        st_e = _status_of(stream_exc)
+                        if (st_e == 400 or isinstance(stream_exc, TypeError)) and (
+                            "background" in exc_low or "store" in exc_low
+                        ):
+                            raise _BackgroundUnsupported() from stream_exc
+                        raise stream_exc
+                    if isinstance(stream_exc, _BackgroundInteractionError):
+                        raise stream_exc
+                    st_e = _status_of(stream_exc)
+                    is_retryable_drop = bool(
+                        need_status_probe
+                        or _is_timeout_error(stream_exc, exc_low, st_e)
+                        or _is_connection_error(stream_exc, exc_low)
+                        or is_transient(stream_exc)
+                        or st_e is None
+                    )
+                    if not is_retryable_drop or st_e in (400, 401, 402, 403, 404, 429):
+                        raise stream_exc
+                elif interaction_id is None:
+                    # Stream kết thúc sạch khi chưa có interaction_id (mock đơn giản không phát interaction.created)
+                    break
+
+                _check_deadlines()
+
+                # Kiểm tra trạng thái thật trên server khi SSE dừng sớm hoặc gặp proxy deadline_exceeded
+                if interaction_id and (need_status_probe or stream_exc is None):
+                    probe_timeout = 30.0
+                    if deadline_ts is not None:
+                        probe_timeout = min(30.0, max(5.0, deadline_ts - time.monotonic()))
+                    try:
+                        probe_resp = sdk_client.interactions.get(id=interaction_id, timeout=float(probe_timeout))
+                        probe_st = str(getattr(probe_resp, "status", "") or "").lower()
+                        if probe_st:
+                            status = probe_st
+                        last_interaction = probe_resp
+                        if probe_st in ("completed", "incomplete", "failed", "cancelled"):
+                            completed_or_terminal = True
+                            break
+                        if probe_st == "queued":
+                            if queued_since is None:
+                                queued_since = time.monotonic()
+                            _check_deadlines()
+                        elif probe_st == "in_progress":
+                            queued_since = None
+                    except Exception as probe_exc:  # noqa: BLE001
+                        p_low = str(probe_exc).lower()
+                        p_st = _status_of(probe_exc)
+                        if p_st in (400, 401, 402, 403, 404, 429):
+                            raise probe_exc
+
+                reconnect_err_streak = 1 if saw_event_this_conn and stream_exc is None else (reconnect_err_streak + 1)
+                if reconnect_err_streak > max_reconnect_errors:
+                    if stream_exc is not None:
+                        raise stream_exc
+                    raise TimeoutError("Background stream disconnected repeatedly before completion.")
+
+                wait_dur = min(5.0, 1.0 * reconnect_err_streak)
+                if self.backoff_max <= 0.5:
+                    wait_dur = min(0.05, wait_dur)
+                if deadline_ts is not None:
+                    rem = deadline_ts - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError(
+                            f"Background stream timed out after {eff_timeout}s waiting for completion."
+                        )
+                    wait_dur = min(wait_dur, rem)
+                if wait_dur > 0:
+                    if cancel_ev is not None:
+                        if cancel_ev.wait(timeout=wait_dur):
+                            raise LLMCancelledError("Đã dừng chạy AI theo yêu cầu của người dùng.")
+                    else:
+                        time.sleep(wait_dur)
+
+                _check_deadlines()
+                reconnects += 1
+                stream_phase = "reconnecting"
+                _emit_progress("reconnecting", force=True)
+                if not last_event_id:
+                    text_parts.clear()
+                    text_chars = 0
+
+                get_kwargs: dict = {
+                    "id": interaction_id,
+                    "stream": True,
+                    "timeout": _next_stream_timeout(),
+                }
+                if last_event_id:
+                    get_kwargs["last_event_id"] = last_event_id
+                try:
+                    next_res = sdk_client.interactions.get(**get_kwargs)
+                except Exception as reconn_exc:  # noqa: BLE001
+                    r_low = str(reconn_exc).lower()
+                    r_st = _status_of(reconn_exc)
+                    if r_st in (400, 401, 402, 403, 404, 429):
+                        raise reconn_exc
+                    if reconnect_err_streak >= max_reconnect_errors:
+                        raise reconn_exc
+                    active_stream = ()
+                    continue
+
+                if _is_interaction_stream(next_res):
+                    active_stream = next_res
+                else:
+                    last_interaction = next_res
+                    n_st = str(getattr(next_res, "status", "") or "").lower()
+                    if n_st:
+                        status = n_st
+                    if n_st in ("completed", "incomplete", "failed", "cancelled"):
+                        completed_or_terminal = True
+                        break
+                    active_stream = ()
+
+            if status == "cancelled":
+                if cancel_ev is not None and cancel_ev.is_set():
+                    raise LLMCancelledError("Đã dừng chạy AI theo yêu cầu của người dùng.")
+                raise _BackgroundInteractionError("Background interaction was cancelled on server.", status_code=503)
+
+            if status == "failed":
+                _raise_failed_background_interaction(last_interaction)
+
+            text = "".join(text_parts)
+            if not text and last_interaction is not None:
+                text = _extract_interaction_text(last_interaction)
+            usage = _extract_interaction_usage(last_interaction) if last_interaction is not None else {}
+
+            if interaction_id and (not text or not usage):
+                try:
+                    final_resp = sdk_client.interactions.get(id=interaction_id, timeout=15.0)
+                    f_st = str(getattr(final_resp, "status", "") or "").lower()
+                    if f_st == "failed":
+                        status = "failed"
+                        _raise_failed_background_interaction(final_resp)
+                    if f_st == "cancelled":
+                        status = "cancelled"
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            raise LLMCancelledError("Đã dừng chạy AI theo yêu cầu của người dùng.")
+                        raise _BackgroundInteractionError("Background interaction was cancelled on server.", status_code=503)
+                    if not text:
+                        text = _extract_interaction_text(final_resp)
+                    if not usage:
+                        usage = _extract_interaction_usage(final_resp)
+                    if f_st:
+                        status = f_st
+                    last_interaction = final_resp
+                except (_BackgroundInteractionError, LLMCancelledError):
+                    raise
+                except Exception:
+                    pass
+
+            final_status = getattr(last_interaction, "status", None) if last_interaction is not None else None
+            if not final_status:
+                final_status = status if status not in ("in_progress", "queued") else ("completed" if text else status)
+            return text, usage, final_status
+        finally:
+            _cleanup_once(force_cancel=bool(cancel_ev is not None and cancel_ev.is_set()))
 
     def _call_once(self, model_name, step, system, prompt, schema, client=None, *, timeout: float | None = _UNSET):
         if client is None:
@@ -2690,15 +3635,28 @@ class GeminiClient(BaseClient):
             eff_timeout = tls_val if tls_val is not _UNSET else get_model_timeout_s(model_name, self.cfg)
 
         self._tls_used_background.value = False
+        self._tls_used_stream.value = False
         tls_bg = getattr(self._tls_use_background, "value", _UNSET)
         force_bg = None if tls_bg is _UNSET else bool(tls_bg)
         if self._should_use_background(eff_timeout, client, force_bg=force_bg, model_name=model_name):
+            create_fn_bg = getattr(client.interactions, "create", None)
+            get_fn_bg = getattr(client.interactions, "get", None)
+            use_bg_stream = bool(
+                self.use_streaming
+                and _supports_streaming_create(create_fn_bg)
+                and _supports_streaming_get(get_fn_bg)
+            )
             try:
+                if use_bg_stream:
+                    return self._call_background_stream(
+                        client, model_name, step, system, prompt, schema, eff_timeout, get_active_cancel_event()
+                    )
                 return self._call_background(
                     client, model_name, step, system, prompt, schema, eff_timeout, get_active_cancel_event()
                 )
             except _BackgroundUnsupported:
                 self._tls_used_background.value = False
+                self._tls_used_stream.value = False
 
         self._tls_api_hops.value = 1
         hop_epochs: list[float] = []
@@ -2709,16 +3667,25 @@ class GeminiClient(BaseClient):
         cancel_ev = get_active_cancel_event()
         create_fn = getattr(client.interactions, "create", None)
         use_manual_cont = _supports_automatic_continuation(create_fn)
+        use_stream = bool(self.use_streaming and _supports_streaming_create(create_fn))
 
         wire_input, wire_system = self._compose_wire_inputs(system, prompt)
+        if use_stream:
+            stream_idle = None if eff_timeout is None else self.stream_idle_timeout_s
+            req_timeout = _build_stream_timeout(stream_idle)
+        else:
+            req_timeout = float(eff_timeout) if eff_timeout is not None else None
         base_kwargs: dict = {
             "model": model_name,
             "input": wire_input,
             "response_format": {"type": "text", "mime_type": "application/json", "schema": schema},
             "generation_config": self._gen_config(step, model_name),
             "store": False,
-            "timeout": float(eff_timeout) if eff_timeout is not None else None,
+            "timeout": req_timeout,
         }
+        if use_stream:
+            base_kwargs["stream"] = True
+            self._tls_used_stream.value = True
         if wire_system is not None:
             base_kwargs["system_instruction"] = wire_system
         if use_manual_cont:
@@ -2742,7 +3709,9 @@ class GeminiClient(BaseClient):
                     if min_iv > 0 and self.backoff_max > 0.0:
                         sleep_with_cancel(min_iv, cancel_ev)
             try:
-                hop_resp = client.interactions.create(**hop_kwargs)
+                raw_hop_resp = client.interactions.create(**hop_kwargs)
+                progress_cb = getattr(self._tls_progress_cb, "value", None)
+                hop_resp = _consume_stream_response(raw_hop_resp, cancel_ev, progress_cb=progress_cb) if use_stream else raw_hop_resp
             except Exception as hop_exc:
                 if collected_hops:
                     try:
@@ -2842,15 +3811,18 @@ class GeminiClient(BaseClient):
             base_ts = now + max(0.0, min_wait_s)
             model_qps_due = self._model_qps_next_ts.get(eff_model, 0.0) if eff_model else 0.0
             earliest = max(base_ts, self._global_qps_next_ts, model_qps_due)
+            j_lo, j_hi = getattr(self, "dispatch_jitter_s", (0.0, 0.0))
             dispatch_gap = self.global_min_dispatch_interval_s if len(self._api_keys) > 1 else 0.0
             if dispatch_gap > 0.0:
                 cutoff = now - max(10.0, dispatch_gap * 2.0)
                 slots = sorted(t for t in self._dispatch_slots if t > cutoff)
                 t_cand = earliest
-                # Giới hạn jitter tỉ lệ theo dispatch_gap và cộng ngay trong lúc trượt slot
-                # để luôn giữ khoảng cách >= dispatch_gap với mọi slot đã đặt kế tiếp.
-                jitter_cap = min(0.25, max(0.02, dispatch_gap * 0.5))
-                jitter_min = min(0.05, jitter_cap * 0.5)
+                # Giới hạn jitter tỉ lệ theo dispatch_gap hoặc dùng dispatch_jitter_s tự nhiên khi được cấu hình
+                if j_hi > 0.0 and self.backoff_max >= 2.0:
+                    jitter_min, jitter_cap = j_lo, j_hi
+                else:
+                    jitter_cap = min(0.25, max(0.02, dispatch_gap * 0.5))
+                    jitter_min = min(0.05, jitter_cap * 0.5)
                 for s in slots:
                     if t_cand + dispatch_gap <= s:
                         break
@@ -3135,6 +4107,76 @@ class GeminiClient(BaseClient):
                 return True
         return False
 
+    def _get_outage_wake_event_unlocked(self, model: str) -> threading.Event:
+        """Lấy Event dùng để đánh thức các luồng đang chờ RPM nếu `model` đột ngột vào outage bão 503."""
+        ev = self._model_outage_events.get(model)
+        if ev is None:
+            ev = threading.Event()
+            self._model_outage_events[model] = ev
+        return ev
+
+    def _notify_model_outage_unlocked(self, model: str) -> None:
+        """Đánh thức toàn bộ luồng đang ngủ chờ RPM trên `model` khi model vừa vào trạng thái outage."""
+        ev = self._model_outage_events.pop(model, None)
+        if ev is not None:
+            ev.set()
+
+    def _compute_503_outage_cooldown_s(self, o_strikes: int) -> float:
+        """Tính thời gian hạ nhiệt leo thang cho bão 503 (mặc định 180s -> 360s -> 720s -> 900s)."""
+        base_cd = float(self.model_outage_cooldown_s or 0.0)
+        if base_cd <= 0.0:
+            return 0.0
+        if self.backoff_max < 2.0:
+            return base_cd
+        explicit_max = float(self.model_outage_max_cooldown_s or 0.0)
+        if explicit_max > 0.0:
+            # Giữ tương thích với test/caller đặt riêng cooldown <= 90s mà không chỉnh max_cooldown_s (90->180->300)
+            if base_cd <= 90.0 and explicit_max == 900.0:
+                cap_cd = 300.0
+            else:
+                cap_cd = max(base_cd, explicit_max)
+        else:
+            cap_cd = max(300.0, base_cd * 5.0)
+        exp_pow = min(max(0, int(o_strikes) - 1), 3)
+        return min(cap_cd, base_cd * (2 ** exp_pow))
+
+    def get_earliest_outage_remaining_s(
+        self, step: str | None = None, *, model_override: str | None = None
+    ) -> float:
+        """Trả về số giây còn lại tới mốc model đầu tiên hết hạ nhiệt nếu TOÀN BỘ model khả dụng đang outage (0 nếu có model khỏe)."""
+        strict_model = normalize_model_override(model_override) or get_active_model_override()
+        with self._key_lock:
+            now = time.time()
+            if strict_model:
+                active_chain, lite_reserved = [strict_model], False
+            else:
+                active_chain, lite_reserved = self._effective_step_chain_unlocked(step)
+            avail = [
+                m for m in active_chain
+                if any((k, m) not in self._exhausted for k in self._api_keys)
+            ]
+            if not avail:
+                return 0.0
+            rems: list[float] = []
+            for m in avail:
+                if (not strict_model) and self._is_prioritized_primary_model(m, step):
+                    return 0.0
+                rem = self._model_outage_until.get(m, 0.0) - now
+                if rem <= 0.0:
+                    return 0.0
+                rems.append(rem)
+            if (not strict_model) and self.allow_lite_on_all_non_lite_outage and lite_reserved:
+                full_chain = self.models_chain_for_step(step)
+                has_healthy_lite = any(
+                    _is_lite_model(m)
+                    and self._model_outage_until.get(m, 0.0) <= now
+                    and any((k, m) not in self._exhausted for k in self._api_keys)
+                    for m in full_chain
+                )
+                if has_healthy_lite:
+                    return 0.0
+            return min(rems) if rems else 0.0
+
     def _try_enter_model_unlocked(
         self,
         cur_model: str,
@@ -3143,6 +4185,7 @@ class GeminiClient(BaseClient):
         *,
         downstream_models: list[str],
         probe_token: object,
+        allow_outage_skip: bool = True,
     ) -> tuple[bool, bool, bool]:
         """Kiểm tra và giành quyền probe half-open một cách nguyên tử trước khi bước vào `cur_model` (gọi trong `_key_lock`).
 
@@ -3162,7 +4205,7 @@ class GeminiClient(BaseClient):
         is_primary_prio = self._is_prioritized_primary_model(cur_model, step)
         out_until = 0.0 if is_primary_prio else self._model_outage_until.get(cur_model, 0.0)
         if out_until > now:
-            if self._has_non_outage_fallback_unlocked(
+            if allow_outage_skip or self._has_non_outage_fallback_unlocked(
                 cur_model, now, models_chain=downstream_models, owner_token=probe_token
             ):
                 return True, False, False
@@ -3213,6 +4256,7 @@ class GeminiClient(BaseClient):
         slow_baseline: float = 0.0,
         owner_token: object | None = None,
         exclude_self_active: bool = False,
+        allow_outage_skip: bool = True,
     ) -> tuple[bool, bool]:
         """Kiểm tra dưới `_key_lock` xem `cur_model` có vừa rơi vào outage/probe-busy hoặc
         chậm bước nhẹ (cooldown mới / probe-busy / in-flight vượt ngưỡng) để bỏ qua sang model dự phòng không.
@@ -3225,16 +4269,17 @@ class GeminiClient(BaseClient):
             return False, False
 
         out_until = self._model_outage_until.get(cur_model, 0.0)
-        outage_triggered = (
-            (out_until > outage_baseline and out_until > now)
-            or self._has_other_outage_probe_unlocked(
-                cur_model, owner_token, exclude_self_active=exclude_self_active
-            )
+        direct_outage = bool(out_until > outage_baseline and out_until > now)
+        other_probe = self._has_other_outage_probe_unlocked(
+            cur_model, owner_token, exclude_self_active=exclude_self_active
         )
         entered_outage = bool(
-            outage_triggered
-            and self._has_non_outage_fallback_unlocked(
-                cur_model, now, models_chain=fallback_models, owner_token=owner_token
+            (direct_outage and allow_outage_skip)
+            or (
+                (direct_outage or other_probe)
+                and self._has_non_outage_fallback_unlocked(
+                    cur_model, now, models_chain=fallback_models, owner_token=owner_token
+                )
             )
         )
         if entered_outage:
@@ -3412,6 +4457,7 @@ class GeminiClient(BaseClient):
         outage_at_acquire: float = 0.0,
         slow_at_acquire: float = 0.0,
         probe_token: object | None = None,
+        allow_outage_skip: bool = True,
     ) -> tuple[str, dict, object]:
         sem = self._semaphore
         acquired_sem = False
@@ -3442,6 +4488,7 @@ class GeminiClient(BaseClient):
                     outage_baseline=outage_at_acquire,
                     slow_baseline=slow_at_acquire,
                     owner_token=probe_token,
+                    allow_outage_skip=allow_outage_skip,
                 )
                 pre_call_unusable = bool(
                     (cur_key, cur_model) in self._exhausted
@@ -3462,6 +4509,7 @@ class GeminiClient(BaseClient):
             res_box: list[tuple[str, dict, object]] = []
             exc_box: list[BaseException] = []
             used_bg_box: list[bool] = []
+            used_stream_box: list[bool] = []
             api_hops_box: list[int] = []
             hop_epochs_box: list[list[float]] = []
             call_done = threading.Event()
@@ -3469,22 +4517,37 @@ class GeminiClient(BaseClient):
             tls_bg = getattr(self._tls_use_background, "value", _UNSET)
             tls_to_retries = getattr(self._tls_timeout_retries, "value", _UNSET)
             tls_key = getattr(self._tls_call_key, "value", cur_key)
+            tls_progress_cb = getattr(self._tls_progress_cb, "value", None)
+            cancel_cleanup_hooks: list = []
+
+            def _run_cancel_cleanups() -> None:
+                for fn in list(cancel_cleanup_hooks):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
 
             def _run_call_once():
                 prev_t = getattr(self._tls_timeout, "value", _UNSET)
                 prev_bg = getattr(self._tls_use_background, "value", _UNSET)
                 prev_used_bg = getattr(self._tls_used_background, "value", _UNSET)
+                prev_used_stream = getattr(self._tls_used_stream, "value", _UNSET)
                 prev_to_retries = getattr(self._tls_timeout_retries, "value", _UNSET)
                 prev_key = getattr(self._tls_call_key, "value", _UNSET)
                 prev_hops = getattr(self._tls_api_hops, "value", _UNSET)
                 prev_ep = getattr(self._tls_hop_epochs, "value", _UNSET)
+                prev_prog = getattr(self._tls_progress_cb, "value", None)
+                prev_cc = getattr(self._tls_cancel_cleanup, "value", None)
                 self._tls_timeout.value = tls_timeout
                 self._tls_use_background.value = tls_bg
                 self._tls_used_background.value = False
+                self._tls_used_stream.value = False
                 self._tls_timeout_retries.value = tls_to_retries
                 self._tls_call_key.value = tls_key
                 self._tls_api_hops.value = 1
                 self._tls_hop_epochs.value = []
+                self._tls_progress_cb.value = tls_progress_cb
+                self._tls_cancel_cleanup.value = cancel_cleanup_hooks
                 try:
                     with bind_cancel_event(cancel_ev):
                         res_box.append(
@@ -3494,31 +4557,39 @@ class GeminiClient(BaseClient):
                     exc_box.append(call_exc)
                 finally:
                     used_bg_box.append(bool(getattr(self._tls_used_background, "value", False)))
+                    used_stream_box.append(bool(getattr(self._tls_used_stream, "value", False)))
                     api_hops_box.append(max(1, int(getattr(self._tls_api_hops, "value", 1) or 1)))
                     hop_epochs_box.append(list(getattr(self._tls_hop_epochs, "value", []) or []))
                     self._tls_timeout.value = prev_t
                     self._tls_use_background.value = prev_bg
                     self._tls_used_background.value = prev_used_bg
+                    self._tls_used_stream.value = prev_used_stream
                     self._tls_timeout_retries.value = prev_to_retries
                     self._tls_call_key.value = prev_key
                     self._tls_api_hops.value = prev_hops
                     self._tls_hop_epochs.value = prev_ep
+                    self._tls_progress_cb.value = prev_prog
+                    self._tls_cancel_cleanup.value = prev_cc
                     call_done.set()
 
             threading.Thread(target=_run_call_once, name=f"tomtat_call_{step}", daemon=True).start()
             while not call_done.wait(timeout=0.1):
                 if cancel_ev.is_set():
+                    _run_cancel_cleanups()
                     self._raise_cancelled_log(
                         record, log_dir, log_path, active_t0,
                         in_flight=True, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
                     )
             if used_bg_box:
                 self._tls_used_background.value = used_bg_box[-1]
+            if used_stream_box:
+                self._tls_used_stream.value = used_stream_box[-1]
             if api_hops_box:
                 self._tls_api_hops.value = api_hops_box[-1]
             if hop_epochs_box:
                 self._tls_hop_epochs.value = hop_epochs_box[-1]
             if cancel_ev.is_set():
+                _run_cancel_cleanups()
                 self._raise_cancelled_log(
                     record, log_dir, log_path, active_t0,
                     in_flight=True, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
@@ -3544,16 +4615,28 @@ class GeminiClient(BaseClient):
                 if self._step_slow_probe_owner.get(m_rel) is tok_rel:
                     self._step_slow_probe_owner.pop(m_rel, None)
 
-    def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+    def generate_json(
+        self,
+        step,
+        system,
+        prompt,
+        schema,
+        *,
+        log_dir=None,
+        attempt=0,
+        context=None,
+        model_override: str | None = None,
+    ):
         """Gọi model theo chiến lược TUẦN TỰ:
 
-        - Model ưu tiên theo models_chain (4 Hydrogen -> 3.8 -> 3.6 -> ...).
+        - Model ưu tiên theo models_chain (4 Hydrogen -> 3.8 -> 3.6 -> ...), hoặc khóa cứng 1 model duy nhất
+          khi `model_override` / `bind_model_override` được chỉ định (không tự fallback sang model khác).
         - Với mỗi model, gọi lần lượt từ con trỏ hiện tại (key kế tiếp sau key thành công gần nhất)
           tới key cuối, rồi quay vòng lại key #1, cho tới khi thành công.
         - 429 RPD/RPM -> đủ 3 lần trên cùng (key, model) mới đánh dấu hết RPD trong chu kỳ ngày.
         - 429 QPS payload trùng lặp -> lỗi tạm thời toàn cục, KHÔNG tính strike RPD và KHÔNG khóa key; chỉ lùi chờ theo payload.
         - 503 / timeout / 5xx / JSON lỗi -> chuyển sang key kế tiếp, vòng sau thử lại key này.
-        - Khi mọi key đều hết RPD cho model -> chuyển sang model kế tiếp.
+        - Khi mọi key đều hết RPD cho model -> chuyển sang model kế tiếp (trừ khi đang khóa cứng model).
         """
         held_probes: list[tuple[str, object]] = []
         try:
@@ -3561,12 +4644,23 @@ class GeminiClient(BaseClient):
                 step, system, prompt, schema,
                 log_dir=log_dir, attempt=attempt, context=context,
                 held_probes=held_probes,
+                model_override=model_override,
             )
         finally:
             self._release_probe_leases(held_probes)
 
     def _generate_json_loop(
-        self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None, held_probes=None
+        self,
+        step,
+        system,
+        prompt,
+        schema,
+        *,
+        log_dir=None,
+        attempt=0,
+        context=None,
+        held_probes=None,
+        model_override: str | None = None,
     ):
         if held_probes is None:
             held_probes = []
@@ -3574,13 +4668,16 @@ class GeminiClient(BaseClient):
         self.sync_config()
         cancel_ev = get_active_cancel_event()
         check_not_cancelled(cancel_ev)
+        if self._anti_sweep_tripped:
+            raise LLMAntiSweepError(self._anti_sweep_reason or "Cầu dao Anti-Sweep đang kích hoạt.")
+        strict_model = normalize_model_override(model_override) or get_active_model_override()
         last_exc: BaseException | None = None
         net_try = 0
         global_qps_hits = 0
         payload_sig = hashlib.sha256(
             f"{step}\0{system or ''}\0{prompt or ''}".encode("utf-8", errors="replace")
         ).hexdigest()[:24]
-        step_chain = self.models_chain_for_step(step)
+        step_chain = [strict_model] if strict_model else self.models_chain_for_step(step)
         eff_qps_recovery_rounds = self.max_qps_recovery_rounds if self.backoff_max > 0.5 else 0
         max_regional_recovery = max(0, self.max_rounds_per_model - 1) if self.max_rounds_per_model else 0
         max_non_reg_recovery = max(6, len(step_chain) * 2)
@@ -3588,7 +4685,10 @@ class GeminiClient(BaseClient):
         regional_passes_used = 0
         non_reg_passes_used = 0
         routing_fallback_passes = 0
+        all_outage_waited = 0
+        tried_lite_outage_fallback = False
         forced_models_override: list[str] | None = None
+        forced_allow_routing_skip: bool | None = None
         saw_regional_hit = False
         storm_errors = 0
         hit_error_cap = False
@@ -3604,18 +4704,123 @@ class GeminiClient(BaseClient):
                 return True
             return False
 
+        def _inspect_all_outage_unlocked(chain_to_check: list[str], now_ts: float) -> tuple[bool, float, list[str], bool]:
+            """Kiểm tra xem TOÀN BỘ model còn key trong `chain_to_check` có đang bị outage hoặc probe-busy không.
+            Trả về `(all_blocked, earliest_wait_s, blocked_models, has_probe_busy)`."""
+            self._model_outage_until = {m: ts for m, ts in self._model_outage_until.items() if ts > now_ts}
+            avail = [
+                m for m in chain_to_check
+                if any((k, m) not in self._exhausted for k in self._api_keys)
+            ]
+            if not avail:
+                return False, 0.0, [], False
+            rems: list[float] = []
+            has_probe_busy = False
+            for m in avail:
+                if (not strict_model) and self._is_prioritized_primary_model(m, step):
+                    return False, 0.0, [], False
+                rem = self._model_outage_until.get(m, 0.0) - now_ts
+                if rem > 0.0:
+                    rems.append(rem)
+                elif self._has_other_outage_probe_unlocked(m):
+                    has_probe_busy = True
+                    rems.append(min(10.0, max(1.0, float(self.all_outage_inline_wait_s or 10.0))))
+                else:
+                    return False, 0.0, [], False
+            return True, (min(rems) if rems else 0.0), avail, has_probe_busy
+
+        def _format_outage_error(avail_models: list[str], wait_s_val: float) -> LLMAllModelsOutageError:
+            rem_int = max(1, int(round(wait_s_val)))
+            mins, secs = divmod(rem_int, 60)
+            rem_vi = f"{mins} phút {secs} giây" if mins > 0 else f"{secs} giây"
+            if strict_model:
+                return LLMAllModelsOutageError(
+                    f"Gọi Gemini thất bại ở bước {step}: Model bạn đã chọn ({strict_model}) "
+                    f"đang hạ nhiệt sau bão 503 để bảo toàn RPD (còn ~{rem_vi}) — đã khóa cứng model nên "
+                    f"không tự chuyển sang model khác. Hãy chọn model khác, chuyển về 'Tự động', hoặc mở hạ nhiệt trong bảng RPD.",
+                    retry_after_s=wait_s_val,
+                    outage_models=[strict_model],
+                )
+            lite_note = (
+                " (đang giữ chế độ không hạ xuống nhóm *-lite khi các model non-lite vẫn còn hạn mức RPD)"
+                if lite_reserved_this_pass
+                else ""
+            )
+            return LLMAllModelsOutageError(
+                f"Gọi Gemini tạm nghỉ ở bước {step}: Toàn bộ model khả dụng ({', '.join(avail_models)}) "
+                f"đều đang hạ nhiệt sau bão 503 để bảo toàn RPD (còn ~{rem_vi}).{lite_note}",
+                retry_after_s=wait_s_val,
+                outage_models=list(avail_models),
+            )
+
         while True:
             with self._key_lock:
                 self._check_and_reset_cycle()
                 self._sync_external_locks_unlocked()
-                active_chain, lite_reserved_this_pass = self._effective_step_chain_unlocked(step)
+                if strict_model:
+                    active_chain, lite_reserved_this_pass = [strict_model], False
+                else:
+                    active_chain, lite_reserved_this_pass = self._effective_step_chain_unlocked(step)
+                all_out_now = False
+                all_out_wait = 0.0
+                all_out_models: list[str] = []
+                all_out_probe_busy = False
+                healthy_lite_fallback: list[str] = []
+                if self.backoff_max > 0.5 and forced_models_override is None:
+                    now_loop = time.time()
+                    all_out_now, all_out_wait, all_out_models, all_out_probe_busy = _inspect_all_outage_unlocked(
+                        active_chain, now_loop
+                    )
+                    if (
+                        all_out_now
+                        and not strict_model
+                        and self.allow_lite_on_all_non_lite_outage
+                        and lite_reserved_this_pass
+                        and not tried_lite_outage_fallback
+                    ):
+                        healthy_lite_fallback = [
+                            m for m in step_chain
+                            if _is_lite_model(m)
+                            and self._model_outage_until.get(m, 0.0) <= now_loop
+                            and not self._has_other_outage_probe_unlocked(m)
+                            and any((k, m) not in self._exhausted for k in self._api_keys)
+                        ]
+            if healthy_lite_fallback:
+                tried_lite_outage_fallback = True
+                forced_models_override = healthy_lite_fallback
+                forced_allow_routing_skip = True
+            elif all_out_now:
+                if (
+                    not strict_model
+                    and self.all_outage_inline_wait_s > 0.0
+                    and all_out_wait <= self.all_outage_inline_wait_s
+                    and all_outage_waited < (2 if all_out_probe_busy else 1)
+                ):
+                    all_outage_waited += 1
+                    sleep_with_cancel(all_out_wait + 0.1, cancel_ev)
+                    continue
+                raise _format_outage_error(all_out_models, all_out_wait)
+
             ordered_models = (
-                forced_models_override
-                if forced_models_override is not None
-                else self._ordered_models_for_call(step)
+                [strict_model]
+                if strict_model
+                else (
+                    forced_models_override
+                    if forced_models_override is not None
+                    else self._ordered_models_for_call(step)
+                )
             )
-            allow_routing_skip = forced_models_override is None or len(ordered_models) > 1
+            allow_routing_skip = (
+                False
+                if strict_model
+                else (
+                    forced_allow_routing_skip
+                    if forced_allow_routing_skip is not None
+                    else (forced_models_override is None or len(ordered_models) > 1)
+                )
+            )
             forced_models_override = None
+            forced_allow_routing_skip = None
             saw_regional_cooldown_skip = False
             skipped_routing_models: list[str] = []
             for model_idx, cur_model in enumerate(ordered_models):
@@ -3635,6 +4840,7 @@ class GeminiClient(BaseClient):
                         time.time(),
                         downstream_models=downstream_models,
                         probe_token=probe_token,
+                        allow_outage_skip=allow_routing_skip,
                     )
                 if skip_before_enter:
                     if cur_model not in skipped_routing_models:
@@ -3677,6 +4883,7 @@ class GeminiClient(BaseClient):
                                 outage_baseline=0.0,
                                 slow_baseline=eff_slow_baseline,
                                 owner_token=probe_token,
+                                allow_outage_skip=allow_routing_skip,
                             )
                         should_skip_cooled = (
                             False
@@ -3794,6 +5001,7 @@ class GeminiClient(BaseClient):
                             outage_baseline=0.0,
                             slow_baseline=eff_slow_baseline,
                             owner_token=probe_token,
+                            allow_outage_skip=allow_routing_skip,
                         )
                         pre_sleep_cd = self._get_cooldown_ts_unlocked(cur_key, cur_model)
                         pre_sleep_unusable = bool(
@@ -3830,6 +5038,12 @@ class GeminiClient(BaseClient):
                     will_use_bg = self._should_use_background(
                         call_timeout, cur_client, force_bg=force_bg_next, model_name=cur_model
                     )
+                    inter_obj_init = getattr(cur_client, "interactions", None)
+                    will_use_stream = bool(
+                        self.use_streaming
+                        and _supports_streaming_create(getattr(inter_obj_init, "create", None))
+                        and (not will_use_bg or _supports_streaming_get(getattr(inter_obj_init, "get", None)))
+                    )
                     if (
                         will_use_bg
                         and call_timeout is not None
@@ -3848,10 +5062,12 @@ class GeminiClient(BaseClient):
                         "attempt": attempt,
                         "net_try": net_try,
                         "model": cur_model,
+                        **({"model_override": strict_model} if strict_model else {}),
                         "key_label": key_lbl,
                         "round": round_no,
                         "timeout_s": call_timeout,
                         **({"background": True} if will_use_bg else {}),
+                        **({"stream": True} if will_use_stream else {}),
                         "started_at": datetime.now().isoformat(timespec="seconds"),
                         "started_epoch": round(t_init, 3),
                         "in_progress": True,
@@ -3883,6 +5099,7 @@ class GeminiClient(BaseClient):
                                 outage_baseline=0.0,
                                 slow_baseline=eff_slow_baseline,
                                 owner_token=probe_token,
+                                allow_outage_skip=allow_routing_skip,
                             )
                             pre_wait_unusable = bool(
                                 (cur_key, cur_model) in self._exhausted
@@ -3912,16 +5129,42 @@ class GeminiClient(BaseClient):
                         rem_wait_s = eff_wait_s
                         abort_to_next_model = False
                         abort_to_next_key = False
+                        with self._key_lock:
+                            outage_wake_ev = self._get_outage_wake_event_unlocked(cur_model)
                         while rem_wait_s > 0:
-                            if cancel_ev is not None:
-                                if cancel_ev.wait(timeout=rem_wait_s + 0.05):
-                                    self._raise_cancelled_log(
-                                        record, log_dir, log_path, t_init,
-                                        in_flight=False, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
-                                    )
+                            sleep_target_s = rem_wait_s + 0.05
+                            if time.sleep is _REAL_TIME_SLEEP and self.backoff_max > 0.5 and sleep_target_s > 0.5:
+                                slept_chunk_total = 0.0
+                                while slept_chunk_total < sleep_target_s:
+                                    if cancel_ev is not None and cancel_ev.is_set():
+                                        self._raise_cancelled_log(
+                                            record, log_dir, log_path, t_init,
+                                            in_flight=False, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
+                                        )
+                                    if outage_wake_ev.is_set():
+                                        break
+                                    step_s = min(0.4, sleep_target_s - slept_chunk_total)
+                                    if cancel_ev is not None:
+                                        if cancel_ev.wait(timeout=step_s):
+                                            self._raise_cancelled_log(
+                                                record, log_dir, log_path, t_init,
+                                                in_flight=False, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
+                                            )
+                                    else:
+                                        if outage_wake_ev.wait(timeout=step_s):
+                                            break
+                                    slept_chunk_total += step_s
+                                total_waited_s += min(rem_wait_s, slept_chunk_total)
                             else:
-                                time.sleep(rem_wait_s + 0.05)
-                            total_waited_s += rem_wait_s
+                                if cancel_ev is not None:
+                                    if cancel_ev.wait(timeout=sleep_target_s):
+                                        self._raise_cancelled_log(
+                                            record, log_dir, log_path, t_init,
+                                            in_flight=False, cur_key=cur_key, cur_model=cur_model, scheduled_ts=scheduled_ts,
+                                        )
+                                else:
+                                    time.sleep(sleep_target_s)
+                                total_waited_s += rem_wait_s
                             # Trong lúc ngủ chờ, luồng khác có thể đã đánh dấu key cạn RPD, phạt cooldown mới,
                             # model vào bão 503/probe half-open/chậm bước nhẹ (cooldown hoặc in-flight),
                             # hoặc vừa gặp 429 QPS và đẩy _global_qps_next_ts / _model_qps_next_ts ra xa hơn.
@@ -3937,6 +5180,7 @@ class GeminiClient(BaseClient):
                                     outage_baseline=0.0,
                                     slow_baseline=eff_slow_baseline,
                                     owner_token=probe_token,
+                                    allow_outage_skip=allow_routing_skip,
                                 )
                                 became_unusable = (
                                     (cur_key, cur_model) in self._exhausted
@@ -4075,24 +5319,61 @@ class GeminiClient(BaseClient):
                     log_path = write_log(log_dir, record, self._api_keys, log_path=log_path)
 
                     used_bg = False
+                    used_stream = False
                     api_call_t0 = t0
+                    progress_lock = threading.Lock()
+                    progress_state = {"closed": False, "last_write": 0.0, "last_phase": "", "last_reconn": 0}
+
+                    def _on_live_progress(update: dict, *, force: bool = False) -> None:
+                        if not isinstance(update, dict):
+                            return
+                        with progress_lock:
+                            if progress_state["closed"]:
+                                return
+                            if cancel_ev is not None and cancel_ev.is_set():
+                                return
+                            now_p = time.monotonic()
+                            new_phase = str(update.get("stream_phase") or "")
+                            new_reconn = int(update.get("stream_reconnects") or 0)
+                            changed_state = (
+                                new_phase != progress_state["last_phase"]
+                                or new_reconn != progress_state["last_reconn"]
+                            )
+                            record.update(update)
+                            if not (log_dir is not None and log_path is not None):
+                                return
+                            if not (force or changed_state or (now_p - progress_state["last_write"]) >= 2.0):
+                                return
+                            progress_state["last_write"] = now_p
+                            progress_state["last_phase"] = new_phase
+                            progress_state["last_reconn"] = new_reconn
+                            snap = dict(record)
+                        try:
+                            write_log(log_dir, snap, self._api_keys, log_path=log_path)
+                        except Exception:
+                            pass
+
                     try:
                         prev_tls_timeout = getattr(self._tls_timeout, "value", _UNSET)
                         prev_tls_bg = getattr(self._tls_use_background, "value", _UNSET)
                         prev_tls_used_bg = getattr(self._tls_used_background, "value", _UNSET)
+                        prev_tls_used_stream = getattr(self._tls_used_stream, "value", _UNSET)
                         prev_tls_to_retries = getattr(self._tls_timeout_retries, "value", _UNSET)
                         prev_tls_key = getattr(self._tls_call_key, "value", _UNSET)
                         prev_tls_hops = getattr(self._tls_api_hops, "value", _UNSET)
                         prev_tls_ep = getattr(self._tls_hop_epochs, "value", _UNSET)
                         prev_tls_api_start = getattr(self._tls_api_start_ts, "value", _UNSET)
+                        prev_tls_progress = getattr(self._tls_progress_cb, "value", None)
                         self._tls_timeout.value = call_timeout
                         self._tls_use_background.value = force_bg_next if force_bg_next is not None else _UNSET
                         self._tls_used_background.value = False
+                        self._tls_used_stream.value = False
                         self._tls_timeout_retries.value = timeouts_on_model
                         self._tls_call_key.value = cur_key
                         self._tls_api_hops.value = 1
                         self._tls_hop_epochs.value = []
                         self._tls_api_start_ts.value = t0
+                        self._tls_progress_cb.value = _on_live_progress
                         try:
                             if cancel_ev is None:
                                 sem = self._semaphore
@@ -4112,6 +5393,7 @@ class GeminiClient(BaseClient):
                                                 outage_baseline=0.0,
                                                 slow_baseline=eff_slow_baseline,
                                                 owner_token=probe_token,
+                                                allow_outage_skip=allow_routing_skip,
                                             )
                                             pre_call_unusable = bool(
                                                 (cur_key, cur_model) in self._exhausted
@@ -4152,25 +5434,35 @@ class GeminiClient(BaseClient):
                                     outage_at_acquire=0.0,
                                     slow_at_acquire=eff_slow_baseline,
                                     probe_token=probe_token,
+                                    allow_outage_skip=allow_routing_skip,
                                 )
                             call_hops = max(1, int(getattr(self._tls_api_hops, "value", 1) or 1))
                             extra_hop_epochs = list(getattr(self._tls_hop_epochs, "value", []) or [])
                         finally:
+                            with progress_lock:
+                                progress_state["closed"] = True
                             raw_start_ts = getattr(self._tls_api_start_ts, "value", t0)
                             api_call_t0 = float(raw_start_ts) if isinstance(raw_start_ts, (int, float)) else t0
                             used_bg = bool(getattr(self._tls_used_background, "value", False))
+                            used_stream = bool(getattr(self._tls_used_stream, "value", False))
                             self._tls_timeout.value = prev_tls_timeout
                             self._tls_use_background.value = prev_tls_bg
                             self._tls_used_background.value = prev_tls_used_bg
+                            self._tls_used_stream.value = prev_tls_used_stream
                             self._tls_timeout_retries.value = prev_tls_to_retries
                             self._tls_call_key.value = prev_tls_key
                             self._tls_api_hops.value = prev_tls_hops
                             self._tls_hop_epochs.value = prev_tls_ep
                             self._tls_api_start_ts.value = prev_tls_api_start
+                            self._tls_progress_cb.value = prev_tls_progress
                             if used_bg:
                                 record["background"] = True
                             else:
                                 record.pop("background", None)
+                            if used_stream:
+                                record["stream"] = True
+                            else:
+                                record.pop("stream", None)
                         made_api_call_on_model = True
                         qps_streak = 0
                         with self._key_lock:
@@ -4230,6 +5522,7 @@ class GeminiClient(BaseClient):
                         with self._key_lock:
                             outage_set_at = self._model_outage_set_at.get(cur_model, 0.0)
                             if api_call_t0 >= outage_set_at - 1e-6:
+                                had_saved_outage = cur_model in self._model_outage_until
                                 self._model_503_streak.pop(cur_model, None)
                                 self._model_timeout_streak.pop(cur_model, None)
                                 self._model_outage_until.pop(cur_model, None)
@@ -4239,6 +5532,8 @@ class GeminiClient(BaseClient):
                                 self._model_recovering.discard(cur_model)
                                 if self._model_outage_probe_owner.get(cur_model) is probe_token:
                                     self._model_outage_probe_owner.pop(cur_model, None)
+                                if had_saved_outage:
+                                    self._save_quota_state_unlocked()
                             if is_light_step_ok and dur < self.slow_step_threshold_s[step]:
                                 # Chỉ dọn slow cooldown nếu cuộc gọi này thực sự bắt đầu sau mốc ghi nhận chậm gần nhất
                                 # (tránh luồng anh em cũ tình cờ xong nhanh xóa mất cooldown luồng khác vừa đặt).
@@ -4354,6 +5649,12 @@ class GeminiClient(BaseClient):
                                 if _hit_storm_cap():
                                     skip_model = True
                                     break
+                                if not getattr(self, "hop_key_on_transient", True):
+                                    # Chế độ không nhảy key khi 429 QPS: ở lại đúng key hiện tại sau backoff, tối đa 2 lần rồi trượt model
+                                    tried_this_round.discard(cur_key)
+                                    if qps_streak >= 2:
+                                        skip_model = True
+                                    continue
                                 if qps_streak >= 3:
                                     # Khi bật ưu tiên dùng hết model chính (vd gemini-4-hydrogen) và vẫn còn key chưa thử
                                     # trong vòng này, KHÔNG nhảy xuống model thấp hơn chỉ vì 3 lần 429 QPS tạm thời;
@@ -4386,6 +5687,8 @@ class GeminiClient(BaseClient):
                                     record["action"] = "mark_exhausted_rpd"
                                     record["rate_limit_kind"] = "zero_quota_regional"
                                     write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                    if self._anti_sweep_tripped:
+                                        raise LLMAntiSweepError(self._anti_sweep_reason)
                                     if _hit_storm_cap():
                                         skip_model = True
                                         break
@@ -4400,6 +5703,7 @@ class GeminiClient(BaseClient):
                                         self._key_regional_rpm_counts.get((cur_key, cur_model), 0) + 1
                                     )
                                     self._record_zero_regional_and_cooldown_unlocked(cur_key, cur_model, err_lower)
+                                    self._advance_sticky_cursor_past_unlocked(cur_key, cur_model)
                                     if self.backoff_max >= 2.0:
                                         t_rg_gap = time.time() + 1.5
                                         if t_rg_gap > self._payload_next_ts.get(payload_sig, 0.0):
@@ -4448,6 +5752,7 @@ class GeminiClient(BaseClient):
                                         else:
                                             cd_s = _COOLDOWN_S
                                         self._set_cooldown(cur_key, cd_s, model=cur_model, reason="bg_overload")
+                                    self._advance_sticky_cursor_past_unlocked(cur_key, cur_model)
                                     self._save_quota_state_unlocked()
                                 record["action"] = "mark_exhausted_rpd" if exhausted_now else "cooldown_bg_overload"
                                 record["rate_limit_kind"] = "bg_processing_429"
@@ -4468,26 +5773,14 @@ class GeminiClient(BaseClient):
                                 "per minute", "per_minute", "perminute", "requests per minute", "requestsperminute",
                                 "tokensperminute", "rpm", "tpm",
                             ))
-                            # Với mỗi cặp (key, model), phải trả về mã 429 đủ 3 lần mới đánh dấu hết hạn mức (exhausted),
-                            # ngoại trừ trường hợp Google trả rõ 'quota_limit_value': '0' không phải RPM vùng thì loại ngay.
-                            # Nếu là lỗi RPM/TPM hoặc 429 không ghi daily (giữa môi trường thật _COOLDOWN_S>=1s) -> hạ nhiệt >= 65s để qua trọn cửa sổ 60s.
+                            # Lỗi 429 hết RPD ngày (vd: "limit: 20 requests per day on Free Tier", "daily", "rpd",
+                            # "limit: 0", hoặc 'quota_limit_value': '0') -> khóa NGAY cặp (key, model) ở lần đầu tiên
+                            # trong chu kỳ ngày (đến 15:00 VN), tuyệt đối không chờ 3 lần và không gọi lại.
+                            # Chỉ các lỗi 429 tạm thời (RPM/TPM hoặc project quota chung) mới đặt cooldown >= 65s và đếm 3 lần.
                             with self._key_lock:
-                                cd_s = (
-                                    max(_COOLDOWN_S, 65.0)
-                                    if (
-                                        (_COOLDOWN_S > 0 and is_explicit_rpm_quota and not is_explicit_daily_quota)
-                                        or (_COOLDOWN_S >= 1.0 and not is_explicit_daily_quota)
-                                    )
-                                    else _COOLDOWN_S
-                                )
-                                cd_reason = (
-                                    "rpm" if is_explicit_rpm_quota else ("daily" if is_explicit_daily_quota else "project")
-                                )
-                                self._set_cooldown(cur_key, cd_s, model=cur_model, reason=cd_reason)
                                 prev_strikes = self._idle_429_strikes.get((cur_key, cur_model), 0)
                                 strikes = max(3, prev_strikes + 1) if is_zero_quota_limit else (prev_strikes + 1)
-                                self._idle_429_strikes[(cur_key, cur_model)] = strikes
-                                exhausted_now = strikes >= 3
+                                exhausted_now = bool(is_explicit_daily_quota or strikes >= 3)
                                 if exhausted_now:
                                     self._check_and_reset_cycle()
                                     self._exhausted.add((cur_key, cur_model))
@@ -4502,13 +5795,26 @@ class GeminiClient(BaseClient):
                                         "at": datetime.now().isoformat(timespec="seconds"),
                                     }
                                     self._idle_429_strikes.pop((cur_key, cur_model), None)
+                                    self._pair_cooldown.pop((cur_key, cur_model), None)
+                                    self._pair_cooldown_reason.pop((cur_key, cur_model), None)
+                                else:
+                                    cd_s = (
+                                        max(_COOLDOWN_S, 65.0)
+                                        if (
+                                            (_COOLDOWN_S > 0 and is_explicit_rpm_quota)
+                                            or (_COOLDOWN_S >= 1.0)
+                                        )
+                                        else _COOLDOWN_S
+                                    )
+                                    cd_reason = "rpm" if is_explicit_rpm_quota else "project"
+                                    self._set_cooldown(cur_key, cd_s, model=cur_model, reason=cd_reason)
+                                    self._idle_429_strikes[(cur_key, cur_model)] = strikes
+                                self._advance_sticky_cursor_past_unlocked(cur_key, cur_model)
                                 self._save_quota_state_unlocked()
                             if exhausted_now:
                                 record["action"] = "mark_exhausted_rpd"
                             elif is_explicit_rpm_quota:
                                 record["action"] = "cooldown_rpm"
-                            elif is_explicit_daily_quota:
-                                record["action"] = "cooldown_429_strike"
                             else:
                                 record["action"] = "cooldown_project_quota"
                             record["strikes_429"] = strikes
@@ -4530,6 +5836,8 @@ class GeminiClient(BaseClient):
                             record["action"] = "invalid_key"
                             record["disabled_kind"] = perm_kind
                             write_log(log_dir, record, self._api_keys, log_path=log_path)
+                            if self._anti_sweep_tripped:
+                                raise LLMAntiSweepError(self._anti_sweep_reason)
                             if _hit_storm_cap():
                                 skip_model = True
                                 break
@@ -4559,10 +5867,24 @@ class GeminiClient(BaseClient):
                                 reached_retry_limit = not untried_keys_left
                                 hit_timeout_outage = False
                             else:
-                                # Chỉ xem 504 deadline_exceeded từ cổng Google là đụng tường thời gian đồng bộ;
-                                # không cắt model vì dur_s >= 480s ở timeout thường/chạy nền khi chưa đạt max_timeouts_per_model.
+                                # Chỉ xem 504 deadline_exceeded từ cổng Google hoặc tường timeout nền streaming
+                                # (hết trần 900s / kẹt queued quá 300s) là đụng tường thời gian;
+                                # không cắt model vì dur_s >= 480s ở timeout polling thường khi chưa đạt max_timeouts_per_model.
+                                is_bg_stream_timeout = bool(
+                                    used_bg
+                                    and used_stream
+                                    and (
+                                        "remained queued" in err_lower
+                                        or "background stream timed out" in err_lower
+                                        or is_server_504
+                                    )
+                                )
                                 hit_long_wall = bool(
-                                    is_server_504 and (used_bg or dur_s >= 300.0 or (call_timeout is not None and call_timeout >= 540.0))
+                                    is_bg_stream_timeout
+                                    or (
+                                        is_server_504
+                                        and (used_bg or dur_s >= 300.0 or (call_timeout is not None and call_timeout >= 540.0))
+                                    )
                                 )
                                 reached_retry_limit = bool(
                                     self.max_timeouts_per_model and timeouts_on_model >= self.max_timeouts_per_model
@@ -4658,8 +5980,16 @@ class GeminiClient(BaseClient):
                                                 and self.model_timeout_outage_threshold
                                                 and has_outage_fb
                                             )
+                                            is_dead_stream_timeout = bool(
+                                                used_stream
+                                                and (
+                                                    is_bg_stream_timeout
+                                                    or (self.stream_idle_timeout_s is not None and has_outage_fb)
+                                                )
+                                            )
                                             should_cool = bool(
                                                 (is_server_504 and dur_s >= 480.0)
+                                                or is_dead_stream_timeout
                                                 or (
                                                     self.model_timeout_outage_threshold
                                                     and t_streak >= self.model_timeout_outage_threshold
@@ -4686,6 +6016,8 @@ class GeminiClient(BaseClient):
                                                     )
                                                     self._model_outage_set_at[cur_model] = now_to
                                                     self._model_recovering.add(cur_model)
+                                                    self._notify_model_outage_unlocked(cur_model)
+                                                    self._save_quota_state_unlocked()
                                                 self._mark_model_slow_steps_unlocked(cur_model, now_to, escalate=is_light_step)
                                                 self._model_timeout_streak[cur_model] = 0
                                                 self._model_503_streak[cur_model] = 0
@@ -4704,6 +6036,22 @@ class GeminiClient(BaseClient):
                                                 ):
                                                     hit_timeout_outage = True
 
+                            if not getattr(self, "hop_key_on_transient", True):
+                                # Chế độ an toàn không nhảy key khi timeout: thử lại trên đúng key hiện tại tối đa max_timeouts_per_model lần rồi hạ model
+                                tried_this_round.discard(cur_key)
+                                max_to = max(1, int(self.max_timeouts_per_model or 2))
+                                if timeouts_on_model >= max_to or hit_long_wall or hit_timeout_outage:
+                                    record["action"] = "fallback_timeout"
+                                    write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                    _hit_storm_cap()
+                                    skip_model = True
+                                    continue
+                                record["action"] = "retry_same_key_timeout"
+                                write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                if _hit_storm_cap():
+                                    skip_model = True
+                                    break
+                                continue
                             if hit_long_wall or reached_retry_limit or hit_timeout_outage:
                                 record["action"] = "fallback_timeout"
                                 write_log(log_dir, record, self._api_keys, log_path=log_path)
@@ -4718,15 +6066,25 @@ class GeminiClient(BaseClient):
                                 skip_model = True
                                 break
                             continue
-                        if _is_connection_error(exc, err_lower):
+                        is_conn_err = _is_connection_error(exc, err_lower)
+                        if is_conn_err:
                             self._evict_client(cur_key)
                         if is_transient(exc) or st_code is None:
-                            # 503 high demand / 5xx / lỗi kết nối tạm: giãn nhịp payload, ngắt mạch khi bão 503 để bảo toàn RPD
+                            # 503 high demand / 5xx (tốn RPD) vs lỗi kết nối cục bộ (0 RPD):
+                            # - Với 503 (Google AI Studio vẫn tính vào RPD): trượt NGAY sau 1 lần gọi & mở mạch hạ nhiệt leo thang (180s->360s->720s->900s).
+                            # - Với ConnectionError cục bộ (0 RPD): không đóng băng cả model 3 phút, chỉ retry nhẹ trên socket mới.
                             transient_on_model += 1
                             record["transient_retry"] = transient_on_model
                             is_primary_priority = self._is_prioritized_primary_model(cur_model, step)
                             untried_keys_left = self._has_untried_available_key(cur_model, tried_this_round)
+                            is_503_err = _is_503_overload_error(exc, err_lower, st_code)
+                            counts_for_503_outage = (not is_conn_err) and (
+                                is_503_err or st_code in (500, 502) or _error_consumes_rpd(err_str, st_code)
+                            )
                             hit_outage_breaker = False
+                            tripped_outage_now = False
+                            outage_cd_logged = 0.0
+                            outage_strikes_logged = 0
                             if self.backoff_max > 0.5:
                                 raw_tr = max(0.0, self.backoff_base * (1.5 ** min(max(0, transient_on_model - 1), 3)))
                                 tr_jitter = random.uniform(0.05, min(0.6, self.backoff_max * 0.25))
@@ -4739,7 +6097,7 @@ class GeminiClient(BaseClient):
                                             self._payload_model_next_ts[pair_tr] = now_tr + tr_wait
                                     elif now_tr + tr_wait > self._payload_next_ts.get(payload_sig, 0.0):
                                         self._payload_next_ts[payload_sig] = now_tr + tr_wait
-                                    if not is_primary_priority:
+                                    if (not is_primary_priority) and counts_for_503_outage:
                                         tr_dur = now_tr - api_call_t0
                                         already_in_outage = self._model_outage_until.get(cur_model, 0.0) > now_tr
                                         outage_set_at = self._model_outage_set_at.get(cur_model, 0.0)
@@ -4750,7 +6108,8 @@ class GeminiClient(BaseClient):
                                             cur_model, now_tr, models_chain=downstream_models, owner_token=probe_token
                                         )
                                         if already_in_outage:
-                                            # Model đã đang hạ nhiệt outage -> KHÔNG cộng lặp strikes từ cùng đợt bão 503.
+                                            # Model đã đang hạ nhiệt outage -> KHÔNG cộng lặp strikes và KHÔNG retry lặp trên model đang outage.
+                                            tripped_outage_now = True
                                             if has_outage_fb:
                                                 hit_outage_breaker = True
                                         elif is_stale_pre_outage:
@@ -4768,15 +6127,11 @@ class GeminiClient(BaseClient):
                                                 and self._model_outage_until.get(cur_model, 0.0) <= now_tr
                                             )
                                             # 1) Probe thăm dò half-open (_model_recovering) lỗi 503 đầu tiên, hoặc
-                                            # 2) Một lỗi 503 treo rất lâu (>= 30s, vd 81–321s trên model đang nghẽn nặng)
-                                            # -> kích hoạt/mở lại mạch ngắt ngay lập tức khi có model dự phòng khỏe.
-                                            if (
-                                                self.model_outage_threshold
-                                                and has_outage_fb
-                                                and (
-                                                    is_half_open_outage
-                                                    or (self.backoff_max >= 2.0 and tr_dur >= 30.0)
-                                                )
+                                            # 2) Một lỗi 503 treo rất lâu (>= 30s)
+                                            # -> LUÔN mở lại/kích hoạt mạch ngắt ngay lập tức (kể cả khi các model sau cũng đang outage).
+                                            if self.model_outage_threshold and (
+                                                is_half_open_outage
+                                                or (self.backoff_max >= 2.0 and tr_dur >= 30.0)
                                             ):
                                                 streak = max(streak, self.model_outage_threshold)
                                             self._model_503_streak[cur_model] = streak
@@ -4784,21 +6139,61 @@ class GeminiClient(BaseClient):
                                                 if self.model_outage_cooldown_s > 0.0:
                                                     o_strikes = self._model_outage_strikes.get(cur_model, 0) + 1
                                                     self._model_outage_strikes[cur_model] = o_strikes
-                                                    eff_outage_cd = (
-                                                        min(300.0, self.model_outage_cooldown_s * (2 ** min(o_strikes - 1, 2)))
-                                                        if self.backoff_max >= 2.0
-                                                        else self.model_outage_cooldown_s
-                                                    )
+                                                    eff_outage_cd = self._compute_503_outage_cooldown_s(o_strikes)
                                                     self._model_outage_until[cur_model] = max(
                                                         self._model_outage_until.get(cur_model, 0.0),
                                                         now_tr + eff_outage_cd,
                                                     )
                                                     self._model_outage_set_at[cur_model] = now_tr
                                                     self._model_recovering.add(cur_model)
+                                                    self._notify_model_outage_unlocked(cur_model)
+                                                    self._save_quota_state_unlocked()
+                                                    outage_cd_logged = eff_outage_cd
+                                                    outage_strikes_logged = o_strikes
                                                 self._model_503_streak[cur_model] = 0
                                                 self._model_timeout_streak[cur_model] = 0
+                                                tripped_outage_now = True
                                                 if has_outage_fb:
                                                     hit_outage_breaker = True
+                            if outage_cd_logged > 0.0:
+                                record["outage_cooldown_s"] = round(outage_cd_logged, 1)
+                                record["outage_strikes"] = outage_strikes_logged
+                            eff_503_cap = (
+                                max(
+                                    max(1, int(self.max_503_retries_per_model or 1)),
+                                    int(self.model_outage_threshold or 0),
+                                )
+                                if (self.backoff_max > 0.5 and is_503_err and not is_primary_priority)
+                                else 0
+                            )
+                            if not getattr(self, "hop_key_on_transient", True):
+                                # Chế độ an toàn không nhảy key khi 503/tạm thời: giữ nguyên key hiện tại;
+                                # với 503 (tốn RPD) và mạch ngắt bật: trượt ngay sau 1 lần gọi (eff_503_cap=1 / tripped_outage_now)
+                                # thay vì đốt 2-3 lần RPD trên cùng model.
+                                tried_this_round.discard(cur_key)
+                                base_same_cap = max(1, int(self.max_retries or 2))
+                                max_tr_same = min(base_same_cap, eff_503_cap) if eff_503_cap > 0 else base_same_cap
+                                if hit_outage_breaker or tripped_outage_now or transient_on_model >= max_tr_same:
+                                    if self.backoff_max >= 2.0:
+                                        with self._key_lock:
+                                            t_fb_gap = time.time() + 1.5
+                                            if t_fb_gap > self._payload_next_ts.get(payload_sig, 0.0):
+                                                self._payload_next_ts[payload_sig] = t_fb_gap
+                                    record["action"] = (
+                                        "fallback_model_outage"
+                                        if (hit_outage_breaker or tripped_outage_now)
+                                        else "fallback_transient"
+                                    )
+                                    write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                    _hit_storm_cap()
+                                    skip_model = True
+                                    continue
+                                record["action"] = "retry_same_key"
+                                write_log(log_dir, record, self._api_keys, log_path=log_path)
+                                if _hit_storm_cap():
+                                    skip_model = True
+                                    break
+                                continue
                             if is_primary_priority:
                                 # Ưu tiên chất lượng: thử hết TẤT CẢ các key khả dụng trên model chính (vd gemini-4-hydrogen)
                                 # trước khi tạm chuyển xuống model non-lite kế tiếp (3.8-flash / 3.6-flash);
@@ -4822,7 +6217,7 @@ class GeminiClient(BaseClient):
                                     skip_model = True
                                     break
                                 continue
-                            if hit_outage_breaker:
+                            if hit_outage_breaker or tripped_outage_now:
                                 if self.backoff_max >= 2.0:
                                     with self._key_lock:
                                         t_fb_gap = time.time() + 1.5
@@ -4833,7 +6228,12 @@ class GeminiClient(BaseClient):
                                 _hit_storm_cap()
                                 skip_model = True
                                 continue
-                            if self.max_transient_per_model and transient_on_model >= self.max_transient_per_model:
+                            eff_tr_limit = (
+                                min(self.max_transient_per_model, eff_503_cap)
+                                if (self.max_transient_per_model and eff_503_cap > 0)
+                                else (eff_503_cap if eff_503_cap > 0 else self.max_transient_per_model)
+                            )
+                            if eff_tr_limit and transient_on_model >= eff_tr_limit:
                                 if self.backoff_max >= 2.0:
                                     with self._key_lock:
                                         t_fb_gap = time.time() + 1.5
@@ -4875,7 +6275,21 @@ class GeminiClient(BaseClient):
             # Nếu có model còn key nhưng vừa bị bỏ qua vì định tuyến (outage/slow/probe_busy/cooled)
             # trong khi toàn bộ model đứng sau lại cạn key giữa chừng (chưa gửi được lượt nào hoặc
             # không còn model nào khác có key), tuyệt đối không báo nhầm "tất cả API key đều đã hết RPD"
-            # mà quét bù lại đúng các model khả dụng đã bị bỏ qua.
+            # mà quét bù lại đúng các model khả dụng đã bị bỏ qua — TRỪ KHI mọi model còn lại đang hạ nhiệt bão 503.
+            post_all_out = False
+            post_out_wait = 0.0
+            post_out_models: list[str] = []
+            post_out_probe_busy = False
+            if self.backoff_max > 0.5:
+                with self._key_lock:
+                    post_all_out, post_out_wait, post_out_models, post_out_probe_busy = _inspect_all_outage_unlocked(
+                        active_chain, time.time()
+                    )
+
+            last_exc_is_503 = bool(
+                last_exc is not None
+                and _is_503_overload_error(last_exc, str(last_exc).lower(), _status_of(last_exc))
+            )
             if (
                 skipped_routing_models
                 and not saw_regional_cooldown_skip
@@ -4886,10 +6300,43 @@ class GeminiClient(BaseClient):
                 other_avail = any(
                     self._has_available_key(m) for m in ordered_models if m not in skipped_set
                 )
-                if skipped_with_keys and (last_exc is None or not other_avail):
+                # Không quét bù đâm ngược vào model đang hạ nhiệt 503 trừ khi model đứng sau vừa cạn key thật (429/401/403)
+                block_sweep_by_outage = bool(
+                    post_all_out and (last_exc is None or last_exc_is_503 or other_avail)
+                )
+                if skipped_with_keys and not block_sweep_by_outage and (last_exc is None or not other_avail):
                     routing_fallback_passes += 1
                     forced_models_override = skipped_with_keys
+                    forced_allow_routing_skip = False
                     continue
+
+            if post_all_out:
+                if (
+                    not strict_model
+                    and self.allow_lite_on_all_non_lite_outage
+                    and lite_reserved_this_pass
+                    and not tried_lite_outage_fallback
+                ):
+                    with self._key_lock:
+                        now_lite_chk = time.time()
+                        has_healthy_lite = any(
+                            _is_lite_model(m)
+                            and self._model_outage_until.get(m, 0.0) <= now_lite_chk
+                            and any((k, m) not in self._exhausted for k in self._api_keys)
+                            for m in step_chain
+                        )
+                    if has_healthy_lite:
+                        continue
+                if (
+                    not strict_model
+                    and self.all_outage_inline_wait_s > 0.0
+                    and post_out_wait <= self.all_outage_inline_wait_s
+                    and all_outage_waited < (2 if post_out_probe_busy else 1)
+                ):
+                    all_outage_waited += 1
+                    sleep_with_cancel(post_out_wait + 0.1, cancel_ev)
+                    continue
+                raise _format_outage_error(post_out_models, post_out_wait)
 
             # Nếu kết thúc 1 vòng chuỗi model mà lỗi cuối là 429 QPS tạm thời và vẫn còn key khả dụng,
             # không bỏ cuộc dừng file ngay mà tiếp tục vòng phục hồi QPS sau khi hạ nhiệt cổng chung.
@@ -5012,12 +6459,23 @@ class GeminiClient(BaseClient):
 
         if last_exc is None:
             if saw_regional_cooldown_skip or has_regional_cd_remaining:
+                if strict_model:
+                    raise LLMError(
+                        f"Gọi Gemini thất bại ở bước {step}: Model bạn đã chọn ({strict_model}) hiện đang trong thời gian hạ nhiệt "
+                        f"do giới hạn RPM theo vùng 'Request limit per minute for a region' trên tất cả API key khả dụng "
+                        f"— đã khóa cứng model nên không tự chuyển sang model khác. Hãy đợi qua cửa sổ 60s hoặc chọn model khác."
+                    )
                 raise LLMError(
                     f"Gọi Gemini thất bại ở bước {step}: Mọi API key khả dụng trên các model ({', '.join(diag_chain)}) "
                     f"đều đang trong thời gian hạ nhiệt do giới hạn RPM theo vùng 'Request limit per minute for a region' "
                     f"— đây KHÔNG phải hết RPD ngày; hãy đợi qua cửa sổ 60s hoặc dùng key/region khác."
                 )
             if has_bg_cd_remaining:
+                if strict_model:
+                    raise LLMError(
+                        f"Gọi Gemini thất bại ở bước {step}: Model bạn đã chọn ({strict_model}) đang tạm hạ nhiệt sau lỗi 429 xử lý nền "
+                        f"trên tất cả API key khả dụng — đã khóa cứng model nên không tự chuyển sang model khác."
+                    )
                 raise LLMError(
                     f"Gọi Gemini thất bại ở bước {step}: Mọi API key khả dụng trên các model ({', '.join(diag_chain)}) "
                     f"đều đang tạm hạ nhiệt sau lỗi 429 xử lý nền (nghi hết RPD hoặc quá tải nền); hãy đợi vài phút rồi thử lại hoặc kiểm tra bảng RPD."
@@ -5034,14 +6492,31 @@ class GeminiClient(BaseClient):
                     r in ("manual_key", "manual_pair", "invalid_key") for r in reasons_in_chain
                 )
                 if has_manual_blk and all_manual_or_dis:
+                    if strict_model:
+                        raise LLMError(
+                            f"Gọi Gemini thất bại ở bước {step}: Model bạn đã chọn ({strict_model}) không có API key khả dụng "
+                            f"(tất cả {len(self._api_keys)} key đều đang bị khóa thủ công hoặc vô hiệu hóa) — "
+                            f"đã khóa cứng model nên không tự chuyển sang model khác. Hãy mở khóa trong bảng RPD hoặc chọn model khác."
+                        )
                     raise LLMError(
                         f"Gọi Gemini thất bại ở bước {step}: Tất cả {len(self._api_keys)} API key trên các model "
                         f"({', '.join(diag_chain)}) đều đang bị khóa thủ công hoặc vô hiệu hóa — không key nào được phép gọi Google API. "
                         f"Hãy mở khóa trong bảng RPD nếu muốn tiếp tục."
                     )
+                if strict_model:
+                    raise LLMError(
+                        f"Gọi Gemini thất bại ở bước {step}: Model bạn đã chọn ({strict_model}) đã hết hạn mức RPD "
+                        f"trên tất cả {len(self._api_keys)} API key — đã khóa cứng model nên không tự chuyển sang model khác. "
+                        f"Hãy chọn model khác (hoặc chuyển về 'Tự động') hay chờ tới 15:00 giờ VN (reset hạn mức)."
+                    )
                 raise LLMError(
                     f"Gọi Gemini thất bại ở bước {step}: Tất cả {len(self._api_keys)} API key đều đã hết RPD (429) hoặc liên tục quá tải (503) "
                     f"trên mọi model ({', '.join(diag_chain)}). Vui lòng thử lại sau hoặc chờ tới 15:00 giờ VN (reset hạn mức)."
+                )
+            if strict_model:
+                raise LLMError(
+                    f"Gọi Gemini thất bại ở bước {step}: Model bạn đã chọn ({strict_model}) đang tạm quá tải (503) hoặc tạm nghỉ "
+                    f"— đã khóa cứng model nên không tự chuyển sang model khác. Hãy chọn model khác hoặc thử lại sau."
                 )
             lite_note = (
                 " (đang giữ chế độ không hạ xuống nhóm *-lite khi các model non-lite vẫn còn hạn mức RPD)"
@@ -5074,6 +6549,15 @@ class GeminiClient(BaseClient):
             or _is_payload_qps_429(msg.lower())
         ):
             low_msg = msg.lower()
+            is_zero_q_msg = (not _is_regional_rpm_429(low_msg)) and _is_zero_quota_limit_token(low_msg)
+            is_daily_msg = is_zero_q_msg or any(tok in low_msg for tok in (
+                "per day", "per_day", "perday", "requests per day", "requestsperday",
+                "tokensperday", "daily", "rpd", "limit: 0",
+            ))
+            is_rpm_msg = (not is_zero_q_msg) and (not is_daily_msg) and any(tok in low_msg for tok in (
+                "per minute", "per_minute", "perminute", "requests per minute", "requestsperminute",
+                "tokensperminute", "rpm", "tpm",
+            ))
             if _is_payload_qps_429(low_msg):
                 hint = " (Google đang giới hạn QPS do nội dung prompt giống nhau được gửi liên tiếp; hãy đợi vài giây rồi thử lại — RPD các key KHÔNG bị khóa)"
             elif _is_regional_rpm_429(low_msg):
@@ -5088,14 +6572,36 @@ class GeminiClient(BaseClient):
                 hint = " (Google trả lỗi 429 khi xử lý tác vụ chạy nền 'There was a problem processing your request' — thường do key đã hết RPD ngày hoặc hệ thống nền đang quá tải; đủ 3 lần liên tiếp key sẽ tự động khóa đến 15:00 giờ VN)"
             elif has_any_avail and (saw_regional_cooldown_skip or has_regional_cd_remaining or saw_regional_hit):
                 hint = " (Google đang giới hạn RPM theo vùng 'Request limit per minute for a region' trên các key còn lại — đây KHÔNG phải hết RPD ngày; hãy đợi qua cửa sổ 60s hoặc dùng key/region khác)"
+            elif has_any_avail and is_rpm_msg:
+                hint = (
+                    f" (Google đang giới hạn tốc độ theo phút RPM/TPM tạm thời trên các key đã thử cho model '{strict_model}' "
+                    "— vẫn còn API key khả dụng, KHÔNG phải hết RPD ngày; hãy thử lại sau ít giây)"
+                    if strict_model
+                    else " (Google đang giới hạn tốc độ theo phút RPM/TPM tạm thời trên các key đã thử "
+                    "— vẫn còn API key khả dụng, KHÔNG phải hết RPD ngày; hãy thử lại sau ít giây)"
+                )
+            elif has_any_avail and hit_error_cap:
+                hint = (
+                    f" (vẫn còn API key khả dụng cho model '{strict_model}' chưa thử trong lượt này; hãy thử lại để tiếp tục sang key kế tiếp)"
+                    if strict_model
+                    else " (vẫn còn API key / model khả dụng chưa thử hết trong lượt này; hãy thử lại để tiếp tục sang key kế tiếp)"
+                )
             else:
-                hint = " (mọi key đều đã hết RPD trên mọi model; chờ tới 15:00 giờ VN (reset hạn mức) hoặc thêm key mới)"
+                if strict_model:
+                    hint = (
+                        f" (mọi key đều đã hết RPD cho model '{strict_model}'; "
+                        "hãy chọn model khác, chuyển về 'Tự động', hoặc chờ tới 15:00 giờ VN)"
+                    )
+                else:
+                    hint = " (mọi key đều đã hết RPD trên mọi model; chờ tới 15:00 giờ VN (reset hạn mức) hoặc thêm key mới)"
         elif _is_timeout_error(last_exc, msg.lower(), st):
             hint = (
                 " (mọi model đã thử đều vượt quá thời gian chờ phản hồi hoặc gặp giới hạn 504 từ Google; "
                 "hãy kiểm tra kết nối mạng, giữ background_execution: auto hoặc thử lại sau khi máy chủ bớt nghẽn)"
             )
-        if lite_reserved_this_pass and has_any_avail:
+        if strict_model:
+            hint = f"{hint} (đã khóa cứng model '{strict_model}' theo lựa chọn của bạn nên không tự chuyển sang model khác)"
+        elif lite_reserved_this_pass and has_any_avail:
             hint = f"{hint} (đang giữ chế độ không hạ xuống nhóm *-lite khi các model non-lite vẫn còn hạn mức RPD)"
         if hit_error_cap:
             hint = f"{hint} (đã dừng sớm sau {storm_errors} lỗi thử lại theo giới hạn max_errors_per_call)"

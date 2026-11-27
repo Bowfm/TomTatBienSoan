@@ -15,6 +15,7 @@ from .base import (
     LLMResult,
     check_not_cancelled,
     get_active_cancel_event,
+    get_active_model_override,
     write_log,
 )
 
@@ -32,12 +33,15 @@ class MockClient(BaseClient):
     def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
         cancel_ev = get_active_cancel_event()
         check_not_cancelled(cancel_ev)
+        override_model = get_active_model_override()
+        eff_model = override_model or "mock"
         t0 = time.time()
         record = {
             "step": step,
             "attempt": attempt,
             "net_try": 1,
-            "model": "mock",
+            "model": eff_model,
+            **({"model_override": override_model} if override_model else {}),
             "key_label": "Mock",
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "started_epoch": round(t0, 3),
@@ -82,7 +86,7 @@ class MockClient(BaseClient):
             parsed_ok=True,
         )
         write_log(log_dir, record, log_path=log_path)
-        return LLMResult(data=data, text=text, usage=usage, duration_s=time.time() - t0, model="mock")
+        return LLMResult(data=data, text=text, usage=usage, duration_s=time.time() - t0, model=eff_model)
 
     # --- từng bước ---
     @staticmethod
@@ -131,6 +135,11 @@ class MockClient(BaseClient):
                 picked = [d["units"][0]["id"]]
             sels.append({"doc": d["n"], "ids": sorted(picked)})
         return {"selections": sels, "note": "Giả lập: chọn các câu trọng tâm theo thứ tự gốc."}
+
+    def _mock_label_extract(self, ctx, attempt):
+        lb = self._mock_label(ctx, attempt)
+        ex = self._mock_extract(ctx, attempt)
+        return {**lb, **ex}
 
     def _mock_abstract(self, ctx, attempt):
         extract = ctx.get("extract", "")

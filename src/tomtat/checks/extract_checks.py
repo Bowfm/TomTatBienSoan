@@ -1,13 +1,46 @@
 """Kiểm tra cơ học bản trích chọn: nén, nguyên văn, đúng thứ tự, ROUGE-2."""
 from __future__ import annotations
 
+from collections import defaultdict
+import heapq
 import re
 
 from ..textutil import _no_split_after_dot, count_words, lines_of, norm, split_sentences
+from ..units import detect_doc_section_headings, find_extract_numbered_sequence_gaps
 from .core import ERROR, WARNING, CheckResult
 from .scoring import estimate_rouge2
 
 _SENT_END_RE = re.compile(r'[.!?…]+["”’\')\]]*$')
+_INLINE_SENT_END_RE = re.compile(r'[.!?…]+["”’\')\]]*(?=\s|$)')
+_EDGE_PUNCT = '.,;:!?…"\'“”‘’()[]{}<>«»-–—/\\|'
+_MIN_GLUED_PARTIAL_WORDS = 3
+_MAX_PARTIAL_STEPBACK = 4
+
+
+def _is_word_boundary_match(text: str, idx: int, end: int) -> bool:
+    """Kiểm tra đoạn `[idx:end]` trong `text` không cắt cụt giữa một từ (cả hai đầu)."""
+    if idx < 0 or end <= idx or end > len(text):
+        return False
+    left_ok = (idx == 0) or (not text[idx - 1].isalnum()) or (not text[idx].isalnum())
+    right_ok = (end == len(text)) or (not text[end].isalnum()) or (not text[end - 1].isalnum())
+    return left_ok and right_ok
+
+
+def _find_word_boundary_in_source(source: str, sub: str, start: int = 0) -> int:
+    """Tìm vị trí xuất hiện nguyên văn đúng ranh giới từ của `sub` trong `source` kể từ `start`."""
+    if not sub:
+        return -1
+    search_from = max(0, start)
+    sub_len = len(sub)
+    limit = len(source) - sub_len
+    while search_from <= limit:
+        idx = source.find(sub, search_from)
+        if idx < 0:
+            return -1
+        if _is_word_boundary_match(source, idx, idx + sub_len):
+            return idx
+        search_from = idx + 1
+    return -1
 
 
 def _is_valid_sentence_end_in_source(source: str, end: int, s: str) -> bool:
@@ -37,6 +70,391 @@ def _source_index(data: dict):
             parts.append(t)
             pos += len(t)
     return " ".join(parts), spans
+
+
+def _first_space_token(text: str, start: int = 0) -> str:
+    sp = text.find(" ", start)
+    return text[start:] if sp < 0 else text[start:sp]
+
+
+def _last_space_token(text: str, end: int) -> str:
+    sp = text.rfind(" ", 0, end)
+    return text[:end] if sp < 0 else text[sp + 1:end]
+
+
+class _UnitMatcherIndex:
+    """Chỉ mục đơn vị gốc dựng lười (chỉ tạo khi có đoạn dính câu/vế không khớp thẳng `_find_word_boundary_in_source`)."""
+
+    def __init__(self, source: str, spans: list[tuple[int, int, int, int]]) -> None:
+        self.source = source
+        self.entries: list[tuple[int, int, int, int, str, int]] = []
+        self.by_first_tok: dict[str, list[int]] = defaultdict(list)
+        self.by_last_tok: dict[str, list[int]] = defaultdict(list)
+        self._all_tok_index: dict[str, list[int]] | None = None
+
+        for a, b, dn, uid in spans:
+            if a >= b:
+                continue
+            u_text = source[a:b]
+            u_words = count_words(u_text)
+            idx = len(self.entries)
+            self.entries.append((a, b, dn, uid, u_text, u_words))
+            self.by_first_tok[_first_space_token(u_text)].append(idx)
+            self.by_last_tok[_last_space_token(u_text, len(u_text))].append(idx)
+
+    @property
+    def all_tok_index(self) -> dict[str, list[int]]:
+        if self._all_tok_index is None:
+            idx_map: dict[str, list[int]] = defaultdict(list)
+            for k, (_, _, _, _, u_text, _) in enumerate(self.entries):
+                seen_toks: set[str] = set()
+                for tok in u_text.split():
+                    clean = tok.strip(_EDGE_PUNCT)
+                    if clean and clean not in seen_toks:
+                        seen_toks.add(clean)
+                        idx_map[clean].append(k)
+            self._all_tok_index = idx_map
+        return self._all_tok_index
+
+    def _iter_transitions(
+        self,
+        s: str,
+        offset: int,
+        min_src_pos: int,
+        *,
+        enforce_order: bool,
+        allow_partial: bool,
+    ) -> list[tuple[int, str, str, int, int]]:
+        """Trả về các bước chuyển hợp lệ `(next_off, text, status, idx, end)` tại vị trí `offset`."""
+        n = len(s)
+        out: list[tuple[int, str, str, int, int]] = []
+        best_exact: dict[tuple[int, str], tuple[int, str, str, int, int]] = {}
+
+        def _record(next_off: int, p_text: str, status: str, idx: int, end: int) -> None:
+            key = (next_off, status)
+            prev = best_exact.get(key)
+            if prev is None or end < prev[4]:
+                best_exact[key] = (next_off, p_text, status, idx, end)
+
+        fw = _first_space_token(s, offset)
+        for k in self.by_first_tok.get(fw, ()):
+            a, b, _, _, u_text, _ = self.entries[k]
+            if enforce_order and a < min_src_pos:
+                continue
+            u_len = len(u_text)
+            end_off = offset + u_len
+            # 1. Khớp trọn đơn vị gốc (không giới hạn số từ tối thiểu — kể cả đề mục 1-2 từ)
+            if end_off <= n and s.startswith(u_text, offset) and (end_off == n or s[end_off] == " "):
+                next_off = n if end_off == n else end_off + 1
+                _record(next_off, u_text, "ok", a, b)
+                continue
+            # 2. Khớp tiền tố kết thúc tại dấu kết câu hợp lệ bên trong một đơn vị bị gộp (BUG-062)
+            for m in _INLINE_SENT_END_RE.finditer(u_text):
+                end_in_u = m.end()
+                if end_in_u >= u_len:
+                    continue
+                cand_end_off = offset + end_in_u
+                if cand_end_off > n:
+                    break
+                if cand_end_off < n and s[cand_end_off] != " ":
+                    continue
+                prefix = u_text[:end_in_u]
+                if s.startswith(prefix, offset) and _is_valid_sentence_end_in_source(
+                    self.source, a + end_in_u, prefix
+                ):
+                    next_off = n if cand_end_off == n else cand_end_off + 1
+                    _record(next_off, prefix, "ok", a, a + end_in_u)
+
+        # 3. Khớp trích đoạn phần ý chính trong 1 đơn vị (đầu/giữa/cuối hoặc nhiều vế cùng câu, >= 3 từ)
+        if allow_partial:
+            p1 = s.find(" ", offset)
+            if p1 > offset:
+                p2 = s.find(" ", p1 + 1)
+                if p2 > p1 + 1:
+                    p3 = s.find(" ", p2 + 1)
+                    t1 = s[offset:p1]
+                    t2 = s[p1 + 1:p2]
+                    t3 = s[p2 + 1:] if p3 < 0 else s[p2 + 1:p3]
+                    anchor = s[offset:] if p3 < 0 else s[offset:p3]
+                    anchor_len = len(anchor)
+                    tok_map = self.all_tok_index
+                    keys = [t.strip(_EDGE_PUNCT) for t in (t1, t2, t3)]
+                    keys = [k for k in keys if k]
+                    lists = [tok_map.get(k) for k in keys]
+                    if keys and all(lists):
+                        cand_ids = min(lists, key=len)  # type: ignore[arg-type]
+                        for k in cand_ids:
+                            a, b, _, _, u_text, _ = self.entries[k]
+                            if enforce_order and b <= min_src_pos:
+                                continue
+                            u_len = len(u_text)
+                            if u_len < anchor_len:
+                                continue
+                            search_from = 0
+                            while True:
+                                start_in_u = u_text.find(anchor, search_from)
+                                if start_in_u < 0:
+                                    break
+                                search_from = start_in_u + 1
+                                idx_src = a + start_in_u
+                                if enforce_order and idx_src < min_src_pos:
+                                    continue
+                                if not (
+                                    start_in_u == 0
+                                    or not u_text[start_in_u - 1].isalnum()
+                                    or not anchor[0].isalnum()
+                                ):
+                                    continue
+                                max_possible = min(n - offset, u_len - start_in_u)
+                                lcp = anchor_len
+                                while (
+                                    lcp < max_possible
+                                    and s[offset + lcp] == u_text[start_in_u + lcp]
+                                ):
+                                    lcp += 1
+                                valid_lens: list[int] = []
+                                cur_end = offset + anchor_len
+                                max_end = offset + lcp
+                                while True:
+                                    if cur_end <= max_end:
+                                        k_len = cur_end - offset
+                                        u_end = start_in_u + k_len
+                                        if (
+                                            u_end == u_len
+                                            or not u_text[u_end].isalnum()
+                                            or not s[cur_end - 1].isalnum()
+                                        ):
+                                            valid_lens.append(k_len)
+                                    if cur_end >= max_end:
+                                        break
+                                    nxt_sp = s.find(" ", cur_end + 1, max_end)
+                                    if nxt_sp < 0:
+                                        if max_end == n or s[max_end] == " ":
+                                            cur_end = max_end
+                                        else:
+                                            break
+                                    else:
+                                        cur_end = nxt_sp
+                                if not valid_lens:
+                                    continue
+                                chosen_lens = list(valid_lens[-_MAX_PARTIAL_STEPBACK:])
+                                rem_to_unit_end = u_len - start_in_u
+                                if rem_to_unit_end in valid_lens and rem_to_unit_end not in chosen_lens:
+                                    chosen_lens.append(rem_to_unit_end)
+                                for k_len in chosen_lens:
+                                    cand_end_off = offset + k_len
+                                    piece = s[offset:cand_end_off]
+                                    if count_words(piece) < _MIN_GLUED_PARTIAL_WORDS:
+                                        continue
+                                    end_src = idx_src + k_len
+                                    if idx_src == a and end_src == b:
+                                        status = "ok"
+                                    elif idx_src == a and _is_valid_sentence_end_in_source(
+                                        self.source, end_src, piece
+                                    ):
+                                        status = "ok"
+                                    elif idx_src > a and (
+                                        end_src == b
+                                        or _is_valid_sentence_end_in_source(self.source, end_src, piece)
+                                    ):
+                                        status = "lead_cut"
+                                    else:
+                                        status = "partial"
+                                    next_off = n if cand_end_off == n else cand_end_off + 1
+                                    _record(next_off, piece, status, idx_src, end_src)
+
+        out.extend(best_exact.values())
+        return out
+
+    def _dp_decompose(
+        self,
+        s: str,
+        start_pos: int,
+        *,
+        enforce_order: bool,
+        allow_partial: bool,
+    ) -> list[tuple[str, str, int, int]] | None:
+        """Quy hoạch động không đệ quy phân rã đoạn dính câu/vế thành dãy trích đoạn gốc nguyên văn."""
+        n = len(s)
+        if enforce_order:
+            best_key: dict[int, tuple[int, int]] = {0: (start_pos, 0)}
+        else:
+            best_key = {0: (0, 0)}
+        parent: dict[int, tuple[int, tuple[str, str, int, int]]] = {}
+        heap: list[int] = [0]
+        visited: set[int] = set()
+
+        while heap:
+            offset = heapq.heappop(heap)
+            if offset in visited:
+                continue
+            visited.add(offset)
+            if offset == n:
+                break
+            cur_k = best_key[offset]
+            min_src_pos = cur_k[0] if enforce_order else 0
+            cur_pen = cur_k[1] if enforce_order else cur_k[0]
+            cur_cnt = 0 if enforce_order else cur_k[1]
+
+            for next_off, p_text, status, idx, end in self._iter_transitions(
+                s,
+                offset,
+                min_src_pos,
+                enforce_order=enforce_order,
+                allow_partial=allow_partial,
+            ):
+                add_pen = 0 if status == "ok" else (1 if status == "lead_cut" else 2)
+                if enforce_order:
+                    cand_key = (end, cur_pen + add_pen)
+                else:
+                    cand_key = (cur_pen + add_pen, cur_cnt + 1)
+                prev_k = best_key.get(next_off)
+                if prev_k is None or cand_key < prev_k:
+                    best_key[next_off] = cand_key
+                    parent[next_off] = (offset, (p_text, status, idx, end))
+                    heapq.heappush(heap, next_off)
+
+        if n not in parent:
+            return None
+        pieces: list[tuple[str, str, int, int]] = []
+        cur = n
+        while cur > 0:
+            prev_off, piece = parent[cur]
+            pieces.append(piece)
+            cur = prev_off
+        pieces.reverse()
+        return pieces if len(pieces) >= 2 else None
+
+    def _find_piece_in_order(self, p_text: str, base_status: str, min_pos: int) -> tuple[int, int] | None:
+        """Tìm vị trí xuất hiện sớm nhất >= min_pos của một mảnh đã phân rã (dùng cho Pass sai thứ tự)."""
+        if base_status == "ok":
+            fw = _first_space_token(p_text)
+            best: tuple[int, int] | None = None
+            for k in self.by_first_tok.get(fw, ()):
+                a, b, _, _, u_text, _ = self.entries[k]
+                if a < min_pos:
+                    continue
+                if u_text == p_text:
+                    if best is None or b < best[1]:
+                        best = (a, b)
+                elif (
+                    len(p_text) < len(u_text)
+                    and u_text.startswith(p_text)
+                    and u_text[len(p_text)] == " "
+                    and _is_valid_sentence_end_in_source(self.source, a + len(p_text), p_text)
+                ):
+                    cand = (a, a + len(p_text))
+                    if best is None or cand[1] < best[1]:
+                        best = cand
+            return best
+        if base_status in ("lead_cut", "partial"):
+            search_from = min_pos
+            while True:
+                idx = _find_word_boundary_in_source(self.source, p_text, search_from)
+                if idx < 0:
+                    return None
+                end = idx + len(p_text)
+                for a, b, _, _, _, _ in self.entries:
+                    if a <= idx and end <= b:
+                        return (idx, end)
+                search_from = idx + 1
+        return None
+
+    def _strip_pinpoint_not_verbatim(
+        self, s: str, start_pos: int
+    ) -> list[tuple[str, str, int, int]] | None:
+        """Khi câu dính chắc chắn có phần sửa/sai nguyên văn, bóc các đơn vị nguyên văn trọn vẹn ở hai đầu
+        để chỉ đích danh đúng phần sai ở giữa thay vì báo chung cả đoạn dài."""
+        n = len(s)
+        left_pieces: list[tuple[str, str, int, int]] = []
+        left_off = 0
+        cur_pos = start_pos
+
+        while left_off < n:
+            fw = _first_space_token(s, left_off)
+            best_left: tuple[int, int, str, int, int] | None = None  # (len, -a, u_text, a, b)
+            for k in self.by_first_tok.get(fw, ()):
+                a, b, _, _, u_text, u_words = self.entries[k]
+                if u_words < 3 or a < cur_pos:
+                    continue
+                end_off = left_off + len(u_text)
+                if end_off <= n and s.startswith(u_text, left_off) and (
+                    end_off == n or s[end_off] == " "
+                ):
+                    cand = (len(u_text), -a, u_text, a, b)
+                    if best_left is None or cand > best_left:
+                        best_left = cand
+            if best_left is None:
+                break
+            u_len, _, u_text, a, b = best_left
+            left_pieces.append((u_text, "ok", a, b))
+            left_off = n if left_off + u_len == n else left_off + u_len + 1
+            cur_pos = b
+
+        right_pieces: list[tuple[str, str, int, int]] = []
+        right_end = n
+        max_src_end = len(self.source) + 1
+
+        while right_end > left_off:
+            lw = _last_space_token(s, right_end)
+            best_right: tuple[int, int, str, int, int] | None = None  # (len, a, u_text, a, b)
+            for k in self.by_last_tok.get(lw, ()):
+                a, b, _, _, u_text, u_words = self.entries[k]
+                if u_words < 3 or a < cur_pos or b > max_src_end:
+                    continue
+                start_off = right_end - len(u_text)
+                if start_off < left_off:
+                    continue
+                if s.startswith(u_text, start_off) and (
+                    start_off == left_off or s[start_off - 1] == " "
+                ):
+                    cand = (len(u_text), a, u_text, a, b)
+                    if best_right is None or cand > best_right:
+                        best_right = cand
+            if best_right is None:
+                break
+            u_len, _, u_text, a, b = best_right
+            right_pieces.append((u_text, "ok", a, b))
+            start_off = right_end - u_len
+            right_end = left_off if start_off == left_off else start_off - 1
+            max_src_end = a
+
+        mid = s[left_off:right_end].strip() if left_off < right_end else ""
+        if not mid or (not left_pieces and not right_pieces):
+            return None
+        right_pieces.reverse()
+        return left_pieces + [(mid, "not_verbatim", -1, -1)] + right_pieces
+
+    def decompose(self, s: str, pos: int) -> list[tuple[str, str, int, int]] | None:
+        """Phân rã chuỗi bị ghép dính nhiều đơn vị/vế ý chính thành các mảnh nguyên văn hoặc lỗi cụ thể."""
+        if not self.entries:
+            return None
+        # Pass 1: Đúng thứ tự, trọn đơn vị hoặc dừng tại dấu kết câu hợp lệ (nhanh nhất, chuẩn xác nhất)
+        pieces = self._dp_decompose(s, pos, enforce_order=True, allow_partial=False)
+        if pieces is not None:
+            return pieces
+        # Pass 2: Đúng thứ tự, cho phép trích lọc phần ý chính trong từng đơn vị (>= 3 từ, đúng ranh giới từ)
+        pieces = self._dp_decompose(s, pos, enforce_order=True, allow_partial=True)
+        if pieces is not None:
+            return pieces
+        # Pass 3: Nới thứ tự để bắt chính xác lỗi out_of_order khi đảo thứ tự các câu/vế dính liền
+        relaxed = self._dp_decompose(s, pos, enforce_order=False, allow_partial=True)
+        if relaxed is not None:
+            resolved: list[tuple[str, str, int, int]] = []
+            cur_pos = pos
+            has_ooo = False
+            for p_text, base_status, _, _ in relaxed:
+                found = self._find_piece_in_order(p_text, base_status, cur_pos)
+                if found is not None:
+                    resolved.append((p_text, base_status, found[0], found[1]))
+                    cur_pos = found[1]
+                else:
+                    resolved.append((p_text, "out_of_order", -1, -1))
+                    has_ooo = True
+            if has_ooo:
+                return resolved
+        # Pass 4: Chắc chắn có phần không nguyên văn -> bóc các đơn vị đúng ở hai đầu để chỉ đúng chỗ sai
+        return self._strip_pinpoint_not_verbatim(s, pos)
 
 
 def check_extract(data: dict, extract: str, cfg: dict, res: CheckResult) -> None:
@@ -80,36 +498,54 @@ def check_extract(data: dict, extract: str, cfg: dict, res: CheckResult) -> None
             "extract",
         )
 
-    # nguyên văn và đúng thứ tự
+    # nguyên văn và đúng thứ tự (hỗ trợ cả trọn câu lẫn trích lọc phần ý chính trong câu, đúng ranh giới từ)
     source, spans = _source_index(data)
     starts = {s for s, _, _, _ in spans}
     ends = {t for _, t, _, _ in spans}
+    unit_index: _UnitMatcherIndex | None = None
     pos = 0
-    not_verbatim, out_of_order, mid_cut = [], [], []
+    not_verbatim, out_of_order = [], []
     matched = set()
     for ln in lines_of(extract):
         for s in split_sentences(ln):
             s = norm(s)
-            idx = source.find(s, pos)
-            status = "ok"
+            idx = _find_word_boundary_in_source(source, s, pos)
             if idx >= 0:
                 end = idx + len(s)
                 pos = end
                 for (a, b, dn, uid) in spans:
                     if a < end and b > idx:
                         matched.add((dn, uid))
-                if end not in ends and not _is_valid_sentence_end_in_source(source, end, s):
-                    status = "cut"
-                    mid_cut.append(s)
-                elif idx not in starts:
+                at_valid_end = (end in ends) or _is_valid_sentence_end_in_source(source, end, s)
+                if (idx in starts) and at_valid_end:
+                    status = "ok"
+                elif (idx not in starts) and at_valid_end:
                     status = "lead_cut"
-            elif source.find(s) >= 0:
-                status = "out_of_order"
+                else:
+                    status = "partial"
+                res.extract_sentences.append({"text": s, "status": status})
+            elif _find_word_boundary_in_source(source, s, 0) >= 0:
                 out_of_order.append(s)
+                res.extract_sentences.append({"text": s, "status": "out_of_order"})
             else:
-                status = "not_verbatim"
-                not_verbatim.append(s)
-            res.extract_sentences.append({"text": s, "status": status})
+                if unit_index is None:
+                    unit_index = _UnitMatcherIndex(source, spans)
+                pieces = unit_index.decompose(s, pos)
+                if pieces:
+                    for p_text, p_status, p_idx, p_end in pieces:
+                        if p_status in ("ok", "lead_cut", "partial"):
+                            pos = p_end
+                            for (a, b, dn, uid) in spans:
+                                if a < p_end and b > p_idx:
+                                    matched.add((dn, uid))
+                        elif p_status == "out_of_order":
+                            out_of_order.append(p_text)
+                        else:
+                            not_verbatim.append(p_text)
+                        res.extract_sentences.append({"text": p_text, "status": p_status})
+                else:
+                    not_verbatim.append(s)
+                    res.extract_sentences.append({"text": s, "status": "not_verbatim"})
     for s in not_verbatim[:5]:
         res.add(
             ERROR,
@@ -126,15 +562,72 @@ def check_extract(data: dict, extract: str, cfg: dict, res: CheckResult) -> None
         )
     if len(not_verbatim) > 5 or len(out_of_order) > 5:
         res.add(ERROR, "more", "... còn nhiều câu khác cùng lỗi.", "extract")
-    for s in mid_cut[:3]:
+    res.matched_units = [{"doc": dn, "id": uid} for dn, uid in sorted(matched)]
+    missing_headings: list[str] = []
+    for d in data["docs"]:
+        dn = d["n"]
+        doc_matched = {uid for mdn, uid in matched if mdn == dn}
+        if not doc_matched:
+            continue
+        _, unit_ancestors, _ = detect_doc_section_headings(d.get("units") or [])
+        if not unit_ancestors:
+            continue
+        units_by_id = {int(u["id"]): u["text"] for u in (d.get("units") or [])}
+        missing_ids: set[int] = set()
+        for uid in doc_matched:
+            for anc in unit_ancestors.get(uid) or ():
+                if anc not in doc_matched:
+                    missing_ids.add(anc)
+        for hid in sorted(missing_ids):
+            htxt = units_by_id.get(hid, "").strip()
+            if htxt:
+                missing_headings.append(htxt)
+    if missing_headings:
+        preview = ", ".join(f"“{h[:60]}”" for h in missing_headings[:4])
+        extra = f" (+{len(missing_headings) - 4} mục khác)" if len(missing_headings) > 4 else ""
         res.add(
             WARNING,
-            "mid_cut",
-            "Câu bị cắt ở giữa/cuối (hướng dẫn chỉ cho bỏ thành phần phụ ở đầu câu): “"
-            + s[:90] + "…”",
+            "missing_section_heading",
+            f"Bản trích chọn lấy nội dung của đề mục nhưng thiếu {len(missing_headings)} dòng đề mục: "
+            f"{preview}{extra} (dễ gây nhảy số thứ tự hoặc lẫn nội dung giữa các mục).",
             "extract",
         )
-    res.matched_units = [{"doc": dn, "id": uid} for dn, uid in sorted(matched)]
+    seq_gaps = find_extract_numbered_sequence_gaps(data, matched, max_words=hi)
+    if seq_gaps:
+        gap_counts: dict[str, int] = {}
+        gap_order: list[str] = []
+        for g_item in seq_gaps:
+            doc_prefix = f"VB{g_item['doc']}: " if len(data["docs"]) > 1 else ""
+            m_open = g_item.get("missing_opening") or []
+            m_mid = g_item.get("missing_internal") or []
+            parts_msg: list[str] = []
+            if m_open:
+                parts_msg.append(
+                    f"bắt đầu từ mục {g_item['first_selected_label']} "
+                    f"(bỏ sót mục mở đầu {', '.join(m_open[:5])})"
+                )
+            if m_mid:
+                parts_msg.append(f"nhảy cóc bỏ sót mục {', '.join(m_mid[:5])}")
+            if parts_msg:
+                desc = doc_prefix + " và ".join(parts_msg)
+                if desc not in gap_counts:
+                    gap_order.append(desc)
+                    gap_counts[desc] = 1
+                else:
+                    gap_counts[desc] += 1
+        gap_descs = [
+            f"{d} (×{gap_counts[d]} chuỗi)" if gap_counts[d] > 1 else d
+            for d in gap_order[:3]
+        ]
+        if gap_descs:
+            res.add(
+                WARNING,
+                "numbered_sequence_gap",
+                "Bản trích chọn bị đứt/nhảy thứ tự mục đánh số: "
+                + "; ".join(gap_descs)
+                + " (nên giữ câu mở đầu cốt lõi của đủ các mục từ 1. trở đi và cắt câu giải thích phụ).",
+                "extract",
+            )
     if len(data["docs"]) > 1:
         docs_hit = {dn for dn, _ in matched}
         missing = [d["n"] for d in data["docs"] if d["n"] not in docs_hit]

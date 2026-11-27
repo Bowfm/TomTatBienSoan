@@ -5,10 +5,12 @@ import argparse
 import concurrent.futures
 import sys
 import threading
+import time
 import webbrowser
 from pathlib import Path
 
-from .config import Config, clamp_workers, get_pool_scaling
+from .config import Config, VALID_LLM_PROVIDERS, clamp_workers, get_llm_provider, get_pool_scaling
+from .llm import get_configured_models, get_provider_summary, normalize_model_override
 from .pipeline import STEPS_ORDER
 from .services import FileService, make_client
 from .services.batch_service import _client_has_available_quota, _is_unrecoverable_batch_error
@@ -70,7 +72,18 @@ def _print_file_summary(idx: int, total: int, res: dict) -> None:
             print(f"    - [{iss.get('level_vi')}] {iss.get('message')}")
 
 
+def _apply_cli_provider(args: argparse.Namespace, cfg: Config) -> None:
+    raw_prov = str(getattr(args, "provider", "") or "").strip().lower()
+    if raw_prov and raw_prov in VALID_LLM_PROVIDERS:
+        llm_sec = cfg.get("llm")
+        merged = dict(llm_sec) if isinstance(llm_sec, dict) else {}
+        merged["provider"] = raw_prov
+        cfg["llm"] = merged
+        setattr(cfg, "_cli_provider_override", raw_prov)
+
+
 def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
+    _apply_cli_provider(args, cfg)
     service = FileService(cfg)
     target = Path(args.target) if args.target else cfg.input_dir
     if not target.is_absolute():
@@ -86,15 +99,34 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
     # Nếu chỉ chạy bước inspect thì không cần API key → dùng mock client
     client = _build_client(cfg, mock=args.mock or args.only == "inspect")
 
+    user_note = str(getattr(args, "note", "") or "").strip()[:1000]
+    raw_model = str(getattr(args, "model", "") or "").strip()
+    model_override = normalize_model_override(raw_model)
+    if model_override is not None:
+        allowed_models = get_configured_models(cfg)
+        if model_override not in allowed_models:
+            print(
+                f"LỖI: Model '{model_override}' không nằm trong danh sách model cấu hình "
+                f"({', '.join(allowed_models)})."
+            )
+            return 2
+
     scaling = get_pool_scaling(cfg)
     raw_w = args.workers if args.workers is not None else cfg.get("workers")
     is_int_w = isinstance(raw_w, int) and not isinstance(raw_w, bool)
     workers = clamp_workers(raw_w if is_int_w else None, cfg)
     if is_int_w and raw_w > workers and scaling.get("max_workers"):
         print(f"[!] Yêu cầu {raw_w} luồng vượt trần max_workers={scaling['max_workers']} trong config.yaml -> dùng {workers} luồng.")
+    prov_info = get_provider_summary(cfg)
+    provider = get_llm_provider(cfg)
+    eff_model_lbl = model_override or ("mock" if args.mock else prov_info.get("primary_model") or cfg["gemini"]["model"])
+    if provider == "openai_compat" and not args.mock:
+        pool_lbl = f"proxy={prov_info.get('base_url')}"
+    else:
+        pool_lbl = f"pool={scaling['key_count']} keys"
     print(
-        f"Bắt đầu xử lý {len(files)} file (luồng song song={workers}, pool={scaling['key_count']} keys, "
-        f"model={'mock' if args.mock else cfg['gemini']['model']}"
+        f"Bắt đầu xử lý {len(files)} file (luồng song song={workers}, {pool_lbl}, "
+        f"model={eff_model_lbl}{f' [khóa cứng]' if model_override else ''}"
         f"{f', chỉ bước={args.only}' if args.only else ''})..."
     )
 
@@ -107,6 +139,8 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
                 ignore_mismatch=args.ignore_mismatch,
                 skip_suspicious=not allow_susp,
                 allow_suspicious=allow_susp,
+                user_note=user_note,
+                model_override=model_override,
             )
             _print_file_summary(i, len(files), r)
             results_by_path[fpath] = r
@@ -119,6 +153,8 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
                     ignore_mismatch=args.ignore_mismatch,
                     skip_suspicious=not allow_susp,
                     allow_suspicious=allow_susp,
+                    user_note=user_note,
+                    model_override=model_override,
                 ): fpath
                 for fpath in files
             }
@@ -133,9 +169,14 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
         max_auto_retries = max(0, int(raw_retries))
     except (TypeError, ValueError):
         max_auto_retries = 3
+    raw_cd = cfg.get("batch_retry_cooldown_s", 15.0)
+    try:
+        retry_cd_s = max(0.0, float(raw_cd))
+    except (TypeError, ValueError):
+        retry_cd_s = 15.0
 
     for retry_round in range(1, max_auto_retries + 1):
-        if not _client_has_available_quota(client):
+        if not _client_has_available_quota(client, model_override=model_override):
             break
         retry_paths = [
             fpath
@@ -148,9 +189,19 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
         ]
         if not retry_paths:
             break
+        client_backoff = float(getattr(client, "backoff_max", 0.0) or 0.0)
+        if client_backoff > 0.5:
+            outage_wait = max(
+                (float(results_by_path[fp].get("outage_retry_after_s") or 0.0) for fp in retry_paths),
+                default=0.0,
+            )
+            eff_wait = max(retry_cd_s, outage_wait)
+            if eff_wait > 0.0:
+                print(f"\n[Hạ nhiệt] Nghỉ {int(round(eff_wait))}s trước vòng tự phục hồi {retry_round}/{max_auto_retries} để bảo toàn RPD...")
+                time.sleep(eff_wait)
         print(f"\n[Tự phục hồi vòng {retry_round}/{max_auto_retries}] Chạy lại {len(retry_paths)} file gặp lỗi tạm thời...")
         for idx, fpath in enumerate(retry_paths, start=1):
-            if not _client_has_available_quota(client):
+            if not _client_has_available_quota(client, model_override=model_override):
                 break
             r = service.process(
                 fpath,
@@ -161,6 +212,8 @@ def cmd_process(args: argparse.Namespace, cfg: Config) -> int:
                 restart=False,
                 skip_suspicious=not allow_susp,
                 allow_suspicious=allow_susp,
+                user_note=user_note,
+                model_override=model_override,
             )
             _print_file_summary(idx, len(retry_paths), r)
             results_by_path[fpath] = r
@@ -211,6 +264,7 @@ def _free_port_windows(port: int) -> None:
 
 
 def cmd_review(args: argparse.Namespace, cfg: Config) -> int:
+    _apply_cli_provider(args, cfg)
     from .web import create_app
     from .web.app import get_startup_update_info
 
@@ -533,10 +587,23 @@ def build_parser() -> argparse.ArgumentParser:
     # process
     p_proc = sub.add_parser("process", help="Chạy pipeline tự động cho các file trong input/")
     p_proc.add_argument("target", nargs="?", default=None, help="File .docx hoặc thư mục cần xử lý")
-    p_proc.add_argument("--only", choices=STEPS_ORDER, default=None, help="Chỉ chạy một bước duy nhất")
+    p_proc.add_argument(
+        "--only",
+        choices=(*STEPS_ORDER, "label_extract", "extract_abstract", "from_extract", "from_abstract"),
+        default=None,
+        help="Chỉ chạy một bước hoặc chạy nối tiếp từ một bước",
+    )
     p_proc.add_argument("--force", action="store_true", help="Chạy lại ngay cả khi đã hoàn thành")
     p_proc.add_argument("--mock", action="store_true", help="Chạy ở chế độ giả lập (không gọi Gemini)")
     p_proc.add_argument("--workers", type=int, default=None, help="Số luồng xử lý song song")
+    p_proc.add_argument(
+        "--provider",
+        choices=VALID_LLM_PROVIDERS,
+        default=None,
+        help="Chọn tạm nhà cung cấp AI cho phiên chạy này (gemini | openai_compat)",
+    )
+    p_proc.add_argument("--model", default="", help="Khóa cứng một model đã cấu hình (vd gemini-4-hydrogen hoặc gemini-pro)")
+    p_proc.add_argument("--note", default="", help="Ghi chú bổ sung gửi cho AI ở bước chạy lại")
     p_proc.add_argument("--ignore-mismatch", action="store_true", help="Bỏ qua cảnh báo lệch cấu trúc")
     p_proc.add_argument("--allow-suspicious", action="store_true", help="Cho phép chạy cả các file có dấu hiệu nghi hủy")
     p_proc.set_defaults(func=cmd_process)
@@ -546,6 +613,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--port", type=int, default=None, help="Cổng chạy server (mặc định 8765)")
     p_rev.add_argument("--no-browser", action="store_true", help="Không tự động mở trình duyệt")
     p_rev.add_argument("--mock", action="store_true", help="Chạy review ở chế độ giả lập")
+    p_rev.add_argument(
+        "--provider",
+        choices=VALID_LLM_PROVIDERS,
+        default=None,
+        help="Chọn tạm nhà cung cấp AI cho phiên duyệt web này (gemini | openai_compat)",
+    )
     p_rev.set_defaults(func=cmd_review)
 
     # export

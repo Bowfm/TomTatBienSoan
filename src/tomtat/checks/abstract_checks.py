@@ -6,6 +6,9 @@ import re
 from ..textutil import (
     bigrams,
     count_words,
+    find_foreign_latin_words,
+    find_foreign_script_chars,
+    find_improper_abbreviations,
     find_literal_escapes,
     lines_of,
     nfc,
@@ -133,6 +136,39 @@ def check_abstract(data: dict, style: str, extract: str, abstract: str, cfg: dic
             "literal_escape",
             f"Bản biên soạn chứa ký tự xuống dòng/mã thoát hoặc thực thể HTML viết thô ({samples}); "
             "hãy thay bằng ký tự hoặc xuống dòng thực sự (Enter).",
+            "abstract",
+        )
+
+    foreign_hits = find_foreign_script_chars(abs_n, preserve_source=src_plain)
+    if foreign_hits:
+        samples = "; ".join(foreign_hits[:5])
+        res.add(
+            ERROR,
+            "foreign_script",
+            f"Bản biên soạn chứa ký tự ngoại lai không có trong văn bản gốc ({samples}); "
+            "bắt buộc viết hoàn toàn bằng tiếng Việt (chữ Quốc ngữ Latin) đúng với thuật ngữ của bản gốc.",
+            "abstract",
+        )
+
+    foreign_word_hits = find_foreign_latin_words(abs_n, preserve_source=src_plain)
+    if foreign_word_hits:
+        samples = "; ".join(foreign_word_hits[:5])
+        res.add(
+            ERROR,
+            "foreign_word",
+            f"Bản biên soạn trộn từ tiếng Anh hoặc viết song ngữ không có trong văn bản gốc ({samples}); "
+            "tuyệt đối không chêm từ tiếng Anh hay viết kiểu `Anh/Việt`, `Anh (Việt)` — hãy viết thuần tiếng Việt chuẩn đúng như bản gốc.",
+            "abstract",
+        )
+
+    abbrev_hits = find_improper_abbreviations(abs_n, preserve_source=src_plain)
+    if abbrev_hits:
+        samples = "; ".join(abbrev_hits[:5])
+        res.add(
+            ERROR,
+            "improper_abbreviation",
+            f"Bản biên soạn còn chứa từ viết tắt tùy tiện hoặc chưa viết đầy đủ ({samples}); "
+            "hãy viết đầy đủ bằng tiếng Việt chuẩn mực (kể cả khi văn bản gốc viết tắt) và tuyệt đối không tự ý viết tắt.",
             "abstract",
         )
 

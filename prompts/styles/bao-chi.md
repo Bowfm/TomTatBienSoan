@@ -10,3 +10,4 @@
   - **Phân biệt rõ sự kiện khách quan với phát ngôn/nhận định** (nêu rõ ai nói, nói khi nào, ở đâu).
   - **Không trộn lẫn các sự kiện khác nhau** thành một sự kiện.
   - Chọn các chi tiết có giá trị thông tin quan trọng thay vì chi tiết giật gân, gây sốc. Giữ đúng sắc thái phản ánh của bản gốc.
+  - **Nếu văn bản gốc chứa nội dung phản động, xuyên tạc lịch sử, bôi nhọ Đảng/Nhà nước/chế độ hoặc kích động chống đối:** Không trung lập hóa quá mức; bắt buộc dẫn ở ngôi thứ ba gắn rõ chủ thể phát ngôn xuyên suốt mọi câu (từ mở đầu đến kết bài, không để câu nào "tuột" chủ ngữ dẫn thành sự thật), dùng cụm dẫn phê phán (`"xuyên tạc rằng"`, `"quy chụp"`, `"quy kết chủ quan"`, `"cáo buộc phiến diện"`, `"gán ghép"`, `"cổ súy..."`), đặt cụm từ quy chụp/nhạy cảm trong ngoặc kép (`"chế độ toàn trị"`, `"độc quyền chân lý"`, `"ách độc tài"`...), KHÔNG tự bịa luận điểm phản bác ngoài nguồn và tự rà soát từng câu độc lập trước khi xuất.

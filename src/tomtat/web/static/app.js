@@ -10,6 +10,7 @@ import {
   saveDraft,
   scheduleCheck,
   stopFileAI,
+  syncAiRerunControlsUI,
   syncVersionControls,
 } from "./modules/editor.js";
 import {
@@ -21,6 +22,7 @@ import {
   openRpdModal,
   openVersionsModal,
 } from "./modules/modals.js";
+import { openProxyConfigModal, probeProxyStatus, switchLLMProvider } from "./modules/provider.js";
 import {
   approvedFiles,
   deleteFiles,
@@ -28,6 +30,7 @@ import {
   loadFileList,
   moveFile,
   renderFileList,
+  syncRunningProgressBar,
 } from "./modules/sidebar.js";
 import { store } from "./modules/state.js";
 import { $, api } from "./modules/utils.js";
@@ -72,6 +75,9 @@ window.addEventListener("DOMContentLoaded", () => {
     $("btn-stop-file-ai").addEventListener("click", () => stopFileAI());
   }
   $("filter-status").addEventListener("change", renderFileList);
+  if ($("sel-concurrency")) {
+    $("sel-concurrency").addEventListener("change", () => syncRunningProgressBar());
+  }
   const btnSort = $("btn-toggle-sort");
   if (btnSort) {
     btnSort.addEventListener("click", () => {
@@ -119,6 +125,24 @@ window.addEventListener("DOMContentLoaded", () => {
   }
   if ($("btn-logs")) $("btn-logs").addEventListener("click", () => openLogsModal());
   if ($("btn-rpd-details")) $("btn-rpd-details").addEventListener("click", () => openRpdModal("ALL"));
+  if ($("btn-provider-gemini")) {
+    $("btn-provider-gemini").addEventListener("click", () =>
+      switchLLMProvider("gemini", () => loadFileList(true))
+    );
+  }
+  if ($("btn-provider-proxy")) {
+    $("btn-provider-proxy").addEventListener("click", () =>
+      switchLLMProvider("openai_compat", () => loadFileList(true))
+    );
+  }
+  if ($("btn-proxy-probe")) {
+    $("btn-proxy-probe").addEventListener("click", () => probeProxyStatus(false));
+  }
+  if ($("btn-proxy-config")) {
+    $("btn-proxy-config").addEventListener("click", () =>
+      openProxyConfigModal(() => loadFileList(true))
+    );
+  }
   if ($("rpd-models-list")) {
     $("rpd-models-list").addEventListener("click", (e) => {
       const pill = e.target.closest(".rpd-pill[data-model]");
@@ -143,6 +167,29 @@ window.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll("button[data-rerun]").forEach((btn) => {
     btn.addEventListener("click", () => rerunStep(btn.dataset.rerun));
   });
+  if ($("sel-rerun-model")) {
+    $("sel-rerun-model").addEventListener("change", syncAiRerunControlsUI);
+  }
+  if ($("btn-reset-rerun-model")) {
+    $("btn-reset-rerun-model").addEventListener("click", () => {
+      if ($("sel-rerun-model")) $("sel-rerun-model").value = "auto";
+      syncAiRerunControlsUI();
+    });
+  }
+  if ($("ai-note")) {
+    $("ai-note").addEventListener("input", syncAiRerunControlsUI);
+  }
+  if ($("btn-clear-ai-note")) {
+    $("btn-clear-ai-note").addEventListener("click", () => {
+      const el = $("ai-note");
+      if (el) {
+        el.value = "";
+        el.focus();
+      }
+      syncAiRerunControlsUI();
+    });
+  }
+  syncAiRerunControlsUI();
 
   window.addEventListener("keydown", (e) => {
     if (e.altKey && e.key === "ArrowDown") {
@@ -154,7 +201,11 @@ window.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  loadFileList(false);
+  loadFileList(false).then(() => {
+    if (store.LLM_PROVIDER === "openai_compat") {
+      probeProxyStatus(true);
+    }
+  });
   api("/api/batch/status")
     .then((st) => {
       if (st && st.active) {

@@ -11,7 +11,7 @@ from ... import config as _cfg_mod
 from ...checks import resolve_suspicious_status
 from ...config import get_pool_scaling, load_config
 from ...docx_io import DocxError
-from ...llm import get_rpd_status
+from ...llm import get_configured_models, get_provider_summary, get_rpd_status
 from ...services.file_service import FileService
 from ...state import STATUS_VI
 from ...textutil import nfc
@@ -54,11 +54,17 @@ def api_files():
     scaling = get_pool_scaling(cfg, api_keys=keys)
     running_stems: list[str] = []
     running_steps: dict[str, str] = {}
+    running_endpoints: dict[str, str] = {}
+    proxy_endpoints: list[dict] = []
     stopping_stems: list[str] = []
     queued_rerun_stems: list[str] = []
     queued_rerun_steps: dict[str, str] = {}
     queued_rerun_positions: dict[str, int] = {}
+    queued_rerun_outage_stems: list[str] = []
+    queued_rerun_outage_s: dict[str, int] = {}
     queued_reruns: list[dict] = []
+    outage_pause_remaining_s: int = 0
+    outage_pause_reason: str = ""
     allowed_workers = scaling.get("recommended_workers", 1)
     rpd_status = None
     mgr = current_app.config.get("TOMTAT_BATCH_MGR")
@@ -66,11 +72,17 @@ def api_files():
         bst = mgr.status()
         running_stems = bst.get("all_running", bst.get("running", []))
         running_steps = bst.get("all_running_steps", bst.get("running_steps", {}))
+        running_endpoints = bst.get("running_endpoints", {})
+        proxy_endpoints = bst.get("proxy_endpoints", [])
         stopping_stems = bst.get("stopping_stems", [])
         queued_rerun_stems = bst.get("queued_rerun_stems", [])
         queued_rerun_steps = bst.get("queued_rerun_steps", {})
         queued_rerun_positions = bst.get("queued_rerun_positions", {})
+        queued_rerun_outage_stems = bst.get("queued_rerun_outage_stems", [])
+        queued_rerun_outage_s = bst.get("queued_rerun_outage_s", {})
         queued_reruns = bst.get("queued_reruns", [])
+        outage_pause_remaining_s = int(bst.get("outage_pause_remaining_s", 0) or 0)
+        outage_pause_reason = str(bst.get("outage_pause_reason") or "")
         allowed_workers = bst.get("allowed_workers", allowed_workers)
         rpd_status = bst.get("rpd_status")
     _ensure_orphans_cleaned(svc, running_stems)
@@ -82,27 +94,44 @@ def api_files():
             r["current_step"] = ""
     if rpd_status is None:
         rpd_status = get_rpd_status(cfg, api_keys=keys)
+    provider = _cfg_mod.get_llm_provider(cfg)
+    prov_info = get_provider_summary(cfg)
+    has_provider_ready = (
+        bool(prov_info.get("base_url") and prov_info.get("primary_model"))
+        if provider == "openai_compat"
+        else bool(keys)
+    )
     return jsonify({
         "files": rows,
         "styles": STYLES,
         "status_vi": STATUS_VI,
         "mock": _mock(),
-        "has_api_key": bool(keys),
+        "llm_provider": provider,
+        "provider_info": prov_info,
+        "has_api_key": has_provider_ready,
+        "has_gemini_api_key": bool(keys),
         "api_key_count": len(keys),
         "pool_scaling": scaling,
         "allowed_workers": allowed_workers,
-        "primary_model": g.get("model", ""),
-        "fallback_models": g.get("fallback_models") or [],
+        "primary_model": prov_info.get("primary_model", g.get("model", "")),
+        "fallback_models": prov_info.get("fallback_models") or [],
+        "configured_models": prov_info.get("configured_models") or get_configured_models(cfg),
         "learned_count": svc.get_learned_count(),
         "memory_stats": svc.get_memory_compact_stats(),
         "rpd_status": rpd_status,
         "running_stems": running_stems,
         "running_steps": running_steps,
+        "running_endpoints": running_endpoints,
+        "proxy_endpoints": proxy_endpoints,
         "stopping_stems": stopping_stems,
         "queued_rerun_stems": queued_rerun_stems,
         "queued_rerun_steps": queued_rerun_steps,
         "queued_rerun_positions": queued_rerun_positions,
+        "queued_rerun_outage_stems": queued_rerun_outage_stems,
+        "queued_rerun_outage_s": queued_rerun_outage_s,
         "queued_reruns": queued_reruns,
+        "outage_pause_remaining_s": outage_pause_remaining_s,
+        "outage_pause_reason": outage_pause_reason,
     })
 
 
@@ -146,15 +175,17 @@ def api_rpd_unlock():
     include_disabled = bool(payload.get("include_disabled", False))
     include_manual = bool(payload.get("include_manual", False))
     try:
-        return jsonify(
-            unlock_rpd_quota(
-                cfg,
-                key_id=key_id,
-                model=model,
-                include_disabled=include_disabled,
-                include_manual=include_manual,
-            )
+        res = unlock_rpd_quota(
+            cfg,
+            key_id=key_id,
+            model=model,
+            include_disabled=include_disabled,
+            include_manual=include_manual,
         )
+        mgr = current_app.config.get("TOMTAT_BATCH_MGR")
+        if mgr is not None and hasattr(mgr, "notify_outage_unlocked"):
+            mgr.notify_outage_unlocked(model=model)
+        return jsonify(res)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 404
 
@@ -206,6 +237,16 @@ def api_rpd_probe():
         return jsonify({"error": str(exc)}), 404
     except RuntimeError as exc:
         return jsonify({"error": str(exc)}), 400
+
+
+@bp.post("/api/rpd/reset-anti-sweep")
+def api_rpd_reset_anti_sweep():
+    """Mở lại cầu dao Anti-Sweep sau khi người dùng đã kiểm tra & dọn dẹp danh sách API key."""
+    from ...services.batch_service import reset_anti_sweep_breaker
+
+    cfg = _cfg()
+    cfg.reload()
+    return jsonify(reset_anti_sweep_breaker(cfg))
 
 
 @bp.post("/api/upload")
@@ -336,6 +377,8 @@ def api_get_logs(stem: str):
     svc = _service()
     running_stems: list[str] = []
     running_steps: dict[str, str] = {}
+    running_endpoints: dict[str, str] = {}
+    proxy_endpoints: list[dict] = []
     stopping_stems: list[str] = []
     queued_rerun_stems: list[str] = []
     queued_rerun_steps: dict[str, str] = {}
@@ -349,6 +392,8 @@ def api_get_logs(stem: str):
         batch_active = bst.get("active", False)
         running_stems = bst.get("all_running", bst.get("running", []))
         running_steps = bst.get("all_running_steps", bst.get("running_steps", {}))
+        running_endpoints = bst.get("running_endpoints", {})
+        proxy_endpoints = bst.get("proxy_endpoints", [])
         stopping_stems = bst.get("stopping_stems", [])
         queued_rerun_stems = bst.get("queued_rerun_stems", [])
         queued_rerun_steps = bst.get("queued_rerun_steps", {})
@@ -368,6 +413,8 @@ def api_get_logs(stem: str):
     res["batch_active"] = batch_active
     res["running_stems"] = running_stems
     res["running_steps"] = running_steps
+    res["running_endpoints"] = running_endpoints
+    res["proxy_endpoints"] = proxy_endpoints
     res["stopping_stems"] = stopping_stems
     res["queued_rerun_stems"] = queued_rerun_stems
     res["queued_rerun_steps"] = queued_rerun_steps

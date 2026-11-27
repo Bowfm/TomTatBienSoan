@@ -5,6 +5,20 @@ from pathlib import Path
 from docx import Document
 import pytest
 
+_REPO_ROOT = Path(__file__).resolve().parents[1].resolve()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_repo_local_config(monkeypatch):
+    """Cô lập bộ test khỏi file cá nhân `config.local.yaml` tại thư mục gốc repo (BUG-078).
+
+    Các test dùng `root=tmp_path` vẫn nạp `tmp_path/config.local.yaml` bình thường.
+    """
+    import tomtat.config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "_IGNORE_LOCAL_CONFIG_ROOT", _REPO_ROOT)
+    cfg_mod._YAML_PARSE_CACHE.clear()
+
 
 @pytest.fixture
 def make_docx():

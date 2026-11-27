@@ -1,6 +1,7 @@
 // Quản lý khung soạn thảo: hiển thị văn bản, chọn câu, kiểm tra cơ học, lưu nháp, chạy lại AI, duyệt xuất
 import {
   deleteFiles,
+  getEffectiveAllowedWorkers,
   isApprovedStatus,
   loadFileList,
   pendingFiles,
@@ -13,7 +14,7 @@ import {
   syncActiveFileItem,
   syncRunningProgressBar,
 } from "./sidebar.js";
-import { isStemBusy, isStemQueued, isStemRunning, store } from "./state.js";
+import { formatPauseVi, isStemBusy, isStemOutageQueued, isStemQueued, isStemRunning, store } from "./state.js";
 import { $, api, escapeHtml, showToast, withPreservedScroll } from "./utils.js";
 
 let checkTimer = null;
@@ -22,6 +23,8 @@ let _previewVersionHandler = null;
 let _ensureTrackingHandler = null;
 let _lastRenderedStem = null;
 let _selectFileReqSeq = 0;
+let _skipNextAiControls = false;
+let _approvingInFlight = false;
 
 export const STEP_NAMES_VI = {
   inspect: "Đọc cấu trúc",
@@ -45,6 +48,7 @@ const STALE_PART_NAMES_VI = {
 export const VERSION_SOURCE_VI = {
   "ai:pipeline": "🤖 AI toàn bài",
   "ai:label": "🤖 AI gán nhãn",
+  "ai:label_extract": "🤖 AI gán nhãn & trích chọn",
   "ai:extract": "🤖 AI trích chọn",
   "ai:extract_abstract": "🤖 AI trích chọn & biên soạn",
   "ai:from_extract": "🤖 AI từ trích chọn → hết",
@@ -245,7 +249,10 @@ function buildStalePromptHtml(staleSteps, staleReason, isRunning) {
   const hasExt = staleSteps.includes("extract");
   const hasAbs = staleSteps.includes("abstract");
   const hasJudge = staleSteps.includes("judge");
-  const reasonPrefix = staleReason ? `${escapeHtml(staleReason)}. ` : "";
+  const reasonStr = String(staleReason || "");
+  const isLabelReason =
+    reasonStr.startsWith("Nhãn phong cách") || reasonStr.startsWith("Đã gán nhãn phong cách");
+  const reasonPrefix = reasonStr ? `${escapeHtml(reasonStr)}. ` : "";
   const disAttr = isRunning ? "disabled" : "";
   const styleVal = (
     ($("sel-style") && $("sel-style").value) ||
@@ -266,7 +273,11 @@ function buildStalePromptHtml(staleSteps, staleReason, isRunning) {
     const basisNote = styleVal
       ? `Vì <strong>Bản biên soạn</strong> được tổng hợp dựa trên cả phong cách <em>${escapeHtml(styleVal)}</em> và <strong>Bản trích chọn</strong>`
       : `Vì <strong>Bản biên soạn</strong> được tổng hợp dựa trên cả <strong>Phong cách chức năng</strong> và <strong>Bản trích chọn</strong>`;
-    question = `${reasonPrefix}${basisNote}, bạn nên chỉnh lại (tự sửa bên dưới hoặc dùng AI) <strong>Bản biên soạn</strong>. Bạn có muốn AI viết lại luôn (kèm chấm G-Eval nếu đạt kiểm tra cơ học) không?`;
+    if (isLabelReason) {
+      question = `${reasonPrefix}<strong>Bản trích chọn</strong> không phụ thuộc phong cách nên có thể giữ nguyên. ${basisNote}, bạn chỉ cần chỉnh lại (tự sửa bên dưới hoặc dùng AI) <strong>Bản biên soạn</strong>. Bạn có muốn AI viết lại luôn (kèm chấm G-Eval nếu đạt kiểm tra cơ học) không?`;
+    } else {
+      question = `${reasonPrefix}${basisNote}, bạn nên chỉnh lại (tự sửa bên dưới hoặc dùng AI) <strong>Bản biên soạn</strong>. Bạn có muốn AI viết lại luôn (kèm chấm G-Eval nếu đạt kiểm tra cơ học) không?`;
+    }
     buttons.push(
       `<button type="button" class="btn btn-sm btn-warn-action" data-stale-rerun="from_abstract" ${disAttr}>🤖 Chỉnh lại từ Biên soạn → hết</button>`
     );
@@ -531,7 +542,12 @@ export async function submitSuspiciousDecision(decision, opts = {}) {
         }
       } else if (opts.runAfter || (opts.runAfter !== false && needsAiRun)) {
         showToast(`✓ Đã xác nhận ${stem}.docx hợp lệ — đang bắt đầu chạy AI...`);
-        await rerunStep("all", stem);
+        _skipNextAiControls = true;
+        try {
+          await rerunStep("all", stem);
+        } finally {
+          _skipNextAiControls = false;
+        }
       } else {
         showToast(`✓ Đã xác nhận ${stem}.docx hợp lệ — file này giờ có thể chạy AI.`);
       }
@@ -585,7 +601,7 @@ export function renderFlagsAndStale() {
 
   const inlinePrompt = $("label-stale-prompt");
   if (inlinePrompt) {
-    if (staleSet.has("extract") || (staleSet.has("abstract") && isLabelReason)) {
+    if (staleSet.has("extract") || ((staleSet.has("abstract") || staleSet.has("judge")) && isLabelReason)) {
       inlinePrompt.classList.remove("hidden");
       inlinePrompt.innerHTML = promptHtml;
       bindStalePromptActions(inlinePrompt);
@@ -703,7 +719,6 @@ export function renderEditor(versions) {
   const pill = $("cur-status");
   pill.textContent = st.status_vi;
   pill.className = `status-pill st-${st.status}`;
-  syncRerunButtonsState();
 
   renderFlagsAndStale();
 
@@ -723,8 +738,10 @@ export function renderEditor(versions) {
   const stemChanged = _lastRenderedStem !== st.stem;
   if (stemChanged) {
     if ($("version-note")) $("version-note").value = "";
+    if ($("ai-note")) $("ai-note").value = "";
     _lastRenderedStem = st.stem;
   }
+  syncAiRerunControlsUI();
 
   renderDocsUnits({ preserveScroll: !stemChanged });
   renderChecks(st.checks);
@@ -740,6 +757,8 @@ export function renderDocsUnits(opts = {}) {
     box,
     () => {
       box.innerHTML = "";
+      const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+      const target = frag || box;
       for (const d of store.CURRENT_UNITS.docs || []) {
         const selSet = store.SELECTIONS[d.n] || new Set();
         const block = document.createElement("div");
@@ -787,8 +806,9 @@ export function renderDocsUnits(opts = {}) {
           }
           block.appendChild(row);
         }
-        box.appendChild(block);
+        target.appendChild(block);
       }
+      if (frag) box.appendChild(frag);
       box.querySelectorAll("button[data-doc-act]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const dn = Number(btn.dataset.doc);
@@ -1162,14 +1182,14 @@ export function renderChecks(chk) {
   const sents = chk.extract_sentences || [];
   const badVerb = sents.filter((s) => s.status === "not_verbatim").length;
   const badOrd = sents.filter((s) => s.status === "out_of_order").length;
-  const leadCut = sents.filter((s) => s.status === "lead_cut").length;
+  const partialCut = sents.filter((s) => s.status === "lead_cut" || s.status === "partial").length;
   const vbar = $("verbatim-bar");
   if (!sents.length) {
     vbar.innerHTML = `<span class="muted">Chưa có câu trích chọn.</span>`;
   } else if (badVerb || badOrd) {
-    vbar.innerHTML = `<span style="color:#b91c1c;font-weight:600">⚠ Có ${badVerb} câu không nguyên văn, ${badOrd} câu sai thứ tự!</span>`;
+    vbar.innerHTML = `<span style="color:#b91c1c;font-weight:600">⚠ Có ${badVerb} câu/đoạn không nguyên văn, ${badOrd} câu/đoạn sai thứ tự!</span>`;
   } else {
-    vbar.innerHTML = `<span style="color:#047857">✓ Tất cả ${sents.length} câu đều nguyên văn và đúng thứ tự gốc${leadCut ? ` (${leadCut} câu đã cắt thành phần phụ đầu câu)` : ""}.</span>`;
+    vbar.innerHTML = `<span style="color:#047857">✓ Tất cả ${sents.length} đoạn/câu đều nguyên văn và đúng thứ tự gốc${partialCut ? ` (${partialCut} đoạn trích lọc phần ý chính trong câu)` : ""}.</span>`;
   }
 
   const list = $("issues-list");
@@ -1497,6 +1517,23 @@ export function applyRerunOutcome(stem, step, labelVi, data) {
   }
 }
 
+export function syncAiRerunControlsUI() {
+  const modelSel = $("sel-rerun-model");
+  const resetBtn = $("btn-reset-rerun-model");
+  if (modelSel) {
+    const isLocked = Boolean(modelSel.value && modelSel.value !== "auto");
+    if (modelSel.classList) modelSel.classList.toggle("is-locked", isLocked);
+    if (resetBtn && resetBtn.classList) resetBtn.classList.toggle("hidden", !isLocked);
+  }
+  const noteInput = $("ai-note");
+  const clearBtn = $("btn-clear-ai-note");
+  if (noteInput) {
+    const hasNote = Boolean(String(noteInput.value || "").trim());
+    if (noteInput.classList) noteInput.classList.toggle("has-note", hasNote);
+    if (clearBtn && clearBtn.classList) clearBtn.classList.toggle("hidden", !hasNote);
+  }
+}
+
 export function syncRerunButtonsState() {
   const isRunning = isStemRunning(store.CURRENT_STEM);
   const isQueued = isStemQueued(store.CURRENT_STEM);
@@ -1518,6 +1555,11 @@ export function syncRerunButtonsState() {
       b.removeAttribute("title");
     }
   });
+  for (const ctrlId of ["sel-rerun-model", "btn-reset-rerun-model", "ai-note", "btn-clear-ai-note"]) {
+    const ctrlEl = $(ctrlId);
+    if (ctrlEl) ctrlEl.disabled = isBusy || suspBlocked;
+  }
+  syncAiRerunControlsUI();
   document.querySelectorAll("button[data-stale-rerun], button[data-stale-dismiss]").forEach((b) => {
     b.disabled = isBusy || suspBlocked;
   });
@@ -1569,6 +1611,14 @@ export function syncRerunButtonsState() {
   } else if (isQueued) {
     if (isStopping) {
       pill.textContent = "⏳ Đang dừng...";
+    } else if (isStemOutageQueued(store.CURRENT_STEM)) {
+      const qStep = (store.QUEUED_STEPS && store.QUEUED_STEPS[store.CURRENT_STEM]) || "";
+      const stepVi = STEP_NAMES_VI[qStep] || "";
+      const remS = Number((store.QUEUED_OUTAGE_S || {})[store.CURRENT_STEM] || 0);
+      const remText = remS > 0 ? formatPauseVi(remS) : "sắp thăm dò";
+      pill.textContent = stepVi
+        ? `⏸ Chờ bão 503 (${remText}) — ${stepVi}`
+        : `⏸ Chờ bão 503 (${remText})...`;
     } else {
       const qStep = (store.QUEUED_STEPS && store.QUEUED_STEPS[store.CURRENT_STEM]) || "";
       const stepVi = STEP_NAMES_VI[qStep] || "";
@@ -1600,6 +1650,8 @@ export async function stopFileAI(targetStem = null) {
       store.STOPPING_STEMS.delete(stem);
       store.LOCAL_QUEUED_STEMS.delete(stem);
       store.QUEUED_STEMS.delete(stem);
+      store.QUEUED_OUTAGE_STEMS.delete(stem);
+      delete store.QUEUED_OUTAGE_S[stem];
       delete store.QUEUED_STEPS[stem];
       delete store.QUEUED_POSITIONS[stem];
       await loadFileList(true);
@@ -1618,6 +1670,8 @@ export async function stopFileAI(targetStem = null) {
       store.LOCAL_QUEUED_STEMS.delete(stem);
       store.RUNNING_STEMS.delete(stem);
       store.QUEUED_STEMS.delete(stem);
+      store.QUEUED_OUTAGE_STEMS.delete(stem);
+      delete store.QUEUED_OUTAGE_S[stem];
       delete store.RUNNING_STEPS[stem];
       delete store.QUEUED_STEPS[stem];
       delete store.QUEUED_POSITIONS[stem];
@@ -1637,6 +1691,8 @@ export async function stopFileAI(targetStem = null) {
 }
 
 export async function rerunStep(step, targetStem = null) {
+  const skipAiControls = _skipNextAiControls;
+  _skipNextAiControls = false;
   const stem = typeof targetStem === "string" && targetStem ? targetStem : store.CURRENT_STEM;
   if (!stem) return;
   const isCurrentFile = stem === store.CURRENT_STEM;
@@ -1694,6 +1750,7 @@ export async function rerunStep(step, targetStem = null) {
     mock: chkMock ? chkMock.checked : false,
     ignore_mismatch: true,
   };
+  let lockedModelVal = "";
   if (isCurrentFile) {
     if ($("sel-style")) reqPayload.style = $("sel-style").value;
     if ($("txt-extract")) reqPayload.extract = $("txt-extract").value;
@@ -1702,10 +1759,32 @@ export async function rerunStep(step, targetStem = null) {
       reqPayload.selections = selectionsPayload();
       reqPayload.custom_edited = store.CUSTOM_EDITED;
     }
+    if (!skipAiControls) {
+      const noteEl = $("ai-note");
+      const noteVal = noteEl ? String(noteEl.value || "").trim() : "";
+      if (noteVal) {
+        reqPayload.note = noteVal;
+      }
+      const modelEl = $("sel-rerun-model");
+      const modelVal = modelEl ? String(modelEl.value || "auto").trim() : "auto";
+      if (modelVal && modelVal !== "auto") {
+        reqPayload.model = modelVal;
+        lockedModelVal = modelVal;
+      }
+    }
   }
+  const modelTag = lockedModelVal ? ` [🔒 ${lockedModelVal}]` : "";
 
-  const maxAllowed = Math.max(1, Number(store.ALLOWED_WORKERS || 3));
-  const looksFull = store.RUNNING_STEMS.size >= maxAllowed || store.QUEUED_STEMS.size > 0;
+  const maxAllowed = Math.max(1, getEffectiveAllowedWorkers() || 3);
+  const looksOutagePaused =
+    !lockedModelVal &&
+    step !== "inspect" &&
+    step !== "judge" &&
+    Number(store.OUTAGE_PAUSE_REMAINING_S || 0) > 0;
+  const looksFull =
+    looksOutagePaused ||
+    store.RUNNING_STEMS.size >= maxAllowed ||
+    store.QUEUED_STEMS.size > 0;
   const initStep =
     step === "all"
       ? "inspect"
@@ -1721,12 +1800,17 @@ export async function rerunStep(step, targetStem = null) {
     store.QUEUED_STEMS.add(stem);
     store.QUEUED_STEPS[stem] = step;
     store.QUEUED_POSITIONS[stem] = store.QUEUED_STEMS.size;
+    if (looksOutagePaused) {
+      store.QUEUED_OUTAGE_STEMS.add(stem);
+      store.QUEUED_OUTAGE_S[stem] = Number(store.OUTAGE_PAUSE_REMAINING_S || 0);
+    }
   } else {
     store.LOCAL_RERUN_STEMS.add(stem);
     store.RUNNING_STEMS.add(stem);
     store.RUNNING_STEPS[stem] = initStep;
   }
   renderFileList();
+  syncRunningProgressBar();
   syncRerunButtonsState();
 
   try {
@@ -1738,6 +1822,9 @@ export async function rerunStep(step, targetStem = null) {
     store.LOCAL_QUEUED_STEMS.delete(stem);
 
     if (data && data.accepted) {
+      if (data.allowed_workers) {
+        store.ALLOWED_WORKERS = Number(data.allowed_workers);
+      }
       const recent = data.batch_status && data.batch_status.recent_rerun_results
         ? data.batch_status.recent_rerun_results[stem]
         : null;
@@ -1745,6 +1832,8 @@ export async function rerunStep(step, targetStem = null) {
         store.SEEN_RERUN_JOB_IDS.add(data.job_id);
         store.RUNNING_STEMS.delete(stem);
         store.QUEUED_STEMS.delete(stem);
+        store.QUEUED_OUTAGE_STEMS.delete(stem);
+        delete store.QUEUED_OUTAGE_S[stem];
         delete store.RUNNING_STEPS[stem];
         delete store.QUEUED_STEPS[stem];
         delete store.QUEUED_POSITIONS[stem];
@@ -1764,6 +1853,7 @@ export async function rerunStep(step, targetStem = null) {
         step,
         labelVi,
         notifiedStart: !data.queued,
+        notifiedOutage: Boolean(data.outage_paused),
       });
       if (data.queued) {
         store.RUNNING_STEMS.delete(stem);
@@ -1771,21 +1861,42 @@ export async function rerunStep(step, targetStem = null) {
         store.QUEUED_STEMS.add(stem);
         store.QUEUED_STEPS[stem] = step;
         store.QUEUED_POSITIONS[stem] = data.queue_position || 1;
-        const activeW = Number(data.active_workers || store.ALLOWED_WORKERS || 3);
-        const allowW = Number(data.allowed_workers || store.ALLOWED_WORKERS || 3);
-        showToast(
-          `⏳ Đang chạy đủ ${activeW}/${allowW} luồng AI — '${labelVi}' cho ${stem}.docx đã vào hàng chờ (#${store.QUEUED_POSITIONS[stem]}) và sẽ tự chạy khi 1 luồng hoàn thành.`,
-          "warn"
-        );
+        if (data.outage_paused) {
+          const remS = Number(data.outage_pause_remaining_s || 0);
+          store.QUEUED_OUTAGE_STEMS.add(stem);
+          store.QUEUED_OUTAGE_S[stem] = remS;
+          if (!store.BATCH_ACTIVE && remS > 0) {
+            store.OUTAGE_PAUSE_REMAINING_S =
+              store.OUTAGE_PAUSE_REMAINING_S > 0
+                ? Math.min(store.OUTAGE_PAUSE_REMAINING_S, remS)
+                : remS;
+          }
+          showToast(
+            `⏸ Đang tạm nghỉ bão 503 Google${remS > 0 ? ` (còn ${formatPauseVi(remS)})` : ""} — '${labelVi}' cho ${stem}.docx đã vào hàng chờ (#${store.QUEUED_POSITIONS[stem]}) và sẽ tự thăm dò lại khi hết hạ nhiệt.`,
+            "warn"
+          );
+        } else {
+          store.QUEUED_OUTAGE_STEMS.delete(stem);
+          delete store.QUEUED_OUTAGE_S[stem];
+          const activeW = Number(data.active_workers || store.ALLOWED_WORKERS || 3);
+          const allowW = Number(data.allowed_workers || store.ALLOWED_WORKERS || 3);
+          showToast(
+            `⏳ Đang chạy đủ ${activeW}/${allowW} luồng AI — '${labelVi}'${modelTag} cho ${stem}.docx đã vào hàng chờ (#${store.QUEUED_POSITIONS[stem]}) và sẽ tự chạy khi 1 luồng hoàn thành.`,
+            "warn"
+          );
+        }
       } else {
         store.QUEUED_STEMS.delete(stem);
+        store.QUEUED_OUTAGE_STEMS.delete(stem);
+        delete store.QUEUED_OUTAGE_S[stem];
         delete store.QUEUED_STEPS[stem];
         delete store.QUEUED_POSITIONS[stem];
         store.RUNNING_STEMS.add(stem);
         store.RUNNING_STEPS[stem] = initStep;
-        showToast(`⏳ Đang chạy '${labelVi}' cho ${stem}.docx...`);
+        showToast(`⏳ Đang chạy '${labelVi}'${modelTag} cho ${stem}.docx...`);
       }
       renderFileList();
+      syncRunningProgressBar();
       syncRerunButtonsState();
       if (_ensureTrackingHandler) {
         _ensureTrackingHandler();
@@ -1800,6 +1911,8 @@ export async function rerunStep(step, targetStem = null) {
     store.STOPPING_STEMS.delete(stem);
     store.RUNNING_STEMS.delete(stem);
     store.QUEUED_STEMS.delete(stem);
+    store.QUEUED_OUTAGE_STEMS.delete(stem);
+    delete store.QUEUED_OUTAGE_S[stem];
     delete store.RUNNING_STEPS[stem];
     delete store.QUEUED_STEPS[stem];
     delete store.QUEUED_POSITIONS[stem];
@@ -1820,6 +1933,8 @@ export async function rerunStep(step, targetStem = null) {
     if (!alreadyRunning) {
       store.RUNNING_STEMS.delete(stem);
       store.QUEUED_STEMS.delete(stem);
+      store.QUEUED_OUTAGE_STEMS.delete(stem);
+      delete store.QUEUED_OUTAGE_S[stem];
       delete store.RUNNING_STEPS[stem];
       delete store.QUEUED_STEPS[stem];
       delete store.QUEUED_POSITIONS[stem];
@@ -1877,7 +1992,7 @@ export async function rollbackPreviousVersion() {
 }
 
 export async function approveAndExport(confirmWarnings = false) {
-  if (!store.CURRENT_STEM) return;
+  if (!store.CURRENT_STEM || _approvingInFlight) return;
   if (isStemBusy(store.CURRENT_STEM)) {
     showToast(`File ${store.CURRENT_STEM}.docx đang chạy hoặc đang chờ lượt AI, vui lòng đợi hoàn tất.`, true);
     return;
@@ -1887,6 +2002,9 @@ export async function approveAndExport(confirmWarnings = false) {
   const approvedStem = store.CURRENT_STEM;
   const prevPendingStems = pendingFiles().map((r) => r.file.replace(/\.docx$/i, ""));
   const prevIdx = prevPendingStems.indexOf(approvedStem);
+  const approveBtn = $("btn-approve");
+  _approvingInFlight = true;
+  if (approveBtn) approveBtn.disabled = true;
 
   try {
     const data = await api(`/api/file/${encodeURIComponent(approvedStem)}/approve`, {
@@ -1900,39 +2018,66 @@ export async function approveAndExport(confirmWarnings = false) {
       }),
     });
     if (data.need_confirm) {
+      _approvingInFlight = false;
+      syncRerunButtonsState();
       if (window.confirm(data.message)) {
         await approveAndExport(true);
       }
       return;
     }
     store.CURRENT_STATE = data.state;
-    await loadFileList(true);
 
-    // Tự động chuyển sang file tiếp theo cần duyệt trong danh sách Chờ duyệt
-    const nextPendingStems = pendingFiles()
+    // Cập nhật ngay trạng thái file vừa duyệt trong bộ nhớ để xác định nhanh file kế tiếp
+    const curRow = (store.FILES || []).find((r) => r.file.replace(/\.docx$/i, "") === approvedStem);
+    if (curRow && data.state) {
+      curRow.status = data.state.status;
+      curRow.status_vi = data.state.status_vi;
+      curRow.updated_at = data.state.updated_at;
+      if (data.state.current_version !== undefined) {
+        curRow.current_version = data.state.current_version;
+      }
+    }
+
+    const predictedPendingStems = pendingFiles()
       .map((r) => r.file.replace(/\.docx$/i, ""))
       .filter((s) => s !== approvedStem);
 
     let nextStem = null;
-    if (nextPendingStems.length > 0) {
-      const targetIdx = prevIdx >= 0 ? Math.min(prevIdx, nextPendingStems.length - 1) : 0;
-      nextStem = nextPendingStems[targetIdx];
+    if (predictedPendingStems.length > 0) {
+      const targetIdx = prevIdx >= 0 ? Math.min(prevIdx, predictedPendingStems.length - 1) : 0;
+      nextStem = predictedPendingStems[targetIdx];
+      // Tải song song danh sách cột trái & nội dung file kế tiếp để chuyển bài tức thì
+      await Promise.all([
+        loadFileList(true, { skipCurrentSync: true }),
+        selectFile(nextStem),
+      ]);
     } else {
-      // Nếu bộ lọc trạng thái hiện tại hết file nhưng vẫn còn file chờ duyệt ở trạng thái khác
-      const allUnapproved = sortFiles(store.FILES.filter((r) => !isApprovedStatus(r.status)))
+      await loadFileList(true, { skipCurrentSync: true });
+      const nextPendingStems = pendingFiles()
         .map((r) => r.file.replace(/\.docx$/i, ""))
         .filter((s) => s !== approvedStem);
-      if (allUnapproved.length > 0) {
-        if ($("filter-status") && $("filter-status").value) {
-          $("filter-status").value = "";
-          renderFileList();
+      if (nextPendingStems.length > 0) {
+        const targetIdx = prevIdx >= 0 ? Math.min(prevIdx, nextPendingStems.length - 1) : 0;
+        nextStem = nextPendingStems[targetIdx];
+      } else {
+        // Nếu bộ lọc trạng thái hiện tại hết file nhưng vẫn còn file chờ duyệt ở trạng thái khác
+        const allUnapproved = sortFiles(store.FILES.filter((r) => !isApprovedStatus(r.status)))
+          .map((r) => r.file.replace(/\.docx$/i, ""))
+          .filter((s) => s !== approvedStem);
+        if (allUnapproved.length > 0) {
+          if ($("filter-status") && $("filter-status").value) {
+            $("filter-status").value = "";
+            renderFileList();
+          }
+          nextStem = allUnapproved[0];
         }
-        nextStem = allUnapproved[0];
+      }
+      if (nextStem) {
+        await selectFile(nextStem);
       }
     }
 
     if (nextStem) {
-      await selectFile(nextStem);
       const activeItem = document.querySelector("#file-list .file-item.active");
       if (activeItem) {
         activeItem.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -1944,5 +2089,8 @@ export async function approveAndExport(confirmWarnings = false) {
     }
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    _approvingInFlight = false;
+    syncRerunButtonsState();
   }
 }

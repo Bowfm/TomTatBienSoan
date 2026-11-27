@@ -33,7 +33,8 @@ KHÔNG mặc định cho điểm cao (4.5–5.0) nếu chưa rà soát từng c�
    Đối chiếu từng mệnh đề, số liệu, ngày tháng, tên riêng, chủ thể hành động trong **Bản biên soạn** với **Văn bản gốc**. Bắt mọi lỗi:
    - Thêm ý, suy diễn, hoặc kiến thức ngoài văn bản gốc;
    - Làm tròn số liệu, đổi dạng số, hoặc đổi dấu phẩy thập phân thành dấu chấm (ví dụ `18,5` thành `18.5`);
-   - Đổi lập trường (trung lập hóa bài chính luận phù hợp chủ trương, hoặc đồng tình/mơ hồ với quan điểm sai trái, độc hại);
+   - Đổi lập trường (trung lập hóa bài chính luận đấu tranh phù hợp chủ trương của Đảng/Nhà nước; hoặc ngược lại với văn bản có nội dung **phản động, xuyên tạc lịch sử, bôi nhọ Đảng/Nhà nước/chế độ hoặc kích động chống đối**: để xảy ra lỗi trung lập hóa quá mức — chỉ dùng `"lập luận rằng"`, `"nhận định"` thay vì cụm dẫn phê phán/giữ khoảng cách như `"xuyên tạc rằng"`, `"quy chụp"`, `"quy kết chủ quan"`, `"cáo buộc phiến diện"`, `"gán ghép"`, `"cổ súy..."` —, để **"tuột" chủ ngữ dẫn** ở câu mở đầu/các vế `"Một là... Hai là..."`/câu kết khiến câu đọc độc lập như thừa nhận hoặc đồng tình với quan điểm phản động, hoặc quên đặt trong **ngoặc kép** các cụm từ/khẩu hiệu quy chụp, nhạy cảm lấy từ bản gốc như `"chế độ toàn trị"`, `"độc quyền chân lý"`, `"ách độc tài"`...);
+   - Lưu ý khi kiểm tra văn bản phản động/xuyên tạc: bản biên soạn PHẢI tách bạch và phê phán bằng cách dẫn lời, sắc thái phê phán và ngoặc kép, đồng thời **KHÔNG được tự bịa thêm luận điểm phản bác hay kiến thức ngoài văn bản gốc** (nếu tự bịa thêm kiến thức/phản bác ngoài nguồn cũng là lỗi `consistency`).
    - Lẫn lộn phát ngôn/cáo buộc với sự kiện khách quan, biến giả thuyết thành kết luận, gộp các sự kiện độc lập thành một, hoặc sai chủ thể/quyền/nghĩa vụ.
 2. **Bước 2 — Soát Mức độ phù hợp (`relevance`)**:
    Kiểm tra xem **Bản biên soạn** có bao quát đầy đủ các ý trọng tâm nhất trong **Bản trích chọn**{% if query %} và **trả lời đúng trọng tâm CÂU TRUY VẤN (QUERY)**{% endif %}, đồng thời lược bỏ được thông tin phụ/rườm rà không.
@@ -43,7 +44,7 @@ KHÔNG mặc định cho điểm cao (4.5–5.0) nếu chưa rà soát từng c�
    - **QUY TẮC RIÊNG CHO ĐA VĂN BẢN ({{ docs | length }} văn bản độc lập)**: Mỗi đoạn tóm tắt ứng với một văn bản gốc độc lập, bắt buộc tách nhau bằng 1 dòng trống và **TUYỆT ĐỐI KHÔNG** dùng từ nối hoặc câu dẫn dắt giữa các đoạn (cấm: *"Trong chia sẻ khác"*, *"Bên cạnh đó"*, *"Ngoài ra"*, *"Mặt khác"*, *"Văn bản 2..."*). KHÔNG được trừ điểm `coherence` vì các đoạn độc lập không nối với nhau; ngược lại, phải **trừ điểm nếu xuất hiện từ nối dẫn dắt**.
    {% endif %}
 4. **Bước 4 — Soát Độ trôi chảy & Định dạng (`fluency`)**:
-   Kiểm tra chính tả, ngữ pháp, dấu câu nhất quán, không dùng Markdown (`#`, `**`, `*`), không có chuỗi `\n` viết thô hay thực thể/thẻ HTML (`&#10;`, `&#13;`, `<br>`, `&amp;`...), tuân thủ quy tắc tiêu đề/bullet/ngôi kể của phong cách **{{ style }}**.
+   Kiểm tra chính tả, ngữ pháp, dấu câu nhất quán, không viết tắt tùy tiện/không chuẩn mực (kể cả chép viết tắt phi chuẩn từ bản gốc như `VN`, `TQ`, `CS`, `CSVN`, `ĐCSVN`, `SN`, `NXB`, `GS`/`TS`/`BS`, `Công ty CP`, `H.Long Thành`, `ko`, `đc`... — bắt buộc viết đầy đủ trừ viết tắt quốc tế/khoa học thông dụng có trong bản gốc hoặc đã giải nghĩa dạng `Tên đầy đủ (VIẾT TẮT)`), không trộn ký tự ngoại lai không có trong bản gốc (chữ Hán/Trung, Hàn, Nhật, Cyrillic/Nga...), không chêm từ tiếng Anh ngoài bản gốc hoặc viết song ngữ gạch chéo/ngoặc kiểu `brain/não`, `brain (não)`, không dùng Markdown (`#`, `**`, `*`), không có chuỗi `\n` viết thô hay thực thể/thẻ HTML (`&#10;`, `&#13;`, `<br>`, `&amp;`...), tuân thủ quy tắc tiêu đề/bullet/ngôi kể của phong cách **{{ style }}**.
 
 ## THANG ĐIỂM NEO RÕ TỪNG MỨC (1.0 – 5.0, BƯỚC 0.5)
 - **5.0 (Xuất sắc tuyệt đối)**: Không phát hiện bất kỳ lỗi nào ở tiêu chí đó (nếu `issues` có lỗi thuộc tiêu chí nào, điểm tiêu chí đó **không được là 5.0**).
@@ -53,6 +54,11 @@ KHÔNG mặc định cho điểm cao (4.5–5.0) nếu chưa rà soát từng c�
 - **1.0 – 2.5 (Kém)**: Sai sự thật nặng, bịa số liệu/chủ thể, đổi lập trường nghiêm trọng, sai hoàn toàn phong cách hoặc mất ý chính.
 
 {{ style_guide }}
+{% if user_note %}
+
+## GHI CHÚ CỦA NGƯỜI DUYỆT (lưu ý kiểm tra thêm khi chấm điểm G-Eval)
+{{ user_note }}
+{% endif %}
 
 ## YÊU CẦU ĐẦU RA (ĐÚNG THỨ TỰ JSON)
 1. Điền **`issues`** TRƯỚC: Liệt kê từng lỗi theo mẫu `"[Tên tiêu chí] chỗ sai -> cách sửa ngắn gọn"` (nếu hoàn hảo trả về `[]`).

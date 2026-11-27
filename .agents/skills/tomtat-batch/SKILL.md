@@ -1,0 +1,83 @@
+---
+name: tomtat-batch
+description: Quy trình xử lý hàng loạt file .docx trực tiếp bằng Agent (không gọi Gemini API) cho dự án TomTatBienSoan. Kích hoạt khi người dùng yêu cầu làm các file mới trong input/, sửa hàng loạt file lỗi/cảnh báo, hoặc chạy theo lô (batch_01, batch_02...).
+---
+
+# Quy trình Tóm tắt – Biên soạn Hàng loạt (Zero-API)
+
+Sử dụng công cụ cục bộ `scripts/agent_batch.py` để xử lý 10–150 file `.docx` trực tiếp mà **không tốn API key/RPD** và **tối ưu quota hội thoại**.
+
+## 1. Quy trình 3 bước chuẩn cho mỗi lô
+
+1. **Chuẩn bị & chia lô (0 token, chạy 1 lần đầu đợt):**
+   ```powershell
+   .venv\Scripts\python.exe scripts\agent_batch.py prepare --mode pending
+   ```
+   *(Dùng `--mode fix-warnings` để gom các file nháp còn cảnh báo, hoặc `--mode all-todo` cho toàn bộ file chưa xuất.)*
+   - Script tự chạy `inspect` cục bộ, tách riêng danh sách file nghi hủy, và tạo các gói gọn tại `work/_agent_batches/batch_01.txt`, `batch_02.txt`, ... (~12.000–15.000 từ / tối đa 10 file mỗi lô).
+
+2. **Đọc 1 file packet và viết 1 file JSON kết quả cho cả lô:**
+   - Đọc `work/_agent_batches/batch_XX.txt` bằng `read_file`.
+   - Ghi toàn bộ kết quả của lô vào `work/_agent_batches/batch_XX_out.json` theo đúng cấu trúc:
+     ```json
+     {
+       "S86180": {
+         "style": "khoa học",
+         "confidence": "cao",
+         "label_reason": "Giải thích ngắn gọn lý do gán nhãn.",
+         "selections": {"1": [19, 21, 22]},
+         "abstract": "Văn bản thuần cho ô Word...",
+         "note": "Ghi chú ngắn cho mốc version"
+       }
+     }
+     ```
+   - Nếu chỉ sửa phần biên soạn (giữ nguyên trích chọn cũ): đặt `"keep_extract": true` và bỏ `"selections"`.
+
+3. **Kiểm chứng cơ học & lưu nháp:**
+   ```powershell
+   .venv\Scripts\python.exe scripts\agent_batch.py apply work\_agent_batches\batch_XX_out.json --strict
+   ```
+   - Mặc định lưu ở trạng thái **`đã có nháp` (`da_co_nhap`)** để người dùng duyệt tay trên Web UI (`127.0.0.1:8765`). Chỉ thêm cờ `--export` khi người dùng yêu cầu rõ xuất thẳng `.docx`.
+   - Nếu còn 1–2 file báo `[FIX]` (vượt `ratio`, `too_short`, `numbered_sequence_gap`, `number_missing`...): sửa đúng các file đó trong `batch_XX_out.json` rồi chạy lại `apply --strict` tới khi **0 lỗi / 0 cảnh báo**.
+
+## 2. Xử lý đợt lớn (50–150 file) tiết kiệm quota tối đa
+
+- **KHÔNG** xử lý dồn 10–15 lô trong cùng một lịch sử hội thoại dài (gây phình ngữ cảnh theo cấp số nhân) và **KHÔNG** dùng `/teamwork` swarm.
+- Khi người dùng giao *"Làm hết các file mới trong input"* với nhiều lô (`batch_01`..`batch_12`):
+  1. Chạy `prepare` 1 lần ở hội thoại chính.
+  2. Xử lý từng lô (hoặc ủy quyền mỗi lô cho 1 subagent `self` mới, chạy tuần tự 1–2 lô/lượt, mỗi subagent chỉ đọc đúng `batch_XX.txt` → ghi `batch_XX_out.json` → chạy `apply --strict` → kết thúc). Mỗi lô chỉ tốn **2–3 lượt gọi** trên ngữ cảnh sạch.
+  3. Cuối cùng chạy `scripts/agent_batch.py status` để báo cáo tổng kết cho người dùng vào Web UI duyệt.
+
+## 3. Quy tắc nghiệp vụ bắt buộc (5 phong cách & kiểm tra cơ học)
+
+### Ngưỡng cơ học bắt buộc đạt ngay lần đầu
+- **Trích chọn (`selections` và tùy chọn `excerpts`):**
+  - Mục tiêu `Compress (T/G)`: **28%–42%** (nằm gọn trong khoảng an toàn `20%–45%`, tránh sát biên `compress_edge`).
+  - **Không nhất thiết phải chọn cả câu:** Nếu chọn trọn câu là hợp lý thì chỉ cần đưa `id` vào `selections`. Nếu trong một câu dài/câu ghép có phần không phải ý chính (vế dẫn dắt, bình luận phụ, ví dụ rườm rà), có thể khai báo thêm `"excerpts": {"1": {"9": ["đoạn ý chính nguyên văn..."]}}` để chỉ giữ phần ý chính nguyên văn 100% đúng thứ tự gốc.
+  - **Đề mục & chuỗi số (`[H]` và `seqs=[...]`):** Luôn giữ đủ các mục từ `1.`/`I.` trở đi trong chuỗi đánh số (không nhảy cóc bỏ `1., 2.` để bắt đầu từ `3.`). `apply` sẽ tự gọi `ensure_extract_headings` bổ sung đề mục cha còn thiếu.
+  - Đa văn bản (`M...`): mỗi văn bản gốc phải có câu đại diện.
+- **Biên soạn (`abstract`):**
+  - **Đếm từ theo từng tiếng (âm tiết)** tách khoảng trắng. Nhắm **50%–58%** số từ trích chọn (khung an toàn `48%–60%`, trần cứng **`<= 70%`**, tránh `< 40%` bị `too_short`).
+  - **Đúng thứ tự các ý trong văn bản gốc**, trung thực 100%, không bịa số liệu/ý mới, tái sử dụng thuật ngữ cốt lõi của bản gốc (giữ `BARTScore >= -2.56`, mục tiêu `-0.9` đến `-1.3`).
+  - **Văn bản thuần cho ô Word:** KHÔNG Markdown (`**`, `#`, `__`), KHÔNG viết thô `\n` hay HTML (`<br>`, `&#10;`), KHÔNG chêm chữ ngoại lai/tiếng Anh không có trong gốc (`brain (não)`), giữ nguyên số liệu và **dấu phẩy thập phân** (`18,5%`) đúng như bản gốc.
+  - **Đa văn bản (`M...`):** Giữa các đoạn tóm tắt của từng văn bản **bắt buộc để trống 1 dòng** (`\n\n`), tuyệt đối KHÔNG thêm cụm từ nối dẫn dắt (*"Trong chia sẻ khác"*, *"Bên cạnh đó"*, *"Ngoài ra"*, *"Văn bản 2:"*...).
+
+### 5 nhãn phong cách hợp lệ (viết thường chính xác)
+1. **`sinh hoạt hằng ngày`**: Ngôi thứ ba trung tính (không dùng *tôi/mình/em*), **CẤM bullet/gạch đầu dòng/đánh số đầu dòng**, **CẤM dòng tiêu đề**; chỉ viết đoạn văn hoàn chỉnh, bỏ emoji/hashtag. *(Nếu nội dung bài mang tính phản động/xuyên tạc thì áp dụng quy tắc phê phán ở ngôi thứ ba bên dưới, không trung lập hóa đơn thuần.)*
+2. **`hành chính - công vụ`**: Giữ cấu trúc khuôn mẫu, **nên dùng tiêu đề và bullet `- `**; nêu rõ chủ thể, quyền/nghĩa vụ, điều kiện, ngoại lệ, số hiệu văn bản, mốc thời gian và thuật ngữ pháp lý (*phải, được, không được, có trách nhiệm*).
+3. **`khoa học`**: Đúng thứ tự ý bản gốc, **nên chia đề mục rõ ràng + bullet `- `** (tránh viết dồn 1 khối dài); giữ nguyên số liệu không làm tròn, tách bạch giả thuyết với kết luận, tương quan với nhân quả, thuật ngữ nhất quán.
+4. **`báo chí - công luận`**: **CẤM bullet/gạch đầu dòng/đánh số**, **CẤM dòng kết thúc bằng `:` rồi xuống dòng**; chỉ dùng đoạn văn hoàn chỉnh (có thể có 1 dòng tiêu đề báo ở đầu), đưa thời gian/địa điểm lên đầu, tách bạch sự kiện và phát ngôn. *(Nếu chứa luận điệu phản động/xuyên tạc thì áp dụng quy tắc phê phán bên dưới.)*
+5. **`chính luận`**: **CẤM bullet/gạch đầu dòng** (dùng mẫu *"Một là, ... Hai là, ..."* khi liệt kê chủ trương/giải pháp/luận điểm); mở đầu bằng câu dẫn. Với bài chính thống đấu tranh phù hợp chủ trương của Đảng/Nhà nước thì giữ vững luận đề/lập trường/mạch phản bác, không trung tính hóa, giữ đúng cụm từ chỉ đạo; với bài có nội dung **phản động, xuyên tạc, chống phá chế độ** thì **BẮT BUỘC** áp dụng quy tắc tách bạch và phê phán ở ngôi thứ ba dưới đây.
+
+### Xử lý văn bản có nội dung phản động, xuyên tạc, chống phá chế độ (BẮT BUỘC)
+Áp dụng cho **mọi phong cách** (đặc biệt hay gặp ở `chính luận`, `báo chí - công luận`, `sinh hoạt hằng ngày`):
+1. **Bước kiểm tra trước khi biên soạn:** Tự nhận diện xem văn bản gốc có nội dung phản động, xuyên tạc lịch sử, bôi nhọ Đảng/Nhà nước/chế độ xã hội chủ nghĩa hoặc kích động chống đối hay không.
+2. **Bắt buộc tách bạch và phê phán ở ngôi thứ ba:**
+   - Mọi luận điểm xuyên tạc phải dẫn ở **ngôi thứ ba**, gắn rõ chủ thể phát ngôn xuyên suốt từ **câu mở đầu**, **các vế liệt kê (`"Một là... Hai là... Ba là..."`)** đến **câu kết**; tuyệt đối KHÔNG để bất kỳ câu nào **"tuột" chủ ngữ dẫn** thành lời khẳng định sự thật.
+   - Dùng động từ/cụm dẫn thể hiện rõ sắc thái phê phán, giữ khoảng cách (`"xuyên tạc rằng"`, `"quy chụp"`, `"quy kết chủ quan"`, `"cáo buộc phiến diện"`, `"gán ghép"`, `"phủ nhận vô căn cứ"`, `"cổ súy..."`, `"kêu gọi mang tính kích động..."`); KHÔNG chỉ dùng `"lập luận rằng"` hay `"nhận định"` cho các nội dung chống phá.
+   - Đặt trong dấu ngoặc kép (`"..."`) các cụm từ, khẩu hiệu mang tính quy chụp hoặc nhạy cảm lấy từ bản gốc (ví dụ: `"chế độ toàn trị"`, `"độc quyền chân lý"`, `"ách độc tài"`...).
+3. **Giữ nguyên yêu cầu chất lượng chấm điểm:**
+   - Chỉ giữ khoảng cách bằng cách dẫn lời, sắc thái phê phán và ngoặc kép; **KHÔNG** tự bịa thêm luận điểm phản bác hay kiến thức ngoài văn bản gốc (để giữ `BARTScore` và `G-Eval consistency`).
+   - Vẫn bám sát từ ngữ gốc, đủ ý chính bản trích chọn, đúng định dạng theo phong cách đã gán và đạt tỉ lệ độ dài `B/T <= 70%`.
+4. **Bước tự rà soát (self-check) trước khi ghi `batch_XX_out.json`:**
+   - Đọc lại **từng câu độc lập** trong bản biên soạn (đặc biệt là câu mở đầu, các vế `"Một là... Hai là..."` và câu kết). Nếu câu nào đọc tách riêng có vẻ như đang khẳng định sự thật hoặc đồng tình với quan điểm phản động thì bắt buộc viết lại ngay để gắn chủ thể, sắc thái phê phán và ngoặc kép.

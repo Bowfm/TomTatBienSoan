@@ -10,6 +10,244 @@ import yaml
 PROJECT_ROOT = Path(os.environ.get("TOMTAT_HOME") or Path(__file__).resolve().parents[2])
 logger = logging.getLogger("tomtat.config")
 
+VALID_LLM_PROVIDERS = ("gemini", "openai_compat")
+
+_DEFAULT_OPENAI_COMPAT: dict = {
+    "base_url": "http://127.0.0.1:4981/openai/v1",
+    "base_urls": [],
+    "api_key": "",
+    "model": "gemini-pro",
+    "fallback_models": [],
+    "hidden_models": ["gemini-code-complex-work"],
+    "model_by_step": {},
+    "fallback_models_by_step": {},
+    "reasoning_effort": {
+        "label": "low",
+        "extract": "medium",
+        "label_extract": "medium",
+        "abstract": "medium",
+        "judge": "low",
+        "distill_rules": "low",
+    },
+    "reasoning_effort_by_model": {},
+    "timeout_s": 630.0,
+    "min_interval_s": 12.0,
+    "jitter_s": [0.5, 2.0],
+    "max_retries": 2,
+    "max_deadline_retries": 1,
+    "deadline_breaker_threshold": 0,
+    "retry_until_draft": False,
+    "backoff_base_s": 3.0,
+    "backoff_max_s": 15.0,
+    "max_workers": 1,
+    "use_response_format": True,
+    "strict_model": True,
+    "require_reasoning": False,
+    "send_system_as_user": False,
+    "temperature": None,
+    "max_tokens": None,
+}
+
+
+def get_llm_provider(cfg: dict | None) -> str:
+    """Trả về nhà cung cấp LLM hiện hành: 'gemini' (mặc định) hoặc 'openai_compat'."""
+    if not isinstance(cfg, dict):
+        return "gemini"
+    llm_sec = cfg.get("llm")
+    raw = ""
+    if isinstance(llm_sec, dict):
+        raw = str(llm_sec.get("provider") or "").strip().lower()
+    if not raw:
+        raw = str(cfg.get("llm_provider") or "").strip().lower()
+    if raw in ("openai_compat", "openai-compat", "openai", "proxy", "gemini_web", "gemini-web"):
+        return "openai_compat"
+    return "gemini"
+
+
+def _normalize_openai_base_urls(raw: object) -> list[str]:
+    """Chuẩn hóa danh sách URL gốc của proxy OpenAI-compatible (chấp nhận list/tuple hoặc chuỗi phân tách bởi xuống dòng/dấu phẩy)."""
+    import re
+
+    items: list[str] = []
+    if isinstance(raw, str):
+        parts = re.split(r"[\r\n,]+", raw)
+    elif isinstance(raw, (list, tuple)):
+        parts = []
+        for elem in raw:
+            if elem is None:
+                continue
+            parts.extend(re.split(r"[\r\n,]+", str(elem)))
+    else:
+        return []
+
+    for part in parts:
+        u = str(part or "").strip().rstrip("/")
+        if u and u not in items:
+            items.append(u)
+    return items
+
+
+def get_openai_compat_config(cfg: dict | None) -> dict:
+    """Chuẩn hóa cấu hình khối `openai_compat` kết hợp fallback biến môi trường."""
+    import copy
+
+    out = copy.deepcopy(_DEFAULT_OPENAI_COMPAT)
+    raw = (cfg.get("openai_compat") or {}) if isinstance(cfg, dict) else {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if k == "reasoning_effort" and isinstance(v, dict):
+                merged_re = dict(out["reasoning_effort"])
+                merged_re.update(v)
+                out["reasoning_effort"] = merged_re
+            elif k == "reasoning_effort_by_model" and isinstance(v, dict):
+                merged_rem: dict = copy.deepcopy(out.get("reasoning_effort_by_model") or {})
+                for mk, mv in v.items():
+                    mks = str(mk or "").strip()
+                    if not mks:
+                        continue
+                    if isinstance(mv, dict):
+                        cur_m = dict(merged_rem.get(mks)) if isinstance(merged_rem.get(mks), dict) else {}
+                        for sk, sv in mv.items():
+                            sks = str(sk or "").strip()
+                            if sks and sv is not None:
+                                cur_m[sks] = str(sv).strip().lower()
+                        if cur_m:
+                            merged_rem[mks] = cur_m
+                    elif isinstance(mv, str) and mv.strip():
+                        merged_rem[mks] = mv.strip().lower()
+                out["reasoning_effort_by_model"] = merged_rem
+            elif v is not None or k in ("temperature", "max_tokens", "timeout_s"):
+                out[k] = copy.deepcopy(v)
+
+    explicit_urls = _normalize_openai_base_urls(raw.get("base_urls")) if isinstance(raw, dict) else []
+    has_raw_base_url = isinstance(raw, dict) and bool(str(raw.get("base_url") or "").strip())
+    if explicit_urls:
+        urls = explicit_urls
+    else:
+        env_urls = _normalize_openai_base_urls(os.environ.get("OPENAI_COMPAT_BASE_URLS", ""))
+        if env_urls and not has_raw_base_url:
+            urls = env_urls
+        else:
+            env_url = os.environ.get("OPENAI_COMPAT_BASE_URL", "").strip()
+            if env_url and not has_raw_base_url:
+                out["base_url"] = env_url
+            urls = _normalize_openai_base_urls(out.get("base_url"))
+    out["base_urls"] = urls
+    out["base_url"] = urls[0] if urls else ""
+
+    api_key = str(out.get("api_key") or "").strip()
+    if not api_key:
+        api_key = (
+            os.environ.get("OPENAI_COMPAT_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or ""
+        ).strip()
+    out["api_key"] = api_key
+
+    out["model"] = str(out.get("model") or "").strip() or "gemini-pro"
+    fb = out.get("fallback_models")
+    if isinstance(fb, (list, tuple)):
+        out["fallback_models"] = [str(m).strip() for m in fb if str(m or "").strip()]
+    else:
+        out["fallback_models"] = []
+    hm = out.get("hidden_models")
+    if isinstance(hm, (list, tuple)):
+        out["hidden_models"] = [str(m).strip() for m in hm if str(m or "").strip()]
+    else:
+        out["hidden_models"] = []
+    if not isinstance(out.get("model_by_step"), dict):
+        out["model_by_step"] = {}
+    if not isinstance(out.get("fallback_models_by_step"), dict):
+        out["fallback_models_by_step"] = {}
+
+    try:
+        raw_to = out.get("timeout_s", 630.0)
+        if raw_to is None or str(raw_to).strip() == "":
+            out["timeout_s"] = 0.0
+        else:
+            to_val = float(raw_to)
+            out["timeout_s"] = 0.0 if to_val <= 0 else max(5.0, to_val)
+    except (TypeError, ValueError):
+        out["timeout_s"] = 630.0
+    try:
+        out["min_interval_s"] = max(0.0, float(out.get("min_interval_s", 12.0)))
+    except (TypeError, ValueError):
+        out["min_interval_s"] = 12.0
+    try:
+        out["max_retries"] = max(0, int(out.get("max_retries", 2)))
+    except (TypeError, ValueError):
+        out["max_retries"] = 2
+    try:
+        out["max_deadline_retries"] = max(0, int(out.get("max_deadline_retries", 1)))
+    except (TypeError, ValueError):
+        out["max_deadline_retries"] = 1
+    try:
+        out["deadline_breaker_threshold"] = max(0, int(out.get("deadline_breaker_threshold", 0)))
+    except (TypeError, ValueError):
+        out["deadline_breaker_threshold"] = 0
+    try:
+        out["backoff_base_s"] = max(0.0, float(out.get("backoff_base_s", 3.0)))
+    except (TypeError, ValueError):
+        out["backoff_base_s"] = 3.0
+    try:
+        out["backoff_max_s"] = max(out["backoff_base_s"], float(out.get("backoff_max_s", 15.0)))
+    except (TypeError, ValueError):
+        out["backoff_max_s"] = 15.0
+    try:
+        mw = int(out.get("max_workers", 1))
+        out["max_workers"] = max(1, mw)
+    except (TypeError, ValueError):
+        out["max_workers"] = 1
+
+    raw_jitter = out.get("jitter_s")
+    if isinstance(raw_jitter, (list, tuple)) and len(raw_jitter) == 2:
+        try:
+            j_lo = max(0.0, float(raw_jitter[0]))
+            j_hi = max(j_lo, float(raw_jitter[1]))
+            out["jitter_s"] = [j_lo, j_hi]
+        except (TypeError, ValueError):
+            out["jitter_s"] = [0.5, 2.0]
+    elif isinstance(raw_jitter, (int, float)) and not isinstance(raw_jitter, bool):
+        j_val = max(0.0, float(raw_jitter))
+        out["jitter_s"] = [0.0, j_val]
+    else:
+        out["jitter_s"] = [0.5, 2.0]
+
+    out["use_response_format"] = bool(out.get("use_response_format", True))
+    out["strict_model"] = bool(out.get("strict_model", True))
+    out["require_reasoning"] = bool(out.get("require_reasoning", False))
+    out["retry_until_draft"] = bool(out.get("retry_until_draft", False))
+    out["send_system_as_user"] = bool(out.get("send_system_as_user", False))
+    return out
+
+
+def save_local_config_override(root: str | os.PathLike, patch: dict) -> Path:
+    """Gộp `patch` vào `config.local.yaml` một cách an toàn (atomic) và xóa cache YAML."""
+    root_p = Path(root)
+    local_path = root_p / "config.local.yaml"
+    existing: dict = {}
+    if local_path.exists():
+        try:
+            loaded = yaml.safe_load(local_path.read_text(encoding="utf-8-sig")) or {}
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception as exc:
+            logger.warning("Không đọc được config.local.yaml cũ khi ghi đè (%s); tạo mới.", exc)
+            existing = {}
+
+    merged = _deep_merge(existing, patch)
+    body = yaml.safe_dump(
+        merged,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+    tmp_path = local_path.with_name(f".{local_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(body, encoding="utf-8")
+    os.replace(tmp_path, local_path)
+    _YAML_PARSE_CACHE.clear()
+    return local_path
+
 
 class ConfigValidationError(ValueError):
     """Lỗi khi file config.yaml thiếu các trường bắt buộc."""
@@ -41,18 +279,26 @@ class Config(dict):
         return self.path("prompts")
 
     def reload(self) -> None:
-        """Nạp lại các mục config non-path từ disk (extract, abstract, grading, gemini, ...)."""
+        """Nạp lại các mục config non-path từ disk (extract, abstract, grading, gemini, llm, openai_compat, ...)."""
         try:
             fresh = load_config(root=getattr(self, "root", None))
-            for k in ("extract", "abstract", "grading", "gemini", "word_count",
-                      "sentence_split", "judge", "workers", "max_workers",
-                      "parallel_label_extract", "review", "layout", "label"):
+            for k in ("extract", "abstract", "grading", "gemini", "llm", "openai_compat",
+                      "word_count", "sentence_split", "judge", "workers", "max_workers",
+                      "combine_label_extract", "parallel_label_extract",
+                      "batch_auto_retries", "batch_retry_cooldown_s",
+                      "review", "layout", "label"):
                 if k in fresh:
                     self[k] = fresh[k]
-            if "max_workers" not in fresh:
-                self.pop("max_workers", None)  # bỏ trần khi người dùng xóa dòng max_workers khỏi config.yaml
+                elif k in ("max_workers", "llm", "openai_compat"):
+                    self.pop(k, None)
         except Exception:
             pass
+        cli_prov = getattr(self, "_cli_provider_override", None)
+        if cli_prov in VALID_LLM_PROVIDERS:
+            llm_sec = self.get("llm")
+            merged_llm = dict(llm_sec) if isinstance(llm_sec, dict) else {}
+            merged_llm["provider"] = cli_prov
+            self["llm"] = merged_llm
 
     def validate(self, raise_on_error: bool = False) -> list[str]:
         """Kiểm tra tính toàn vẹn của cấu hình hệ thống."""
@@ -63,6 +309,25 @@ class Config(dict):
             for req in ("input", "output", "work", "prompts"):
                 if req not in self["paths"]:
                     errors.append(f"Thiếu đường dẫn paths.{req} trong cấu hình.")
+
+        llm_sec = self.get("llm")
+        if isinstance(llm_sec, dict) and llm_sec.get("provider") is not None:
+            raw_prov = str(llm_sec.get("provider") or "").strip().lower()
+            if raw_prov and raw_prov not in VALID_LLM_PROVIDERS:
+                errors.append(
+                    f"Giá trị llm.provider='{raw_prov}' không hợp lệ (chỉ hỗ trợ: {', '.join(VALID_LLM_PROVIDERS)})."
+                )
+
+        provider = get_llm_provider(self)
+        if provider == "openai_compat":
+            oc = get_openai_compat_config(self)
+            base_urls = oc.get("base_urls") or []
+            if not base_urls or any(
+                not (u.startswith("http://") or u.startswith("https://")) for u in base_urls
+            ):
+                errors.append("openai_compat.base_url phải là URL hợp lệ bắt đầu bằng http:// hoặc https://.")
+            if not oc.get("model"):
+                errors.append("Thiếu tên model chính tại openai_compat.model.")
 
         if "gemini" not in self:
             errors.append("Thiếu mục 'gemini' trong cấu hình.")
@@ -95,16 +360,28 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 
 _YAML_PARSE_CACHE: dict[tuple[str, bytes, bytes | None], dict] = {}
+_IGNORE_LOCAL_CONFIG_ROOT: Path | None = None
 
 
-def load_config(path: str | os.PathLike | None = None, root: str | os.PathLike | None = None) -> Config:
+def load_config(
+    path: str | os.PathLike | None = None,
+    root: str | os.PathLike | None = None,
+    *,
+    include_local: bool = True,
+) -> Config:
     import copy
 
     root_p = Path(root) if root else PROJECT_ROOT
     cfg_path = Path(path) if path else root_p / "config.yaml"
     cfg_bytes = cfg_path.read_bytes()
     local_bytes: bytes | None = None
-    local_cfg_path = (root_p / "config.local.yaml") if path is None else None
+    ignore_root = _IGNORE_LOCAL_CONFIG_ROOT
+    skip_local = (
+        not include_local
+        or path is not None
+        or (ignore_root is not None and root_p.resolve() == ignore_root.resolve())
+    )
+    local_cfg_path = None if skip_local else (root_p / "config.local.yaml")
     if local_cfg_path is not None and local_cfg_path.exists():
         try:
             local_bytes = local_cfg_path.read_bytes()
@@ -187,8 +464,12 @@ def get_api_key(root: Path | None = None) -> str | None:
     return keys[0] if keys else None
 
 
+MAX_PROXY_WORKERS = 8
+
+
 def get_pool_scaling(cfg: dict | None = None, api_keys: list[str] | None = None) -> dict:
-    """Tự động tính toán các thông số phụ thuộc vào số lượng API key hiện có trong pool:
+    """Tự động tính toán các thông số phụ thuộc vào nhà cung cấp AI & số lượng API key hiện có:
+    - provider: Nhà cung cấp đang kích hoạt ('gemini' hoặc 'openai_compat')
     - key_count: Tổng số API key hiện có
     - recommended_workers: Số luồng xử lý file song song tối ưu (tự động scale khi thêm/bớt key)
     - max_concurrent_calls: Số lượt gọi API đồng thời tối đa
@@ -200,12 +481,40 @@ def get_pool_scaling(cfg: dict | None = None, api_keys: list[str] | None = None)
         api_keys = _cfg_mod.get_api_keys()
     key_count = max(1, len(api_keys))
 
+    provider = get_llm_provider(cfg)
+    raw_cap = cfg.get("max_workers") if cfg else None
+    worker_cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0 else None
+
+    if provider == "openai_compat":
+        oc = get_openai_compat_config(cfg)
+        endpoint_count = len(oc.get("base_urls") or [])
+        oc_cap = max(1, int(oc.get("max_workers") or 1))
+        if worker_cap:
+            proxy_ceiling = max(worker_cap, min(endpoint_count, MAX_PROXY_WORKERS))
+            eff_cap = min(oc_cap, proxy_ceiling)
+        else:
+            eff_cap = min(oc_cap, MAX_PROXY_WORKERS)
+        raw_workers = cfg.get("workers") if cfg else None
+        if endpoint_count >= 2:
+            recommended_workers = min(eff_cap, endpoint_count)
+        elif isinstance(raw_workers, int) and not isinstance(raw_workers, bool) and raw_workers > 0:
+            recommended_workers = min(raw_workers, eff_cap)
+        else:
+            recommended_workers = min(1, eff_cap)
+        options = list(range(1, eff_cap + 1))
+        return {
+            "provider": "openai_compat",
+            "key_count": len(api_keys),
+            "endpoint_count": endpoint_count,
+            "recommended_workers": max(1, recommended_workers),
+            "max_concurrent_calls": max(2, eff_cap + 1),
+            "concurrency_options": options or [1],
+            "max_workers": eff_cap,
+        }
+
     g = (cfg.get("gemini") or {}) if cfg else {}
     raw_workers = cfg.get("workers") if cfg else None
     raw_max_calls = g.get("max_concurrent_calls")
-    raw_cap = cfg.get("max_workers") if cfg else None
-    # Trần cứng số file xử lý song song (áp dụng cho UI, API /api/batch/start và CLI)
-    worker_cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0 else None
 
     # Công thức tự động scale theo số lượng API keys:
     # Cứ ~10 keys (hoặc 1 project) tăng thêm 1 luồng xử lý song song an toàn cho các model 5 RPM.
@@ -239,6 +548,7 @@ def get_pool_scaling(cfg: dict | None = None, api_keys: list[str] | None = None)
     options = sorted(x for x in base_opts if 1 <= x <= max_opt)
 
     return {
+        "provider": "gemini",
         "key_count": len(api_keys),
         "recommended_workers": recommended_workers,
         "max_concurrent_calls": max_concurrent_calls,

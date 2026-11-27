@@ -92,6 +92,12 @@ export function openPreviewModal() {
 }
 
 function formatWaitLogLabels(lg) {
+  if (lg.phase === "waiting_pace") {
+    return {
+      badge: "⏳ Đang chờ tài khoản Proxy rảnh / giãn nhịp...",
+      body: `⏳ Luồng đang chờ một tài khoản Proxy khỏe rảnh lượt (hoặc hết khoảng giãn nhịp an toàn) trước khi gửi prompt cho model ${lg.model || "Proxy"}...`,
+    };
+  }
   const w = lg.wait_s;
   const reason = lg.wait_reason || "";
   if (reason === "qps_payload" || reason === "qps_gateway") {
@@ -153,6 +159,59 @@ export function formatSkippedLogLabels(lg) {
   };
 }
 
+function formatRunningLogLabels(lg) {
+  const modeTag = lg.background
+    ? (lg.stream ? "chạy nền · stream" : "chạy nền")
+    : (lg.stream ? "stream" : "trực tiếp");
+  const sp = String(lg.stream_phase || "").toLowerCase();
+  const txtChars = Number(lg.stream_text_chars || 0);
+  const thoughtChars = Number(lg.stream_thought_chars || 0);
+  const reconns = Number(lg.stream_reconnects || 0);
+  const keyText = lg.key_label || "API key";
+  const reconnNote = reconns > 0 ? ` · đã nối lại ${reconns} lần` : "";
+
+  if (sp === "queued") {
+    return {
+      badge: `⏳ Đang xếp hàng trên máy chủ Google (${modeTag})...`,
+      body: `⏳ Yêu cầu tới ${lg.model} (${keyText}) đang ở hàng đợi máy chủ Google (queued, ${modeTag}). Hệ thống sẽ tự ngắt sớm sau 5 phút nếu chưa được đưa vào chạy để trượt sang model dự phòng.`,
+    };
+  }
+  if (sp === "thinking") {
+    const thInfo = thoughtChars > 0 ? ` · ~${thoughtChars} ký tự tóm tắt` : "";
+    return {
+      badge: `🧠 Đang suy nghĩ (${modeTag}${thInfo}${reconnNote})...`,
+      body: `🧠 Model ${lg.model} (${keyText}) đang suy luận tích cực theo thời gian thực (${modeTag}${thInfo}${reconnNote}). Kết nối đang hoạt động bình thường, vui lòng chờ model hoàn tất...`,
+    };
+  }
+  if (sp === "writing") {
+    const wrInfo = txtChars > 0 ? ` · ${txtChars} ký tự` : "";
+    return {
+      badge: `✍️ Đang viết kết quả (${modeTag}${wrInfo}${reconnNote})...`,
+      body: `✍️ Model ${lg.model} (${keyText}) đã suy nghĩ xong và đang trả dần kết quả JSON (${txtChars} ký tự đã nhận, ${modeTag}${reconnNote})...`,
+    };
+  }
+  if (sp === "reconnecting") {
+    return {
+      badge: `🔄 Đang nối lại luồng #${Math.max(1, reconns)} (${modeTag})...`,
+      body: `🔄 Luồng SSE tạm gián đoạn nhưng tác vụ chạy nền trên server Google vẫn tiếp tục chạy. Đang tự động nối lại luồng #${Math.max(1, reconns)} từ sự kiện cuối (0 RPD thừa)...`,
+    };
+  }
+  if (lg.background) {
+    return {
+      badge: lg.stream
+        ? `⚡ Đang gọi Gemini API (chạy nền · stream${reconnNote})...`
+        : "⚡ Đang gọi Gemini API (chạy nền)...",
+      body: `⏳ Đã gửi prompt tới model ${lg.model} (${keyText}) ở chế độ ${modeTag} (vượt trần 600s phía Google), đang chờ Gemini suy nghĩ và trả kết quả JSON...`,
+    };
+  }
+  return {
+    badge: lg.stream
+      ? "⚡ Đang gọi Gemini API (stream)..."
+      : "⚡ Đang gọi Gemini API trực tiếp...",
+    body: `⏳ Đã gửi prompt tới model ${lg.model} (${keyText}), đang chờ Gemini suy nghĩ và trả kết quả JSON theo thời gian thực...`,
+  };
+}
+
 export function buildLogSummaryHtml(lg) {
   const u = lg.usage || {};
   const tok = u.total_tokens
@@ -167,12 +226,10 @@ export function buildLogSummaryHtml(lg) {
   let durHtml = `<strong>${lg.duration_s ?? 0}s</strong>`;
   if (lg.in_progress) {
     durHtml = `<strong class="live-elapsed" data-started="${lg.started_epoch || 0}">${lg.duration_s ?? 0}s</strong>`;
-    if (lg.phase === "waiting_rpm") {
+    if (lg.phase === "waiting_rpm" || lg.phase === "waiting_pace") {
       stBadge = `<span class="log-badge-waiting">${escapeHtml(formatWaitLogLabels(lg).badge)}</span>`;
-    } else if (lg.background) {
-      stBadge = `<span class="log-badge-running">⚡ Đang gọi Gemini API (chạy nền)...</span>`;
     } else {
-      stBadge = `<span class="log-badge-running">⚡ Đang gọi Gemini API trực tiếp...</span>`;
+      stBadge = `<span class="log-badge-running">${escapeHtml(formatRunningLogLabels(lg).badge)}</span>`;
     }
   } else if (lg.status === "cancelled") {
     stBadge = `<span style="color:#b45309;font-weight:700">⏹ ĐÃ DỪNG: ${escapeHtml(lg.error || "Đã dừng theo yêu cầu.")}</span>`;
@@ -205,9 +262,24 @@ export function buildLogSummaryHtml(lg) {
     ) {
       const stTxt = lg.strikes_429 ? ` (tạm hạ nhiệt ${lg.strikes_429}/3)` : "";
       stBadge = `<span style="color:#b45309;font-weight:700">⏳ QUÁ TẢI XỬ LÝ NỀN${stTxt}: ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "retry_refusal") {
+      stBadge = `<span style="color:#b45309;font-weight:700">🚫 GEMINI WEB TỪ CHỐI (đang tự thử lại): ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "refusal" || lg.refusal_detected) {
+      stBadge = `<span style="color:#b91c1c;font-weight:700">🚫 GEMINI WEB TỪ CHỐI: ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "retry_rate_limit") {
+      stBadge = `<span style="color:#b45309;font-weight:700">⏳ GIỚI HẠN TỐC ĐỘ 429/1155 (đang tự thử lại): ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "rate_limit") {
+      stBadge = `<span style="color:#b91c1c;font-weight:700">⏳ GIỚI HẠN TỐC ĐỘ 429/1155: ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "retry_missing_reasoning") {
+      stBadge = `<span style="color:#b45309;font-weight:700">🧠⚠️ THIẾU THINKING (đang tự thử lại): ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "missing_reasoning" || lg.missing_reasoning) {
+      stBadge = `<span style="color:#b91c1c;font-weight:700">🧠✕ THIẾU THINKING (đã từ chối): ${escapeHtml(lg.error)}</span>`;
     } else {
       stBadge = `<span style="color:#b91c1c;font-weight:700">✕ LỖI: ${escapeHtml(lg.error)}</span>`;
     }
+  } else if (lg.missing_reasoning) {
+    const mrTitle = lg.missing_reasoning_warning || "Proxy trả về 0 ký tự suy luận dù đang bật độ sâu medium/high.";
+    stBadge = `<span style="color:#047857;font-weight:700">✓ Thành công</span> <span style="display:inline-block;margin-left:4px;padding:1px 6px;border-radius:4px;background:#fffbeb;border:1px solid #f59e0b;color:#b45309;font-weight:700;font-size:12px" title="${escapeHtml(mrTitle)}">⚠️ Thiếu Thinking (0 ký tự suy luận)</span>`;
   } else {
     stBadge = `<span style="color:#047857;font-weight:700">✓ Thành công</span>`;
   }
@@ -218,10 +290,14 @@ export function buildLogSummaryHtml(lg) {
       ? `lần tạo nháp ${lg.attempt}, <span style="color:#b45309;font-weight:600">thử lại API #${netTry}</span>`
       : `lần tạo nháp ${lg.attempt}, gọi API #1`;
 
+  const overrideBadge = lg.model_override
+    ? ' <span class="badge log-badge-locked-model" title="Model khóa cứng theo lựa chọn của người duyệt">🔒 chọn tay</span>'
+    : "";
+
   return `
     <strong>[${escapeHtml(lg.started_at)}]</strong>
     Bước: <strong>${escapeHtml(stepVi)}</strong> (${tryDesc})
-    · Model: <strong style="color:#1d4ed8">${escapeHtml(lg.model)}</strong>${keyBadge}
+    · Model: <strong style="color:#1d4ed8">${escapeHtml(lg.model)}</strong>${overrideBadge}${keyBadge}
     · Thời gian: ${durHtml}
     ${tok ? `· ${escapeHtml(tok)}` : ""} — ${stBadge}
   `;
@@ -230,16 +306,33 @@ export function buildLogSummaryHtml(lg) {
 export function buildLogBodyHtml(lg) {
   let respContent = "";
   if (lg.in_progress) {
-    if (lg.phase === "waiting_rpm") {
+    if (lg.phase === "waiting_rpm" || lg.phase === "waiting_pace") {
       respContent = formatWaitLogLabels(lg).body;
     } else {
-      respContent = `⏳ Đã gửi prompt tới model ${lg.model} (${lg.key_label || "API key"}), đang chờ Gemini suy nghĩ và trả kết quả JSON theo thời gian thực...`;
+      respContent = formatRunningLogLabels(lg).body;
     }
   } else if (lg.status === "skipped") {
     respContent = formatSkippedLogLabels(lg).body;
   } else {
     respContent = lg.response_text || lg.error || "(trống)";
   }
+
+  const downgradeBlock = lg.downgrade_warning
+    ? `<div style="margin-bottom:6px;padding:6px 9px;border-radius:5px;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;font-size:12px">⚠️ ${escapeHtml(lg.downgrade_warning)}</div>`
+    : "";
+
+  const missingReasoningBlock =
+    !lg.in_progress && lg.missing_reasoning
+      ? `<div style="margin-bottom:6px;padding:6px 9px;border-radius:5px;background:#fff7ed;border:1px solid #fb923c;color:#9a3412;font-size:12px">🧠⚠️ ${escapeHtml(lg.missing_reasoning_warning || "Proxy trả về 0 ký tự suy luận dù đang bật độ sâu medium/high (nghi Google Web tự tắt pha Thinking).")}</div>`
+      : "";
+
+  const reasoningBlock =
+    !lg.in_progress && lg.reasoning_text
+      ? `<details open style="margin-bottom:8px">
+           <summary style="cursor:pointer;font-size:12px;color:#6d28d9;font-weight:600">🧠 Tóm tắt suy luận (${lg.reasoning_text.length} ký tự)</summary>
+           <pre class="ref-pre" style="max-height:180px;overflow-y:auto;background:#faf5ff;border:1px solid #ddd6fe;margin-top:4px;font-size:12px;color:#4c1d95">${escapeHtml(lg.reasoning_text)}</pre>
+         </details>`
+      : "";
 
   const promptLabel = lg.status === "skipped" ? "Xem Prompt dự định gửi" : "Xem Prompt đã gửi";
   const promptBlock = lg.prompt
@@ -256,6 +349,9 @@ export function buildLogBodyHtml(lg) {
       : "Phản hồi của Gemini:";
 
   return `
+    ${downgradeBlock}
+    ${missingReasoningBlock}
+    ${reasoningBlock}
     <div style="font-weight:600;margin-bottom:4px">${sectionTitle}</div>
     <pre class="ref-pre log-resp-pre" style="max-height:220px;overflow-y:auto;background:#fff;border:1px solid #e2e8f0">${escapeHtml(respContent)}</pre>
     ${promptBlock}
@@ -302,6 +398,12 @@ function renderLogsToolbar(data) {
   if (hasServerRunningList) {
     store.RUNNING_STEMS = new Set(runningSet);
     store.RUNNING_STEPS = { ...runningSteps };
+    if (data.running_endpoints && typeof data.running_endpoints === "object") {
+      store.RUNNING_ENDPOINTS = { ...data.running_endpoints };
+    }
+  }
+  if (Array.isArray(data.proxy_endpoints)) {
+    store.PROXY_ENDPOINTS = data.proxy_endpoints;
   }
   const hasServerQueuedList = Array.isArray(data.queued_rerun_stems);
   const queuedSet = new Set(
@@ -389,15 +491,49 @@ function renderLogsToolbar(data) {
     );
     if (runList.length > 0 || qList.length > 0) {
       runBar.classList.remove("hidden");
+      const runningEndpoints = (data.running_endpoints && typeof data.running_endpoints === "object")
+        ? data.running_endpoints
+        : (store.RUNNING_ENDPOINTS || {});
       const runHtml = runList.length
         ? `<span style="font-weight:600;font-size:12px;color:#1e40af">⚡ Các luồng đang chạy song song (${runList.length}):</span>` +
         runList
           .map((s) => {
             const stp = STEP_NAMES_VI[runningSteps[s]] || runningSteps[s] || "Đang xử lý";
+            const epTag = runningEndpoints[s] || "";
+            const meta = epTag ? `${stp} · ${epTag}` : stp;
             const activeCls = s === LOG_VIEW_STEM ? " active" : "";
-            return `<button type="button" class="log-run-pill${activeCls}" data-log-stem="${escapeHtml(s)}">⏳ ${escapeHtml(s)}.docx <small>(${escapeHtml(stp)})</small></button>`;
+            return `<button type="button" class="log-run-pill${activeCls}" data-log-stem="${escapeHtml(s)}">⏳ ${escapeHtml(s)}.docx <small>(${escapeHtml(meta)})</small></button>`;
           })
           .join("")
+        : "";
+      const proxyEps = Array.isArray(data.proxy_endpoints) ? data.proxy_endpoints : (store.PROXY_ENDPOINTS || []);
+      const epBarHtml = proxyEps.length > 0
+        ? `<div class="log-proxy-endpoints-row">` +
+          proxyEps
+            .map((ep) => {
+              const tag = ep.short_label || ep.label || ep.base_url;
+              if (ep.disabled) {
+                const kVi = ep.disabled_kind === "missing_reasoning"
+                  ? "Thiếu Thinking"
+                  : ep.disabled_kind === "downgrade"
+                    ? "Hạ cấp model"
+                    : ep.disabled_kind === "session_expired"
+                      ? "Hết cookie"
+                      : "Cách ly";
+                return `<span class="log-ep-badge is-disabled" title="${escapeHtml(ep.disabled_reason || kVi)}">⛔ ${escapeHtml(tag)}: ${escapeHtml(kVi)}</span>`;
+              }
+              if (ep.active_stem) {
+                return `<span class="log-ep-badge is-busy" title="${escapeHtml(ep.base_url || "")}">⚡ ${escapeHtml(tag)} → <strong>${escapeHtml(ep.active_stem)}.docx</strong></span>`;
+              }
+              const cdRem = Number(ep.cooldown_remaining_s || 0);
+              if (cdRem > 0) {
+                const sec = Math.ceil(cdRem);
+                return `<span class="log-ep-badge is-disabled" title="${escapeHtml(ep.base_url || "")} — Đang hạ nhiệt 429/1155">⏳ ${escapeHtml(tag)} (hạ nhiệt ${sec}s)</span>`;
+              }
+              return `<span class="log-ep-badge is-idle" title="${escapeHtml(ep.base_url || "")}">✓ ${escapeHtml(tag)} (rảnh)</span>`;
+            })
+            .join("") +
+          `</div>`
         : "";
       const qHtml = qList.length
         ? `<span style="font-weight:600;font-size:12px;color:#0369a1;margin-left:4px">🕒 Hàng chờ (${qList.length}):</span>` +
@@ -410,7 +546,7 @@ function renderLogsToolbar(data) {
           })
           .join("")
         : "";
-      runBar.innerHTML = runHtml + qHtml;
+      runBar.innerHTML = runHtml + qHtml + epBarHtml;
       runBar.querySelectorAll("button[data-log-stem]").forEach((btn) => {
         btn.addEventListener("click", () => switchLogsViewStem(btn.dataset.logStem));
       });
@@ -509,10 +645,19 @@ function renderLogsItems(data) {
     const sig = [
       lg.in_progress ? "1" : "0",
       lg.phase || "",
+      lg.background ? "1" : "0",
+      lg.stream ? "1" : "0",
+      lg.stream_phase || "",
+      lg.stream_text_chars || 0,
+      lg.stream_thought_chars || 0,
+      lg.stream_reconnects || 0,
       lg.wait_s || 0,
       lg.net_try || 1,
+      lg.action || "",
+      lg.missing_reasoning ? "1" : "0",
       lg.key_label || "",
       lg.error || "",
+      (lg.reasoning_text || "").length,
       (lg.response_text || "").length,
       (lg.usage || {}).total_tokens || 0,
       lg.in_progress ? "" : lg.duration_s,
@@ -1041,6 +1186,14 @@ export async function openRpdModal(initialModel = "ALL") {
         )
         : probeTargets.length;
 
+    const formatOutageRem = (sec) => {
+      const s = Math.max(1, Math.round(Number(sec || 0)));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      if (m > 0) return r > 0 ? `${m}p${r}s` : `${m}p`;
+      return `${r}s`;
+    };
+
     const tabsHtml = [
       `<button type="button" class="rpd-tab-btn${selectedModel === "ALL" ? " active" : ""}" data-rpd-tab="ALL">
         <strong>📋 Tất cả model (Ma trận)</strong>
@@ -1051,8 +1204,12 @@ export async function openRpdModal(initialModel = "ALL") {
         const qpsTabTxt = m.qps_429_used > 0 ? ` (+${m.qps_429_used} QPS)` : "";
         const regTabTxt = m.regional_rpm_429_used > 0 ? ` (+${m.regional_rpm_429_used} RPM vùng)` : "";
         const bgTabTxt = m.bg_429_used > 0 ? ` (+${m.bg_429_used} 429 nền)` : "";
+        const outagePill =
+          m.in_outage && Number(m.outage_remaining_s || 0) > 0
+            ? ` <span class="rpd-outage-pill">⚡ Nghỉ 503: ${escapeHtml(formatOutageRem(m.outage_remaining_s))}</span>`
+            : "";
         return `<button type="button" class="rpd-tab-btn${activeCls}" data-rpd-tab="${escapeHtml(m.model)}">
-          <strong>${escapeHtml(m.model)}</strong>
+          <strong>${escapeHtml(m.model)}${outagePill}</strong>
           <small>Còn ${m.available_keys}/${keys.length} key · OK:${m.ok_used} · RPD:${m.used}/${m.limit}${escapeHtml(qpsTabTxt)}${escapeHtml(regTabTxt)}${escapeHtml(bgTabTxt)}</small>
         </button>`;
       }),
@@ -1221,7 +1378,7 @@ export async function openRpdModal(initialModel = "ALL") {
             <th>API Key</th>
             <th>Trạng thái trong code</th>
             <th title="Số lượt phản hồi thành công (200 OK) — sát nhất với RPD trên Google AI Studio">Thành công (200)</th>
-            <th title="Các lỗi 503 high demand / Timeout / Hủy giữa chừng mà Google AI Studio có thể không trừ RPD">503 / Timeout / Hủy</th>
+            <th title="Các lỗi 503 high demand / Timeout / Hủy giữa chừng — Google AI Studio vẫn có thể tính 503 vào RPD, nên công cụ tự trượt ngay sau 1 lần 503 và hạ nhiệt leo thang (3p→6p→12p→15p)">503 / Timeout / Hủy</th>
             <th>Tổng gửi / Cấu hình</th>
             <th>429 (Strike / QPS / RPM vùng)</th>
             <th>Lý do khóa / Lỗi gần nhất</th>
@@ -1279,6 +1436,46 @@ export async function openRpdModal(initialModel = "ALL") {
           </div>
         </div>`
       : "";
+    const antiSweep = rpdData.anti_sweep || {};
+    const antiSweepBannerHtml = antiSweep.tripped
+      ? `<div class="rpd-probe-banner is-err" style="margin-bottom:8px">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px">
+            <div style="font-weight:700">🚨 CẦU DAO ANTI-SWEEP ĐÃ NGẮT KHẨN CẤP (Đã tự dừng batch bảo vệ key)</div>
+            <button type="button" id="btn-rpd-reset-anti-sweep" class="btn btn-sm" ${busyOp ? "disabled" : ""}>✅ Đã kiểm tra &amp; Mở lại cầu dao</button>
+          </div>
+          <div style="margin-top:4px;font-size:12px">${escapeHtml(antiSweep.reason || "Phát hiện nhiều key liên tiếp bị Google khóa/hạ quota về 0.")}</div>
+        </div>`
+      : "";
+    const modelOutages = Array.isArray(rpdData.model_outages)
+      ? rpdData.model_outages.filter((mo) => mo && Number(mo.remaining_s || 0) > 0)
+      : [];
+    const modelOutageBannerHtml = modelOutages.length > 0
+      ? `<div class="rpd-probe-banner is-warn" style="margin-bottom:8px">
+          <div style="font-weight:700">⚡ Đang tạm nghỉ hạ nhiệt bão 503 để tiết kiệm RPD (${modelOutages.length} model)</div>
+          <div style="margin-top:4px;font-size:12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+            ${modelOutages
+        .map(
+          (mo) =>
+            `<span class="rpd-outage-item"><strong>${escapeHtml(mo.model)}</strong> (còn ${escapeHtml(formatOutageRem(mo.remaining_s))} · mức ${Number(mo.strikes || 1)}) <button type="button" class="btn btn-sm" data-clear-outage-model="${escapeHtml(mo.model)}" ${busyOp ? "disabled" : ""}>🔄 Thử lại ngay</button></span>`
+        )
+        .join(" ")}
+          </div>
+          <div style="margin-top:3px;font-size:11.5px;opacity:0.9">
+            Vì Google AI Studio vẫn trừ RPD cho lỗi <code>503</code>, công cụ tự bỏ qua model đang nghẽn (3p → 6p → 12p → 15p) và chỉ gửi đúng 1 lượt thăm dò khi hết hạn.
+          </div>
+        </div>`
+      : "";
+    const tooManyKeysBannerHtml = rpdData.too_many_keys_warning
+      ? `<div class="rpd-probe-banner is-warn" style="margin-bottom:8px">
+          <div style="font-weight:700">🛡️ Cảnh báo rủi ro Free Tier: Đang nạp ${Number(rpdData.active_key_count || 0)} key hoạt động (khuyến nghị tối đa ${Number(rpdData.max_recommended_keys || 3)} key chính chủ / 1 IP)</div>
+          <div style="margin-top:3px;font-size:12px">
+            Chạy quá nhiều project Free Tier trên cùng một máy/IP rất dễ bị Google Trust &amp; Safety quét theo cụm (Warned/Suspended). Hãy ưu tiên giữ <strong>1–3 key chính chủ</strong> trong <code>api_keys.txt</code>.
+          </div>
+        </div>`
+      : "";
+    const safetyModeLabel = rpdData.safety_mode === "sticky" ? "Sticky-Key (An toàn)" : "Round-Robin";
+    const errRatePct = Number(rpdData.cycle_error_rate_pct || 0);
+    const errRateColor = errRatePct >= 25 ? "#b91c1c" : (errRatePct >= 10 ? "#b45309" : "#15803d");
 
     body.innerHTML = `
       <div class="rpd-modal-banner">
@@ -1287,6 +1484,8 @@ export async function openRpdModal(initialModel = "ALL") {
             <strong>Chu kỳ ngày (Pacific Time):</strong> <code>${escapeHtml(rpdData.cycle_date || "")}</code>
             · <strong>Reset tiếp theo:</strong> ${escapeHtml(rpdData.next_reset_local || "15:00 giờ VN")}
             · <strong>Tổng key:</strong> ${keys.length}${(disabledKeys.length > 0 || manualLockedKeys.length > 0) ? ` (còn hoạt động: <strong>${activeCount}</strong>)` : ""}
+            · <strong>Chế độ:</strong> <span class="badge">${escapeHtml(safetyModeLabel)}</span>
+            · <strong>Tỷ lệ lỗi chu kỳ:</strong> <strong style="color:${errRateColor}">${errRatePct}%</strong> (${Number(rpdData.cycle_ok_total || 0)}/${Number(rpdData.cycle_attempts_total || 0)} OK)
             ${rpdData.mock ? ' · <span class="badge">Đang chạy --mock</span>' : ""}
           </div>
           <div class="muted">Hiển thị ${filteredKeys.length}/${keys.length} key</div>
@@ -1302,6 +1501,9 @@ export async function openRpdModal(initialModel = "ALL") {
         </details>
       </div>
       <div class="rpd-model-tabs">${tabsHtml}</div>
+      ${antiSweepBannerHtml}
+      ${modelOutageBannerHtml}
+      ${tooManyKeysBannerHtml}
       ${disabledBannerHtml}
       ${manualLockedBannerHtml}
       ${zeroQuotaBannerHtml}
@@ -1362,6 +1564,27 @@ export async function openRpdModal(initialModel = "ALL") {
     const refreshBtn = $("btn-rpd-refresh");
     if (refreshBtn) {
       refreshBtn.addEventListener("click", () => refreshData());
+    }
+    const resetAntiSweepBtn = $("btn-rpd-reset-anti-sweep");
+    if (resetAntiSweepBtn) {
+      resetAntiSweepBtn.addEventListener("click", async () => {
+        busyOp = true;
+        renderContent();
+        try {
+          const resp = await api("/api/rpd/reset-anti-sweep", { method: "POST", body: JSON.stringify({}) });
+          if (resp && resp.details) {
+            rpdData = resp.details;
+          } else {
+            await refreshData();
+          }
+          probeBanner = { ok: true, msg: "Đã mở lại cầu dao Anti-Sweep. Hãy đảm bảo api_keys.txt chỉ giữ các key khỏe chính chủ." };
+        } catch (err) {
+          probeBanner = { ok: false, msg: `Không thể mở lại cầu dao: ${err.message || err}` };
+        } finally {
+          busyOp = false;
+          renderContent();
+        }
+      });
     }
     const unlockBulk = $("btn-rpd-unlock-bulk");
     if (unlockBulk) {
@@ -1439,6 +1662,13 @@ export async function openRpdModal(initialModel = "ALL") {
       });
     }
 
+    body.querySelectorAll("button[data-clear-outage-model]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const mName = btn.dataset.clearOutageModel || "";
+        if (!mName) return;
+        await doUnlock(null, mName);
+      });
+    });
     body.querySelectorAll("button[data-lock-key]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         await doLock(btn.dataset.lockKey, btn.dataset.lockModel || "");
@@ -1634,46 +1864,46 @@ export async function openMemoryModal() {
       ? `<div class="mem-subrules-box">
            <div class="muted" style="font-size:12px;margin-bottom:4px"><strong>Quy tắc bổ sung theo từng phong cách:</strong></div>
            ${styleRulesEntries
-             .map(
-               ([sName, arr]) =>
-                 `<div class="mem-subrule-item"><em>${escapeHtml(sName)}:</em> ${arr.map((x) => escapeHtml(x)).join(" · ")}</div>`
-             )
-             .join("")}
+        .map(
+          ([sName, arr]) =>
+            `<div class="mem-subrule-item"><em>${escapeHtml(sName)}:</em> ${arr.map((x) => escapeHtml(x)).join(" · ")}</div>`
+        )
+        .join("")}
          </div>`
       : "";
 
     const ruleStats = Array.isArray(memInfo.suspicious_rule_stats) ? memInfo.suspicious_rule_stats : [];
     const ruleStatsRows = ruleStats.length
       ? ruleStats
-          .map((r) => {
-            const pct = r.total ? `${Math.round((Number(r.precision || 0)) * 100)}%` : "—";
-            const badge = r.hard
-              ? `<span class="mem-tag mem-tag-hard">Luật cứng</span>`
-              : r.suppressed && memInfo.calibration_enabled
-                ? `<span class="mem-tag mem-tag-suppressed">Đã tự hạ (báo nhầm nhiều)</span>`
-                : `<span class="mem-tag mem-tag-on">Đang bật</span>`;
-            return `<tr>
+        .map((r) => {
+          const pct = r.total ? `${Math.round((Number(r.precision || 0)) * 100)}%` : "—";
+          const badge = r.hard
+            ? `<span class="mem-tag mem-tag-hard">Luật cứng</span>`
+            : r.suppressed && memInfo.calibration_enabled
+              ? `<span class="mem-tag mem-tag-suppressed">Đã tự hạ (báo nhầm nhiều)</span>`
+              : `<span class="mem-tag mem-tag-on">Đang bật</span>`;
+          return `<tr>
               <td><strong>${escapeHtml(r.label_vi || r.rule_id)}</strong><div class="muted" style="font-size:11px">${escapeHtml(r.rule_id)}</div></td>
               <td style="text-align:center">${Number(r.tp || 0)}</td>
               <td style="text-align:center">${Number(r.fp || 0)}</td>
               <td style="text-align:center"><strong>${pct}</strong></td>
               <td style="text-align:center">${badge}</td>
             </tr>`;
-          })
-          .join("")
+        })
+        .join("")
       : `<tr><td colspan="5" class="muted" style="text-align:center;padding:10px">Chưa có thống kê đánh giá luật nghi hủy nào.</td></tr>`;
 
     const recentSusp = Array.isArray(memInfo.suspicious_recent) ? memInfo.suspicious_recent : [];
     const recentSuspRows = recentSusp.length
       ? recentSusp
-          .map((item) => {
-            const isInv = item.decision === "invalid";
-            const decBadge = isInv
-              ? `<span class="badge-suspicious-invalid">⛔ Hủy bài</span>`
-              : `<span class="badge-suspicious-valid">✓ Hợp lệ</span>`;
-            const srcLabel =
-              item.source === "manual" ? "Thủ công" : item.source === "learned" ? "Tự học" : "Luật cảnh báo";
-            return `<tr>
+        .map((item) => {
+          const isInv = item.decision === "invalid";
+          const decBadge = isInv
+            ? `<span class="badge-suspicious-invalid">⛔ Hủy bài</span>`
+            : `<span class="badge-suspicious-valid">✓ Hợp lệ</span>`;
+          const srcLabel =
+            item.source === "manual" ? "Thủ công" : item.source === "learned" ? "Tự học" : "Luật cảnh báo";
+          return `<tr>
               <td><strong>${escapeHtml(item.stem)}.docx</strong><div class="muted" style="font-size:11px">${escapeHtml(srcLabel)}</div></td>
               <td>${decBadge}</td>
               <td>${escapeHtml(item.user_reason || (item.triggered_rules || []).join(", ") || "—")}</td>
@@ -1683,8 +1913,8 @@ export async function openMemoryModal() {
                   title="Xóa mẫu này khỏi lịch sử tự học nghi hủy">✕ Gỡ</button>
               </td>
             </tr>`;
-          })
-          .join("")
+        })
+        .join("")
       : `<tr><td colspan="5" class="muted" style="text-align:center;padding:10px">Chưa có mẫu file nghi hủy / hủy thủ công nào được ghi nhớ.</td></tr>`;
 
     body.innerHTML = `

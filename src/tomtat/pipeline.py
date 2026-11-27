@@ -19,15 +19,18 @@ from .checks import (
 from .docx_io import DocxError
 from .llm import (
     BaseClient,
+    LLMAllModelsOutageError,
     LLMCancelledError,
     LLMError,
     bind_cancel_event,
+    bind_model_override,
     check_not_cancelled,
     get_active_cancel_event,
+    normalize_model_override,
 )
 from .memory import format_label_memory, format_style_memory
 from .models import AbstractStep, ExtractStep, FileState, JudgeStep, LabelStep, UnitsData
-from .prompts import ABSTRACT_SCHEMA, EXTRACT_SCHEMA, JUDGE_SCHEMA, LABEL_SCHEMA, PromptRenderer
+from .prompts import ABSTRACT_SCHEMA, EXTRACT_SCHEMA, JUDGE_SCHEMA, LABEL_EXTRACT_SCHEMA, LABEL_SCHEMA, PromptRenderer
 from .state import (
     DONE_STATUSES,
     STATUS_APPROVED,
@@ -44,7 +47,10 @@ from .units import (
     abstract_targets,
     annotated_source_text,
     assemble_extract,
+    ensure_extract_headings,
+    find_extract_numbered_sequence_gaps,
     inspect_docx,
+    normalize_excerpts,
     normalize_selections,
     source_text,
     source_text_for_label,
@@ -53,16 +59,28 @@ from .units import (
 )
 
 STEPS_ORDER = ("inspect", "label", "extract", "abstract", "judge")
+# Đồ thị phụ thuộc thực tế cho cảnh báo stale (BUG-083):
+# `label` và `extract` độc lập nhau (prompt và kiểm tra cơ học của `extract` không dùng phong cách),
+# nên đổi phong cách chỉ làm cũ `abstract` và `judge` — không đánh dấu oan `extract`.
+STALE_DEPENDENTS: dict[str, tuple[str, ...]] = {
+    "inspect": ("extract", "abstract", "judge"),
+    "label": ("abstract", "judge"),
+    "extract": ("abstract", "judge"),
+    "abstract": ("judge",),
+    "judge": (),
+}
 LABEL_REVIEW_FLAG = "Cần xem kỹ nhãn phong cách (mức chắc chắn thấp/trung bình hoặc lệch đa số)."
 
 __all__ = [
     "STEPS_ORDER",
+    "STALE_DEPENDENTS",
     "LABEL_REVIEW_FLAG",
     "Pipeline",
     "process_file",
     "step_inspect",
     "step_label",
     "step_extract",
+    "step_label_and_extract",
     "step_abstract",
     "step_judge",
     "finalize_status",
@@ -82,6 +100,18 @@ def _remove_flag(st: dict, flag: str) -> None:
         flags.remove(flag)
 
 
+def _sync_missing_reasoning_flag(st: dict, step_label: str, missing: bool) -> None:
+    """Gắn hoặc gỡ cờ cảnh báo khi Proxy trả về 0 ký tự suy luận (mất Thinking) ở bước tương ứng."""
+    prefix = f"Thiếu suy luận (Thinking) ở bước {step_label}"
+    st["flags"] = [f for f in (st.get("flags") or []) if not str(f).startswith(prefix)]
+    if missing:
+        _add_flag(
+            st,
+            f"{prefix} — Proxy trả về 0 ký tự suy luận (nghi Google Web tự tắt Thinking); "
+            "nên kiểm tra kỹ chất lượng hoặc chạy lại.",
+        )
+
+
 def _step_has_content(st: dict, step: str) -> bool:
     if step == "extract":
         ext = st.get("extract") or {}
@@ -95,12 +125,11 @@ def _step_has_content(st: dict, step: str) -> bool:
 
 
 def _mark_stale_after(st: dict, step: str, *, reason: str | None = None) -> list[str]:
-    if step not in STEPS_ORDER:
+    if step not in STALE_DEPENDENTS:
         return []
-    idx = STEPS_ORDER.index(step)
     stale = set(st.get("stale_steps") or [])
     newly_marked: list[str] = []
-    for s in STEPS_ORDER[idx + 1:]:
+    for s in STALE_DEPENDENTS[step]:
         if _step_has_content(st, s):
             stale.add(s)
             newly_marked.append(s)
@@ -119,6 +148,21 @@ def _clear_stale(st: dict, step: str) -> None:
     st["stale_steps"] = stale
     if not stale:
         st["stale_reason"] = None
+
+
+def _format_ai_version_note(user_note: str = "", model_override: str | None = None) -> str:
+    """Tạo chuỗi ghi chú ngắn gọn lưu vào mốc version AI khi có chọn đích danh model hoặc ghi chú AI."""
+    parts: list[str] = []
+    m_clean = normalize_model_override(model_override)
+    if m_clean:
+        parts.append(f"[Model: {m_clean}]")
+    n_clean = nfc(str(user_note or "")).strip()
+    if n_clean:
+        compact = " ".join(n_clean.split())
+        if len(compact) > 160:
+            compact = compact[:157].rstrip() + "..."
+        parts.append(f"[Ghi chú AI] {compact}")
+    return " ".join(parts)
 
 
 def _ai_label_baseline(lb: dict) -> str:
@@ -269,7 +313,8 @@ def step_inspect(ws: FileWorkspace, cfg: dict, st: FileState) -> UnitsData:
 # ------------------------------------------------------------------ Bước 1: label
 
 def step_label(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
-               renderer: PromptRenderer, cfg: dict, st: FileState) -> None:
+               renderer: PromptRenderer, cfg: dict, st: FileState,
+               user_note: str = "") -> None:
     src_for_label = source_text_for_label(units_data)
     prompt = renderer.render(
         "label.md",
@@ -280,6 +325,7 @@ def step_label(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             query_text=src_for_label,
             exclude_stem=ws.stem,
         ),
+        user_note=nfc(str(user_note or "")).strip(),
     )
     res = client.generate_json(
         "label",
@@ -330,16 +376,58 @@ def step_label(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         "manual_edited": False,
     }
     st["model_used"] = res.model
+    _sync_missing_reasoning_flag(
+        st,
+        "Gán nhãn",
+        bool(getattr(res, "missing_reasoning", False)),
+    )
     if st.get("status") not in DONE_STATUSES:
         st["status"] = STATUS_PENDING
     _clear_stale(st, "label")
     ws.save_state(st)
 
 
-# ------------------------------------------------------------------ Bước 2: extract
+def _format_sequence_gap_problems(gaps: list[dict], budget: dict) -> list[str]:
+    """Tạo phản hồi cụ thể gửi lại cho AI khi bản trích chọn bỏ sót mục đánh số mở đầu (1., 2.) hoặc nhảy cóc mục."""
+    msgs: list[str] = []
+    for g_item in gaps[:3]:
+        if not g_item.get("severe"):
+            continue
+        m_open = g_item.get("missing_opening") or []
+        m_mid = g_item.get("missing_internal") or []
+        detail_parts: list[str] = []
+        if m_open:
+            detail_parts.append(
+                f"bắt đầu từ mục {g_item['first_selected_label']} và bỏ sót mục mở đầu {', '.join(m_open[:5])}"
+            )
+        if m_mid:
+            detail_parts.append(f"nhảy cóc bỏ sót mục {', '.join(m_mid[:5])}")
+        if detail_parts:
+            msgs.append(
+                "Bản trích chọn bị đứt thứ tự mục đánh số (" + "; ".join(detail_parts) + "). "
+                "Hãy chọn đầy đủ câu mở đầu/đề mục cốt lõi của các mục từ 1. trở đi (đặc biệt bổ sung các mục bị thiếu), "
+                f"đồng thời bớt các câu giải thích/chi tiết phụ bên trong từng mục để tổng số từ nằm gọn trong "
+                f"{budget['extract_target_low']}-{budget['extract_target_high']} từ (tối đa {budget['extract_max']} từ)."
+            )
+    return msgs
 
-def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
-                 renderer: PromptRenderer, cfg: dict, st: FileState) -> None:
+
+def step_label_and_extract(
+    ws: FileWorkspace,
+    units_data: UnitsData,
+    client: BaseClient,
+    renderer: PromptRenderer,
+    cfg: dict,
+    st: FileState,
+    user_note: str = "",
+) -> None:
+    """Bước gộp 1+2: Gán nhãn phong cách chức năng + Trích chọn ID câu trong 1 lượt gọi AI duy nhất.
+
+    Giảm 33% lượt gọi non-lite trên mỗi file (cắt 1 lượt đọc lặp lại văn bản gốc) trong khi giữ nguyên
+    đầy đủ logic tính nhãn đa số theo số từ, cờ xem lại nhãn, chuẩn hóa & cắt tỉa cục bộ bản trích chọn.
+    Nếu bản trích chọn lần 1 vi phạm ngưỡng cứng (vd quá ngắn < 10% hoặc nhiều ID lỗi) và `max_attempts >= 2`,
+    chỉ gọi bổ sung riêng `step_extract` để sửa phần trích chọn mà không phải gán nhãn lại.
+    """
     ext_cfg = cfg["extract"]
     g_cfg = cfg["grading"]
     max_attempts = int(ext_cfg.get("max_attempts", 2))
@@ -348,9 +436,221 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
     budget = compute_budget(total, cfg)
     units_data["budget"] = budget
 
-    retry_msg = ""
+    clean_note = nfc(str(user_note or "")).strip()
+    src_for_label = source_text_for_label(units_data)
+    prompt = renderer.render(
+        "label_extract.md",
+        docs=units_data["docs"],
+        budget=budget,
+        query=units_data.get("query", ""),
+        units_listing=units_listing(units_data, with_words=True),
+        learned_label_memory=format_label_memory(
+            ws.dir.parent,
+            query_text=src_for_label,
+            exclude_stem=ws.stem,
+        ),
+        user_note=clean_note,
+    )
+    res = client.generate_json(
+        "label_extract",
+        renderer.system(),
+        prompt,
+        LABEL_EXTRACT_SCHEMA,
+        log_dir=ws.logs_dir,
+        attempt=1,
+        context={"data": units_data, "target_ratio": ext_cfg["target"]},
+    )
+    out = res.data
+
+    # 1. Xử lý phần nhãn (y hệt step_label)
+    raw_label = nfc(out.get("label", "")).strip()
+    per_doc_raw = out.get("per_doc") or []
+    doc_words = {d["n"]: d["words"] for d in units_data["docs"]}
+    style_words: dict[str, int] = {}
+    per_doc_clean = []
+    for item in per_doc_raw:
+        dn = int(item.get("doc", 1))
+        lb = nfc(item.get("label", "")).strip()
+        w = doc_words.get(dn, 0)
+        if lb in STYLES:
+            style_words[lb] = style_words.get(lb, 0) + w
+        per_doc_clean.append({
+            "doc": dn,
+            "label": lb,
+            "words": w,
+            "reason": nfc(item.get("reason", "")).strip(),
+        })
+    majority = max(style_words, key=style_words.get) if style_words else raw_label
+    final_label = majority if majority in STYLES else (raw_label if raw_label in STYLES else STYLES[0])
+
+    conf = nfc(out.get("confidence", "trung_binh")).strip()
+    ok_conf = set(cfg.get("label", {}).get("ok_confidence", ["cao"]))
+    _remove_flag(st, LABEL_REVIEW_FLAG)
+    if conf not in ok_conf or (raw_label in STYLES and majority in STYLES and raw_label != majority):
+        _add_flag(st, LABEL_REVIEW_FLAG)
+
+    st["label"] = {
+        "value": final_label,
+        "model_label": raw_label,
+        "computed_majority": majority,
+        "per_doc": per_doc_clean,
+        "confidence": conf,
+        "reason": nfc(out.get("reason", "")).strip(),
+        "model_used": res.model,
+        "manual_edited": False,
+    }
+    _clear_stale(st, "label")
+
+    # 2. Xử lý phần trích chọn (y hệt step_extract, hỗ trợ chọn trọn câu hoặc lọc phần ý chính `excerpts`)
+    raw_sels = out.get("selections") or []
+    sel_map, id_errors = normalize_selections(units_data, raw_sels)
+    exc_map, _exc_warnings = normalize_excerpts(units_data, raw_sels)
+    sel_map, _headings_added = ensure_extract_headings(units_data, sel_map)
+    text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
+    n_ext = count_words(text)
+    trimmed_local = False
+    if n_ext > budget["extract_max"] and sel_map:
+        sel_map, trimmed_local = trim_extract_selections(
+            units_data,
+            sel_map,
+            max_words=budget["extract_max"],
+            target_words=budget["extract_target_high"],
+            min_words=budget["extract_min"],
+            excerpts=exc_map,
+        )
+        if trimmed_local:
+            exc_map = {
+                dn: {uid: sps for uid, sps in umap.items() if uid in set(sel_map.get(dn) or ())}
+                for dn, umap in exc_map.items()
+            }
+            exc_map = {dn: umap for dn, umap in exc_map.items() if umap}
+            text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
+            n_ext = count_words(text)
+
+    ratio = n_ext / total if total else 0.0
+    r2_est = estimate_rouge2(units_data, text)
+    r2_min = float(g_cfg.get("rouge2_min", 0.33)) * 100.0
+    note = nfc(out.get("note", "")).strip()
+    if trimmed_local:
+        trim_tag = f"[Tự động cắt tỉa cục bộ về {n_ext}/{total} từ ({ratio:.1%}) để đạt ngưỡng ≤ 50%]"
+        note = f"{note} {trim_tag}".strip() if note else trim_tag
+
+    exc_serialized = {
+        str(dn): {str(uid): sps for uid, sps in umap.items()}
+        for dn, umap in exc_map.items()
+        if umap
+    }
+    st["extract"] = {
+        "selections": {str(k): v for k, v in sel_map.items()},
+        **({"excerpts": exc_serialized} if exc_serialized else {}),
+        "text": text,
+        "words": n_ext,
+        "ratio": round(ratio, 4),
+        "per_doc_words": {str(k): v for k, v in per_doc_words.items()},
+        "id_errors": id_errors,
+        "attempts": 1,
+        "note": note,
+        "rouge2_est": r2_est,
+        "model_used": res.model,
+    }
+    st["model_used"] = res.model
+    _sync_missing_reasoning_flag(
+        st,
+        "Gán nhãn & Trích chọn",
+        bool(getattr(res, "missing_reasoning", False)),
+    )
+    if st.get("status") not in DONE_STATUSES:
+        st["status"] = STATUS_PENDING
+    _clear_stale(st, "extract")
+    ws.save_state(st)
+
+    # Nếu trích chọn lần 1 vi phạm ngưỡng cứng (thiếu từ, vượt trần, rỗng, nhiều ID lỗi)
+    # hoặc bị đứt thứ tự đề mục đánh số nghiêm trọng (vd bỏ mất mục 1., 2. và bắt đầu từ 3.)
+    # và cho phép max_attempts >= 2 -> chỉ thử lại riêng phần extract kèm lý do cụ thể (không gán nhãn lại)
+    seq_gaps = find_extract_numbered_sequence_gaps(units_data, sel_map, max_words=budget["extract_max"])
+    gap_problems = _format_sequence_gap_problems(seq_gaps, budget)
+    repair_problems: list[str] = list(id_errors) + list(gap_problems)
+    if not text.strip():
+        repair_problems.append("Bản trích chọn đang trống; hãy chọn các đơn vị câu quan trọng nhất.")
+    elif n_ext < budget["extract_min"]:
+        need = budget["extract_target_mid"] - n_ext
+        repair_problems.append(
+            f"Bản trích chọn hiện có {n_ext}/{total} từ ({ratio:.1%}), thấp hơn mức tối thiểu "
+            f"{g_cfg['compress_min']:.0%} ({budget['extract_min']} từ). Hãy CHỌN THÊM khoảng "
+            f"{max(need, budget['extract_min'] - n_ext)} từ để đạt khoảng {budget['extract_target_mid']} từ."
+        )
+    elif n_ext > budget["extract_max"]:
+        cut = n_ext - budget["extract_target_mid"]
+        repair_problems.append(
+            f"Bản trích chọn hiện có {n_ext}/{total} từ ({ratio:.1%}), vượt quá mức tối đa "
+            f"{g_cfg['compress_max']:.0%} ({budget['extract_max']} từ). Hãy BỚT các câu phụ khoảng "
+            f"{max(cut, n_ext - budget['extract_max'])} từ để đưa về khoảng {budget['extract_target_mid']} từ."
+        )
+    if r2_est < r2_min and n_ext < budget["extract_target_low"]:
+        repair_problems.append(
+            f"Điểm ROUGE-2 ước lượng hiện chỉ đạt {r2_est:.2f}% (< ngưỡng {r2_min:.2f}%). "
+            "Hãy chọn thêm các câu luận đề, sự kiện cốt lõi."
+        )
+
+    need_extract_repair = bool(
+        max_attempts >= 2
+        and (
+            n_ext < budget["extract_min"]
+            or n_ext > budget["extract_max"]
+            or not text.strip()
+            or bool(id_errors)
+            or (r2_est < r2_min and n_ext < budget["extract_target_low"])
+            or bool(gap_problems)
+        )
+    )
+    if need_extract_repair:
+        repair_cfg = copy.deepcopy(cfg)
+        repair_cfg.setdefault("extract", {})["max_attempts"] = 1
+        repair_msg = "\n".join(f"- {p}" for p in repair_problems)
+        prev_ext_snapshot = copy.deepcopy(st["extract"])
+        step_extract(
+            ws,
+            units_data,
+            client,
+            renderer,
+            repair_cfg,
+            st,
+            initial_retry_message=repair_msg,
+            user_note=clean_note,
+        )
+        # Nếu chỉ chạy sửa vì đứt thứ tự mục đánh số mà lượt sửa không khắc phục tốt hơn (hoặc làm hỏng ngưỡng cứng), giữ bản tốt hơn
+        if gap_problems and n_ext >= budget["extract_min"] and n_ext <= budget["extract_max"] and text.strip() and not id_errors:
+            new_ext = st.get("extract") or {}
+            new_w = int(new_ext.get("words") or 0)
+            new_sel = new_ext.get("selections") or {}
+            new_gaps = [
+                g for g in find_extract_numbered_sequence_gaps(units_data, new_sel, max_words=budget["extract_max"])
+                if g.get("severe")
+            ]
+            new_in_hard = budget["extract_min"] <= new_w <= budget["extract_max"] and bool((new_ext.get("text") or "").strip())
+            if not new_in_hard or len(new_gaps) > len([g for g in seq_gaps if g.get("severe")]):
+                st["extract"] = prev_ext_snapshot
+                ws.save_state(st)
+
+
+# ------------------------------------------------------------------ Bước 2: extract
+
+def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
+                 renderer: PromptRenderer, cfg: dict, st: FileState,
+                 *, initial_retry_message: str = "", user_note: str = "") -> None:
+    ext_cfg = cfg["extract"]
+    g_cfg = cfg["grading"]
+    max_attempts = int(ext_cfg.get("max_attempts", 2))
+    from .units import compute_budget
+    total = units_data["budget"]["total_words"]
+    budget = compute_budget(total, cfg)
+    units_data["budget"] = budget
+
+    clean_note = nfc(str(user_note or "")).strip()
+    retry_msg = initial_retry_message
     best = None
     best_dist = float("inf")
+    best_missing_reasoning = False
 
     for attempt in range(1, max_attempts + 1):
         check_not_cancelled()
@@ -359,9 +659,9 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             docs=units_data["docs"],
             budget=budget,
             query=units_data.get("query", ""),
-            ai_extract=units_data.get("ai_extract", ""),
             units_listing=units_listing(units_data, with_words=True),
             retry_message=retry_msg,
+            user_note=clean_note,
         )
         res = client.generate_json(
             "extract",
@@ -372,8 +672,11 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             attempt=attempt,
             context={"data": units_data, "target_ratio": ext_cfg["target"]},
         )
-        sel_map, id_errors = normalize_selections(units_data, res.data.get("selections") or [])
-        text, per_doc_words = assemble_extract(units_data, sel_map)
+        raw_sels = res.data.get("selections") or []
+        sel_map, id_errors = normalize_selections(units_data, raw_sels)
+        exc_map, _exc_warnings = normalize_excerpts(units_data, raw_sels)
+        sel_map, _headings_added = ensure_extract_headings(units_data, sel_map)
+        text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
         n_ext = count_words(text)
         trimmed_local = False
         if n_ext > budget["extract_max"] and sel_map:
@@ -383,9 +686,15 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                 max_words=budget["extract_max"],
                 target_words=budget["extract_target_high"],
                 min_words=budget["extract_min"],
+                excerpts=exc_map,
             )
             if trimmed_local:
-                text, per_doc_words = assemble_extract(units_data, sel_map)
+                exc_map = {
+                    dn: {uid: sps for uid, sps in umap.items() if uid in set(sel_map.get(dn) or ())}
+                    for dn, umap in exc_map.items()
+                }
+                exc_map = {dn: umap for dn, umap in exc_map.items() if umap}
+                text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
                 n_ext = count_words(text)
 
         ratio = n_ext / total if total else 0.0
@@ -396,8 +705,14 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             trim_tag = f"[Tự động cắt tỉa cục bộ về {n_ext}/{total} từ ({ratio:.1%}) để đạt ngưỡng ≤ 50%]"
             note = f"{note} {trim_tag}".strip() if note else trim_tag
 
+        exc_serialized = {
+            str(dn): {str(uid): sps for uid, sps in umap.items()}
+            for dn, umap in exc_map.items()
+            if umap
+        }
         candidate = {
             "selections": {str(k): v for k, v in sel_map.items()},
+            **({"excerpts": exc_serialized} if exc_serialized else {}),
             "per_doc_words": {str(k): v for k, v in per_doc_words.items()},
             "text": text,
             "words": n_ext,
@@ -409,18 +724,26 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             "custom_edited": False,
             "model_used": res.model,
         }
+        seq_gaps = find_extract_numbered_sequence_gaps(units_data, sel_map, max_words=budget["extract_max"])
+        gap_problems = _format_sequence_gap_problems(seq_gaps, budget)
         in_hard = (
             g_cfg["compress_min"] <= ratio <= g_cfg["compress_max"]
             and r2_est >= r2_min
             and not id_errors
         )
-        dist = abs(ratio - ext_cfg["target"]) + (0 if in_hard else 10) - (r2_est / 1000.0)
+        dist = (
+            abs(ratio - ext_cfg["target"])
+            + (0 if in_hard else 10)
+            + (2.0 * len(gap_problems))
+            - (r2_est / 1000.0)
+        )
         if dist < best_dist:
             best = candidate
             best_dist = dist
+            best_missing_reasoning = bool(getattr(res, "missing_reasoning", False))
 
-        # Chỉ thử lại khi vi phạm ngưỡng CỨNG (không đốt thêm RPD nếu đã nằm trong 10%–50% hợp lệ)
-        problems = list(id_errors)
+        # Chỉ thử lại khi vi phạm ngưỡng CỨNG hoặc đứt thứ tự đề mục đánh số nghiêm trọng (không đốt RPD vì ngưỡng mềm 45%)
+        problems = list(id_errors) + list(gap_problems)
         if r2_est < r2_min:
             problems.append(
                 f"Điểm ROUGE-2 ước lượng hiện chỉ đạt {r2_est:.2f}% (< ngưỡng {r2_min:.2f}%). "
@@ -451,6 +774,7 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
 
     st["extract"] = best or candidate
     st["model_used"] = (st["extract"] or {}).get("model_used") or st.get("model_used", "")
+    _sync_missing_reasoning_flag(st, "Trích chọn", best_missing_reasoning)
     if st.get("status") not in DONE_STATUSES:
         st["status"] = STATUS_PENDING
     _clear_stale(st, "extract")
@@ -489,8 +813,10 @@ def _build_compress_info(candidate_text: str, n_ext: int, targets: dict) -> dict
 def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseClient,
                             renderer: PromptRenderer, cfg: dict, st: dict,
                             extra_errors: list[str] | None = None,
-                            max_attempts: int | None = None) -> None:
+                            max_attempts: int | None = None,
+                            user_note: str = "") -> None:
     abs_cfg = cfg["abstract"]
+    clean_note = nfc(str(user_note or "")).strip()
     style = st["label"]["value"] or STYLES[0]
     extract_text = st["extract"]["text"]
     n_ext = count_words(extract_text)
@@ -549,18 +875,13 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
         units_data,
         (st.get("extract") or {}).get("selections"),
         extract_text=extract_text,
-    )
-    raw_ai_abs = nfc(units_data.get("ai_abstract", "")).strip()
-    # Bỏ gợi ý biên soạn cũ nếu nó tự thân dài quá ngưỡng 70% để tránh phình prompt & làm mỏ neo sai độ dài
-    ai_abs_for_prompt = (
-        raw_ai_abs
-        if raw_ai_abs and (targets["short_max"] <= 0 or count_words(raw_ai_abs) <= targets["short_max"])
-        else ""
+        excerpts=(st.get("extract") or {}).get("excerpts"),
     )
 
     best_candidate = None
     best_check = None
     best_key = (999, 999, 999999.0)
+    best_missing_reasoning = False
     from .checks import clean_abstract_text
 
     n_docs = len(units_data.get("docs", []))
@@ -573,7 +894,7 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
         cur_compress_only: bool,
         cur_compress_info: dict | None,
     ):
-        nonlocal best_candidate, best_check, best_key
+        nonlocal best_candidate, best_check, best_key, best_missing_reasoning
         check_not_cancelled()
         prompt = renderer.render(
             "abstract.md",
@@ -596,9 +917,9 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
                 n_docs=n_docs,
             ),
             query=units_data.get("query", ""),
-            ai_abstract=ai_abs_for_prompt,
             source_text=source_text(units_data),
             merged_source=merged_source,
+            user_note=clean_note,
         )
         res = client.generate_json(
             "abstract",
@@ -630,6 +951,7 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
         if key < best_key:
             best_key = key
             best_check = chk
+            best_missing_reasoning = bool(getattr(res, "missing_reasoning", False))
             best_candidate = {
                 "text": abs_text,
                 "words": count_words(abs_text),
@@ -696,21 +1018,24 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
         st["abstract"] = best_candidate
         st["checks"] = best_check.to_dict()
         st["model_used"] = best_candidate.get("model_used") or st.get("model_used", "")
+        _sync_missing_reasoning_flag(st, "Biên soạn", best_missing_reasoning)
     _clear_stale(st, "abstract")
     ws.save_state(st)
 
 
 def step_abstract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
-                  renderer: PromptRenderer, cfg: dict, st: FileState) -> None:
+                  renderer: PromptRenderer, cfg: dict, st: FileState,
+                  user_note: str = "") -> None:
     st.setdefault("abstract", {})["attempts"] = 0
-    _generate_abstract_loop(ws, units_data, client, renderer, cfg, st)
+    _generate_abstract_loop(ws, units_data, client, renderer, cfg, st, user_note=user_note)
 
 
 # ------------------------------------------------------------------ Bước 4: judge (tùy chọn)
 
 def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                renderer: PromptRenderer, cfg: dict, st: FileState,
-               allow_rewrite: bool = True) -> None:
+               allow_rewrite: bool = True,
+               user_note: str = "") -> None:
     check_not_cancelled()
     j_cfg = cfg.get("judge", {})
     style = st["label"]["value"] or STYLES[0]
@@ -721,6 +1046,7 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         units_data,
         (st.get("extract") or {}).get("selections"),
         extract_text=extract_text,
+        excerpts=(st.get("extract") or {}).get("excerpts"),
     )
     prompt = renderer.render(
         "judge.md",
@@ -733,6 +1059,7 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         abstract_words=count_words(abstract_text),
         source_text=source_text(units_data),
         merged_source=merged_source,
+        user_note=nfc(str(user_note or "")).strip(),
     )
     res = client.generate_json(
         "judge",
@@ -844,6 +1171,8 @@ class Pipeline:
         cancel_event: threading.Event | None = None,
         skip_suspicious: bool = False,
         allow_suspicious: bool = False,
+        user_note: str = "",
+        model_override: str | None = None,
     ) -> dict:
         """Xử lý một file .docx qua pipeline."""
         return process_file(
@@ -858,6 +1187,8 @@ class Pipeline:
             cancel_event=cancel_event,
             skip_suspicious=skip_suspicious,
             allow_suspicious=allow_suspicious,
+            user_note=user_note,
+            model_override=model_override,
         )
 
     async def process_async(
@@ -871,6 +1202,8 @@ class Pipeline:
         cancel_event: threading.Event | None = None,
         skip_suspicious: bool = False,
         allow_suspicious: bool = False,
+        user_note: str = "",
+        model_override: str | None = None,
     ) -> dict:
         """Xử lý bất đồng bộ (asyncio) một file .docx qua pipeline."""
         import asyncio
@@ -885,6 +1218,8 @@ class Pipeline:
             cancel_event=cancel_event,
             skip_suspicious=skip_suspicious,
             allow_suspicious=allow_suspicious,
+            user_note=user_note,
+            model_override=model_override,
         )
 
     async def process_batch_async(
@@ -1005,6 +1340,9 @@ def _run_label_and_extract_parallel(
     cfg: dict,
     st: FileState,
     eff_cancel: threading.Event | None,
+    *,
+    user_note: str = "",
+    model_override: str | None = None,
 ) -> None:
     """Chạy song song bước Gán nhãn (label) và Trích chọn (extract) vì 2 bước hoàn toàn độc lập.
 
@@ -1022,16 +1360,16 @@ def _run_label_and_extract_parallel(
 
     def _run_label_worker() -> None:
         try:
-            with bind_cancel_event(linked_ev):
-                step_label(proxy_ws, dict(units_data), client, renderer, cfg, st_lb)
+            with bind_cancel_event(linked_ev), bind_model_override(model_override):
+                step_label(proxy_ws, dict(units_data), client, renderer, cfg, st_lb, user_note=user_note)
         except BaseException as exc:  # noqa: BLE001
             errs["label"] = exc
             pair_cancel.set()
 
     def _run_extract_worker() -> None:
         try:
-            with bind_cancel_event(linked_ev):
-                step_extract(proxy_ws, units_data, client, renderer, cfg, st_ex)
+            with bind_cancel_event(linked_ev), bind_model_override(model_override):
+                step_extract(proxy_ws, units_data, client, renderer, cfg, st_ex, user_note=user_note)
         except BaseException as exc:  # noqa: BLE001
             errs["extract"] = exc
             pair_cancel.set()
@@ -1132,7 +1470,10 @@ def _run_judge_if_eligible(
         backup_cb("judge")
         st["current_step"] = "judge"
         ws.save_state(st)
-        step_judge(ws, units_data, client, renderer, cfg, st)
+        # Bước judge tự động trong chuỗi chạy lại luôn dùng chuỗi Flash-Lite cấu hình riêng (BUG-032),
+        # tránh tiêu tốn RPD của model 20 RPD/key mà người dùng khóa cho bước trích chọn/biên soạn.
+        with bind_model_override(None):
+            step_judge(ws, units_data, client, renderer, cfg, st)
         return True, None
     except LLMError as judge_exc:
         reason = f"Bỏ qua bước tự chấm G-Eval ({judge_exc})."
@@ -1146,7 +1487,9 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                  renderer: PromptRenderer | None = None,
                  cancel_event: threading.Event | None = None,
                  skip_suspicious: bool = False,
-                 allow_suspicious: bool = False) -> dict:
+                 allow_suspicious: bool = False,
+                 user_note: str = "",
+                 model_override: str | None = None) -> dict:
     """Xử lý một file .docx (toàn bộ pipeline hoặc chỉ một bước / chạy nối tiếp từ một bước)."""
     ws = FileWorkspace(cfg.work_dir, docx_path)
     st = ws.load_state()
@@ -1154,6 +1497,9 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         return {"skipped": True, "state": st}
 
     eff_cancel = cancel_event if cancel_event is not None else get_active_cancel_event()
+    clean_note = nfc(str(user_note or "")).strip()[:1000]
+    clean_model = normalize_model_override(model_override)
+    ai_ver_note = _format_ai_version_note(clean_note, clean_model)
     prev_status = st.get("status")
     had_local_edits = ws.differs_from_latest_version(st)
     mutated_by_ai = False
@@ -1162,7 +1508,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         renderer = PromptRenderer(cfg.prompts_dir)
     # Kiểm tra trước bước hợp lệ và điều kiện tiên quyết của chế độ chạy từ một bước
     # trước khi chạm vào state/flags để tránh làm hỏng trạng thái nếu thiếu dữ liệu đầu vào.
-    valid_only_steps = (*STEPS_ORDER, "extract_abstract", "from_extract", "from_abstract")
+    valid_only_steps = (*STEPS_ORDER, "label_extract", "extract_abstract", "from_extract", "from_abstract")
     if only_step and only_step not in valid_only_steps:
         raise ValueError(f"Bước không hợp lệ: {only_step}. Chọn: {valid_only_steps}")
     if only_step in ("from_extract", "from_abstract"):
@@ -1197,6 +1543,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         f for f in (st.get("flags") or [])
         if f != old_err
         and not f.startswith("Gọi Gemini thất bại")
+        and not f.startswith("Gọi Gemini tạm nghỉ")
         and not f.startswith("Bỏ qua bước tự chấm G-Eval")
         and "UndefinedError" not in f
         and "APITimeoutError" not in f
@@ -1233,7 +1580,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             )
 
     try:
-        with bind_cancel_event(eff_cancel):
+        with bind_cancel_event(eff_cancel), bind_model_override(clean_model):
             check_not_cancelled(eff_cancel)
             if only_step:
                 units_data = ws.load_units()
@@ -1262,7 +1609,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "label"
                     ws.save_state(st)
-                    step_label(ws, units_data, client, renderer, cfg, st)
+                    step_label(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     mutated_by_ai = True
                     new_label = nfc(str((st.get("label") or {}).get("value") or "")).strip()
                     differs = new_label != prev_label
@@ -1275,11 +1622,26 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                         )
                         newly_marked = _mark_stale_after(st, "label", reason=reason)
                     label_changed = bool(differs and (prev_label or newly_marked))
+                elif only_step == "label_extract":
+                    check_not_cancelled(eff_cancel)
+                    st["current_step"] = "label_extract"
+                    ws.save_state(st)
+                    step_label_and_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    mutated_by_ai = True
+                    new_label = nfc(str((st.get("label") or {}).get("value") or "")).strip()
+                    differs = new_label != prev_label
+                    label_changed = bool(differs and prev_label)
+                    reason = (
+                        f"Nhãn phong cách đã đổi sang '{new_label}' và Bản trích chọn vừa được AI tạo lại"
+                        if label_changed
+                        else "Bản trích chọn vừa được AI tạo lại"
+                    )
+                    _mark_stale_after(st, "extract", reason=reason)
                 elif only_step == "extract":
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "extract"
                     ws.save_state(st)
-                    step_extract(ws, units_data, client, renderer, cfg, st)
+                    step_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     mutated_by_ai = True
                     _mark_stale_after(st, "extract", reason="Bản trích chọn vừa được AI tạo lại")
                 elif only_step == "extract_abstract":
@@ -1292,12 +1654,12 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "extract"
                     ws.save_state(st)
-                    step_extract(ws, units_data, client, renderer, cfg, st)
+                    step_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     mutated_by_ai = True
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "abstract"
                     ws.save_state(st)
-                    step_abstract(ws, units_data, client, renderer, cfg, st)
+                    step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     _mark_stale_after(st, "abstract", reason="Bản trích chọn và Bản biên soạn vừa được AI tạo lại")
                 elif only_step == "from_extract":
                     # Ghi đè an toàn từng bước: chỉ cập nhật state khi bước hoàn tất,
@@ -1305,7 +1667,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "extract"
                     ws.save_state(st)
-                    step_extract(ws, units_data, client, renderer, cfg, st)
+                    step_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     mutated_by_ai = True
                     _clear_judge_state(st)
                     _mark_stale_after(st, "extract", reason="Bản trích chọn vừa được AI tạo lại")
@@ -1314,7 +1676,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "abstract"
                     ws.save_state(st)
-                    step_abstract(ws, units_data, client, renderer, cfg, st)
+                    step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     _clear_judge_state(st)
                     ws.save_state(st)
 
@@ -1334,7 +1696,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "abstract"
                     ws.save_state(st)
-                    step_abstract(ws, units_data, client, renderer, cfg, st)
+                    step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     mutated_by_ai = True
                     _clear_judge_state(st)
                     ws.save_state(st)
@@ -1367,14 +1729,14 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "abstract"
                     ws.save_state(st)
-                    step_abstract(ws, units_data, client, renderer, cfg, st)
+                    step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     mutated_by_ai = True
                     _mark_stale_after(st, "abstract", reason="Bản biên soạn vừa được AI viết lại")
                 elif only_step == "judge":
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "judge"
                     ws.save_state(st)
-                    step_judge(ws, units_data, client, renderer, cfg, st)
+                    step_judge(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     mutated_by_ai = True
                     _mark_stale_after(st, "judge")
                 else:
@@ -1383,12 +1745,12 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
                 st["current_step"] = None
                 if only_step != "inspect":
-                    ws.save_draft_version(st, source=f"ai:{only_step}")
+                    ws.save_draft_version(st, source=f"ai:{only_step}", note=ai_ver_note)
                 ws.save_state(st)
                 res_out: dict = {"skipped": False, "state": st}
                 if judge_skipped_reason:
                     res_out["judge_skipped_reason"] = judge_skipped_reason
-                if only_step == "label":
+                if only_step in ("label", "label_extract"):
                     res_out.update({
                         "label_changed": label_changed,
                         "previous_label": prev_label,
@@ -1475,12 +1837,33 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             need_extract = restart or not has_valid_extract
 
             from .llm import GeminiClient
+            can_combine_le = bool(cfg.get("combine_label_extract", False))
             can_parallel_le = bool(
-                cfg.get("parallel_label_extract", True)
+                not can_combine_le
+                and cfg.get("parallel_label_extract", True)
                 and (isinstance(client, GeminiClient) or getattr(client, "supports_parallel_steps", False))
             )
 
-            if need_label and need_extract and can_parallel_le:
+            if need_label and need_extract and can_combine_le:
+                # Gộp Bước 1 & 2 thành 1 lượt gọi AI duy nhất để tiết kiệm 33% RPD non-lite & giảm rủi ro QPS
+                check_not_cancelled(eff_cancel)
+                _backup_before_ai("label_extract")
+                st["label"] = {}
+                st["extract"] = {}
+                mutated_by_ai = True
+                st["current_step"] = "label_extract"
+                ws.save_state(st)
+                step_label_and_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                ran_ai = True
+                has_valid_label = bool(
+                    (st.get("label") or {}).get("value") in STYLES
+                    and (st.get("label") or {}).get("confidence")
+                )
+                prev_ext_text = (st.get("extract") or {}).get("text", "")
+                prev_ext_sels = (st.get("extract") or {}).get("selections") or {}
+                prev_ext_words = (st.get("extract") or {}).get("words", 0)
+                has_valid_extract = bool(prev_ext_text and prev_ext_sels and prev_ext_words > 0)
+            elif need_label and need_extract and can_parallel_le:
                 # Bước 1 & 2 độc lập nhau -> chạy song song để rút ngắn gần một nửa thời gian chờ
                 check_not_cancelled(eff_cancel)
                 _backup_before_ai("label_extract")
@@ -1489,7 +1872,17 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 mutated_by_ai = True
                 st["current_step"] = "label_extract"
                 ws.save_state(st)
-                _run_label_and_extract_parallel(ws, units_data, client, renderer, cfg, st, eff_cancel)
+                _run_label_and_extract_parallel(
+                    ws,
+                    units_data,
+                    client,
+                    renderer,
+                    cfg,
+                    st,
+                    eff_cancel,
+                    user_note=clean_note,
+                    model_override=clean_model,
+                )
                 ran_ai = True
                 has_valid_label = bool(
                     (st.get("label") or {}).get("value") in STYLES
@@ -1508,7 +1901,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     mutated_by_ai = True
                     st["current_step"] = "label"
                     ws.save_state(st)
-                    step_label(ws, units_data, client, renderer, cfg, st)
+                    step_label(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     ran_ai = True
                     has_valid_label = bool(
                         (st.get("label") or {}).get("value") in STYLES
@@ -1524,7 +1917,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     mutated_by_ai = True
                     st["current_step"] = "extract"
                     ws.save_state(st)
-                    step_extract(ws, units_data, client, renderer, cfg, st)
+                    step_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     ran_ai = True
                     prev_ext_text = (st.get("extract") or {}).get("text", "")
                     prev_ext_sels = (st.get("extract") or {}).get("selections") or {}
@@ -1561,6 +1954,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     _generate_abstract_loop(
                         ws, units_data, client, renderer, cfg, st,
                         extra_errors=err_list,
+                        user_note=clean_note,
                     )
                     _clear_judge_state(st)
                     mutated_by_ai = True
@@ -1576,7 +1970,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 mutated_by_ai = True
                 st["current_step"] = "abstract"
                 ws.save_state(st)
-                step_abstract(ws, units_data, client, renderer, cfg, st)
+                step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                 ran_ai = True
                 abstract_regenerated = True
 
@@ -1602,7 +1996,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
             st["current_step"] = None
             if ran_ai or ws.differs_from_latest_version(st):
-                ws.save_draft_version(st, source="ai:pipeline")
+                ws.save_draft_version(st, source="ai:pipeline", note=ai_ver_note)
             ws.save_state(st)
             res_full: dict = {"skipped": False, "state": st}
             if judge_skipped_reason:
@@ -1624,12 +2018,20 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         ws.save_state(st)
         return {"skipped": False, "cancelled": True, "state": st}
     except (DocxError, LLMError) as exc:
+        failed_step = st.get("current_step")
         st["status"] = STATUS_PENDING if isinstance(exc, DocxError) else STATUS_ERROR
         st["current_step"] = None
         st["error_message"] = str(exc)
         _add_flag(st, str(exc))
         ws.save_state(st)
-        return {"skipped": False, "state": st, "error": str(exc)}
+        res_err: dict = {"skipped": False, "state": st, "error": str(exc)}
+        if failed_step:
+            res_err["failed_step"] = failed_step
+        if isinstance(exc, LLMAllModelsOutageError):
+            res_err["all_models_outage"] = True
+            res_err["outage_retry_after_s"] = float(getattr(exc, "retry_after_s", 0.0) or 0.0)
+            res_err["outage_models"] = list(getattr(exc, "outage_models", []) or [])
+        return res_err
     except Exception as exc:  # noqa: BLE001
         st["status"] = STATUS_ERROR
         st["current_step"] = None

@@ -8,8 +8,8 @@ import time
 from flask import Flask, render_template, request
 
 from .. import STYLES
-from ..config import Config
-from ..llm import get_rpd_status
+from ..config import Config, get_llm_provider
+from ..llm import get_configured_models, get_provider_summary, get_rpd_status
 from ..state import STATUS_VI
 from ..textutil import configure as configure_textutil
 from .batch import BatchManager, make_client, resolve_files
@@ -83,12 +83,16 @@ def create_app(cfg: Config, mock: bool = False) -> Flask:
 
     @app.get("/")
     def index():
+        cfg.reload()
         return render_template(
             "index.html",
             styles=STYLES,
             status_vi=STATUS_VI,
             mock=mock,
+            llm_provider=get_llm_provider(cfg),
+            provider_info=get_provider_summary(cfg),
             rpd_status=get_rpd_status(cfg),
+            configured_models=get_configured_models(cfg),
         )
 
     # Đăng ký các blueprints: files, process, review, system

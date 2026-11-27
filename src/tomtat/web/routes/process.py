@@ -9,9 +9,14 @@ from flask import Blueprint, Response, current_app, jsonify, request
 
 from ... import STYLES
 from ...checks import resolve_suspicious_status
-from ...llm import get_rpd_status
+from ...config import clamp_workers
+from ...llm import get_configured_models, get_rpd_status, normalize_model_override
 from ...pipeline import sync_manual_label_metadata
-from ...services.batch_service import _client_has_available_quota, _is_unrecoverable_batch_error
+from ...services.batch_service import (
+    _client_has_available_quota,
+    _is_unrecoverable_batch_error,
+    _primary_llm_step_for_rerun,
+)
 from ...services.file_service import FileService
 from ...state import STATUS_ERROR, FileWorkspace
 from ...textutil import count_words, nfc
@@ -135,6 +140,12 @@ def api_process_batch():
                 skip_suspicious=not allow_suspicious,
                 allow_suspicious=allow_suspicious,
             )
+            raw_cd = cfg.get("batch_retry_cooldown_s", 15.0)
+            try:
+                retry_cd_s = max(0.0, float(raw_cd))
+            except (TypeError, ValueError):
+                retry_cd_s = 15.0
+            eff_retry_cd = retry_cd_s if float(getattr(client, "backoff_max", 0.0) or 0.0) > 0.5 else 0.0
             attempt = 0
             while (
                 attempt < max_auto_retries
@@ -142,11 +153,15 @@ def api_process_batch():
                 and out.get("error")
                 and not out.get("cancelled")
                 and not out.get("suspicious_blocked")
+                and not out.get("all_models_outage")
                 and not ev.is_set()
                 and str(((out.get("state") or {}).get("status")) or "") == STATUS_ERROR
                 and not _is_unrecoverable_batch_error(str(out.get("error") or ""))
                 and _client_has_available_quota(client)
             ):
+                if eff_retry_cd > 0.0 and ev.wait(timeout=eff_retry_cd):
+                    out = {"skipped": True, "cancelled": True, "error": f"Đã dừng {path.name}."}
+                    break
                 attempt += 1
                 out = svc.process(
                     path,
@@ -197,19 +212,43 @@ def api_rerun(stem: str):
     async_mode = bool(payload.get("async", False))
     confirm_suspicious = bool(payload.get("confirm_suspicious", False) or payload.get("allow_suspicious", False))
     raw_conc = payload.get("concurrency")
+    # Khi chạy lại cả bài (step == "all" hoặc None), mặc định phải chạy lại từ đầu (restart=True)
+    # trừ khi caller truyền tường minh `"restart": false`.
+    restart = bool(payload["restart"]) if "restart" in payload else (step in (None, "all"))
+    user_note = nfc(str(payload.get("note") or "")).strip()[:1000]
+
+    cfg.reload()
     requested_concurrency: int | None = None
-    if raw_conc not in (None, "", "auto", 0) and not isinstance(raw_conc, bool):
+    if isinstance(raw_conc, str) and raw_conc.strip().lower() == "auto":
+        # Chọn rõ "Tự động" trên giao diện -> khôi phục mức mặc định của cấu hình (vẫn kẹp theo batch nếu đang chạy)
+        requested_concurrency = clamp_workers(None, cfg)
+    elif raw_conc not in (None, "", 0) and not isinstance(raw_conc, bool):
         try:
             parsed_c = int(raw_conc)
             if parsed_c > 0:
                 requested_concurrency = parsed_c
         except (TypeError, ValueError):
             requested_concurrency = None
-    # Khi chạy lại cả bài (step == "all" hoặc None), mặc định phải chạy lại từ đầu (restart=True)
-    # trừ khi caller truyền tường minh `"restart": false`.
-    restart = bool(payload["restart"]) if "restart" in payload else (step in (None, "all"))
-
-    cfg.reload()
+    raw_model = payload.get("model")
+    model_override: str | None = None
+    if raw_model not in (None, "", "auto"):
+        if not isinstance(raw_model, str):
+            return jsonify({
+                "error": "Tham số 'model' phải là chuỗi tên model hợp lệ (hoặc 'auto').",
+                "validation_error": True,
+            }), 400
+        cand_model = normalize_model_override(raw_model)
+        if cand_model is not None:
+            allowed_models = get_configured_models(cfg)
+            if cand_model not in allowed_models:
+                return jsonify({
+                    "error": (
+                        f"Model '{cand_model}' không nằm trong danh sách model được cấu hình "
+                        f"({', '.join(allowed_models)})."
+                    ),
+                    "validation_error": True,
+                }), 400
+            model_override = cand_model
     allow_suspicious = confirm_suspicious
     ws_pre = FileWorkspace(cfg.work_dir, docx_path)
     has_state_pre = ws_pre.state_path.exists()
@@ -261,22 +300,36 @@ def api_rerun(stem: str):
                 }), 400
 
     mgr = _batch_mgr()
+    busy_msg = mgr.check_stem_busy(stem)
+    if busy_msg:
+        return jsonify({"error": busy_msg, "already_running": True}), 409
+
+    try:
+        client = make_client(cfg, force_mock=use_mock)
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if (
+        not mgr.is_active
+        and hasattr(client, "has_any_healthy_endpoint")
+        and not client.has_any_healthy_endpoint()
+        and hasattr(client, "reset_endpoint_health")
+    ):
+        client.reset_endpoint_health()
+
+    llm_step = _primary_llm_step_for_rerun(step, cfg)
     acquired, err_msg, job = mgr.reserve_rerun(
         stem,
         step or "all",
         concurrency=requested_concurrency,
+        client=client,
+        llm_step=llm_step,
+        allow_outage_queue=bool(async_mode and not model_override),
     )
     if not acquired or job is None:
         return jsonify({"error": err_msg, "already_running": True}), 409
 
     launched = False
     try:
-        try:
-            client = make_client(cfg, force_mock=use_mock)
-        except RuntimeError as exc:
-            mgr.abort_unstarted_rerun(job["job_id"])
-            return jsonify({"error": str(exc)}), 400
-
         cancel_ev = job["cancel_ev"]
         if cancel_ev.is_set() or job.get("cancelled"):
             mgr.abort_unstarted_rerun(job["job_id"])
@@ -337,7 +390,14 @@ def api_rerun(stem: str):
                 "rpd_status": rpd,
             }, 200
 
+        run_state = {
+            "effective_step": step,
+            "effective_restart": restart,
+        }
+
         def _execute(ev: threading.Event) -> tuple[dict, int]:
+            eff_step = run_state["effective_step"]
+            eff_restart = run_state["effective_restart"]
             raw_retries = cfg.get("batch_auto_retries", 3)
             try:
                 max_auto_retries = max(0, int(raw_retries))
@@ -347,13 +407,21 @@ def api_rerun(stem: str):
                 docx_path,
                 client,
                 force=True,
-                only_step=step if step != "all" else None,
+                only_step=eff_step if eff_step != "all" else None,
                 ignore_mismatch=ignore_mismatch,
-                restart=restart,
+                restart=eff_restart,
                 cancel_event=ev,
                 skip_suspicious=not allow_suspicious,
                 allow_suspicious=allow_suspicious,
+                user_note=user_note,
+                model_override=model_override,
             )
+            raw_cd = cfg.get("batch_retry_cooldown_s", 15.0)
+            try:
+                retry_cd_s = max(0.0, float(raw_cd))
+            except (TypeError, ValueError):
+                retry_cd_s = 15.0
+            eff_retry_cd = retry_cd_s if float(getattr(client, "backoff_max", 0.0) or 0.0) > 0.5 else 0.0
             attempt = 0
             while (
                 attempt < max_auto_retries
@@ -362,23 +430,36 @@ def api_rerun(stem: str):
                 and not out.get("cancelled")
                 and not out.get("suspicious_blocked")
                 and not out.get("validation_error")
+                and not out.get("all_models_outage")
                 and not ev.is_set()
                 and str(((out.get("state") or {}).get("status")) or "") == STATUS_ERROR
                 and not _is_unrecoverable_batch_error(str(out.get("error") or ""))
-                and _client_has_available_quota(client)
+                and _client_has_available_quota(client, model_override=model_override)
             ):
+                if eff_retry_cd > 0.0 and ev.wait(timeout=eff_retry_cd):
+                    return _on_cancelled()
                 attempt += 1
                 out = svc.process(
                     docx_path,
                     client,
                     force=True,
-                    only_step=step if step != "all" else None,
+                    only_step=eff_step if eff_step != "all" else None,
                     ignore_mismatch=ignore_mismatch,
-                    restart=False if step in (None, "all") else restart,
+                    restart=False if eff_step in (None, "all") else eff_restart,
                     cancel_event=ev,
                     skip_suspicious=not allow_suspicious,
                     allow_suspicious=allow_suspicious,
+                    user_note=user_note,
+                    model_override=model_override,
                 )
+            if isinstance(out, dict) and out.get("all_models_outage"):
+                # Chuẩn bị bước nối tiếp an toàn cho lần tự thăm dò sau khi hết hạ nhiệt bão 503
+                # (tránh chạy lại các bước đã xong trên đĩa làm tốn thêm RPD).
+                if eff_step in (None, "all"):
+                    run_state["effective_restart"] = False
+                elif eff_step == "from_extract" and out.get("failed_step") == "abstract":
+                    run_state["effective_step"] = "from_abstract"
+                    job["llm_step"] = "abstract"
             rpd = get_rpd_status(cfg)
             detail = svc.get_file_detail(stem)
             if out.get("suspicious_blocked"):
@@ -405,23 +486,31 @@ def api_rerun(stem: str):
                     "rpd_status": rpd,
                 }, 200
             if out.get("error"):
-                return {
+                err_resp: dict = {
                     "error": out["error"],
                     "state": detail["state"],
                     "units": detail["units"],
                     "versions": detail["versions"],
                     "rpd_status": rpd,
-                }, 400
+                }
+                if out.get("all_models_outage"):
+                    err_resp["all_models_outage"] = True
+                    err_resp["outage_retry_after_s"] = float(out.get("outage_retry_after_s") or 0.0)
+                    err_resp["outage_models"] = list(out.get("outage_models") or [])
+                if out.get("failed_step"):
+                    err_resp["failed_step"] = out["failed_step"]
+                return err_resp, 400
             resp: dict = {
                 "ok": True,
                 "state": detail["state"],
                 "units": detail["units"],
                 "versions": detail["versions"],
                 "rpd_status": rpd,
+                "model_override": model_override or "",
             }
             if out.get("judge_skipped_reason"):
                 resp["judge_skipped_reason"] = out["judge_skipped_reason"]
-            if step == "label":
+            if step in ("label", "label_extract"):
                 resp["label_changed"] = bool(out.get("label_changed"))
                 resp["previous_label"] = out.get("previous_label", "")
                 resp["new_label"] = out.get("new_label", "")
@@ -431,6 +520,12 @@ def api_rerun(stem: str):
             was_queued = (job["status"] == "queued")
             queue_pos = mgr.get_queue_position(job["job_id"]) if was_queued else 0
             allowed_workers = mgr.get_allowed_workers(requested_concurrency)
+            was_outage_paused = bool(was_queued and job.get("outage_waiting"))
+            outage_rem_s = (
+                max(0, int(round(float(job.get("outage_until") or 0.0) - time.time())))
+                if was_outage_paused
+                else 0
+            )
             launched = True
             threading.Thread(
                 target=mgr.run_rerun_job,
@@ -445,8 +540,11 @@ def api_rerun(stem: str):
                 "job_id": job["job_id"],
                 "stem": stem,
                 "step": step or "all",
+                "model_override": model_override or "",
                 "queued": was_queued,
                 "queue_position": queue_pos,
+                "outage_paused": was_outage_paused,
+                "outage_pause_remaining_s": outage_rem_s,
                 "active_workers": bst.get("active_worker_count", 0),
                 "allowed_workers": allowed_workers,
                 "batch_status": bst,

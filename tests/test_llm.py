@@ -242,6 +242,9 @@ def test_rpd_counts_503_and_log_reconciliation(tmp_path, monkeypatch):
     cfg["gemini"]["backoff_base_s"] = 0.01
     cfg["gemini"]["backoff_max_s"] = 0.02
     cfg["gemini"]["max_rounds_per_model"] = 3
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
+    cfg["gemini"]["max_errors_per_call"] = 0
 
     keys = ["key_1", "key_2"]
     monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
@@ -302,6 +305,9 @@ def _sequential_client(tmp_path, monkeypatch, n_keys):
     cfg["gemini"]["max_transient_per_model"] = 0
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
+    cfg["gemini"]["anti_sweep_zero_quota_threshold"] = 0
     keys = [f"key_{i}" for i in range(1, n_keys + 1)]
     monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
     monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
@@ -316,7 +322,7 @@ class _Err(Exception):
 
 
 def test_sequential_key_order_and_429_exhaustion(tmp_path, monkeypatch):
-    """Gọi tuần tự #1 -> #N, bước sau tiếp tục từ key kế tiếp, hết vòng thì quay lại #1; 429 3 lần mới bỏ (key, model)."""
+    """Gọi tuần tự #1 -> #N, bước sau tiếp tục từ key kế tiếp, hết vòng thì quay lại #1; 429 RPD ngày khóa ngay lần đầu."""
     monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 0.0)
     client, keys = _sequential_client(tmp_path, monkeypatch, 10)
     used: list[tuple[str, str]] = []
@@ -350,16 +356,16 @@ def test_sequential_key_order_and_429_exhaustion(tmp_path, monkeypatch):
     assert call().model == H
     assert [k for _, k in used] == ["key_1", "key_2", "key_3", "key_4"]
 
-    # Bước 2: bắt đầu từ key_5; key_5..key_10 lỗi, quay lại key_1 (key_1 bị 429 lần 1 -> chưa đánh dấu cạn), key_2 thành công
+    # Bước 2: bắt đầu từ key_5; key_5..key_10 lỗi, quay lại key_1 (key_1 bị 429 RPD ngày -> khóa ngay lần đầu), key_2 thành công
     used.clear()
     plan.clear()
     plan.update({(H, "key_1"): "429", (H, "key_2"): "ok"})
     assert call().model == H
     assert [k for _, k in used] == ["key_5", "key_6", "key_7", "key_8", "key_9", "key_10", "key_1", "key_2"]
-    assert ("key_1", H) not in client._exhausted
-    assert client._idle_429_strikes.get(("key_1", H)) == 1
+    assert ("key_1", H) in client._exhausted
+    assert ("key_1", H) not in client._idle_429_strikes
 
-    # Bước 3: tiếp tục từ key_3; mọi key bị 429 liên tiếp qua 3 vòng (key_1 đã có 1 lần từ trước nên hết ở vòng 2)
+    # Bước 3: tiếp tục từ key_3; key_1 đã bị khóa nên không gọi lại, key_2..key_10 mỗi key chỉ bị gọi đúng 1 lần rồi khóa ngay
     used.clear()
     plan.clear()
     for k in keys:
@@ -367,8 +373,8 @@ def test_sequential_key_order_and_429_exhaustion(tmp_path, monkeypatch):
     plan[("gemini-3.8-flash", "key_1")] = "ok"
     assert call().model == "gemini-3.8-flash"
     h_keys = [k for m, k in used if m == H]
-    assert h_keys.count("key_1") == 2  # thêm 2 lần ở bước 3 -> đủ 3 lần là bị loại
-    assert h_keys.count("key_2") == 3
+    assert h_keys.count("key_1") == 0
+    assert h_keys.count("key_2") == 1
     assert all((k, H) in client._exhausted for k in keys)
 
     # Bước 4: không gọi 4 Hydrogen nữa
@@ -510,7 +516,7 @@ def test_rpm_429_sets_cooldown_instead_of_exhausted(tmp_path, monkeypatch):
 
 
 def test_three_429_strikes_per_key_and_model(tmp_path, monkeypatch):
-    """Mỗi cặp (key, model) phải gặp lỗi 429 đủ 3 lần mới bị đánh dấu hết hạn mức; thành công thì reset bộ đếm."""
+    """Lỗi 429 RPM tạm thời cần đủ 3 lần mới khóa (thành công thì reset), còn 429 RPD ngày khóa ngay ở lần đầu."""
     monkeypatch.setattr("tomtat.llm.gemini._COOLDOWN_S", 0.0)
     monkeypatch.setattr("tomtat.llm._get_quota_cycle_date", lambda: "2026-01-01")
     client, keys = _sequential_client(tmp_path, monkeypatch, 2)
@@ -537,8 +543,8 @@ def test_three_429_strikes_per_key_and_model(tmp_path, monkeypatch):
     monkeypatch.setattr(client, "_get_or_create_client", fake_get)
     monkeypatch.setattr(client, "_call_once", fake_call_once)
 
-    # Lần 1 & 2 bị 429 trên (key_1, H) -> chưa bị đánh dấu hết hạn mức
-    outcomes[(H, "key_1")] = "429_daily"
+    # Lần 1 & 2 bị 429 RPM trên (key_1, H) -> chưa bị đánh dấu hết hạn mức
+    outcomes[(H, "key_1")] = "429_rpm"
     outcomes[(H, "key_2")] = "ok"
     client.generate_json(step="s", system="", prompt="", schema={})
     assert ("key_1", H) not in client._exhausted
@@ -564,12 +570,12 @@ def test_three_429_strikes_per_key_and_model(tmp_path, monkeypatch):
     assert ("key_1", H) not in client_reloaded._idle_429_strikes
     assert ("key_1", H) not in client_reloaded._exhausted
 
-    # Gặp 429 đủ 3 lần liên tiếp -> đánh dấu hết hạn mức chỉ cho (key_1, H), KHÔNG ảnh hưởng (key_1, F)
+    # Gặp 429 RPD ngày -> đánh dấu hết hạn mức NGAY LẬP TỨC ở lần 1 cho (key_1, H), KHÔNG ảnh hưởng (key_1, F)
     outcomes[(H, "key_1")] = "429_daily"
-    for _ in range(3):
-        client_reloaded._model_cursor[H] = 0
-        client_reloaded.generate_json(step="s", system="", prompt="", schema={})
+    client_reloaded._model_cursor[H] = 0
+    client_reloaded.generate_json(step="s", system="", prompt="", schema={})
     assert ("key_1", H) in client_reloaded._exhausted
+    assert client_reloaded._exhausted_meta[("key_1", H)]["reason"] == "429_daily"
     assert ("key_1", F) not in client_reloaded._exhausted
 
 

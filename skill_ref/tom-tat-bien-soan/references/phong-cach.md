@@ -58,15 +58,15 @@ Chỉ thêm kết luận chung khi thấy giúp văn bản mạch lạc hơn, nh
 
 ### chính luận
 - Bám sát bố cục và nội dung bản gốc, đừng đưa ý riêng vào. Mở đầu bằng câu dẫn, không vào thẳng vấn đề.
-- Không bullet. Liệt kê chủ trương, nhiệm vụ, giải pháp bằng "Một là...", "Hai là...", "Ba là...".
-- Giữ luận đề, đường dây lý lẽ (vì sao, do đâu, nên làm gì), mạch phản bác, đối tượng được ca ngợi hoặc bị phê phán, khía cạnh được khen, cáo buộc cụ thể, lời kêu gọi.
-- Giữ các diễn đạt trang trọng, có sức thuyết phục; giữ đúng thuật ngữ, cụm từ chỉ đạo, chủ trương.
+- Không bullet. Liệt kê chủ trương, nhiệm vụ, giải pháp, luận điểm bằng "Một là...", "Hai là...", "Ba là...".
+- Với bài chính luận chính thống, đấu tranh phù hợp chủ trương của Đảng/Nhà nước: giữ luận đề, đường dây lý lẽ (vì sao, do đâu, nên làm gì), mạch phản bác, đối tượng được ca ngợi hoặc bị phê phán, khía cạnh được khen, cáo buộc cụ thể, lời kêu gọi; giữ các diễn đạt trang trọng, có sức thuyết phục và đúng thuật ngữ, cụm từ chỉ đạo, chủ trương.
+- Với bài mang nội dung phản động, xuyên tạc lịch sử, bôi nhọ Đảng/Nhà nước/chế độ hoặc kích động chống đối: **tuyệt đối không** giữ giọng khẳng định của bản gốc và không trung lập hóa quá mức; bắt buộc áp dụng đầy đủ 4 quy tắc tách bạch và phê phán ở ngôi thứ ba tại mục 4 bên dưới (đặc biệt gắn chủ thể dẫn xuyên suốt cả câu mở đầu, từng vế "Một là... Hai là..." và câu kết).
 
 ## 3. Lỗi cần tránh theo phong cách
 
-**Mọi phong cách:** sai chính tả; viết dấu phẩy thập phân thành dấu chấm; không ngắt dòng phù hợp; dấu câu không nhất quán; ngữ pháp không chuẩn (kể cả khi viết theo phong cách sinh hoạt).
+**Mọi phong cách:** sai chính tả; viết dấu phẩy thập phân thành dấu chấm; không ngắt dòng phù hợp; dấu câu không nhất quán; ngữ pháp không chuẩn (kể cả khi viết theo phong cách sinh hoạt); trung lập hóa quá mức, "tuột" chủ ngữ dẫn hoặc thiếu dấu ngoặc kép cho cụm từ quy chụp khi xử lý văn bản có nội dung phản động, xuyên tạc, chống phá chế độ.
 
-**Chính luận:** làm mất luận đề; trung tính hóa quá mức; khái quát thành lời sáo rỗng; quy kết mạnh hơn nguồn; bỏ mất mạch phản bác; không có đường dây lý lẽ; sai thuật ngữ, cụm từ chỉ đạo, chủ trương. Đặc biệt: mất đối tượng ca ngợi hoặc phê phán, trung tính hóa lập trường, bỏ khía cạnh được khen, bỏ cáo buộc cụ thể, chỉ có danh sách luận cứ mà không có cấu trúc lập luận, bỏ lời kêu gọi.
+**Chính luận:** làm mất luận đề; trung tính hóa quá mức bài chính thống; khái quát thành lời sáo rỗng; quy kết mạnh hơn nguồn; bỏ mất mạch phản bác; không có đường dây lý lẽ; sai thuật ngữ, cụm từ chỉ đạo, chủ trương; hoặc ngược lại, để "tuột" chủ ngữ dẫn (nhất là ở câu mở đầu, các vế "Một là... Hai là..." và câu kết) hay chỉ dùng "lập luận rằng"/"nhận định" khiến bản tóm tắt văn bản phản động đọc như thừa nhận luận điệu của bản gốc. Đặc biệt: mất đối tượng ca ngợi hoặc phê phán, trung tính hóa lập trường, bỏ khía cạnh được khen, bỏ cáo buộc cụ thể, chỉ có danh sách luận cứ mà không có cấu trúc lập luận, bỏ lời kêu gọi.
 
 **Khoa học:** dùng thuật ngữ không nhất quán; biến giả thuyết thành kết luận; biến tương quan thành nhân quả; bỏ qua điều kiện, phương pháp; gộp kết quả và diễn giải; sai thuật ngữ.
 
@@ -74,11 +74,21 @@ Chỉ thêm kết luận chung khi thấy giúp văn bản mạch lạc hơn, nh
 
 **Hành chính - công vụ:** đại từ mơ hồ; không rõ chủ thể; sai quyền, nghĩa vụ; sai thuật ngữ; từ ngữ không nhất quán; bỏ sót ngoại lệ.
 
-## 4. Thông tin và quan điểm nhạy cảm, gây tranh cãi
+## 4. Thông tin và quan điểm nhạy cảm, gây tranh cãi, phản động
 
-- Nhận định, cáo buộc chưa được kiểm chứng chính thức hoặc nghi là tin giả: vẫn đưa vào nếu là nội dung chính của bản gốc, nhưng trình bày **trung lập, thận trọng**, nêu rõ chủ thể phát ngôn ("theo...", "cho rằng...", "bị cáo buộc...").
-- Quan điểm đấu tranh phù hợp với chủ trương của Đảng: **giữ nguyên lập trường và sức mạnh diễn đạt, không chuyển thành trung lập**. Nếu bản gợi ý của AI đã bị trung lập hóa thì phải sửa lại.
-- Quan điểm độc hại, trong đó có quan điểm xuyên tạc của các thế lực thù địch, phản động: trình bày theo hướng phê phán, dẫn lại ở ngôi thứ ba, gắn với chủ thể phát ngôn và giữ đúng cách bản gốc phản bác, để bản tóm tắt không tỏ ra đồng tình với quan điểm đó.
+- **Nhận định, cáo buộc thông thường chưa được kiểm chứng chính thức hoặc nghi là tin giả** (không mang tính chống phá chế độ): vẫn đưa vào nếu là nội dung chính của bản gốc, nhưng trình bày **trung lập, thận trọng**, nêu rõ chủ thể phát ngôn ("theo...", "cho rằng...", "bị cáo buộc...").
+- **Quan điểm đấu tranh chính thống phù hợp với chủ trương của Đảng, Nhà nước** (kể cả bài phản bác luận điệu sai trái): **giữ nguyên lập trường, mạch phản bác và sức mạnh diễn đạt, không chuyển thành trung lập**. Nếu bản gợi ý của AI đã bị trung lập hóa thì phải sửa lại.
+- **Văn bản (hoặc đoạn trích/phát ngôn) có nội dung phản động, xuyên tạc lịch sử, bôi nhọ Đảng/Nhà nước/chế độ hoặc kích động chống đối — BẮT BUỘC tuân thủ đủ 4 bước:**
+  1. **Kiểm tra trước khi biên soạn:** Tự nhận diện xem văn bản gốc có nội dung phản động, xuyên tạc lịch sử, bôi nhọ Đảng/Nhà nước/chế độ hoặc kích động chống đối hay không.
+  2. **Bắt buộc tách bạch và phê phán ở ngôi thứ ba:**
+     - Mọi luận điểm xuyên tạc phải dẫn ở **ngôi thứ ba**, gắn rõ chủ thể phát ngôn xuyên suốt từ **câu mở đầu**, **các vế liệt kê ("Một là... Hai là... Ba là...")** đến **câu kết**; tuyệt đối KHÔNG để câu nào **"tuột" chủ ngữ dẫn** thành lời khẳng định sự thật.
+     - Dùng động từ/cụm dẫn thể hiện rõ sắc thái phê phán, giữ khoảng cách (`"xuyên tạc rằng"`, `"quy chụp"`, `"quy kết chủ quan"`, `"cáo buộc phiến diện"`, `"gán ghép"`, `"phủ nhận vô căn cứ"`, `"cổ súy..."`, `"kêu gọi mang tính kích động..."`); không chỉ dùng `"lập luận rằng"` hay `"nhận định"` cho các nội dung chống phá.
+     - Đặt trong dấu ngoặc kép (`"..."`) các cụm từ, khẩu hiệu mang tính quy chụp hoặc nhạy cảm lấy từ bản gốc (ví dụ: `"chế độ toàn trị"`, `"độc quyền chân lý"`, `"ách độc tài"`...).
+  3. **Giữ nguyên yêu cầu chất lượng chấm điểm:**
+     - Chỉ giữ khoảng cách bằng cách dẫn lời, sắc thái phê phán và ngoặc kép; **KHÔNG** tự bịa thêm luận điểm phản bác hay kiến thức ngoài văn bản gốc (để giữ `BARTScore` và `G-Eval consistency`).
+     - Vẫn đảm bảo bám sát từ ngữ gốc, đủ ý chính của bản trích chọn, đúng định dạng theo phong cách chức năng đã gán và đạt tỉ lệ độ dài `B/T ≤ 70%`.
+  4. **Tự rà soát (self-check) trước khi xuất kết quả:**
+     - Đọc lại **từng câu độc lập** trong bản biên soạn; nếu câu nào đứng tách riêng có vẻ như đang khẳng định sự thật hoặc đồng tình với quan điểm phản động thì bắt buộc viết lại để gắn chủ thể, sắc thái phê phán và ngoặc kép.
 
 ## 5. Bài học từ đợt chấm 1
 

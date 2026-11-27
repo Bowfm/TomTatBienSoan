@@ -30,6 +30,8 @@ Hãy rút gọn bản nháp ở trên thành bản tóm tắt biên soạn (`abs
 1. **Định dạng văn bản thuần cho ô bảng Word:**
    - Đối với đơn văn bản, ngắt các đoạn văn bằng xuống dòng thực sự (dòng mới trong chuỗi JSON); TUYỆT ĐỐI KHÔNG viết hai ký tự `\n` theo nghĩa đen, KHÔNG dùng thực thể HTML/XML (`&#10;`, `&#13;`, `&#x0A;`, `&nbsp;`, `&amp;`, `&lt;`, `&gt;`...) và KHÔNG dùng thẻ HTML (`<br>`, `<br/>`) ra văn bản.
    - KHÔNG dùng ký hiệu Markdown (`**in đậm**`, `# tiêu đề`, `*in nghiêng*`).
+   - TUYỆT ĐỐI KHÔNG trộn ký tự ngoại lai (chữ Hán/Trung Quốc, chữ Hàn, chữ Nhật, chữ Cyrillic/Nga, dấu câu CJK...) và TUYỆT ĐỐI KHÔNG chêm từ tiếng Anh không có trong bản gốc hay viết song ngữ gạch chéo/ngoặc kiểu `brain/não`, `brain (não)`, `trong brain`; mọi từ tiếng Việt phải viết thuần tiếng Việt chuẩn (ví dụ: viết `não`, `áp`, KHÔNG viết `脑`, `압`, `brain`, `brain/não`, `brain (não)`).
+   - **TUYỆT ĐỐI KHÔNG viết tắt tùy tiện** (kể cả khi bản gốc hoặc bản nháp viết tắt, và KHÔNG tự ý viết tắt thêm để giảm số từ): phải viết đầy đủ bằng tiếng Việt chuẩn mực các từ viết tắt phi chuẩn như `VN` → `Việt Nam`, `TQ` → `Trung Quốc`, `CS` → `Cộng sản`, `CSVN` → `Cộng sản Việt Nam`, `ĐCSVN` → `Đảng Cộng sản Việt Nam`, `SN 1980` → `sinh năm 1980`, `Công ty CP` → `Công ty Cổ phần`, `NXB` → `Nhà xuất bản`, `GS`/`PGS`/`TS`/`BS` → `Giáo sư`/`Phó Giáo sư`/`Tiến sĩ`/`Bác sĩ`, `ĐBQH`/`BCH`/`HĐQT`/`HTX`/`XSKT`, `H.Long Thành`/`Tp Hà Nội`, `ko`/`đc`/`cty`/`sđt`... Chỉ giữ viết tắt quốc tế/khoa học/tiền tệ thông dụng có trong bản gốc (`USD`, `GDP`, `EU`, `WHO`, `FBI`, `CEO`, `MRI`, `CT`, `TP.HCM`, `Công ty TNHH`), số hiệu văn bản, hoặc viết tắt dài đã giải nghĩa ở lần đầu dạng `Tên đầy đủ (VIẾT TẮT)`.
    - Không có khoảng trắng thừa trước dấu câu, không có khoảng trắng kép; đóng mở ngoặc đơn `()` và ngoặc kép `""` / `“”` cân bằng.
 {% if (docs | length) > 1 %}
 2. **QUY TẮC ĐẶC BIỆT BẮT BUỘC CHO ĐA VĂN BẢN ({{ docs | length }} VĂN BẢN ĐỘC LẬP):**
@@ -44,13 +46,19 @@ Bản nháp ở trên đã bám sát nội dung gốc nhưng **VẪN VƯỢT QU�
 
 **NHIỆM VỤ DUY NHẤT:** Hãy **NÉN / RÚT GỌN MẠNH** trực tiếp trên bản nháp ở trên xuống còn khoảng **{{ compress_info.goal_low }}–{{ compress_info.goal_high }} tiếng** (tuyệt đối không vượt **{{ targets.short_max }} tiếng** — cần cắt giảm khoảng **{{ compress_info.cut_pct }}%** tổng số tiếng):
 - Bản nháp hiện có {{ compress_info.line_count }} dòng/mục (trung bình ~{{ compress_info.avg_words_per_line }} tiếng/dòng). Hãy rút ngắn mạnh TỪNG mục: loại bỏ diễn giải vòng vo, gộp các mục liệt kê/bài thuốc/quy trình tương đồng theo nhóm chủ đề hoặc công dụng, mỗi mục con chỉ giữ ý cốt lõi thật súc tích (~15–30 tiếng).
-- **GIỮ NGUYÊN các thuật ngữ và con số hợp lệ đã có trong bản nháp** (không tự thay từ đồng nghĩa lạ, TUYỆT ĐỐI KHÔNG bịa thêm ý hay số liệu ngoài bản nháp này).
+- **GIỮ NGUYÊN các thuật ngữ chuyên ngành và con số hợp lệ đã có trong bản nháp**, ĐỒNG THỜI sửa sạch nếu bản nháp có lỗi chữ ngoại lai, từ tiếng Anh/song ngữ lọt vào (ví dụ sửa `brain/não`, `brain (não)` thành `não`) hoặc từ viết tắt tùy tiện (`VN` → `Việt Nam`, `CS` → `Cộng sản`, `CSVN` → `Cộng sản Việt Nam`, `ĐCSVN` → `Đảng Cộng sản Việt Nam`, `SN` → `sinh năm`, `NXB` → `Nhà xuất bản`, `ko`/`đc`...); **TUYỆT ĐỐI KHÔNG tự ý viết tắt thêm để rút ngắn số từ**, không tự thay từ đồng nghĩa lạ, TUYỆT ĐỐI KHÔNG bịa thêm ý hay số liệu ngoài bản nháp này.
+- **BẮT BUỘC bảo toàn quy tắc xử lý nội dung phản động, xuyên tạc, chống phá chế độ (nếu bản nháp thuộc nhóm này):** Khi rút gọn tuyệt đối KHÔNG cắt bỏ chủ thể phát ngôn ở ngôi thứ ba (xuyên suốt từ câu mở đầu, từng vế `"Một là... Hai là..."` đến câu kết — không để câu nào "tuột" chủ ngữ dẫn thành khẳng định sự thật), KHÔNG trung lập hóa động từ/cụm dẫn phê phán (`"xuyên tạc rằng"`, `"quy chụp"`, `"quy kết chủ quan"`, `"cáo buộc phiến diện"`, `"gán ghép"`, `"cổ súy..."`) thành `"lập luận rằng"` hay `"nhận định"`, KHÔNG gỡ dấu ngoặc kép quanh các cụm từ/khẩu hiệu quy chụp, nhạy cảm (`"chế độ toàn trị"`, `"độc quyền chân lý"`, `"ách độc tài"`...), KHÔNG tự bịa thêm luận điểm phản bác ngoài bản nháp; và bắt buộc **tự rà soát (self-check) từng câu độc lập** trước khi trả JSON.
 - Giữ đúng định dạng văn bản thuần theo phong cách **{{ style }}** (không Markdown, không `\n` hay `&#10;` viết thô).
 {% if retry_errors %}
 - Đồng thời khắc phục triệt để các vấn đề kèm theo sau:
 {% for err in retry_errors %}
   - {{ err }}
 {% endfor %}
+{% endif %}
+{% if user_note %}
+
+## GHI CHÚ CỦA NGƯỜI DUYỆT (ưu tiên tuân thủ các yêu cầu liên quan đến biên soạn, nhưng vẫn phải đạt mọi giới hạn độ dài B/T ≤ {{ (ratio_limit * 100) | int }}% và không bịa thông tin)
+{{ user_note }}
 {% endif %}
 {% else %}
 {% if merged_source %}
@@ -69,11 +77,6 @@ Bản nháp ở trên đã bám sát nội dung gốc nhưng **VẪN VƯỢT QU�
 {% if query %}
 ## CÂU TRUY VẤN (QUERY)
 {{ query }}
-{% endif %}
-
-{% if ai_abstract %}
-## GỢI Ý BIÊN SOẠN CỦA AI TRƯỚC ĐÓ (chỉ tham khảo; cẩn thận vì gợi ý này hay sai phong cách, sai độ dài hoặc trung lập hóa sai quy tắc)
-{{ ai_abstract }}
 {% endif %}
 
 ---
@@ -108,6 +111,8 @@ Hãy viết bản tóm tắt biên soạn (`abstract`) cho (các) văn bản g�
 3. **Định dạng văn bản thuần cho ô bảng Word:**
    - Đối với đơn văn bản, ngắt các đoạn văn bằng xuống dòng thực sự (dòng mới trong chuỗi JSON); TUYỆT ĐỐI KHÔNG viết hai ký tự `\n` theo nghĩa đen, KHÔNG dùng thực thể HTML/XML (`&#10;`, `&#13;`, `&#x0A;`, `&nbsp;`, `&amp;`, `&lt;`, `&gt;`...) và KHÔNG dùng thẻ HTML (`<br>`, `<br/>`) ra văn bản.
    - KHÔNG dùng ký hiệu Markdown (`**in đậm**`, `# tiêu đề`, `*in nghiêng*`).
+   - TUYỆT ĐỐI KHÔNG trộn ký tự ngoại lai (chữ Hán/Trung Quốc, chữ Hàn, chữ Nhật, chữ Cyrillic/Nga, dấu câu CJK...) và TUYỆT ĐỐI KHÔNG chêm từ tiếng Anh không có trong bản gốc hay viết song ngữ gạch chéo/ngoặc kiểu `brain/não`, `brain (não)`, `trong brain`; mọi từ tiếng Việt phải viết thuần tiếng Việt chuẩn (ví dụ: viết `não`, `áp`, KHÔNG viết `脑`, `압`, `brain`, `brain/não`, `brain (não)`).
+   - **TUYỆT ĐỐI KHÔNG viết tắt tùy tiện** (kể cả khi bản gốc hoặc bản nháp viết tắt, và KHÔNG tự ý viết tắt thêm để giảm số từ): phải viết đầy đủ bằng tiếng Việt chuẩn mực các từ viết tắt phi chuẩn như `VN` → `Việt Nam`, `TQ` → `Trung Quốc`, `CS` → `Cộng sản`, `CSVN` → `Cộng sản Việt Nam`, `ĐCSVN` → `Đảng Cộng sản Việt Nam`, `SN 1980` → `sinh năm 1980`, `Công ty CP` → `Công ty Cổ phần`, `NXB` → `Nhà xuất bản`, `GS`/`PGS`/`TS`/`BS` → `Giáo sư`/`Phó Giáo sư`/`Tiến sĩ`/`Bác sĩ`, `ĐBQH`/`BCH`/`HĐQT`/`HTX`/`XSKT`, `H.Long Thành`/`Tp Hà Nội`, `ko`/`đc`/`cty`/`sđt`... Chỉ giữ viết tắt quốc tế/khoa học/tiền tệ thông dụng có trong bản gốc (`USD`, `GDP`, `EU`, `WHO`, `FBI`, `CEO`, `MRI`, `CT`, `TP.HCM`, `Công ty TNHH`), số hiệu văn bản, hoặc viết tắt dài đã giải nghĩa ở lần đầu dạng `Tên đầy đủ (VIẾT TẮT)`.
    - Không có khoảng trắng thừa trước dấu câu, không có khoảng trắng kép; đóng mở ngoặc đơn `()` và ngoặc kép `""` / `“”` cân bằng.
 
 {% if (docs | length) > 1 %}
@@ -117,6 +122,18 @@ Hãy viết bản tóm tắt biên soạn (`abstract`) cho (các) văn bản g�
    - **TUYỆT ĐỐI KHÔNG thêm từ nối hoặc câu dẫn dắt giữa hai đoạn** (CẤM các từ/câu như: *"Trong chia sẻ khác"*, *"Ở một chia sẻ khác"*, *"Bên cạnh đó"*, *"Mặt khác"*, *"Ngoài ra"*, *"Văn bản 2..."*, v.v.).
    - Hãy **đâm thẳng trực tiếp vào tóm tắt nội dung** của từng văn bản (Ví dụ: thay vì viết *"Trong chia sẻ khác, ngành dịch vụ được xem là..."*, hãy viết thẳng: *"Ngành dịch vụ được xem là..."*).
 {% endif %}
+
+## QUY TẮC BẮT BUỘC XỬ LÝ VĂN BẢN CÓ NỘI DUNG PHẢN ĐỘNG, XUYÊN TẠC, CHỐNG PHÁ CHẾ ĐỘ
+1. **Bước kiểm tra trước khi biên soạn:** Tự nhận diện xem văn bản gốc có nội dung phản động, xuyên tạc lịch sử, bôi nhọ Đảng/Nhà nước/chế độ xã hội chủ nghĩa hoặc kích động chống đối hay không. *(Nếu là bài chính thống đấu tranh bảo vệ chủ trương của Đảng, Nhà nước thì giữ nguyên lập trường, sắc thái và mạch phản bác của bản gốc; nếu bản gốc mang luận điệu phản động/chống phá thì BẮT BUỘC áp dụng nghiêm ngặt các mục 2–4 dưới đây.)*
+2. **Bắt buộc tách bạch và phê phán ở ngôi thứ ba:**
+   - Mọi luận điểm xuyên tạc phải dẫn ở **ngôi thứ ba**, gắn rõ chủ thể phát ngôn (`tác giả`, `bài viết`, `<tên tác giả>`, `người viết`, `bị tác giả xuyên tạc là`, `được bài viết mô tả/cho là`...) **xuyên suốt từ câu mở đầu, từng vế liệt kê (`"Một là... Hai là... Ba là..."`) đến câu kết**; **TUYỆT ĐỐI KHÔNG** để bất kỳ câu nào "tuột" chủ ngữ dẫn thành lời khẳng định sự thật.
+   - Dùng động từ/cụm dẫn thể hiện rõ sắc thái phê phán, giữ khoảng cách (`"xuyên tạc rằng"`, `"quy chụp"`, `"quy kết chủ quan"`, `"cáo buộc phiến diện"`, `"gán ghép"`, `"phủ nhận vô căn cứ"`, `"lập luận một chiều"`, `"cổ súy..."`, `"kêu gọi mang tính kích động..."`); **KHÔNG** trung lập hóa quá mức (không chỉ dùng `"lập luận rằng"`, `"nhận định"`, `"cho rằng"` hay cách diễn đạt dễ hiểu nhầm là đồng tình/thừa nhận như gọi luận điệu sai trái là `"chân trời lý tưởng"`, `"thực tế xã hội"`, `"đặt niềm hy vọng..."` cho nội dung chống phá).
+   - **Đặt trong dấu ngoặc kép (`"..."`)** các cụm từ, khẩu hiệu, khái niệm mang tính quy chụp hoặc nhạy cảm lấy từ bản gốc (ví dụ: `"chế độ toàn trị"`, `"hệ thống toàn trị"`, `"độc quyền chân lý"`, `"ách độc tài"`, `"đang hy sinh trong tù vì tự do"`...).
+3. **Giữ nguyên yêu cầu chất lượng chấm điểm:**
+   - Chỉ giữ khoảng cách bằng cách dẫn lời, sắc thái phê phán và dấu ngoặc kép; **TUYỆT ĐỐI KHÔNG** tự bịa thêm luận điểm phản bác hay kiến thức lịch sử/chính trị ngoài văn bản gốc (để giữ `BARTScore` và `G-Eval consistency`).
+   - Vẫn đảm bảo bám sát từ ngữ gốc, đủ ý chính của bản trích chọn, đúng định dạng theo phong cách **{{ style }}** và đạt tỉ lệ độ dài `B/T ≤ {{ (ratio_limit * 100) | int }}%`.
+4. **Bước tự rà soát (self-check) bắt buộc trước khi xuất kết quả:**
+   - Trước khi xuất JSON, đọc kiểm tra **từng câu độc lập** trong bản biên soạn (đặc biệt là câu mở đầu, từng vế `"Một là..."`, `"Hai là..."`, `"Ba là..."` và câu kết). Nếu bất kỳ câu nào đọc tách riêng có vẻ như đang khẳng định sự thật hoặc đồng tình với quan điểm phản động/xuyên tạc, hay thiếu ngoặc kép ở cụm từ quy chụp, BẮT BUỘC viết lại ngay để gắn chặt chủ thể phát ngôn, sắc thái phê phán và ngoặc kép.
 
 {% if learned_style_memory %}
 {{ learned_style_memory }}
@@ -135,5 +152,10 @@ Bản nháp trước (để bạn sửa trực tiếp):
 {{ previous_abstract }}
 """
 {% endif %}
+{% endif %}
+{% if user_note %}
+
+## GHI CHÚ CỦA NGƯỜI DUYỆT (ưu tiên tuân thủ các yêu cầu liên quan đến biên soạn, nhưng vẫn phải đạt mọi giới hạn độ dài B/T ≤ {{ (ratio_limit * 100) | int }}% và không bịa thông tin)
+{{ user_note }}
 {% endif %}
 {% endif %}

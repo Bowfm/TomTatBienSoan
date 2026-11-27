@@ -204,6 +204,7 @@ def test_bug_014_parallel_acquire_never_exceeds_per_key_rpm(tmp_path, monkeypatc
     monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
     cfg = load_config()
     cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
     monkeypatch.setattr(client, "_save_quota_state_unlocked", lambda: None)
@@ -398,6 +399,7 @@ def test_bug_014_out_of_order_timestamp_update_keeps_rpm_sorted(tmp_path, monkey
     monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys)
     cfg = load_config()
     cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_save_quota_state_unlocked", lambda: None)
 
@@ -456,7 +458,8 @@ def test_bug_015_rerun_all_actually_reruns_llm_and_writes_logs(tmp_path, monkeyp
     ws.save_state(st_before)
 
     logs_before = sorted(ws.logs_dir.glob("*.json"))
-    assert len(logs_before) >= 3
+    # Khi combine_label_extract=True (mặc định BUG-065): 1 lượt label_extract + 1 lượt abstract = >= 2 log
+    assert len(logs_before) >= 2
 
     # 2. Gọi /api/file/M54629/rerun với step='all' (kể cả khi KHÔNG truyền restart từ client cũ)
     spy_client = MockClient(cfg)
@@ -469,12 +472,11 @@ def test_bug_015_rerun_all_actually_reruns_llm_and_writes_logs(tmp_path, monkeyp
     body = r.get_json()
     assert body["ok"] is True
 
-    # Phải thực sự gọi lại đủ 3 bước AI và sinh thêm file log mới
-    assert "label" in spy_client.calls
-    assert "extract" in spy_client.calls
+    # Phải thực sự gọi lại các bước AI (label_extract + abstract) và sinh thêm file log mới
+    assert "label_extract" in spy_client.calls
     assert "abstract" in spy_client.calls
     logs_after = sorted(ws.logs_dir.glob("*.json"))
-    assert len(logs_after) >= len(logs_before) + 3
+    assert len(logs_after) >= len(logs_before) + 2
 
     # State sau khi chạy lại cả bài phải sạch stale_steps và judge cũ (khi judge.enabled=False)
     st_after = body["state"]
@@ -559,6 +561,8 @@ def test_bug_016_payload_qps_429_does_not_exhaust_keys_and_falls_back_cleanly(tm
     cfg["gemini"]["backoff_max_s"] = 0.0
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
     cfg["gemini"]["reserve_lite_until_non_lite_exhausted"] = False  # test fallback QPS xuyên suốt cả 5 model gồm *-lite
 
     client = GeminiClient(cfg, keys)
@@ -1251,7 +1255,8 @@ def test_bug_019_relabel_marks_stale_only_when_label_differs(tmp_path, monkeypat
     assert d_same["state"]["stale_steps"] == []
     assert d_same["state"]["stale_reason"] is None
 
-    # 2. Chạy AI: Gán nhãn lại ra nhãn KHÁC trước đó -> báo cần chỉnh sửa extract & abstract (KHÔNG báo judge vì judge=None)
+    # 2. Chạy AI: Gán nhãn lại ra nhãn KHÁC trước đó -> chỉ báo cần chỉnh sửa abstract
+    #    (KHÔNG đánh dấu oan extract theo BUG-083 vì extract độc lập với phong cách, và KHÔNG báo judge vì judge=None)
     diff_client = SwitchableLabelClient(cfg, forced_label=alt_label)
     monkeypatch.setattr("tomtat.web.routes.process.make_client", lambda c, force_mock=False: diff_client)
     r_diff = tc.post("/api/file/M54629/rerun", json={"step": "label", "mock": True})
@@ -1262,7 +1267,7 @@ def test_bug_019_relabel_marks_stale_only_when_label_differs(tmp_path, monkeypat
     assert d_diff["previous_label"] == orig_label
     assert d_diff["new_label"] == alt_label
     assert d_diff["state"]["label"]["value"] == alt_label
-    assert d_diff["state"]["stale_steps"] == ["extract", "abstract"]
+    assert d_diff["state"]["stale_steps"] == ["abstract"]
     assert orig_label in d_diff["state"]["stale_reason"]
     assert alt_label in d_diff["state"]["stale_reason"]
 
@@ -1292,7 +1297,7 @@ def test_bug_019_relabel_marks_stale_only_when_label_differs(tmp_path, monkeypat
     assert r_save.get_json()["state"]["stale_steps"] == []
     assert r_save.get_json()["state"]["stale_reason"] is None
 
-    # 5. Nếu có judge sẵn và gán nhãn lại đổi nhãn sang orig_label -> stale_steps phải gồm cả judge
+    # 5. Nếu có judge sẵn và gán nhãn lại đổi nhãn sang orig_label -> stale_steps phải gồm abstract & judge (không gồm extract theo BUG-083)
     st_j = ws.load_state()
     st_j["judge"] = {"average": 4.5, "relevance": 4.5, "coherence": 4.5, "consistency": 4.5, "fluency": 4.5}
     ws.save_state(st_j)
@@ -1301,7 +1306,7 @@ def test_bug_019_relabel_marks_stale_only_when_label_differs(tmp_path, monkeypat
     r_back = tc.post("/api/file/M54629/rerun", json={"step": "label", "mock": True})
     assert r_back.status_code == 200
     assert r_back.get_json()["label_changed"] is True
-    assert r_back.get_json()["state"]["stale_steps"] == ["extract", "abstract", "judge"]
+    assert r_back.get_json()["state"]["stale_steps"] == ["abstract", "judge"]
 
     # Duyệt & xuất phải xóa sạch stale_steps và stale_reason
     st_fin = ws.load_state()
@@ -1361,7 +1366,7 @@ def test_bug_019_style_change_prompts_and_extract_abstract_action(tmp_path, monk
     app = create_app(cfg, mock=True)
     tc = app.test_client()
 
-    # 1. Đổi phong cách thủ công qua /save (auto_save=True) -> tự đánh dấu extract & abstract cần sửa
+    # 1. Đổi phong cách thủ công qua /save (auto_save=True) -> chỉ đánh dấu abstract cần sửa (không đánh dấu oan extract theo BUG-083)
     st0 = ws.load_state()
     r_chg = tc.post(
         "/api/file/M54629/save",
@@ -1375,7 +1380,7 @@ def test_bug_019_style_change_prompts_and_extract_abstract_action(tmp_path, monk
     assert r_chg.status_code == 200
     d_chg = r_chg.get_json()
     assert d_chg["saved_new_version"] is False
-    assert d_chg["state"]["stale_steps"] == ["extract", "abstract"]
+    assert d_chg["state"]["stale_steps"] == ["abstract"]
     assert orig_style in d_chg["state"]["stale_reason"]
     assert alt_style in d_chg["state"]["stale_reason"]
 
@@ -1434,7 +1439,7 @@ def test_bug_019_style_change_prompts_and_extract_abstract_action(tmp_path, monk
             "auto_save": True,
         },
     )
-    assert r_chg2.get_json()["state"]["stale_steps"] == ["extract", "abstract"]
+    assert r_chg2.get_json()["state"]["stale_steps"] == ["abstract"]
     r_dis = tc.post(
         "/api/file/M54629/save",
         json={
@@ -1451,43 +1456,48 @@ def test_bug_019_style_change_prompts_and_extract_abstract_action(tmp_path, monk
 
 
 # ---------------------------------------------------------------------------
-# BUG-020: Loại bỏ hoàn toàn phần "Ghi chú gửi cho AI khi chạy lại" (#ai-note / user_note)
+# BUG-020 (đã được thay thế có chủ đích bởi BUG-074 ngày 2026-11-24):
+# Trước đây gỡ #ai-note / user_note; nay khôi phục theo yêu cầu mới nhưng vẫn bảo vệ
+# hợp đồng tách biệt #ai-note với #version-note, giữ đúng 4 nút data-rerun và tương thích API /rerun.
 # ---------------------------------------------------------------------------
 
 def test_bug_020_ai_rerun_note_removed_cleanly(tmp_path, monkeypatch):
-    """BUG-020: Bỏ hoàn toàn ô nhập #ai-note và luồng user_note ở frontend, prompt và backend,
-    nhưng vẫn giữ nguyên #version-note và các nút AI chạy lại hoạt động bình thường."""
+    """BUG-020 -> BUG-074: Bảo đảm #ai-note / user_note hoạt động sạch sau khi khôi phục có chủ đích,
+    tách biệt hoàn toàn với #version-note, giữ nguyên 4 nút AI chạy lại và tương thích API /rerun."""
     import inspect
-    from tomtat.pipeline import process_file, step_abstract, step_extract, step_label
+    from tomtat.pipeline import process_file, step_abstract, step_extract, step_judge, step_label, step_label_and_extract
     from tomtat.services.file_service import FileService
     from tomtat.web import create_app
 
-    # 1. Hợp đồng frontend (HTML / CSS / JS)
+    # 1. Hợp đồng frontend (HTML / CSS / JS): có #ai-note, tách biệt hoàn toàn với #version-note, giữ 4 nút data-rerun
     html = (PROJECT_ROOT / "src" / "tomtat" / "web" / "templates" / "index.html").read_text(encoding="utf-8")
-    assert "ai-note" not in html
-    assert "Ghi chú gửi cho AI" not in html
+    assert 'id="ai-note"' in html
+    assert 'id="sel-rerun-model"' in html
     assert 'id="version-note"' in html
     for step in ("all", "from_extract", "from_abstract", "judge"):
         assert f'data-rerun="{step}"' in html
 
     css = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "app.css").read_text(encoding="utf-8")
-    assert ".ai-rerun-bar input" not in css
-
-    static_dir = PROJECT_ROOT / "src" / "tomtat" / "web" / "static"
-    for js_file in static_dir.rglob("*.js"):
-        assert "ai-note" not in js_file.read_text(encoding="utf-8"), (
-            f"{js_file.name} vẫn còn tham chiếu tới #ai-note"
-        )
+    assert ".ai-note-input" in css and ".ai-model-select" in css
 
     # 2. Hợp đồng prompt và chữ ký backend
-    for pname in ("label.md", "extract.md", "abstract.md"):
+    for pname in ("label.md", "label_extract.md", "extract.md", "abstract.md", "judge.md"):
         ptxt = (PROJECT_ROOT / "prompts" / pname).read_text(encoding="utf-8")
-        assert "user_note" not in ptxt, f"prompts/{pname} vẫn còn user_note"
+        assert "user_note" in ptxt, f"prompts/{pname} thiếu khối user_note (BUG-074)"
 
-    for fn in (process_file, step_label, step_extract, step_abstract, FileService.process, FileService.process_async):
-        assert "user_note" not in inspect.signature(fn).parameters
+    for fn in (
+        process_file,
+        step_label,
+        step_label_and_extract,
+        step_extract,
+        step_abstract,
+        step_judge,
+        FileService.process,
+        FileService.process_async,
+    ):
+        assert "user_note" in inspect.signature(fn).parameters
 
-    # 3. API /rerun chạy thành công (cả khi không gửi note và khi client cũ gửi dư field note)
+    # 3. API /rerun chạy thành công: không gửi note -> note == ""; có gửi note -> lưu vào version note
     cfg, inp = _setup_version_test_env(tmp_path, monkeypatch)
     app = create_app(cfg, mock=True)
     tc = app.test_client()
@@ -1501,12 +1511,12 @@ def test_bug_020_ai_rerun_note_removed_cleanly(tmp_path, monkeypatch):
 
     r2 = tc.post(
         "/api/file/M54629/rerun",
-        json={"step": "abstract", "note": "ghi chu cu", "mock": True, "ignore_mismatch": True},
+        json={"step": "abstract", "note": "rút gọn câu mở đầu", "mock": True, "ignore_mismatch": True},
     )
     assert r2.status_code == 200
     d2 = r2.get_json()
     assert d2["ok"] is True
-    assert d2["versions"][0]["note"] == ""
+    assert "[Ghi chú AI] rút gọn câu mở đầu" in d2["versions"][0]["note"]
 
 
 # ---------------------------------------------------------------------------
@@ -1919,6 +1929,8 @@ def test_bug_022_timeout_escalates_evicts_client_and_falls_back_across_models(tm
     cfg["gemini"]["backoff_max_s"] = 0.0
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
     cfg["gemini"]["timeout_s"] = 180
     cfg["gemini"]["timeout_s_by_model"] = {
         "gemini-4-hydrogen": 420,
@@ -2794,13 +2806,14 @@ def test_bug_027_three_workers_safe_and_pacing_contract(tmp_path, monkeypatch):
     from tomtat.config import clamp_workers, get_pool_scaling
     from tomtat.llm.base import get_model_min_interval_s, get_model_rpm_per_key
 
-    # 1. Hợp đồng config.yaml & giao diện UI
+    # 1. Hợp đồng config.yaml & giao diện UI (BUG-067: mặc định 2 luồng + sticky key an toàn Free Tier, trần cứng max_workers=3)
     cfg = load_config()
-    assert cfg.get("workers") == 3
+    assert cfg.get("workers") == 2
     assert cfg.get("max_workers") == 3
     g = cfg.get("gemini") or {}
     assert int(g.get("max_transient_per_model", 0)) >= 6
-    assert int(g.get("model_outage_threshold", 0)) >= 3
+    assert int(g.get("max_503_retries_per_model", 0)) == 1
+    assert int(g.get("model_outage_threshold", 0)) >= 1
     assert float(g.get("model_outage_cooldown_s", 0)) >= 10.0
     assert float(g.get("global_min_dispatch_interval_s", 0)) >= 1.0
     assert float(g.get("qps_global_cooldown_s", 0)) >= 5.0
@@ -2811,13 +2824,13 @@ def test_bug_027_three_workers_safe_and_pacing_contract(tmp_path, monkeypatch):
     vals = [int(v) for v in re.findall(r'<option value="(\d+)"', sel.group(0))]
     assert vals == [1, 2, 3]
 
-    # 2. Pool scaling với 58 keys -> khuyến nghị đúng 3 luồng (workers=3, max_workers=3), kẹp mọi mức vượt trần
+    # 2. Pool scaling với 58 keys -> tôn trọng workers=2 mặc định (BUG-067) và kẹp trần max_workers=3
     keys_58 = [f"k58_{i:02d}" for i in range(1, 59)]
     monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys_58)
     sc = get_pool_scaling(cfg, api_keys=keys_58)
-    assert sc["recommended_workers"] == 3
+    assert sc["recommended_workers"] == 2
     assert sc["max_workers"] == 3
-    assert sc["concurrency_options"] == [1, 2, 3]
+    assert sc["concurrency_options"] == [1, 2]
     assert sc["max_concurrent_calls"] >= 5
     assert clamp_workers(16, cfg, api_keys=keys_58) == 3
 
@@ -2833,6 +2846,7 @@ def test_bug_027_three_workers_safe_and_pacing_contract(tmp_path, monkeypatch):
     keys_3 = ["ka", "kb", "kc"]
     cfg_rpm = load_config()
     cfg_rpm["paths"] = {"work": str(tmp_path / "work_rpm")}
+    cfg_rpm["gemini"]["key_selection_strategy"] = "round_robin"
     client = GeminiClient(cfg_rpm, keys_3)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
     monkeypatch.setattr(client, "_save_quota_state_unlocked", lambda: None)
@@ -4152,6 +4166,7 @@ def test_bug_032_step_judge_passes_query_docs_and_respects_checks_gate(tmp_path)
     cfg["judge"]["enabled"] = True
     cfg["judge"]["only_if_checks_ok"] = True
     cfg["judge"]["rewrite_once_if_below"] = False
+    cfg["combine_label_extract"] = False
 
     sample = cfg.root / "samples" / "M54629.docx"
     inp = tmp_path / "input" / "M54629.docx"
@@ -4509,6 +4524,8 @@ def test_bug_035_local_rpd_counter_never_exhausts_key_before_google_429_and_pers
     cfg["gemini"]["max_errors_per_call"] = 0
     cfg["gemini"]["max_rounds_per_model"] = 10
     cfg["gemini"]["max_transient_per_model"] = 0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
 
     client = GeminiClient(cfg, keys)
     outcomes = ["503", "503", "503", "conn", "ok"]
@@ -4761,13 +4778,17 @@ def test_bug_036_config_thinking_level_and_deadline_helpers(monkeypatch, tmp_pat
     g = cfg["gemini"]
 
     assert g["background_execution"] == "never"
+    assert g["background_models"] == []
     assert int(g["background_min_timeout_s"]) == 540
+    assert int(g["background_min_wait_s"]) == 900
+    assert int(g["background_queue_timeout_s"]) == 300
     assert float(g["background_poll_interval_s"]) > 0
     assert int(g["model_timeout_outage_threshold"]) == 2
     assert float(g["model_timeout_outage_cooldown_s"]) >= 60
     assert g["thinking_level"] == {
         "label": "low",
         "extract": "medium",
+        "label_extract": "medium",
         "abstract": "medium",
         "judge": "low",
     }
@@ -5163,6 +5184,8 @@ def test_bug_037_paced_continuation_hops_and_probe_rpm_protection(tmp_path, monk
     cfg["gemini"]["backoff_max_s"] = 0.0
     cfg["gemini"]["max_errors_per_call"] = 0
     cfg["gemini"]["background_execution"] = "never"
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
 
     client = GeminiClient(cfg, keys)
     hop_calls: list[dict] = []
@@ -5591,6 +5614,7 @@ def test_bug_039_multi_point_payload_differentiation_and_clean_logs(tmp_path, mo
 
     cfg = load_config()
     cfg["paths"] = {"work": str(tmp_path / "work")}
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
     client = GeminiClient(cfg, keys)
 
     raw_system = "Bạn là chuyên gia biên tập tiếng Việt.\n" + ("Quy tắc hệ thống chuẩn. " * 20)
@@ -5726,6 +5750,10 @@ def test_bug_039_zero_quota_limit_immediate_exhaustion_and_qps_recovery_rounds(t
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["qps_global_cooldown_s"] = 0.05
     cfg["gemini"]["max_qps_recovery_rounds"] = 2
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
+    cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["anti_sweep_zero_quota_threshold"] = 0
 
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
@@ -6190,6 +6218,8 @@ def test_bug_040_logs_rpd_status_api_cli_and_ui_distinguish_regional_per_minute_
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
 
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
@@ -6537,6 +6567,8 @@ def test_bug_040_toctou_cooldown_bypass_never_calls_during_active_cooldown(tmp_p
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
 
     # Kịch bản A: TOCTOU ngay trước vòng ngủ `eff_wait_s == 13.0` (đã có slot RPM 13s trên keys[0], luồng khác đặt cooldown 65s)
     client = GeminiClient(cfg, keys)
@@ -6738,6 +6770,8 @@ def test_bug_040_concurrent_workers_permanent_regional_429_bounded_recovery(tmp_
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
     cfg["gemini"]["reserve_lite_until_non_lite_exhausted"] = False  # test 3 luồng đồng thời xuyên suốt cả 5 model gồm *-lite
 
     client = GeminiClient(cfg, keys)
@@ -7083,6 +7117,8 @@ def test_bug_040_concurrent_workers_identical_payload_backoff_no_wait_amplificat
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
     cfg["gemini"]["reserve_lite_until_non_lite_exhausted"] = False  # test 3 luồng đồng thời xuyên suốt cả 5 model gồm *-lite
 
     client = GeminiClient(cfg, keys)
@@ -7399,8 +7435,14 @@ def test_bug_041_hydrogen_timeout_rotates_all_keys_before_fallback_and_never_ban
     cfg["gemini"]["rpm_limits"] = {}
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["backoff_base_s"] = 0.01
-    cfg["gemini"]["backoff_max_s"] = 1.0  # > 0.5 để kích hoạt kiểm tra outage/adaptive nếu có
+    cfg["gemini"]["backoff_max_s"] = 1.0
+    cfg["gemini"]["rpd_soft_cap_margin"] = {}
+    cfg["gemini"]["anti_sweep_zero_quota_threshold"] = 0
+    cfg["gemini"]["persistent_zero_quota_cycles"] = 0  # > 0.5 để kích hoạt kiểm tra outage/adaptive nếu có
     cfg["gemini"]["prioritize_primary_model_rpd"] = True
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
+    cfg["gemini"]["max_errors_per_call"] = 0
 
     assert cfg["gemini"]["prioritize_primary_model_rpd"] is True
     client = GeminiClient(cfg, keys)
@@ -7789,8 +7831,12 @@ def test_bug_041_retry_payload_differentiation_and_sync_fallback_bg_upgrade(tmp_
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["backoff_base_s"] = 0.01
     cfg["gemini"]["backoff_max_s"] = 1.0
+    cfg["gemini"]["rpd_soft_cap_margin"] = {}
+    cfg["gemini"]["anti_sweep_zero_quota_threshold"] = 0
+    cfg["gemini"]["persistent_zero_quota_cycles"] = 0
     cfg["gemini"]["background_execution"] = "auto"
     cfg["gemini"]["background_models"] = []  # Ép lượt 1 chạy đồng bộ trên 3.8-flash (420s < 540s)
+    cfg["gemini"]["prioritize_primary_model_rpd"] = True
     cfg["gemini"]["model"] = "gemini-3.8-flash"
     cfg["gemini"]["fallback_models"] = ["gemini-3.6-flash"]
 
@@ -8018,7 +8064,11 @@ def test_bug_043_primary_model_does_not_fallback_after_three_qps_errors_while_ke
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
     cfg["gemini"]["prioritize_primary_model_rpd"] = True
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
     assert cfg["gemini"]["prioritize_primary_model_rpd"] is True
 
     client = GeminiClient(cfg, keys)
@@ -8608,6 +8658,8 @@ def test_bug_046_suspended_keys_persist_across_cycle_reset_and_bulk_unlock(tmp_p
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
 
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
@@ -8834,6 +8886,8 @@ def test_bug_046_clean_payload_diff_qps_cap_and_ui_cli_contract(tmp_path, monkey
     cfg["gemini"]["max_rounds_per_model"] = 3
     cfg["gemini"]["max_errors_per_call"] = 0
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
+    cfg["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg["gemini"]["hop_key_on_transient"] = True
 
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
@@ -8882,9 +8936,9 @@ def test_bug_046_clean_payload_diff_qps_cap_and_ui_cli_contract(tmp_path, monkey
     assert res.model == "gemini-3.8-flash"
     assert calls.count("gemini-4-hydrogen") == 8
 
-    # Kiểm tra config.yaml pacing (BUG-051: giữ 3 workers song song + lưu lượng sạch Free Tier)
+    # Kiểm tra config.yaml pacing (BUG-067: mặc định 2 worker + sticky key an toàn Free Tier, trần cứng max_workers=3)
     raw_cfg = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    assert raw_cfg["workers"] == 3
+    assert raw_cfg["workers"] == 2
     assert raw_cfg["max_workers"] == 3
     assert raw_cfg["gemini"]["global_min_dispatch_interval_s"] >= 1.0
     assert raw_cfg["gemini"]["qps_global_cooldown_s"] >= 15
@@ -9727,7 +9781,8 @@ def test_manual_extract_edit_suggests_abstract_update_and_preserves_through_work
             "auto_save": True,
         },
     )
-    assert r_sc.get_json()["state"]["stale_steps"] == ["extract", "abstract"]
+    assert r_sc.get_json()["state"]["stale_steps"] == ["abstract"]
+    assert "Nhãn phong cách đã thay đổi" in (r_sc.get_json()["state"]["stale_reason"] or "")
     r_ec = tc.post(
         "/api/file/M54629/save",
         json={
@@ -9737,7 +9792,8 @@ def test_manual_extract_edit_suggests_abstract_update_and_preserves_through_work
             "auto_save": True,
         },
     )
-    assert r_ec.get_json()["state"]["stale_steps"] == ["extract", "abstract"]
+    assert r_ec.get_json()["state"]["stale_steps"] == ["abstract"]
+    assert "Nhãn phong cách đã thay đổi" in (r_ec.get_json()["state"]["stale_reason"] or "")
     r_srev = tc.post(
         "/api/file/M54629/save",
         json={
@@ -9890,15 +9946,30 @@ def test_manual_extract_edit_frontend_abstract_suggestion_contract():
     assert.ok(absHtml.includes("khoa học"));
     assert.ok(absHtml.includes("Bản trích chọn"));
 
-    // 2. Khi đổi nhãn phong cách -> hiện #label-stale-prompt (nút nối tiếp from_extract / from_abstract), ẩn #abstract-stale-prompt
-    store.CURRENT_STATE.stale_steps = ["extract", "abstract"];
+    // 2. Khi đổi nhãn phong cách (BUG-083: chỉ stale ['abstract']) -> hiện #label-stale-prompt với nút from_abstract (không ép from_extract), ẩn #abstract-stale-prompt và KHÔNG đánh dấu card-extract
+    els.get("sel-style").value = "chính luận";
+    store.CURRENT_STATE.label = {{ value: "chính luận" }};
+    store.CURRENT_STATE.stale_steps = ["abstract"];
     store.CURRENT_STATE.stale_reason = "Nhãn phong cách đã thay đổi từ 'khoa học' sang 'chính luận'";
     renderFlagsAndStale();
+    assert.equal(els.get("card-extract").classList.contains("card-stale"), false);
+    assert.equal(els.get("stale-badge-extract").classList.contains("hidden"), true);
+    assert.equal(els.get("card-abstract").classList.contains("card-stale"), true);
     assert.equal(els.get("label-stale-prompt").classList.contains("hidden"), false);
     assert.equal(els.get("abstract-stale-prompt").classList.contains("hidden"), true);
     const lbHtml = els.get("label-stale-prompt").innerHTML;
-    assert.ok(lbHtml.includes('data-stale-rerun="from_extract"'));
+    assert.ok(!lbHtml.includes('data-stale-rerun="from_extract"'));
     assert.ok(lbHtml.includes('data-stale-rerun="from_abstract"'));
+    assert.ok(lbHtml.includes('data-stale-dismiss="1"'));
+
+    // 3. Khi cả extract và abstract cùng stale (vd sau bước inspect) -> vẫn hiện đủ 2 nút from_extract & from_abstract
+    store.CURRENT_STATE.stale_steps = ["extract", "abstract"];
+    store.CURRENT_STATE.stale_reason = "Đã tách lại đơn vị câu từ văn bản gốc";
+    renderFlagsAndStale();
+    assert.equal(els.get("card-extract").classList.contains("card-stale"), true);
+    const bothHtml = els.get("label-stale-prompt").innerHTML;
+    assert.ok(bothHtml.includes('data-stale-rerun="from_extract"'));
+    assert.ok(bothHtml.includes('data-stale-rerun="from_abstract"'));
     """)
 
     res = subprocess.run(
@@ -10394,24 +10465,31 @@ def test_bug_052_clean_traffic_no_prompt_mutation_zero_quota_quarantine_and_caps
     monkeypatch.setattr("tomtat.llm.base.get_model_rpm_per_key", lambda m, c=None: 10_000)
     monkeypatch.setattr("tomtat.llm.gemini.get_model_rpm_per_key", lambda m, c=None: 10_000)
 
-    # 1. Hợp đồng config.yaml & api_keys.txt
+    # 1. Hợp đồng config.yaml & api_keys.txt (cập nhật theo BUG-065/BUG-067/BUG-076: Free Tier an toàn + SSE Streaming tiền cảnh store=False cho mọi model)
     raw_cfg = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
     g_raw = raw_cfg["gemini"]
-    assert raw_cfg["workers"] == 3
+    assert raw_cfg["workers"] == 2
     assert raw_cfg["max_workers"] == 3
     assert g_raw["payload_differentiation"] is False
     assert g_raw["stop_at_local_ok_rpd"] is True
-    # BUG-061: theo yêu cầu ưu tiên chất lượng (dùng hết Hydrogen trước, khóa *-lite khi non-lite còn RPD),
-    # max_errors_per_call chuyển sang "auto" (tự giãn theo số key khi ưu tiên model chính, vẫn chặn bão lỗi vô hạn;
-    # giá trị số nguyên tường minh như 4 ở mục 5 bên dưới vẫn được tuân thủ tuyệt đối).
-    assert g_raw["max_errors_per_call"] == "auto"
-    assert g_raw["prioritize_primary_model_rpd"] is True
+    assert g_raw["max_errors_per_call"] == 6
+    assert g_raw["key_selection_strategy"] == "sticky"
+    assert g_raw["hop_key_on_transient"] is False
+    assert g_raw["prioritize_primary_model_rpd"] is False
     assert g_raw["reserve_lite_until_non_lite_exhausted"] is True
+    assert g_raw["use_streaming"] is True
+    assert g_raw["stream_idle_timeout_s"] == 300
     assert g_raw["background_execution"] == "never"
     assert g_raw["background_models"] == []
     assert g_raw["max_rounds_per_model"] == 2
     assert float(g_raw["global_min_dispatch_interval_s"]) >= 3.0
-    assert g_raw["thinking_level"] == {"label": "low", "extract": "medium", "abstract": "medium", "judge": "low"}
+    assert g_raw["thinking_level"] == {
+        "label": "low",
+        "extract": "medium",
+        "label_extract": "medium",
+        "abstract": "medium",
+        "judge": "low",
+    }
 
     real_keys_file = PROJECT_ROOT / "api_keys.txt"
     if real_keys_file.exists():
@@ -10436,6 +10514,9 @@ def test_bug_052_clean_traffic_no_prompt_mutation_zero_quota_quarantine_and_caps
     cfg["gemini"]["global_min_dispatch_interval_s"] = 0.0
     cfg["gemini"]["backoff_base_s"] = 0.01
     cfg["gemini"]["backoff_max_s"] = 1.0
+    cfg["gemini"]["rpd_soft_cap_margin"] = {}
+    cfg["gemini"]["anti_sweep_zero_quota_threshold"] = 0
+    cfg["gemini"]["persistent_zero_quota_cycles"] = 0
 
     client = GeminiClient(cfg, keys)
     monkeypatch.setattr(client, "_get_or_create_client", lambda k: object())
@@ -10537,6 +10618,9 @@ def test_bug_052_clean_traffic_no_prompt_mutation_zero_quota_quarantine_and_caps
     cfg_rpd["gemini"]["backoff_base_s"] = 0.0
     cfg_rpd["gemini"]["backoff_max_s"] = 0.0
     cfg_rpd["gemini"]["stop_at_local_ok_rpd"] = True
+    cfg_rpd["gemini"]["rpd_soft_cap_margin"] = {}
+    cfg_rpd["gemini"]["key_selection_strategy"] = "round_robin"
+    cfg_rpd["gemini"]["hop_key_on_transient"] = True
 
     keys_2 = ["AIzaBug50_OkCap_A", "AIzaBug50_OkCap_B"]
     monkeypatch.setattr("tomtat.config.get_api_keys", lambda root=None: keys_2)

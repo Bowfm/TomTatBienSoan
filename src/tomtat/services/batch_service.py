@@ -15,9 +15,13 @@ from ..config import Config, clamp_workers, get_pool_scaling
 from ..llm import (
     BaseClient,
     GeminiClient,
+    LLMAllModelsOutageError,
+    LLMAntiSweepError,
     MockClient,
+    OpenAICompatClient,
     bind_cancel_event,
     get_key_rpd_details,
+    get_provider_summary,
     get_rpd_status,
     lock_quota_on_disk,
     unlock_quota_on_disk,
@@ -37,6 +41,10 @@ def _is_unrecoverable_batch_error(err_msg: str) -> bool:
         q in low for q in ("đều đã hết rpd", "hết hạn mức rpd", "đều đang bị khóa thủ công")
     ):
         return True
+    if "đã khóa cứng model" in low and any(
+        q in low for q in ("hết hạn mức rpd", "đều đã hết rpd", "khóa thủ công", "vô hiệu hóa")
+    ):
+        return True
     if "mọi key đều đã hết rpd trên mọi model" in low:
         return True
     if "hết số dư tiền nạp trước" in low:
@@ -45,11 +53,66 @@ def _is_unrecoverable_batch_error(err_msg: str) -> bool:
         return True
     if "chưa đặt gemini_api_key" in low:
         return True
+    if "anti-sweep" in low or "cầu dao" in low:
+        return True
+    if any(
+        tok in low
+        for tok in (
+            "không kết nối được tới máy chủ openai-compatible",
+            "cookie gemini web trên proxy đã hết hạn",
+            "no gemini models available",
+            "không được proxy hỗ trợ",
+            "lỗi xác thực (http 401",
+            "lỗi xác thực (http 403",
+            "chưa cấu hình model nào trong mục openai_compat",
+            "chưa cấu hình openai_compat.base_url",
+            "đang bật strict_model=true nên từ chối kết quả hạ cấp",
+            "đang bật require_reasoning=true nên từ chối kết quả không có thinking",
+        )
+    ):
+        return True
     return False
 
 
-def _client_has_available_quota(client: object) -> bool:
+_PROXY_DEADLINE_BREAKER_THRESHOLD = 2
+
+
+def _is_proxy_quality_stop_error(err_msg: str) -> bool:
+    """Trả True khi Proxy Web từ chối kết quả do vi phạm khóa chất lượng (strict_model / require_reasoning).
+
+    Trong tình huống này, tài khoản Gemini Web thường đã chạm trần Pro/Thinking nên tiếp tục chạy hàng loạt
+    chỉ tạo thêm lỗi dây chuyền trên toàn bộ danh sách file còn lại -> cần dừng ngay đợt chạy hàng loạt.
+    """
+    low = (err_msg or "").lower()
+    if not low:
+        return False
+    return (
+        "đang bật strict_model=true nên từ chối kết quả hạ cấp" in low
+        or "đang bật require_reasoning=true nên từ chối kết quả không có thinking" in low
+    )
+
+
+def _is_proxy_deadline_batch_error(err_msg: str) -> bool:
+    """Trả True khi file thất bại vì quá thời gian chờ phía Proxy Web (context deadline exceeded / timeout)."""
+    low = (err_msg or "").lower()
+    if not low:
+        return False
+    if "quá thời gian chờ phía proxy" in low:
+        return True
+    if "quá thời gian chờ" in low and "khi gọi proxy" in low:
+        return True
+    if "trước đó đã gặp quá thời gian chờ phía proxy" in low:
+        return True
+    return False
+
+
+def _client_has_available_quota(client: object, *, model_override: str | None = None) -> bool:
     """Kiểm tra client còn ít nhất 1 cặp (key, model) chưa bị đánh dấu cạn quota trong chu kỳ hiện tại."""
+    if model_override and hasattr(client, "_has_available_key"):
+        try:
+            return bool(client._has_available_key(model_override))
+        except Exception:
+            return True
     if hasattr(client, "_all_configured_models") and hasattr(client, "_has_available_key"):
         try:
             models = client._all_configured_models()
@@ -58,6 +121,25 @@ def _client_has_available_quota(client: object) -> bool:
         except Exception:
             return True
     return True
+
+
+def _primary_llm_step_for_rerun(step: str | None, cfg: Config | dict) -> str | None:
+    """Ánh xạ tên bước rerun của API/UI sang tên bước gọi Gemini đầu tiên để tra chuỗi model & bão 503."""
+    s = str(step or "").strip()
+    if s == "inspect":
+        return None
+    if s == "judge":
+        return "judge"
+    if s in ("abstract", "from_abstract"):
+        return "abstract"
+    if s in ("extract", "extract_abstract", "from_extract"):
+        return "extract"
+    if s == "label_extract":
+        return "label_extract"
+    if s == "label":
+        return "label"
+    combine_le = bool(cfg.get("combine_label_extract", False)) if hasattr(cfg, "get") else False
+    return "label_extract" if combine_le else "label"
 
 
 def resolve_files(cfg: Config) -> dict[str, Path]:
@@ -75,24 +157,62 @@ def resolve_files(cfg: Config) -> dict[str, Path]:
 
 
 _CLIENT_LOCK = threading.Lock()
-_CACHED_CLIENT: GeminiClient | None = None
+_CACHED_CLIENT: BaseClient | None = None
+_CACHED_PROVIDER: str = ""
 _CACHED_KEYS: list[str] = []
 
 
+def reset_cached_client() -> None:
+    """Xóa cache LLM client trong RAM (dùng khi đổi nhà cung cấp AI giữa gemini <-> openai_compat)."""
+    global _CACHED_CLIENT, _CACHED_PROVIDER, _CACHED_KEYS
+    with _CLIENT_LOCK:
+        _CACHED_CLIENT = None
+        _CACHED_PROVIDER = ""
+        _CACHED_KEYS = []
+
+
 def make_client(cfg: Config, force_mock: bool = False):
-    """Khởi tạo hoặc trả về Gemini client đã lưu trong cache (tự động đồng bộ nóng nếu thêm/bớt API key)."""
+    """Khởi tạo hoặc trả về LLM client đã lưu trong cache (tự đồng bộ nóng khi đổi provider/key/config)."""
     if force_mock:
         return MockClient(cfg)
+
+    provider = _cfg_mod.get_llm_provider(cfg)
+    global _CACHED_CLIENT, _CACHED_PROVIDER, _CACHED_KEYS
+
+    if provider == "openai_compat":
+        oc = _cfg_mod.get_openai_compat_config(cfg)
+        if not oc.get("base_url"):
+            raise RuntimeError(
+                "Chưa cấu hình openai_compat.base_url (ví dụ http://127.0.0.1:4981/openai/v1). "
+                "Hãy mở Cấu hình Proxy hoặc chỉnh config.local.yaml."
+            )
+        with _CLIENT_LOCK:
+            if (
+                _CACHED_CLIENT is None
+                or _CACHED_PROVIDER != "openai_compat"
+                or not isinstance(_CACHED_CLIENT, OpenAICompatClient)
+            ):
+                _CACHED_CLIENT = OpenAICompatClient(cfg)
+                _CACHED_PROVIDER = "openai_compat"
+                _CACHED_KEYS = []
+            else:
+                _CACHED_CLIENT.sync_config(cfg)
+            return _CACHED_CLIENT
+
     keys = _cfg_mod.get_api_keys()
     if not keys:
         raise RuntimeError(
             "Chưa đặt GEMINI_API_KEY (trong biến môi trường, file .env hoặc api_keys.txt). "
-            "Hãy cấu hình API key (xem .env.example) hoặc chạy thử với cờ --mock."
+            "Hãy cấu hình API key (xem .env.example), chuyển sang Proxy (gemini-web-to-api), hoặc chạy thử với cờ --mock."
         )
-    global _CACHED_CLIENT, _CACHED_KEYS
     with _CLIENT_LOCK:
-        if _CACHED_CLIENT is None:
+        if (
+            _CACHED_CLIENT is None
+            or _CACHED_PROVIDER != "gemini"
+            or not isinstance(_CACHED_CLIENT, GeminiClient)
+        ):
             _CACHED_CLIENT = GeminiClient(cfg, keys)
+            _CACHED_PROVIDER = "gemini"
             _CACHED_KEYS = list(keys)
         else:
             if _CACHED_KEYS != keys:
@@ -102,16 +222,21 @@ def make_client(cfg: Config, force_mock: bool = False):
         return _CACHED_CLIENT
 
 
-def get_live_client_if_any(cfg: Config | None = None) -> GeminiClient | None:
-    """Trả về GeminiClient đang chạy trong RAM (nếu đã được khởi tạo), đồng bộ nóng keys/config nếu cần."""
+def get_live_client_if_any(cfg: Config | None = None) -> BaseClient | None:
+    """Trả về LLM client đang chạy trong RAM (nếu khớp provider hiện hành), đồng bộ nóng keys/config nếu cần."""
     with _CLIENT_LOCK:
         if _CACHED_CLIENT is None:
             return None
-        keys = _cfg_mod.get_api_keys()
-        if keys and _CACHED_KEYS != keys:
-            _CACHED_CLIENT.sync_keys(keys)
-            _CACHED_KEYS[:] = list(keys)
-        if cfg is not None:
+        if cfg is not None and _CACHED_PROVIDER and _cfg_mod.get_llm_provider(cfg) != _CACHED_PROVIDER:
+            return None
+        if isinstance(_CACHED_CLIENT, GeminiClient):
+            keys = _cfg_mod.get_api_keys()
+            if keys and _CACHED_KEYS != keys:
+                _CACHED_CLIENT.sync_keys(keys)
+                _CACHED_KEYS[:] = list(keys)
+            if cfg is not None:
+                _CACHED_CLIENT.sync_config(cfg)
+        elif cfg is not None and hasattr(_CACHED_CLIENT, "sync_config"):
             _CACHED_CLIENT.sync_config(cfg)
         return _CACHED_CLIENT
 
@@ -131,6 +256,18 @@ def get_rpd_details(cfg: Config, api_keys: list[str] | None = None) -> dict:
         api_keys = _cfg_mod.get_api_keys()
     live = get_live_client_if_any(cfg)
     return get_key_rpd_details(cfg, api_keys=api_keys, live_client=live)
+
+
+def reset_anti_sweep_breaker(cfg: Config) -> dict:
+    """Mở lại cầu dao Anti-Sweep trên client đang chạy trong RAM sau khi người dùng đã kiểm tra key."""
+    keys = _cfg_mod.get_api_keys()
+    live = get_live_client_if_any(cfg)
+    if live is not None and hasattr(live, "reset_anti_sweep"):
+        live.reset_anti_sweep()
+    return {
+        "ok": True,
+        "details": get_rpd_details(cfg, api_keys=keys),
+    }
 
 
 def unlock_rpd_quota(
@@ -227,11 +364,17 @@ def probe_rpd_key_model(
     """Gửi 1 request kiểm tra thực tế cho cặp (key_id, model) để đối chiếu với Google AI Studio."""
     if force_mock:
         raise RuntimeError("Đang chạy ở chế độ giả lập (--mock), không thể kiểm tra API thật.")
+    if _cfg_mod.get_llm_provider(cfg) == "openai_compat":
+        raise RuntimeError(
+            "Đang sử dụng chế độ Proxy (openai_compat), không áp dụng kiểm tra key Google AI Studio."
+        )
     keys = _cfg_mod.get_api_keys()
     target_key = _resolve_key_by_id(keys, key_id)
     if target_key is None:
         raise ValueError("Không tìm thấy API key cần kiểm tra trong cấu hình hiện hành.")
     client = make_client(cfg, force_mock=False)
+    if not hasattr(client, "probe_key_model"):
+        raise RuntimeError("Client hiện tại không hỗ trợ kiểm tra trực tiếp cặp (key, model).")
     res = client.probe_key_model(target_key, model)
     res["key_id"] = key_id
     res["rpd_status"] = get_rpd_status(cfg, api_keys=keys)
@@ -275,6 +418,7 @@ class BatchManager:
         self._recent_rerun_results: dict[str, dict] = {}
         self._batch_pending: deque[str] = deque()
         self._batch_requested_concurrency: int | None = None
+        self._rerun_requested_concurrency: int | None = None
         self._batch_cancelled_by_user: set[str] = set()
         self._cancel_events: dict[str, threading.Event] = {}
         self._stopping_stems: set[str] = set()
@@ -285,10 +429,124 @@ class BatchManager:
         self.retry_round: int = 0
         self.retrying_stems: list[str] = []
         self._retry_counts: dict[str, int] = {}
+        self._outage_retry_counts: dict[str, int] = {}
         self._pending_retry_stems: list[str] = []
         self._last_transient_errors: dict[str, str] = {}
+        self._outage_pause_until: float = 0.0
+        self._outage_pause_reason: str = ""
+        self._outage_probe_in_flight: bool = False
+        self._need_outage_probe: bool = False
+        self._batch_outage_unlock_seq: int = 0
         self._batch_started_epoch: float = 0.0
+        self._consecutive_proxy_deadline_errors: int = 0
+        self._retry_until_draft: bool = False
+        self._retry_pause_until: float = 0.0
+        self._retry_round_successes: int = 0
+        self._empty_retry_rounds: int = 0
         self.executor: ThreadPoolExecutor | None = None
+
+    def _is_retry_until_draft_enabled(self, client: object | None = None) -> bool:
+        if bool(self.cfg.get("batch_retry_until_draft", False)):
+            return True
+        is_proxy = (
+            getattr(client, "provider", "") == "openai_compat"
+            if client is not None
+            else _cfg_mod.get_llm_provider(self.cfg) == "openai_compat"
+        )
+        if is_proxy:
+            return bool((_cfg_mod.get_openai_compat_config(self.cfg) or {}).get("retry_until_draft", False))
+        return False
+
+    @staticmethod
+    def _effective_outage_pause_s(client: object | None, raw_wait_s: float) -> float:
+        client_backoff = float(getattr(client, "backoff_max", 0.0) or 0.0)
+        if client_backoff > 0.5:
+            return max(1.0, float(raw_wait_s or 0.0))
+        return min(max(0.05, float(raw_wait_s or 0.0)), 0.2)
+
+    @staticmethod
+    def _client_outage_remaining_s(client: object | None, llm_step: str | None) -> float:
+        if llm_step is None or client is None or not hasattr(client, "get_earliest_outage_remaining_s"):
+            return 0.0
+        try:
+            return max(0.0, float(client.get_earliest_outage_remaining_s(llm_step) or 0.0))
+        except TypeError:
+            try:
+                return max(0.0, float(client.get_earliest_outage_remaining_s() or 0.0))
+            except Exception:
+                return 0.0
+        except Exception:
+            return 0.0
+
+    def _has_running_rerun_probe_unlocked(self) -> bool:
+        return any(
+            bool(j.get("is_outage_probe")) and j.get("status") == "running"
+            for j in self._rerun_jobs.values()
+        )
+
+    def _has_ready_queued_rerun_unlocked(self, now: float) -> bool:
+        return any(
+            (not j.get("outage_waiting")) or float(j.get("outage_until") or 0.0) <= now
+            for j in self._queued_reruns
+        )
+
+    def _compute_rerun_outage_wait_unlocked(
+        self,
+        client: object | None,
+        llm_step: str | None,
+        now: float,
+        *,
+        include_batch_pause: bool = True,
+    ) -> tuple[float, str]:
+        """Kiểm tra bước `llm_step` có đang nằm trong bão 503 không (trả về `(giây_chờ, lý_do)`)."""
+        if llm_step is None:
+            return 0.0, ""
+        client_rem = self._client_outage_remaining_s(client, llm_step)
+        if client_rem > 0.0:
+            eff = self._effective_outage_pause_s(client, client_rem)
+            reason = (
+                self._outage_pause_reason
+                or f"Toàn bộ model khả dụng cho bước {llm_step} đang hạ nhiệt sau bão 503 để bảo toàn RPD."
+            )
+            return eff, reason
+        if include_batch_pause and llm_step != "judge":
+            if self._outage_pause_until > now:
+                return (
+                    self._outage_pause_until - now,
+                    self._outage_pause_reason or "Hệ thống đang tạm nghỉ bão 503 Google để bảo toàn RPD.",
+                )
+            # Nếu không có batch nhưng đã có rerun non-lite khác đang tạm nghỉ bão 503 (client không có API tra cứu riêng)
+            if not hasattr(client, "get_earliest_outage_remaining_s"):
+                peer_rems = [
+                    (float(j.get("outage_until") or 0.0) - now, str(j.get("outage_reason") or ""))
+                    for j in self._queued_reruns
+                    if j.get("outage_waiting")
+                    and j.get("llm_step") not in (None, "judge")
+                    and float(j.get("outage_until") or 0.0) > now
+                ]
+                if peer_rems:
+                    peer_rems.sort(key=lambda item: item[0])
+                    return peer_rems[0][0], (
+                        peer_rems[0][1] or "Hệ thống đang tạm nghỉ bão 503 Google để bảo toàn RPD."
+                    )
+        return 0.0, ""
+
+    def notify_outage_unlocked(self, model: str | None = None) -> None:
+        """Đánh thức batch và các rerun đang chờ hạ nhiệt bão 503 khi người dùng chủ động mở khóa trong modal RPD."""
+        live = get_live_client_if_any(self.cfg)
+        batch_step = _primary_llm_step_for_rerun("all", self.cfg)
+        with self._slot_cv:
+            if self._outage_pause_until > 0.0:
+                if live is None or self._client_outage_remaining_s(live, batch_step) <= 0.0:
+                    self._outage_pause_until = 0.0
+                    self._outage_pause_reason = ""
+            for j in self._queued_reruns:
+                if j.get("outage_waiting"):
+                    j_cli = j.get("client") or live
+                    if j_cli is None or self._client_outage_remaining_s(j_cli, j.get("llm_step")) <= 0.0:
+                        j["outage_until"] = 0.0
+                        j["outage_unlock_seq"] = int(getattr(j_cli, "_outage_unlock_seq", 0) or 0)
+            self._slot_cv.notify_all()
 
     def _is_stem_suspicious_blocked(
         self, stem: str, files_map: dict[str, Path] | None = None
@@ -304,10 +562,21 @@ class BatchManager:
         info = resolve_suspicious_status(st, units_data, work_dir=self.cfg.work_dir)
         return info["blocked_auto"], info["suspicious_reasons"]
 
+    def _sync_rerun_concurrency_on_idle_unlocked(self) -> None:
+        if not self.rerun_stems and not self._queued_reruns:
+            self._rerun_requested_concurrency = None
+
     def _allowed_workers_unlocked(self, requested_concurrency: int | None = None) -> int:
         limit = clamp_workers(None, self.cfg)
         if self.is_active and self._batch_requested_concurrency:
             limit = min(limit, self._batch_requested_concurrency)
+        elif (
+            not self.is_active
+            and requested_concurrency is None
+            and self._rerun_requested_concurrency
+            and (self.rerun_stems or self._queued_reruns)
+        ):
+            limit = min(limit, self._rerun_requested_concurrency)
         if requested_concurrency is not None:
             limit = min(limit, clamp_workers(requested_concurrency, self.cfg))
         return max(1, limit)
@@ -590,13 +859,40 @@ class BatchManager:
             self.retry_round = 0
             self.retrying_stems = []
             self._retry_counts = {}
+            self._outage_retry_counts = {}
             self._pending_retry_stems = []
             self._last_transient_errors = {}
-            self._batch_started_epoch = time.time()
+            now_start = time.time()
+            # Kế thừa trạng thái nghỉ bão 503 nếu đã có rerun non-lite đang tạm nghỉ hoặc đang thăm dò
+            queued_non_lite_outage = [
+                (float(j.get("outage_until") or 0.0), str(j.get("outage_reason") or ""))
+                for j in self._queued_reruns
+                if j.get("outage_waiting")
+                and j.get("llm_step") not in (None, "judge")
+                and float(j.get("outage_until") or 0.0) > now_start
+            ]
+            if queued_non_lite_outage:
+                queued_non_lite_outage.sort(key=lambda item: item[0])
+                self._outage_pause_until = queued_non_lite_outage[0][0]
+                self._outage_pause_reason = queued_non_lite_outage[0][1]
+                self._need_outage_probe = True
+            else:
+                self._outage_pause_until = 0.0
+                self._outage_pause_reason = ""
+                self._need_outage_probe = False
+            self._outage_probe_in_flight = self._has_running_rerun_probe_unlocked()
+            self._batch_outage_unlock_seq = 0
+            self._batch_started_epoch = now_start
+            self._consecutive_proxy_deadline_errors = 0
+            self._retry_until_draft = self._is_retry_until_draft_enabled()
+            self._retry_pause_until = 0.0
+            self._retry_round_successes = 0
+            self._empty_retry_rounds = 0
             scaling = get_pool_scaling(self.cfg)
             # Luôn kẹp theo trần cứng max_workers (chặn cả khi gọi API trực tiếp với concurrency lớn)
             requested_conc = clamp_workers(concurrency, self.cfg)
             self._batch_requested_concurrency = requested_conc
+            self._rerun_requested_concurrency = None
             eff_concurrency = max(1, min(requested_conc, len(runnable_stems)))
             from ..llm.base import _effective_semaphore_limit
             BaseClient.ensure_concurrency_limit(
@@ -627,6 +923,7 @@ class BatchManager:
         exc_caught: Exception | None,
         client: object,
         max_auto_retries: int,
+        retry_until_draft: bool = False,
     ) -> None:
         if stem in self.retrying_stems:
             self.retrying_stems = [s for s in self.retrying_stems if s != stem]
@@ -654,6 +951,105 @@ class BatchManager:
                 err_msg = str(res.get("error") or "")
 
         if err_msg:
+            is_anti_sweep = isinstance(exc_caught, LLMAntiSweepError) or (
+                "anti-sweep" in err_msg.lower()
+            )
+            if is_anti_sweep or _is_proxy_quality_stop_error(err_msg):
+                # Cầu dao chống quét cụm / khóa chất lượng Proxy (strict_model / require_reasoning):
+                # dừng ngay toàn bộ batch và các luồng đang chạy để không chạy tiếp hàng loạt khi mất Thinking hoặc bị hạ cấp model
+                self.errors[stem] = err_msg
+                self.err_count = len(self.errors)
+                self.stop_requested = True
+                self._batch_pending.clear()
+                self._pending_retry_stems.clear()
+                self.retrying_stems.clear()
+                self._outage_pause_until = 0.0
+                self._outage_pause_reason = ""
+                self._outage_probe_in_flight = False
+                self._need_outage_probe = False
+                for ev in list(self._cancel_events.values()):
+                    ev.set()
+                return
+            is_proxy_deadline = (
+                getattr(client, "provider", "") == "openai_compat"
+                and _is_proxy_deadline_batch_error(err_msg)
+            )
+            if is_proxy_deadline:
+                self._consecutive_proxy_deadline_errors += 1
+                breaker_threshold = int(
+                    (_cfg_mod.get_openai_compat_config(self.cfg) or {}).get("deadline_breaker_threshold", 0) or 0
+                )
+                if breaker_threshold > 0 and self._consecutive_proxy_deadline_errors >= breaker_threshold:
+                    # Cầu dao Proxy Web treo quá hạn liên tiếp (tùy chọn khi deadline_breaker_threshold > 0):
+                    # chuyển các file đang chờ auto-retry sang errors và dừng batch ngay để tránh treo hàng giờ
+                    for prev_stem in list(self._pending_retry_stems):
+                        if prev_stem not in self.errors:
+                            self.errors[prev_stem] = self._last_transient_errors.get(
+                                prev_stem,
+                                "Quá thời gian chờ phía proxy (đã hủy chạy lại do cầu dao Proxy Web).",
+                            )
+                    self.errors[stem] = (
+                        f"{err_msg} [Cầu dao Proxy Web: Đã có {self._consecutive_proxy_deadline_errors} "
+                        "file liên tiếp quá thời gian chờ phía proxy (nghi nhánh model đang treo/quá tải "
+                        "trên Gemini Web) — tự động dừng đợt chạy hàng loạt để tránh lãng phí thời gian. "
+                        "Hãy kiểm tra lại model trên gemini.google.com hoặc chuyển tạm sang AI Studio.]"
+                    )
+                    self.err_count = len(self.errors)
+                    self.stop_requested = True
+                    self._batch_pending.clear()
+                    self._pending_retry_stems.clear()
+                    self.retrying_stems.clear()
+                    self._outage_pause_until = 0.0
+                    self._outage_pause_reason = ""
+                    self._outage_probe_in_flight = False
+                    self._need_outage_probe = False
+                    for ev in list(self._cancel_events.values()):
+                        ev.set()
+                    return
+            else:
+                self._consecutive_proxy_deadline_errors = 0
+            is_all_outage = isinstance(exc_caught, LLMAllModelsOutageError) or bool(
+                isinstance(res, dict) and res.get("all_models_outage")
+            )
+            if is_all_outage:
+                self._outage_probe_in_flight = self._has_running_rerun_probe_unlocked()
+                self._need_outage_probe = True
+                retry_after = float(
+                    getattr(exc_caught, "retry_after_s", 0.0)
+                    or (res.get("outage_retry_after_s") if isinstance(res, dict) else 0.0)
+                    or 0.0
+                )
+                if retry_after <= 0.0 and hasattr(client, "get_earliest_outage_remaining_s"):
+                    try:
+                        retry_after = float(client.get_earliest_outage_remaining_s() or 0.0)
+                    except Exception:
+                        retry_after = 0.0
+                outage_retries_so_far = self._outage_retry_counts.get(stem, 0)
+                max_outage_retries = max(3, max_auto_retries + 2)
+                if (
+                    not self.stop_requested
+                    and stem not in self._batch_cancelled_by_user
+                    and outage_retries_so_far < max_outage_retries
+                    and _client_has_available_quota(client)
+                ):
+                    self._outage_retry_counts[stem] = outage_retries_so_far + 1
+                    self._last_transient_errors[stem] = err_msg
+                    if stem not in self._batch_pending:
+                        self._batch_pending.appendleft(stem)
+                    eff_pause = self._effective_outage_pause_s(client, retry_after)
+                    if retry_after > 0.0:
+                        new_until = time.time() + eff_pause
+                        self._outage_pause_until = max(self._outage_pause_until, new_until)
+                        self._outage_pause_reason = err_msg
+                        self._batch_outage_unlock_seq = int(getattr(client, "_outage_unlock_seq", 0) or 0)
+                        if not hasattr(client, "get_earliest_outage_remaining_s"):
+                            for o_job in self._queued_reruns:
+                                if o_job.get("outage_waiting") and o_job.get("llm_step") not in (None, "judge"):
+                                    o_job["outage_until"] = max(float(o_job.get("outage_until") or 0.0), new_until)
+                    return
+                self.errors[stem] = err_msg
+                self.err_count = len(self.errors)
+                return
             is_docx_or_validation = isinstance(exc_caught, DocxError) or bool(
                 isinstance(res, dict)
                 and (
@@ -662,11 +1058,12 @@ class BatchManager:
                 )
             )
             retries_so_far = self._retry_counts.get(stem, 0)
+            within_retry_limit = True if retry_until_draft else (retries_so_far < max_auto_retries)
             can_retry = (
                 not self.stop_requested
                 and stem not in self._batch_cancelled_by_user
                 and not is_docx_or_validation
-                and retries_so_far < max_auto_retries
+                and within_retry_limit
                 and not _is_unrecoverable_batch_error(err_msg)
                 and _client_has_available_quota(client)
             )
@@ -681,23 +1078,51 @@ class BatchManager:
             self.err_count = len(self.errors)
             return
 
-        # Trường hợp không văng lỗi API nhưng bài vẫn dừng ở trạng thái 'chưa xử lý' do còn lỗi cơ học
-        # sau các vòng tự sửa trong 1 lượt chạy -> cho phép thử lại tối đa 1 vòng hồi phục cuối batch.
+        # Trường hợp không văng lỗi API nhưng bài vẫn dừng ở trạng thái 'chưa xử lý':
+        # - Khi tắt retry_until_draft (AI Studio mặc định): giữ 1 vòng hồi phục lỗi cơ học (BUG-060).
+        # - Khi bật retry_until_draft (Proxy Web): chỉ cần bài đã sinh được bản nháp (has_abstract=True)
+        #   thì KHÔNG tự chạy lại vì lỗi cơ học (người dùng tự duyệt/sửa hoặc chạy lại sau nếu muốn);
+        #   chỉ tự chạy bù khi bài còn lỗi API (status='loi') hoặc chưa sinh được bản nháp (not has_abstract).
         st_status = str(st.get("status") or "")
         n_mech_errors = int(((st.get("checks") or {}).get("n_errors")) or 0)
         has_abstract = bool(str(((st.get("abstract") or {}).get("text")) or "").strip())
+        is_layout_mismatch = bool(
+            ((st.get("layout") or {}).get("filename_mismatch"))
+            or any("không khớp quy ước" in str(f).lower() for f in (st.get("flags") or []))
+        )
         retries_so_far = self._retry_counts.get(stem, 0)
+        should_retry_incomplete_state = (
+            (
+                not retry_until_draft
+                and st_status == STATUS_PENDING
+                and has_abstract
+                and n_mech_errors > 0
+                and retries_so_far < min(1, max_auto_retries)
+            )
+            or (
+                retry_until_draft
+                and st_status == STATUS_ERROR
+            )
+            or (
+                retry_until_draft
+                and st_status == STATUS_PENDING
+                and not has_abstract
+                and not is_layout_mismatch
+                and bool(st)
+            )
+        )
         if (
-            st_status == STATUS_PENDING
-            and has_abstract
-            and n_mech_errors > 0
-            and retries_so_far < min(1, max_auto_retries)
+            should_retry_incomplete_state
             and not self.stop_requested
             and stem not in self._batch_cancelled_by_user
             and _client_has_available_quota(client)
         ):
             self._retry_counts[stem] = retries_so_far + 1
-            self._last_transient_errors[stem] = f"Còn {n_mech_errors} lỗi kiểm tra cơ học, tự động chạy lại vòng bổ sung."
+            self._last_transient_errors[stem] = (
+                f"Còn {n_mech_errors} lỗi kiểm tra cơ học, tự động chạy lại vòng bổ sung."
+                if n_mech_errors > 0
+                else "Bài chưa đạt trạng thái Đã có nháp, tự động chạy lại vòng bổ sung."
+            )
             if stem not in self._pending_retry_stems:
                 self._pending_retry_stems.append(stem)
             return
@@ -706,6 +1131,23 @@ class BatchManager:
             self.errors.pop(stem, None)
             self.err_count = len(self.errors)
         self._last_transient_errors.pop(stem, None)
+        self._consecutive_proxy_deadline_errors = 0
+        self._retry_round_successes += 1
+        self._empty_retry_rounds = 0
+        self._outage_retry_counts.pop(stem, None)
+        self._outage_pause_until = 0.0
+        self._outage_pause_reason = ""
+        self._outage_probe_in_flight = self._has_running_rerun_probe_unlocked()
+        self._need_outage_probe = False
+        # Nếu có rerun non-lite đang ngủ bão 503 nhưng client đã hết outage cho bước của nó -> đánh thức ngay
+        for o_job in self._queued_reruns:
+            if o_job.get("outage_waiting") and o_job.get("llm_step") not in (None, "judge"):
+                o_cli = o_job.get("client") or client
+                if (
+                    not hasattr(o_cli, "get_earliest_outage_remaining_s")
+                    or self._client_outage_remaining_s(o_cli, o_job.get("llm_step")) <= 0.0
+                ):
+                    o_job["outage_until"] = 0.0
         if stem not in self.completed_stems:
             self.completed_stems.append(stem)
             self.done_count += 1
@@ -713,6 +1155,11 @@ class BatchManager:
     def _run_all(self, stems: list[str], use_mock: bool):
         files_map = self._files_resolver(self.cfg)
         client = self._client_factory(self.cfg, force_mock=use_mock)
+        if hasattr(client, "reset_endpoint_health"):
+            client.reset_endpoint_health()
+        retry_until_draft = self._is_retry_until_draft_enabled(client)
+        with self._slot_cv:
+            self._retry_until_draft = retry_until_draft
         raw_retries = self.cfg.get("batch_auto_retries", 3)
         try:
             max_auto_retries = max(0, int(raw_retries))
@@ -724,7 +1171,7 @@ class BatchManager:
         except (TypeError, ValueError):
             retry_cooldown_s = 3.0
 
-        def _process_one(stem: str, cancel_ev: threading.Event):
+        def _process_one(stem: str, cancel_ev: threading.Event, is_probe: bool = False):
             res: dict | None = None
             exc_caught: Exception | None = None
             try:
@@ -756,10 +1203,13 @@ class BatchManager:
                             exc_caught,
                             client,
                             max_auto_retries,
+                            retry_until_draft=retry_until_draft,
                         )
                     elif isinstance(res, dict) and res.get("cancelled"):
                         if stem not in self.cancelled_stems:
                             self.cancelled_stems.append(stem)
+                    if is_probe:
+                        self._outage_probe_in_flight = self._has_running_rerun_probe_unlocked()
                     self.running_stems.discard(stem)
                     self._cancel_events.pop(stem, None)
                     self._stopping_stems.discard(stem)
@@ -817,12 +1267,28 @@ class BatchManager:
                             ]
                             self._pending_retry_stems.clear()
                             if retry_batch:
+                                if self.retry_round > 0:
+                                    if self._retry_round_successes == 0:
+                                        self._empty_retry_rounds += 1
+                                    else:
+                                        self._empty_retry_rounds = 0
+                                self._retry_round_successes = 0
                                 self.retry_round += 1
                                 self.retrying_stems = list(retry_batch)
                                 client_backoff = float(getattr(client, "backoff_max", 0.0) or 0.0)
-                                eff_cooldown = retry_cooldown_s if client_backoff > 0.5 else 0.0
+                                if client_backoff > 0.5 and retry_cooldown_s > 0:
+                                    mult = 1 + min(3, self._empty_retry_rounds)
+                                    eff_cooldown = min(60.0, retry_cooldown_s * mult)
+                                else:
+                                    eff_cooldown = 0.0
                                 if eff_cooldown > 0 and not self.stop_requested:
-                                    self._slot_cv.wait(timeout=eff_cooldown)
+                                    self._retry_pause_until = time.time() + eff_cooldown
+                                    while not self.stop_requested:
+                                        rem_cd = self._retry_pause_until - time.time()
+                                        if rem_cd <= 0.0:
+                                            break
+                                        self._slot_cv.wait(timeout=min(0.5, rem_cd))
+                                    self._retry_pause_until = 0.0
                                 if not self.stop_requested:
                                     for s in retry_batch:
                                         if (
@@ -834,17 +1300,47 @@ class BatchManager:
                                             self._batch_pending.append(s)
                     if not self._batch_pending and not in_flight:
                         break
+                    now_dispatch = time.time()
+                    if self._outage_pause_until > now_dispatch and not self.stop_requested:
+                        # Kiểm tra xem người dùng có vừa mở hạ nhiệt thủ công trong modal RPD không
+                        cur_u_seq = int(getattr(client, "_outage_unlock_seq", 0) or 0)
+                        if cur_u_seq != self._batch_outage_unlock_seq:
+                            self._batch_outage_unlock_seq = cur_u_seq
+                            if self._client_outage_remaining_s(client, _primary_llm_step_for_rerun("all", self.cfg)) <= 0.0:
+                                self._outage_pause_until = 0.0
+                                self._outage_pause_reason = ""
+                                self._need_outage_probe = True
+                    if self._outage_pause_until > now_dispatch and not self.stop_requested:
+                        # Toàn bộ model khả dụng đang hạ nhiệt bão 503 -> tạm dừng thả file mới để bảo toàn 0 RPD thừa
+                        pause_rem = self._outage_pause_until - now_dispatch
+                        self._slot_cv.wait(timeout=min(0.5, max(0.02, pause_rem)))
+                        continue
+                    if self._outage_pause_until > 0.0 and self._outage_pause_until <= now_dispatch:
+                        self._outage_pause_until = 0.0
+                        self._outage_pause_reason = ""
+                        # Sau khi hết tạm nghỉ bão 503, chỉ thả đúng 1 file thăm dò trước khi mở lại đa luồng
+                        self._need_outage_probe = True
                     allowed = self._allowed_workers_unlocked()
                     exec_cap = self.executor._max_workers if self.executor else allowed
                     while (
                         not self.stop_requested
                         and self._batch_pending
-                        and not self._queued_reruns
+                        and not self._has_ready_queued_rerun_unlocked(now_dispatch)
                         and self._active_slots_unlocked() < allowed
                         and len(self.running_stems) < exec_cap
                     ):
+                        # Nếu đang có 1 file (batch hoặc rerun) thăm dò hồi phục bão 503 -> tuyệt đối không thả thêm
+                        if self._outage_probe_in_flight:
+                            break
+                        if self._need_outage_probe and self._active_slots_unlocked() >= 1:
+                            break
                         # Nếu đang có file ở vòng retry >= 2 đang chạy thì giữ 1 luồng để tránh va chạm 429 QPS
-                        if any(self._retry_counts.get(r_s, 0) >= 2 for r_s in self.running_stems):
+                        # (riêng Proxy Web >= 2 tài khoản độc lập đã khóa in_flight<=1 & giãn nhịp riêng từng cổng nên giữ đủ luồng)
+                        keep_multi_account_proxy = (
+                            getattr(client, "provider", "") == "openai_compat"
+                            and len(getattr(client, "base_urls", []) or []) >= 2
+                        )
+                        if not keep_multi_account_proxy and any(self._retry_counts.get(r_s, 0) >= 2 for r_s in self.running_stems):
                             break
                         chosen = None
                         for cand in self._batch_pending:
@@ -853,7 +1349,7 @@ class BatchManager:
                                 and cand not in self.rerun_stems
                                 and not self._is_stem_queued_unlocked(cand)
                             ):
-                                if self._retry_counts.get(cand, 0) >= 2 and len(self.running_stems) >= 1:
+                                if not keep_multi_account_proxy and self._retry_counts.get(cand, 0) >= 2 and len(self.running_stems) >= 1:
                                     continue
                                 chosen = cand
                                 break
@@ -864,7 +1360,12 @@ class BatchManager:
                         cancel_ev = threading.Event()
                         self._cancel_events[chosen] = cancel_ev
                         self._stopping_stems.discard(chosen)
-                        fut = self.executor.submit(_process_one, chosen, cancel_ev)
+                        dispatch_as_probe = False
+                        if self._need_outage_probe:
+                            self._need_outage_probe = False
+                            self._outage_probe_in_flight = True
+                            dispatch_as_probe = True
+                        fut = self.executor.submit(_process_one, chosen, cancel_ev, dispatch_as_probe)
                         in_flight.add(fut)
                 self._slot_cv.wait(timeout=0.05)
 
@@ -877,11 +1378,17 @@ class BatchManager:
         with self._slot_cv:
             self.is_active = False
             self._batch_requested_concurrency = None
+            self._sync_rerun_concurrency_on_idle_unlocked()
             self._batch_pending.clear()
             self._pending_retry_stems.clear()
             self.retrying_stems.clear()
             self._batch_cancelled_by_user.clear()
             self.running_stems.clear()
+            self._outage_pause_until = 0.0
+            self._outage_pause_reason = ""
+            self._outage_probe_in_flight = self._has_running_rerun_probe_unlocked()
+            if not any(j.get("outage_waiting") for j in self._queued_reruns):
+                self._need_outage_probe = False
             if self.executor:
                 self.executor.shutdown(wait=False)
                 self.executor = None
@@ -908,10 +1415,15 @@ class BatchManager:
         step: str = "",
         *,
         concurrency: int | None = None,
+        client: object | None = None,
+        llm_step: str | None = None,
+        allow_outage_queue: bool = False,
     ) -> tuple[bool, str | None, dict | None]:
-        """Đăng ký chạy lại AI cho 1 file theo đúng ngân sách luồng dùng chung.
+        """Đăng ký chạy lại AI cho 1 file theo đúng ngân sách luồng dùng chung và trạng thái bão 503.
 
-        - Nếu còn slot trống và chưa có file nào đợi trước: chiếm ngay 1 slot chạy (`rerun_stems`).
+        - Nếu toàn bộ model khả dụng cho bước đang hạ nhiệt bão 503 (hoặc batch đang tạm nghỉ bão 503)
+          và `allow_outage_queue=True`: đưa ngay vào hàng chờ bão 503 (`_queued_reruns`), không thả chạy mù.
+        - Nếu còn slot trống và chưa có file nào sẵn sàng đợi trước: chiếm ngay 1 slot chạy (`rerun_stems`).
         - Nếu đang chạy đủ số luồng cho phép: đưa vào hàng chờ FIFO (`_queued_reruns`), không tạo luồng phụ.
         """
         with self._slot_cv:
@@ -923,8 +1435,39 @@ class BatchManager:
                 return False, f"File '{stem}.docx' đang chờ lượt chạy AI. Vui lòng đợi hoàn tất.", None
 
             self._recent_rerun_results.pop(stem, None)
+            now_ts = time.time()
             allowed = self._allowed_workers_unlocked(concurrency)
-            can_run_now = (not self._queued_reruns) and (self._active_slots_unlocked() < allowed)
+            if not self.is_active and concurrency is not None:
+                self._rerun_requested_concurrency = clamp_workers(concurrency, self.cfg)
+            is_non_lite_step = llm_step not in (None, "judge")
+            outage_wait_s = 0.0
+            outage_reason = ""
+            if allow_outage_queue and llm_step is not None:
+                outage_wait_s, outage_reason = self._compute_rerun_outage_wait_unlocked(
+                    client,
+                    llm_step,
+                    now_ts,
+                    include_batch_pause=True,
+                )
+            must_wait_probe = bool(
+                allow_outage_queue
+                and is_non_lite_step
+                and (
+                    self._outage_probe_in_flight
+                    or (self._need_outage_probe and self._active_slots_unlocked() >= 1)
+                )
+            )
+            is_outage_paused = (outage_wait_s > 0.0) or must_wait_probe
+            has_ready_ahead = self._has_ready_queued_rerun_unlocked(now_ts)
+            can_run_now = (not is_outage_paused) and (not has_ready_ahead) and (self._active_slots_unlocked() < allowed)
+            is_probe_now = False
+            if can_run_now and allow_outage_queue and is_non_lite_step and self._need_outage_probe:
+                self._need_outage_probe = False
+                self._outage_probe_in_flight = True
+                is_probe_now = True
+            if outage_wait_s > 0.0 and is_non_lite_step:
+                self._need_outage_probe = True
+
             cancel_ev = threading.Event()
             done_ev = threading.Event()
             job_id = uuid.uuid4().hex[:12]
@@ -933,10 +1476,19 @@ class BatchManager:
                 "job_id": job_id,
                 "stem": stem,
                 "step": eff_step,
-                "queued_at": time.time(),
+                "llm_step": llm_step,
+                "client": client,
+                "allow_outage_queue": bool(allow_outage_queue),
+                "queued_at": now_ts,
                 "cancel_ev": cancel_ev,
                 "done_ev": done_ev,
                 "status": "running" if can_run_now else "queued",
+                "outage_waiting": bool(is_outage_paused),
+                "outage_until": (now_ts + outage_wait_s) if outage_wait_s > 0.0 else 0.0,
+                "outage_reason": outage_reason if is_outage_paused else "",
+                "outage_retries": 0,
+                "outage_unlock_seq": int(getattr(client, "_outage_unlock_seq", 0) or 0),
+                "is_outage_probe": bool(is_probe_now),
                 "cancelled": False,
                 "concurrency": concurrency,
                 "result": None,
@@ -963,6 +1515,9 @@ class BatchManager:
                 return
             stem = job["stem"]
             cancel_ev = job["cancel_ev"]
+            if job.get("is_outage_probe"):
+                job["is_outage_probe"] = False
+                self._outage_probe_in_flight = self._has_running_rerun_probe_unlocked()
             if self._active_job_id_by_stem.get(stem) == job_id:
                 self._active_job_id_by_stem.pop(stem, None)
                 self.rerun_stems.pop(stem, None)
@@ -970,6 +1525,7 @@ class BatchManager:
             if self._cancel_events.get(stem) is cancel_ev:
                 self._cancel_events.pop(stem, None)
                 self._stopping_stems.discard(stem)
+            self._sync_rerun_concurrency_on_idle_unlocked()
             job["done_ev"].set()
             self._slot_cv.notify_all()
 
@@ -979,62 +1535,220 @@ class BatchManager:
         runner: Callable[[threading.Event], tuple[dict, int]],
         on_cancelled: Callable[[], tuple[dict, int]],
     ) -> tuple[dict, int]:
-        """Chờ đến lượt (nếu đang xếp hàng), chạy `runner(cancel_ev)` và giải phóng slot an toàn."""
+        """Chờ đến lượt (kể cả chờ hạ nhiệt bão 503), chạy `runner(cancel_ev)` và tự thăm dò lại nếu gặp bão 503."""
         stem = job["stem"]
         cancel_ev: threading.Event = job["cancel_ev"]
         acquired_slot = (job["status"] == "running")
         concurrency = job.get("concurrency")
+        raw_retries = self.cfg.get("batch_auto_retries", 3)
         try:
-            if not acquired_slot:
-                with self._slot_cv:
-                    while True:
-                        if cancel_ev.is_set() or job.get("cancelled"):
-                            self._remove_queued_job_unlocked(job)
-                            if self._cancel_events.get(stem) is cancel_ev:
-                                self._cancel_events.pop(stem, None)
-                                self._stopping_stems.discard(stem)
-                            job["status"] = "cancelled"
-                            self._slot_cv.notify_all()
-                            break
-                        allowed = self._allowed_workers_unlocked(concurrency)
-                        is_head = bool(
-                            self._queued_reruns
-                            and self._queued_reruns[0]["job_id"] == job["job_id"]
+            max_auto_retries = max(0, int(raw_retries))
+        except (TypeError, ValueError):
+            max_auto_retries = 3
+        max_outage_retries = max(3, max_auto_retries + 2)
+        try:
+            while True:
+                if not acquired_slot:
+                    with self._slot_cv:
+                        while True:
+                            if cancel_ev.is_set() or job.get("cancelled"):
+                                self._remove_queued_job_unlocked(job)
+                                if self._cancel_events.get(stem) is cancel_ev:
+                                    self._cancel_events.pop(stem, None)
+                                    self._stopping_stems.discard(stem)
+                                job["status"] = "cancelled"
+                                job["outage_waiting"] = False
+                                job["outage_until"] = 0.0
+                                job["outage_reason"] = ""
+                                self._slot_cv.notify_all()
+                                break
+
+                            now_w = time.time()
+                            j_client = job.get("client")
+                            j_llm_step = job.get("llm_step")
+                            cur_unlock_seq = int(getattr(j_client, "_outage_unlock_seq", 0) or 0)
+                            if cur_unlock_seq != int(job.get("outage_unlock_seq", 0) or 0):
+                                job["outage_unlock_seq"] = cur_unlock_seq
+                                if self._client_outage_remaining_s(j_client, j_llm_step) <= 0.0:
+                                    job["outage_until"] = 0.0
+
+                            out_until = float(job.get("outage_until") or 0.0)
+                            if out_until > now_w:
+                                wait_rem = out_until - now_w
+                                self._slot_cv.wait(timeout=min(0.25, max(0.02, wait_rem)))
+                                continue
+
+                            # Kiểm tra lại client trước khi thả (phòng trường hợp probe khác vừa kéo dài hạ nhiệt)
+                            if job.get("allow_outage_queue") and j_llm_step is not None:
+                                has_cli_api = hasattr(j_client, "get_earliest_outage_remaining_s")
+                                re_wait_s, re_reason = self._compute_rerun_outage_wait_unlocked(
+                                    j_client,
+                                    j_llm_step,
+                                    now_w,
+                                    include_batch_pause=not has_cli_api,
+                                )
+                                if re_wait_s > 0.0:
+                                    job["outage_waiting"] = True
+                                    job["outage_until"] = now_w + re_wait_s
+                                    if re_reason:
+                                        job["outage_reason"] = re_reason
+                                    if j_llm_step not in (None, "judge"):
+                                        self._need_outage_probe = True
+                                    self._slot_cv.wait(timeout=min(0.25, max(0.02, re_wait_s)))
+                                    continue
+
+                            is_non_lite_step = j_llm_step not in (None, "judge")
+                            if (
+                                job.get("allow_outage_queue")
+                                and is_non_lite_step
+                                and self._outage_probe_in_flight
+                            ):
+                                self._slot_cv.wait(timeout=0.1)
+                                continue
+
+                            allowed = self._allowed_workers_unlocked(concurrency)
+                            first_ready = None
+                            for q_item in self._queued_reruns:
+                                if (not q_item.get("outage_waiting")) or float(q_item.get("outage_until") or 0.0) <= now_w:
+                                    first_ready = q_item
+                                    break
+                            is_head = bool(first_ready is not None and first_ready["job_id"] == job["job_id"])
+                            need_single_probe = bool(
+                                job.get("allow_outage_queue")
+                                and is_non_lite_step
+                                and (job.get("outage_waiting") or self._need_outage_probe)
+                            )
+                            slot_ok = (
+                                (self._active_slots_unlocked() == 0)
+                                if need_single_probe
+                                else (self._active_slots_unlocked() < allowed)
+                            )
+                            if is_head and slot_ok:
+                                self._remove_queued_job_unlocked(job)
+                                self.rerun_stems[stem] = job["step"]
+                                job["status"] = "running"
+                                job["outage_waiting"] = False
+                                job["outage_until"] = 0.0
+                                job["outage_reason"] = ""
+                                if need_single_probe:
+                                    self._need_outage_probe = False
+                                    self._outage_probe_in_flight = True
+                                    job["is_outage_probe"] = True
+                                acquired_slot = True
+                                self._slot_cv.notify_all()
+                                break
+                            self._slot_cv.wait(timeout=0.1)
+
+                if not acquired_slot or cancel_ev.is_set() or job.get("cancelled"):
+                    payload, code = on_cancelled()
+                    job["status"] = "cancelled"
+                    job["result"] = payload
+                    job["status_code"] = code
+                    self._record_finished_rerun(job, payload)
+                    return payload, code
+
+                payload, code = runner(cancel_ev)
+
+                # Nếu gặp bão 503 toàn bộ model trên luồng chạy lại (async) -> tự đưa vào hàng chờ hạ nhiệt
+                # thay vì kết thúc với trạng thái lỗi, và sẽ tự thăm dò lại khi hết hạ nhiệt.
+                if (
+                    job.get("allow_outage_queue")
+                    and isinstance(payload, dict)
+                    and payload.get("all_models_outage")
+                    and not payload.get("cancelled")
+                    and not cancel_ev.is_set()
+                    and not job.get("cancelled")
+                ):
+                    j_client = job.get("client")
+                    j_llm_step = job.get("llm_step")
+                    outage_retries_so_far = int(job.get("outage_retries", 0) or 0)
+                    if (
+                        outage_retries_so_far < max_outage_retries
+                        and (j_client is None or _client_has_available_quota(j_client))
+                    ):
+                        retry_after = float(payload.get("outage_retry_after_s") or 0.0)
+                        if retry_after <= 0.0:
+                            retry_after = self._client_outage_remaining_s(j_client, j_llm_step)
+                        client_backoff = float(getattr(j_client, "backoff_max", 0.0) or 0.0)
+                        raw_wait = max(1.0 if client_backoff > 0.5 else 0.05, retry_after)
+                        eff_pause = self._effective_outage_pause_s(j_client, raw_wait)
+                        now_re = time.time()
+                        new_until = now_re + eff_pause
+                        err_msg = str(
+                            payload.get("error")
+                            or "Toàn bộ model khả dụng đang hạ nhiệt sau bão 503 để bảo toàn RPD."
                         )
-                        if is_head and self._active_slots_unlocked() < allowed:
-                            self._queued_reruns.pop(0)
-                            self.rerun_stems[stem] = job["step"]
-                            job["status"] = "running"
-                            acquired_slot = True
-                            self._slot_cv.notify_all()
-                            break
-                        self._slot_cv.wait(timeout=0.1)
+                        requeued = False
+                        with self._slot_cv:
+                            if not (cancel_ev.is_set() or job.get("cancelled")):
+                                if self._active_job_id_by_stem.get(stem) in (None, job["job_id"]):
+                                    self.rerun_stems.pop(stem, None)
+                                acquired_slot = False
+                                if job.get("is_outage_probe"):
+                                    job["is_outage_probe"] = False
+                                    self._outage_probe_in_flight = self._has_running_rerun_probe_unlocked()
+                                if j_llm_step not in (None, "judge"):
+                                    self._need_outage_probe = True
+                                job["outage_retries"] = outage_retries_so_far + 1
+                                job["status"] = "queued"
+                                job["outage_waiting"] = True
+                                job["outage_until"] = new_until
+                                job["outage_reason"] = err_msg
+                                job["outage_unlock_seq"] = int(getattr(j_client, "_outage_unlock_seq", 0) or 0)
+                                if j_llm_step not in (None, "judge") and retry_after > 0.0:
+                                    if self.is_active:
+                                        self._outage_pause_until = max(self._outage_pause_until, new_until)
+                                        self._outage_pause_reason = err_msg
+                                        self._batch_outage_unlock_seq = int(getattr(j_client, "_outage_unlock_seq", 0) or 0)
+                                    if not hasattr(j_client, "get_earliest_outage_remaining_s"):
+                                        for o_job in self._queued_reruns:
+                                            if o_job.get("outage_waiting") and o_job.get("llm_step") not in (None, "judge"):
+                                                o_job["outage_until"] = max(float(o_job.get("outage_until") or 0.0), new_until)
+                                self._remove_queued_job_unlocked(job)
+                                self._queued_reruns.insert(0, job)
+                                self._slot_cv.notify_all()
+                                requeued = True
+                        if requeued:
+                            continue
 
-            if not acquired_slot:
-                payload, code = on_cancelled()
+                with self._slot_cv:
+                    if job.get("is_outage_probe"):
+                        job["is_outage_probe"] = False
+                        self._outage_probe_in_flight = self._has_running_rerun_probe_unlocked()
+                    if isinstance(payload, dict) and payload.get("ok"):
+                        j_client = job.get("client")
+                        j_llm_step = job.get("llm_step")
+                        if j_llm_step not in (None, "judge"):
+                            self._need_outage_probe = False
+                            batch_step = _primary_llm_step_for_rerun("all", self.cfg)
+                            if (
+                                self._outage_pause_until > 0.0
+                                and (
+                                    not hasattr(j_client, "get_earliest_outage_remaining_s")
+                                    or self._client_outage_remaining_s(j_client, batch_step) <= 0.0
+                                )
+                            ):
+                                self._outage_pause_until = 0.0
+                                self._outage_pause_reason = ""
+                            for o_job in self._queued_reruns:
+                                if o_job.get("outage_waiting") and o_job.get("llm_step") not in (None, "judge"):
+                                    o_cli = o_job.get("client") or j_client
+                                    if (
+                                        not hasattr(o_cli, "get_earliest_outage_remaining_s")
+                                        or self._client_outage_remaining_s(o_cli, o_job.get("llm_step")) <= 0.0
+                                    ):
+                                        o_job["outage_until"] = 0.0
+                        self._slot_cv.notify_all()
+
+                job["status"] = (
+                    "cancelled"
+                    if payload.get("cancelled")
+                    else ("done" if payload.get("ok") else "error")
+                )
                 job["result"] = payload
                 job["status_code"] = code
                 self._record_finished_rerun(job, payload)
                 return payload, code
-
-            if cancel_ev.is_set() or job.get("cancelled"):
-                payload, code = on_cancelled()
-                job["status"] = "cancelled"
-                job["result"] = payload
-                job["status_code"] = code
-                self._record_finished_rerun(job, payload)
-                return payload, code
-
-            payload, code = runner(cancel_ev)
-            job["status"] = (
-                "cancelled"
-                if payload.get("cancelled")
-                else ("done" if payload.get("ok") else "error")
-            )
-            job["result"] = payload
-            job["status_code"] = code
-            self._record_finished_rerun(job, payload)
-            return payload, code
         except Exception as exc:  # noqa: BLE001
             err_payload = {"error": str(exc)}
             job["status"] = "error"
@@ -1044,6 +1758,11 @@ class BatchManager:
             return err_payload, 500
         finally:
             with self._slot_cv:
+                if job.get("is_outage_probe"):
+                    job["is_outage_probe"] = False
+                    self._outage_probe_in_flight = self._has_running_rerun_probe_unlocked()
+                job["outage_waiting"] = False
+                job["outage_until"] = 0.0
                 if acquired_slot and self._active_job_id_by_stem.get(stem) in (None, job["job_id"]):
                     self.rerun_stems.pop(stem, None)
                 else:
@@ -1053,6 +1772,7 @@ class BatchManager:
                     self._stopping_stems.discard(stem)
                 if self._active_job_id_by_stem.get(stem) == job["job_id"]:
                     self._active_job_id_by_stem.pop(stem, None)
+                self._sync_rerun_concurrency_on_idle_unlocked()
                 self._slot_cv.notify_all()
             job["done_ev"].set()
 
@@ -1068,6 +1788,7 @@ class BatchManager:
             self._remove_queued_job_unlocked(stem)
             self._cancel_events.pop(stem, None)
             self._stopping_stems.discard(stem)
+            self._sync_rerun_concurrency_on_idle_unlocked()
             self._slot_cv.notify_all()
 
     def stop_file(self, stem: str) -> dict:
@@ -1076,6 +1797,9 @@ class BatchManager:
             queued_job = self._remove_queued_job_unlocked(stem)
             if queued_job is not None:
                 queued_job["cancelled"] = True
+                queued_job["outage_waiting"] = False
+                queued_job["outage_until"] = 0.0
+                queued_job["outage_reason"] = ""
                 queued_job["cancel_ev"].set()
                 if stem in self._batch_pending or stem in self._pending_retry_stems:
                     self._batch_cancelled_by_user.add(stem)
@@ -1087,6 +1811,7 @@ class BatchManager:
                         self.cancelled_stems.append(stem)
                 self._cancel_events.pop(stem, None)
                 self._stopping_stems.discard(stem)
+                self._sync_rerun_concurrency_on_idle_unlocked()
                 self._slot_cv.notify_all()
                 return {
                     "ok": True,
@@ -1140,6 +1865,11 @@ class BatchManager:
             self._batch_pending.clear()
             self._pending_retry_stems.clear()
             self.retrying_stems.clear()
+            self._outage_pause_until = 0.0
+            self._outage_pause_reason = ""
+            self._retry_pause_until = 0.0
+            self._outage_probe_in_flight = False
+            self._need_outage_probe = False
             active_stems = sorted(set(self.running_stems) | set(self.rerun_stems))
             queued_stems: list[str] = []
             while self._queued_reruns:
@@ -1147,6 +1877,9 @@ class BatchManager:
                 q_stem = q_job["stem"]
                 queued_stems.append(q_stem)
                 q_job["cancelled"] = True
+                q_job["outage_waiting"] = False
+                q_job["outage_until"] = 0.0
+                q_job["outage_reason"] = ""
                 q_job["cancel_ev"].set()
                 self._cancel_events.pop(q_stem, None)
                 self._stopping_stems.discard(q_stem)
@@ -1157,6 +1890,7 @@ class BatchManager:
                     self._cancel_events[stem] = ev
                 ev.set()
                 self._stopping_stems.add(stem)
+            self._sync_rerun_concurrency_on_idle_unlocked()
             self._slot_cv.notify_all()
             all_stopped = sorted(set(active_stems) | set(queued_stems))
             return {
@@ -1183,7 +1917,14 @@ class BatchManager:
             retry_round = self.retry_round
             retrying_list = list(self.retrying_stems)
             pending_retry_list = list(self._pending_retry_stems)
+            retry_until_draft_flag = bool(self._retry_until_draft)
             allowed_workers = self._allowed_workers_unlocked()
+            now_st = time.time()
+            retry_pause_remaining_s = (
+                max(0, int(round(self._retry_pause_until - now_st)))
+                if (is_active and self._retry_pause_until > now_st)
+                else 0
+            )
             queued_reruns = [
                 {
                     "job_id": j["job_id"],
@@ -1191,10 +1932,40 @@ class BatchManager:
                     "step": j["step"],
                     "position": idx,
                     "queued_at": j["queued_at"],
+                    "outage_waiting": bool(j.get("outage_waiting")),
+                    "outage_remaining_s": (
+                        max(0, int(round(float(j.get("outage_until") or 0.0) - now_st)))
+                        if j.get("outage_waiting")
+                        else 0
+                    ),
+                    "outage_reason": str(j.get("outage_reason") or "") if j.get("outage_waiting") else "",
+                    "outage_retries": int(j.get("outage_retries", 0) or 0),
                 }
                 for idx, j in enumerate(self._queued_reruns, start=1)
             ]
             batch_pending_count = len(self._batch_pending)
+            batch_outage_rem = (
+                max(0, int(round(self._outage_pause_until - now_st)))
+                if (is_active and self._outage_pause_until > now_st)
+                else 0
+            )
+            rerun_outage_rems = [
+                q["outage_remaining_s"]
+                for q in queued_reruns
+                if q["outage_waiting"] and q["outage_remaining_s"] > 0
+            ]
+            if batch_outage_rem > 0:
+                outage_pause_remaining_s = batch_outage_rem
+                outage_pause_reason = self._outage_pause_reason
+            elif rerun_outage_rems:
+                outage_pause_remaining_s = min(rerun_outage_rems)
+                outage_pause_reason = next(
+                    (q["outage_reason"] for q in queued_reruns if q["outage_waiting"] and q["outage_reason"]),
+                    self._outage_pause_reason,
+                )
+            else:
+                outage_pause_remaining_s = 0
+                outage_pause_reason = ""
             recent_results = {k: dict(v) for k, v in self._recent_rerun_results.items()}
 
         running_steps: dict[str, str] = {}
@@ -1224,15 +1995,54 @@ class BatchManager:
         queued_stems = [q["stem"] for q in queued_reruns]
         queued_steps = {q["stem"]: q["step"] for q in queued_reruns}
         queued_positions = {q["stem"]: q["position"] for q in queued_reruns}
+        queued_outage_stems = [q["stem"] for q in queued_reruns if q.get("outage_waiting")]
+        queued_outage_s = {q["stem"]: q.get("outage_remaining_s", 0) for q in queued_reruns if q.get("outage_waiting")}
 
         keys = _cfg_mod.get_api_keys()
         scaling = get_pool_scaling(self.cfg, api_keys=keys)
+        provider = _cfg_mod.get_llm_provider(self.cfg)
+        prov_info = get_provider_summary(self.cfg)
+        proxy_endpoints: list[dict] = []
+        running_endpoints: dict[str, str] = {}
+        if provider == "openai_compat":
+            live_cli = get_live_client_if_any(self.cfg)
+            if live_cli is not None and hasattr(live_cli, "get_endpoints_status"):
+                proxy_endpoints = live_cli.get_endpoints_status()
+            else:
+                from ..llm.openai_compat import _proxy_label, _proxy_short_tag
+
+                oc_urls = list(prov_info.get("base_urls") or [])
+                proxy_endpoints = [
+                    {
+                        "index": idx,
+                        "base_url": u,
+                        "label": _proxy_label(u),
+                        "short_label": _proxy_short_tag(u, idx),
+                        "in_flight": 0,
+                        "active_stem": "",
+                        "active_step": "",
+                        "disabled": False,
+                        "disabled_kind": "",
+                        "disabled_reason": "",
+                    }
+                    for idx, u in enumerate(oc_urls, start=1)
+                ]
+            for ep_st in proxy_endpoints:
+                a_stem = str(ep_st.get("active_stem") or "")
+                if a_stem:
+                    running_endpoints[a_stem] = str(ep_st.get("short_label") or ep_st.get("label") or "")
+            if len(proxy_endpoints) > 1:
+                for rs in all_running:
+                    if rs not in running_endpoints:
+                        running_endpoints[rs] = "chờ TK rảnh"
         return {
             "active": is_active,
             "total": total,
             "done_count": done_count,
             "err_count": err_count,
             "retry_round": retry_round,
+            "retry_until_draft": retry_until_draft_flag,
+            "retry_pause_remaining_s": retry_pause_remaining_s,
             "retrying_stems": retrying_list,
             "pending_retry_stems": pending_retry_list,
             "pending_retry_count": len(pending_retry_list),
@@ -1244,13 +2054,19 @@ class BatchManager:
             "rerun_steps": rerun_steps,
             "all_running": all_running,
             "all_running_steps": all_running_steps,
+            "running_endpoints": running_endpoints,
+            "proxy_endpoints": proxy_endpoints,
             "allowed_workers": allowed_workers,
             "active_worker_count": len(all_running),
             "queued_reruns": queued_reruns,
             "queued_rerun_stems": queued_stems,
             "queued_rerun_steps": queued_steps,
             "queued_rerun_positions": queued_positions,
+            "queued_rerun_outage_stems": queued_outage_stems,
+            "queued_rerun_outage_s": queued_outage_s,
             "batch_pending_count": batch_pending_count,
+            "outage_pause_remaining_s": outage_pause_remaining_s,
+            "outage_pause_reason": outage_pause_reason,
             "recent_rerun_results": recent_results,
             "stopping_stems": stopping_list,
             "completed": completed_list,
@@ -1258,6 +2074,8 @@ class BatchManager:
             "skipped_suspicious": skipped_suspicious_list,
             "errors": errors_dict,
             "stopped": stopped,
+            "llm_provider": provider,
+            "provider_info": prov_info,
             "api_key_count": len(keys),
             "pool_scaling": scaling,
             "rpd_status": get_rpd_status(self.cfg, api_keys=keys),

@@ -302,8 +302,79 @@ def _get_configured_models_chain(cfg: dict) -> list[str]:
     return models_chain
 
 
+def _get_openai_compat_models_chain(cfg: dict) -> list[str]:
+    """Lấy toàn bộ danh sách model đã cấu hình trong mục `openai_compat`."""
+    from ..config import get_openai_compat_config
+
+    oc = get_openai_compat_config(cfg)
+    primary = oc.get("model") or "gemini-pro"
+    fallbacks = oc.get("fallback_models") or []
+    models_chain = [primary] + [m for m in fallbacks if m and m != primary]
+    for m_step in (oc.get("model_by_step") or {}).values():
+        if isinstance(m_step, str) and m_step.strip() and m_step.strip() not in models_chain:
+            models_chain.append(m_step.strip())
+    for fb_list in (oc.get("fallback_models_by_step") or {}).values():
+        if isinstance(fb_list, (list, tuple)):
+            for m_fb in fb_list:
+                if isinstance(m_fb, str) and m_fb.strip() and m_fb.strip() not in models_chain:
+                    models_chain.append(m_fb.strip())
+    return models_chain
+
+
+def get_configured_models(cfg: dict) -> list[str]:
+    """API public trả về danh sách các model hợp lệ đã cấu hình theo nhà cung cấp LLM hiện hành."""
+    from ..config import get_llm_provider
+
+    if get_llm_provider(cfg) == "openai_compat":
+        return _get_openai_compat_models_chain(cfg)
+    return _get_configured_models_chain(cfg)
+
+
+def get_provider_summary(cfg: dict) -> dict:
+    """Trả về thông tin tóm tắt của nhà cung cấp LLM hiện hành cho Web UI, API và CLI."""
+    from ..config import get_llm_provider, get_openai_compat_config
+
+    provider = get_llm_provider(cfg)
+    if provider == "openai_compat":
+        oc = get_openai_compat_config(cfg)
+        return {
+            "provider": "openai_compat",
+            "primary_model": oc["model"],
+            "fallback_models": list(oc["fallback_models"]),
+            "configured_models": _get_openai_compat_models_chain(cfg),
+            "base_url": oc["base_url"],
+            "base_urls": list(oc.get("base_urls") or []),
+            "endpoint_count": len(oc.get("base_urls") or []),
+            "has_api_key": bool(oc["api_key"]),
+            "strict_model": bool(oc["strict_model"]),
+            "require_reasoning": bool(oc.get("require_reasoning", False)),
+            "retry_until_draft": bool(oc.get("retry_until_draft", False)),
+            "min_interval_s": float(oc["min_interval_s"]),
+            "max_workers": int(oc["max_workers"]),
+            "timeout_s": float(oc["timeout_s"]),
+            "deadline_breaker_threshold": int(oc.get("deadline_breaker_threshold", 0)),
+            "use_response_format": bool(oc["use_response_format"]),
+            "send_system_as_user": bool(oc["send_system_as_user"]),
+            "reasoning_effort": dict(oc.get("reasoning_effort") or {}),
+            "reasoning_effort_by_model": dict(oc.get("reasoning_effort_by_model") or {}),
+        }
+    g = (cfg.get("gemini") or {}) if isinstance(cfg, dict) else {}
+    return {
+        "provider": "gemini",
+        "primary_model": g.get("model", ""),
+        "fallback_models": list(g.get("fallback_models") or []),
+        "configured_models": _get_configured_models_chain(cfg),
+        "base_url": "",
+        "has_api_key": True,
+        "strict_model": False,
+        "require_reasoning": False,
+    }
+
+
 def _classify_log_rpd_entry(d: dict) -> dict | None:
     """Phân loại một bản ghi log gọi API để thống kê RPD thành công vs lỗi 503/Timeout/429."""
+    if str(d.get("provider") or "").strip().lower() == "openai_compat":
+        return None
     model = d.get("model")
     if not model:
         return None
@@ -1223,10 +1294,12 @@ def _remove_disabled_keys(work_path: Path, keys_to_remove: set[str] | None = Non
     with _QUOTA_FILE_LOCK:
         cur = _load_disabled_keys_unlocked(work_path)
         if not cur:
+            _clear_zero_quota_history_unlocked(work_path, keys_to_remove)
             return 0
         if keys_to_remove is None:
             removed = len(cur)
             _save_disabled_keys_unlocked(work_path, {})
+            _clear_zero_quota_history_unlocked(work_path, None)
             return removed
         removed = 0
         for k in list(keys_to_remove):
@@ -1234,7 +1307,102 @@ def _remove_disabled_keys(work_path: Path, keys_to_remove: set[str] | None = Non
                 removed += 1
         if removed:
             _save_disabled_keys_unlocked(work_path, cur)
+        _clear_zero_quota_history_unlocked(work_path, keys_to_remove)
         return removed
+
+
+def _zero_quota_history_path(work_path: Path) -> Path:
+    return Path(work_path) / "zero_quota_history.json"
+
+
+def _clear_zero_quota_history_unlocked(work_path: Path, keys_to_remove: set[str] | None = None) -> None:
+    """Xóa lịch sử chu kỳ bị 429_zero_quota khi người dùng chủ động mở khóa disabled_keys."""
+    p = _zero_quota_history_path(work_path)
+    if not p.exists():
+        return
+    try:
+        if keys_to_remove is None:
+            p.unlink(missing_ok=True)
+            return
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        hist = raw.get("history") if isinstance(raw, dict) else {}
+        if not isinstance(hist, dict):
+            return
+        changed = False
+        for k in keys_to_remove:
+            if hist.pop(k, None) is not None:
+                changed = True
+        if changed:
+            tmp = p.with_suffix(f".{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps({"schema_version": 1, "history": hist}, ensure_ascii=False, indent=2), encoding="utf-8")
+            import os
+            os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _record_zero_quota_cycle(
+    work_path: Path,
+    key: str,
+    cycle_date: str,
+    *,
+    threshold: int = 2,
+    error: str = "",
+) -> bool:
+    """Ghi nhận 1 chu kỳ ngày mà key bị Google trả `429_zero_quota`.
+
+    Nếu cùng 1 key bị `429_zero_quota` trên `>= threshold` chu kỳ ngày khác nhau,
+    tự động đưa vào `disabled_keys.json` với `kind="persistent_zero_quota"` để ngừng
+    bắn thăm dò lặp lại mỗi ngày lúc 15:00 VN. Trả True nếu vừa bị cách ly bền vững.
+    """
+    if not key or not cycle_date or threshold <= 0:
+        return False
+    import os
+
+    p = _zero_quota_history_path(work_path)
+    promoted = False
+    with _QUOTA_FILE_LOCK:
+        hist: dict[str, list[str]] = {}
+        if p.exists():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("history"), dict):
+                    hist = {
+                        str(k): [str(d) for d in v if d]
+                        for k, v in raw["history"].items()
+                        if isinstance(v, list)
+                    }
+            except Exception:
+                hist = {}
+        dates = hist.get(key) or []
+        if cycle_date not in dates:
+            dates.append(cycle_date)
+            dates = sorted(set(dates))[-7:]
+            hist[key] = dates
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_suffix(f".{threading.get_ident()}.tmp")
+                tmp.write_text(
+                    json.dumps({"schema_version": 1, "history": hist}, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, p)
+            except Exception:
+                pass
+        if len(dates) >= threshold:
+            cur_disabled = _load_disabled_keys_unlocked(work_path)
+            if key not in cur_disabled:
+                cur_disabled[key] = {
+                    "key": key,
+                    "key_tail": key[-4:] if len(key) > 6 else "***",
+                    "kind": "persistent_zero_quota",
+                    "status_code": 429,
+                    "error": (error or f"Quota vùng = 0 kéo dài {len(dates)} chu kỳ ({', '.join(dates)})")[:500],
+                    "detected_at": datetime.now().isoformat(timespec="seconds"),
+                }
+                _save_disabled_keys_unlocked(work_path, cur_disabled)
+                promoted = True
+    return promoted
 
 
 def _manual_locked_keys_path(work_path: Path) -> Path:
@@ -1495,6 +1663,7 @@ def _load_and_reconcile_quota_state(cfg: dict, api_keys: list[str] | None = None
     pair_cooldown_reasons: dict[tuple[str, str], str] = {}
     key_cooldown: dict[str, float] = {}
     key_cooldown_reasons: dict[str, str] = {}
+    model_outages: dict[str, dict] = {}
     key_rpd_saved: dict[tuple[str, str], dict] = {}
     disabled_keys_map: dict[str, dict] = {}
     manual_locked_keys_map: dict[str, dict] = {}
@@ -1559,6 +1728,18 @@ def _load_and_reconcile_quota_state(cfg: dict, api_keys: list[str] | None = None
                     for k, rsn in (data.get("key_cooldown_reasons") or {}).items():
                         if k and str(k) in key_cooldown and rsn:
                             key_cooldown_reasons[str(k)] = str(rsn)
+                    for item in data.get("model_outages") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        m_out = str(item.get("model") or "").strip()
+                        ts_out = item.get("until")
+                        if m_out and isinstance(ts_out, (int, float)) and float(ts_out) > now:
+                            model_outages[m_out] = {
+                                "model": m_out,
+                                "until": float(ts_out),
+                                "strikes": max(1, int(item.get("strikes") or 1)),
+                                "set_at": float(item.get("set_at") or 0.0),
+                            }
                     for item in data.get("key_rpd_counts") or []:
                         k = str(item.get("key") or "")
                         m = str(item.get("model") or "")
@@ -1743,6 +1924,7 @@ def _load_and_reconcile_quota_state(cfg: dict, api_keys: list[str] | None = None
         "pair_cooldown_reasons": pair_cooldown_reasons,
         "key_cooldown": key_cooldown,
         "key_cooldown_reasons": key_cooldown_reasons,
+        "model_outages": model_outages,
         "key_rpd_saved": key_rpd_saved,
         "log_details": log_details,
     }
@@ -1765,6 +1947,10 @@ def get_rpd_status(cfg: dict, api_keys: list[str] | None = None) -> list[dict]:
         "display": "[Tên model]: [used]/[limit]",
     }
     """
+    from ..config import get_llm_provider
+
+    if get_llm_provider(cfg) == "openai_compat":
+        return []
     state = _load_and_reconcile_quota_state(cfg, api_keys=api_keys)
     keys = state["api_keys"]
     key_count = max(1, len(keys))
@@ -1833,6 +2019,7 @@ _EXHAUSTED_REASON_VI = {
 _DISABLED_KIND_VI = {
     "suspended_sa": "Service account bị vô hiệu hóa / xóa (401 ACCOUNT_STATE_INVALID)",
     "suspended_project": "Google Cloud Project bị tạm ngưng (403 CONSUMER_SUSPENDED)",
+    "persistent_zero_quota": "Quota vùng = 0 kéo dài nhiều chu kỳ (Warned/Restricted)",
     "invalid_key": "Key không hợp lệ / bị từ chối quyền (401/403)",
 }
 
@@ -1860,6 +2047,9 @@ def get_key_rpd_details(
     pair_cooldown_reasons: dict[tuple[str, str], str] = dict(state.get("pair_cooldown_reasons") or {})
     key_cooldown: dict[str, float] = dict(state["key_cooldown"])
     key_cooldown_reasons: dict[str, str] = dict(state.get("key_cooldown_reasons") or {})
+    model_outages: dict[str, dict] = {
+        m_o: dict(v_o) for m_o, v_o in (state.get("model_outages") or {}).items()
+    }
     key_rpd_saved: dict[tuple[str, str], dict] = dict(state["key_rpd_saved"])
     disabled_keys_map: dict[str, dict] = dict(state.get("disabled_keys") or {})
     manual_locked_keys_map: dict[str, dict] = dict(state.get("manual_locked_keys") or {})
@@ -1931,6 +2121,21 @@ def get_key_rpd_details(
                     for k_cd in key_cooldown:
                         if k_cd in live_cd_reasons:
                             key_cooldown_reasons[k_cd] = str(live_cd_reasons[k_cd])
+                    live_outages = getattr(live_client, "_model_outage_until", None)
+                    if isinstance(live_outages, dict):
+                        live_o_strikes = getattr(live_client, "_model_outage_strikes", None) or {}
+                        live_to_strikes = getattr(live_client, "_model_timeout_outage_strikes", None) or {}
+                        live_o_set_at = getattr(live_client, "_model_outage_set_at", None) or {}
+                        model_outages = {
+                            str(m_o): {
+                                "model": str(m_o),
+                                "until": float(ts_o),
+                                "strikes": max(1, int(live_o_strikes.get(m_o) or live_to_strikes.get(m_o) or 1)),
+                                "set_at": float(live_o_set_at.get(m_o, 0.0) or 0.0),
+                            }
+                            for m_o, ts_o in live_outages.items()
+                            if isinstance(ts_o, (int, float)) and float(ts_o) > now
+                        }
                     live_totals = getattr(live_client, "_key_rpd_counts", None) or {}
                     live_oks = getattr(live_client, "_key_ok_counts", None) or {}
                     live_trs = getattr(live_client, "_key_transient_counts", None) or {}
@@ -2008,6 +2213,10 @@ def get_key_rpd_details(
             "cooldown_keys": 0,
             "regional_cooldown_keys": 0,
             "strike_keys": 0,
+            "in_outage": False,
+            "outage_remaining_s": 0,
+            "outage_strikes": 0,
+            "outage_until_iso": "",
         }
         for m in models_chain
     }
@@ -2122,6 +2331,8 @@ def get_key_rpd_details(
                         st_vi = "Bị khóa/vô hiệu hóa (401)"
                     elif disabled_kind == "suspended_project":
                         st_vi = "Project bị ngưng (403)"
+                    elif disabled_kind == "persistent_zero_quota":
+                        st_vi = "Quota = 0 kéo dài"
                     else:
                         st_vi = "Key lỗi (401/403)"
                 elif reason_code == "manual_key":
@@ -2289,6 +2500,7 @@ def get_key_rpd_details(
     log_qps_m = state["log_details"].get("by_model_qps") or {}
     log_reg_m = state["log_details"].get("by_model_regional_rpm") or {}
     log_bg_m = state["log_details"].get("by_model_bg_429") or {}
+    model_outages_summary: list[dict] = []
     for m in models_chain:
         agg = model_agg[m]
         agg["ok_used"] = max(agg["ok_used"], int(log_ok_m.get(m, 0)))
@@ -2298,6 +2510,22 @@ def get_key_rpd_details(
         agg["regional_rpm_429_used"] = max(agg["regional_rpm_429_used"], int(log_reg_m.get(m, 0)))
         agg["bg_429_used"] = max(agg["bg_429_used"], int(log_bg_m.get(m, 0)))
         agg["total_sent_with_qps"] = agg["used"] + agg["qps_429_used"]
+        mo = model_outages.get(m)
+        if mo and float(mo.get("until") or 0.0) > now:
+            until_ts = float(mo["until"])
+            rem_s = max(1, int(round(until_ts - now)))
+            strikes_o = max(1, int(mo.get("strikes") or 1))
+            until_iso = datetime.fromtimestamp(until_ts).isoformat(timespec="seconds")
+            agg["in_outage"] = True
+            agg["outage_remaining_s"] = rem_s
+            agg["outage_strikes"] = strikes_o
+            agg["outage_until_iso"] = until_iso
+            model_outages_summary.append({
+                "model": m,
+                "remaining_s": rem_s,
+                "strikes": strikes_o,
+                "until_iso": until_iso,
+            })
 
     disabled_keys_summary = [
         {
@@ -2353,12 +2581,46 @@ def get_key_rpd_details(
         if r["zero_quota_suspected"]
     ]
 
+    g_cfg = cfg.get("gemini") or {}
+    safety_mode = str(g_cfg.get("key_selection_strategy") or "round_robin").strip().lower()
+    if safety_mode not in ("sticky", "round_robin"):
+        safety_mode = "sticky"
+    try:
+        max_rec_keys = max(1, int(g_cfg.get("max_recommended_keys", 3)))
+    except (TypeError, ValueError):
+        max_rec_keys = 3
+    active_key_count = max(0, len(keys) - len(inactive_key_ids))
+    total_ok_all = sum(int(model_agg[m].get("ok_used") or 0) for m in models_chain)
+    total_tr_all = sum(int(model_agg[m].get("transient_used") or 0) for m in models_chain)
+    total_qps_all = sum(int(model_agg[m].get("qps_429_used") or 0) for m in models_chain)
+    total_reg_all = sum(int(model_agg[m].get("regional_rpm_429_used") or 0) for m in models_chain)
+    total_bg_all = sum(int(model_agg[m].get("bg_429_used") or 0) for m in models_chain)
+    total_attempts_all = total_ok_all + total_tr_all + total_qps_all + total_reg_all + total_bg_all
+    cycle_error_rate_pct = (
+        round(((total_attempts_all - total_ok_all) / total_attempts_all) * 100.0, 1)
+        if total_attempts_all > 0
+        else 0.0
+    )
+    anti_sweep_info = (
+        live_client.get_anti_sweep_status()
+        if (live_client is not None and hasattr(live_client, "get_anti_sweep_status"))
+        else {"tripped": False, "reason": "", "tripped_at": "", "affected_keys_count": 0}
+    )
+
     return {
         "cycle_date": today,
         "reset_time_vi": "15:00 giờ VN (00:00 Pacific Time)",
         "next_reset_local": _get_next_quota_reset_local_str(today),
         "key_count": len(keys),
-        "active_key_count": max(0, len(keys) - len(inactive_key_ids)),
+        "active_key_count": active_key_count,
+        "safety_mode": safety_mode,
+        "hop_key_on_transient": bool(g_cfg.get("hop_key_on_transient", safety_mode != "sticky")),
+        "max_recommended_keys": max_rec_keys,
+        "too_many_keys_warning": active_key_count > max_rec_keys,
+        "cycle_ok_total": total_ok_all,
+        "cycle_attempts_total": total_attempts_all,
+        "cycle_error_rate_pct": cycle_error_rate_pct,
+        "anti_sweep": anti_sweep_info,
         "disabled_keys_count": len(disabled_keys_summary),
         "disabled_keys": disabled_keys_summary,
         "manual_locked_keys_count": len(manual_locked_keys_summary),
@@ -2367,6 +2629,7 @@ def get_key_rpd_details(
         "manual_locked_pairs": manual_locked_pairs_summary,
         "zero_quota_suspected_count": len(zero_quota_keys_summary),
         "zero_quota_keys": zero_quota_keys_summary,
+        "model_outages": model_outages_summary,
         "models": [model_agg[m] for m in models_chain],
         "keys": keys_rows,
     }
@@ -2553,6 +2816,21 @@ def unlock_quota_on_disk(
             else:
                 data.pop("next_allowed_ts", None)
 
+        if "model_outages" in data and key is None:
+            old_outages = [it for it in (data.get("model_outages") or []) if isinstance(it, dict)]
+            if model is None:
+                if old_outages:
+                    unlocked = max(unlocked, len(old_outages))
+                data.pop("model_outages", None)
+            else:
+                kept_outages = [it for it in old_outages if str(it.get("model") or "") != model]
+                if len(kept_outages) < len(old_outages):
+                    unlocked = max(unlocked, 1)
+                if kept_outages:
+                    data["model_outages"] = kept_outages
+                else:
+                    data.pop("model_outages", None)
+
         tmp = quota_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, quota_file)
@@ -2562,6 +2840,25 @@ def unlock_quota_on_disk(
 
 class LLMError(Exception):
     """Lỗi gọi model (đã hết số lần thử hoặc lỗi không thể thử lại)."""
+
+
+class LLMAntiSweepError(LLMError):
+    """Cầu dao khẩn cấp kích hoạt khi phát hiện nhiều key liên tiếp bị khóa/hạ quota về 0."""
+
+
+class LLMAllModelsOutageError(LLMError):
+    """Toàn bộ model khả dụng trong chuỗi hiện đều đang tạm nghỉ hạ nhiệt sau lỗi 503."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_s: float = 0.0,
+        outage_models: list[str] | None = None,
+    ):
+        super().__init__(message)
+        self.retry_after_s = max(0.0, float(retry_after_s or 0.0))
+        self.outage_models = list(outage_models or [])
 
 
 class LLMCancelledError(Exception):
@@ -2594,6 +2891,35 @@ def bind_cancel_event(cancel_event: threading.Event | None):
         _CANCEL_TLS.event = prev
 
 
+_MODEL_OVERRIDE_TLS = threading.local()
+
+
+def normalize_model_override(model: str | None) -> str | None:
+    """Chuẩn hóa tên model khóa cứng: chuỗi rỗng hoặc 'auto' -> None (chế độ tự động)."""
+    if not isinstance(model, str):
+        return None
+    s = model.strip()
+    if not s or s.lower() == "auto":
+        return None
+    return s
+
+
+def get_active_model_override() -> str | None:
+    """Trả về tên model khóa cứng đang gắn với luồng hiện tại (nếu có)."""
+    return normalize_model_override(getattr(_MODEL_OVERRIDE_TLS, "model", None))
+
+
+@contextlib.contextmanager
+def bind_model_override(model: str | None):
+    """Gắn model khóa cứng vào ngữ cảnh luồng hiện tại trong khối `with` (an toàn đa luồng)."""
+    prev = getattr(_MODEL_OVERRIDE_TLS, "model", None)
+    _MODEL_OVERRIDE_TLS.model = normalize_model_override(model)
+    try:
+        yield
+    finally:
+        _MODEL_OVERRIDE_TLS.model = prev
+
+
 def sleep_with_cancel(seconds: float, cancel_event: threading.Event | None = None) -> None:
     """Ngủ có thể ngắt ngay lập tức khi cancel_event được kích hoạt."""
     ev = cancel_event if cancel_event is not None else get_active_cancel_event()
@@ -2614,6 +2940,8 @@ class LLMResult:
     usage: dict = field(default_factory=dict)
     duration_s: float = 0.0
     model: str = ""
+    missing_reasoning: bool = False
+    missing_reasoning_warning: str = ""
 
 
 def _status_of(exc: BaseException) -> int | None:
@@ -2693,6 +3021,34 @@ def _is_connection_error(exc: BaseException | None, err_lower: str = "") -> bool
         cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
     low = (err_lower or (str(exc) if exc is not None else "")).lower()
     return any(tok in low for tok in ("connection error", "remoteprotocol", "server disconnected", "broken pipe"))
+
+
+def _is_503_overload_error(
+    exc: BaseException | None,
+    err_lower: str = "",
+    status_code: int | None = None,
+) -> bool:
+    """Nhận diện lỗi 503 quá tải máy chủ Google (high demand / service_unavailable / overloaded — vẫn tốn RPD)."""
+    if status_code == 503:
+        return True
+    if status_code in (400, 401, 402, 403, 404, 429):
+        return False
+    low = (err_lower or (str(exc) if exc is not None else "")).lower()
+    if not low:
+        return False
+    if any(tok in low for tok in ("429", "too_many_requests", "resource_exhausted", "quota exceeded")):
+        return False
+    return any(tok in low for tok in (
+        "error code: 503",
+        "503 ",
+        " 503",
+        "service_unavailable",
+        "service unavailable",
+        "high demand",
+        "overloaded",
+        "temporarily unavailable",
+        "currently experiencing high demand",
+    ))
 
 
 def is_transient(exc: BaseException) -> bool:

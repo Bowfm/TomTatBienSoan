@@ -47,6 +47,6 @@ Dựa trên các ca thực tế mà người duyệt đã sửa nhãn và chốt
    - Không bịa quy tắc nếu dữ liệu chưa đủ căn cứ.
 2. **Quy tắc biên soạn chung (`abstract_rules`)** — tối đa **8** quy tắc:
    - Rút ra từ xu hướng người duyệt thường sửa (cách cô đọng câu chữ, cách gom nhóm chi tiết liệt kê, giữ thuật ngữ/số liệu gốc, cách giữ văn phong tự nhiên không khô cứng).
-   - Tuyệt đối KHÔNG viết quy tắc mâu thuẫn với chuẩn cứng của hệ thống (`B/T <= 70%`, không dùng Markdown, giữ nguyên dấu phẩy thập phân và số liệu gốc).
+   - Tuyệt đối KHÔNG viết quy tắc mâu thuẫn với chuẩn cứng của hệ thống (`B/T <= 70%`, không dùng Markdown, giữ nguyên dấu phẩy thập phân và số liệu gốc, không viết tắt tùy tiện, và quy tắc bắt buộc tách bạch, dẫn ngôi thứ ba mang sắc thái phê phán + đặt ngoặc kép đối với văn bản có nội dung phản động/xuyên tạc/chống phá chế độ mà không bịa thêm luận điểm ngoài bản gốc).
 3. **Quy tắc bổ sung theo từng phong cách (`style_rules`)** — tối đa **3** quy tắc/phong cách (để mảng rỗng `[]` cho phong cách chưa đủ mẫu).
 4. **Tóm tắt (`summary`)** — 1–2 câu ngắn nêu các điểm cải thiện cốt lõi vừa rút ra.

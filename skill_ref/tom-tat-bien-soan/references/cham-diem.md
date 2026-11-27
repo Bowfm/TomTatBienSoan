@@ -14,7 +14,7 @@ Bài được chấm bằng AI. Chỉ tiêu đạt:
 ## Từng chỉ tiêu nói lên điều gì và nên làm gì
 
 **ROUGE-2** đo độ phủ các cặp hai từ liền nhau giữa bản trích chọn của mình và bản chuẩn. Vì vậy:
-- Chọn nguyên câu, nguyên văn, đúng thứ tự gốc; cặp từ liền kề bị phá vỡ khi sửa chữ hoặc cắt giữa câu.
+- Chọn nguyên văn, đúng thứ tự gốc; nếu chọn trọn câu hợp lý thì cứ chọn cả câu, còn nếu trong câu có phần không phải ý chính thì chỉ giữ các phần/vế nguyên văn mang ý chính (không tự sửa chữ, không thêm từ, không cắt cụt giữa từ).
 - Chọn những câu một người đọc kỹ sẽ cho là quan trọng nhất (câu luận đề, câu nêu sự kiện chính, số liệu chính, đề mục chính), và các câu trả lời query nếu có query.
 - Độ dài khoảng 30% là điểm cân bằng: quá ngắn thì độ phủ thấp, quá dài thì vượt ngưỡng 50%.
 

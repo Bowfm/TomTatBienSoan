@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Duyệt Tóm tắt - Biên soạn</title>
-  <link rel="stylesheet" href="/static/app.css?v=20261123a">
+  <link rel="stylesheet" href="/static/app.css?v=20261125a">
 </head>
 
 <body>
@@ -30,24 +30,53 @@
     </div>
   </header>
 
-  <div id="rpd-bar" class="rpd-bar" aria-label="Theo dõi RPD của từng model">
-    <span class="rpd-bar-label"
-      title="Số requests đã sử dụng / Giới hạn requests trong ngày của từng model (reset lúc 15:00 giờ VN)">📊 RPD trong
-      ngày:</span>
-    <div id="rpd-models-list" class="rpd-models-list">
-      {% for item in rpd_status or [] %}
-      {% set state_cls = 'rpd-exhausted' if ((item.limit > 0 and item.used >= item.limit) or (item.key_count > 0 and
-      item.exhausted_keys >= item.key_count)) else ('rpd-warn' if (item.limit > 0 and (item.used / item.limit) >= 0.8)
-      else ('rpd-active' if item.used > 0 else 'rpd-ok')) %}
-      <span class="rpd-pill {{ state_cls }}" data-model="{{ item.model }}" role="button" tabindex="0"
-        title="{{ item.model }}: Đã gửi {{ item.used }}/{{ item.limit }} requests (Thành công: {{ item.ok_used or 0 }} · Lỗi 503/Timeout: {{ item.transient_used or 0 }} · Còn {{ item.available_keys if item.available_keys is defined else item.key_count }}/{{ item.key_count }} key · Bấm để xem chi tiết từng key)">{{
-        item.model }}: {{ item.used }}/{{ item.limit }}{% if item.exhausted_keys %} (hết {{ item.exhausted_keys }}
-        key){% endif %}</span>
-      {% endfor %}
+  <div id="rpd-bar" class="rpd-bar" aria-label="Nguồn AI và theo dõi RPD">
+    <div id="provider-switcher" class="provider-switcher" role="group" aria-label="Chuyển nhanh nguồn AI">
+      <button id="btn-provider-gemini" type="button"
+        class="prov-btn {% if llm_provider != 'openai_compat' %}is-active{% endif %}"
+        data-provider="gemini"
+        title="Dùng Google AI Studio API Keys (api_keys.txt)">🔑 AI Studio</button>
+      <button id="btn-provider-proxy" type="button"
+        class="prov-btn {% if llm_provider == 'openai_compat' %}is-active{% endif %}"
+        data-provider="openai_compat"
+        title="Dùng Proxy chuẩn OpenAI (gemini-web-to-api)">🔌 Proxy Web</button>
     </div>
-    <button id="btn-rpd-details" type="button" class="btn btn-sm rpd-detail-btn"
-      title="Xem bảng trạng thái còn/hết RPD của từng model theo từng API key để đối chiếu với Google AI Studio">🔑 Chi
-      tiết theo Key</button>
+    <div id="rpd-gemini-section" class="rpd-section {% if llm_provider == 'openai_compat' %}hidden{% endif %}">
+      <span class="rpd-bar-label"
+        title="Số requests đã sử dụng / Giới hạn requests trong ngày của từng model (reset lúc 15:00 giờ VN)">📊 RPD trong
+        ngày:</span>
+      <div id="rpd-models-list" class="rpd-models-list">
+        {% for item in rpd_status or [] %}
+        {% set state_cls = 'rpd-exhausted' if ((item.limit > 0 and item.used >= item.limit) or (item.key_count > 0 and
+        item.exhausted_keys >= item.key_count)) else ('rpd-warn' if (item.limit > 0 and (item.used / item.limit) >= 0.8)
+        else ('rpd-active' if item.used > 0 else 'rpd-ok')) %}
+        <span class="rpd-pill {{ state_cls }}" data-model="{{ item.model }}" role="button" tabindex="0"
+          title="{{ item.model }}: Đã gửi {{ item.used }}/{{ item.limit }} requests (Thành công: {{ item.ok_used or 0 }} · Lỗi 503/Timeout: {{ item.transient_used or 0 }} · Còn {{ item.available_keys if item.available_keys is defined else item.key_count }}/{{ item.key_count }} key · Bấm để xem chi tiết từng key)">{{
+          item.model }}: {{ item.used }}/{{ item.limit }}{% if item.exhausted_keys %} (hết {{ item.exhausted_keys }}
+          key){% endif %}</span>
+        {% endfor %}
+      </div>
+      <button id="btn-rpd-details" type="button" class="btn btn-sm rpd-detail-btn"
+        title="Xem bảng trạng thái còn/hết RPD của từng model theo từng API key để đối chiếu với Google AI Studio">🔑 Chi
+        tiết theo Key</button>
+    </div>
+    <div id="rpd-proxy-section" class="rpd-section {% if llm_provider != 'openai_compat' %}hidden{% endif %}">
+      <span id="proxy-status-pill" class="rpd-pill rpd-proxy-pill">🔌 {{ (provider_info or {}).get('primary_model', 'gemini-pro') }} @ {% if ((provider_info or {}).get('endpoint_count') or 1) > 1 %}{{ (provider_info or {}).get('endpoint_count') }} tài khoản{% else %}{{ (provider_info or {}).get('base_url', 'http://127.0.0.1:4981/openai/v1') }}{% endif %}</span>
+      <span id="proxy-strict-badge" class="rpd-pill rpd-active {% if not (provider_info or {}).get('strict_model') %}hidden{% endif %}"
+        title="Từ chối kết quả nếu Google Web hạ cấp model âm thầm">🔒 Strict model</span>
+      <span id="proxy-thinking-badge" class="rpd-pill rpd-active {% if not (provider_info or {}).get('require_reasoning') %}hidden{% endif %}"
+        title="Từ chối kết quả và dừng chạy hàng loạt nếu Proxy trả về 0 ký tự suy luận dù đang yêu cầu độ sâu medium/high">🧠 Bắt buộc Thinking</span>
+      <span id="proxy-retry-badge" class="rpd-pill rpd-active {% if not (provider_info or {}).get('retry_until_draft') %}hidden{% endif %}"
+        title="Tự động chạy bù nhiều vòng các file gặp lỗi tạm thời cho tới khi TẤT CẢ file đều đạt Đã có nháp">🔁 Chạy đến đủ nháp</span>
+      <span id="proxy-health-pill" class="rpd-pill rpd-ok">Chưa kiểm tra</span>
+      <span id="proxy-live-accounts" class="proxy-live-accounts"></span>
+      <div class="proxy-bar-actions">
+        <button id="btn-proxy-probe" type="button" class="btn btn-sm rpd-detail-btn"
+          title="Kiểm tra kết nối và danh sách model hiện có trên gemini-web-to-api">🔄 Kiểm tra Proxy</button>
+        <button id="btn-proxy-config" type="button" class="btn btn-sm rpd-detail-btn"
+          title="Cấu hình URL Proxy, Model, Strict model, giãn nhịp và lưu vào config.local.yaml">⚙️ Cấu hình Proxy</button>
+      </div>
+    </div>
   </div>
 
   <div id="update-notification-banner" class="update-banner hidden">
@@ -169,17 +198,39 @@
           </div>
           <div id="flags-box" class="flags-box hidden"></div>
           <div id="suspicious-review-banner" class="suspicious-review-banner hidden"></div>
-          <div class="ai-rerun-bar">
-            <button class="btn btn-sm" data-rerun="all"
-              title="Chạy lại từ đầu: Đọc cấu trúc → Gán nhãn → Trích chọn → Biên soạn → G-Eval">AI: Chạy lại cả bài</button>
-            <button class="btn btn-sm" data-rerun="from_extract"
-              title="Giữ nguyên nhãn phong cách và chạy lại: Trích chọn → Biên soạn → G-Eval">AI: Từ Trích chọn</button>
-            <button class="btn btn-sm" data-rerun="from_abstract"
-              title="Giữ nguyên nhãn phong cách &amp; bản trích chọn, chạy lại: Biên soạn → G-Eval">AI: Từ Biên soạn</button>
-            <button class="btn btn-sm" data-rerun="judge"
-              title="Chỉ chấm lại điểm G-Eval cho bản biên soạn hiện tại">AI: Chấm G-Eval</button>
-            <button id="btn-stop-file-ai" type="button" class="btn btn-sm btn-stop-ai hidden"
-              title="Dừng chạy AI cho file hiện tại">⏹ Dừng AI</button>
+          <div class="ai-rerun-panel">
+            <div class="ai-rerun-controls">
+              <div class="ai-model-picker"
+                title="Chọn đích danh Model AI cho lượt chạy lại (khóa cứng đúng model đã chọn, báo lỗi rõ nếu hết RPD/bận và không tự fallback)">
+                <label for="sel-rerun-model" class="ai-ctrl-label">🤖 Model:</label>
+                <select id="sel-rerun-model" class="ai-model-select">
+                  <option value="auto" selected>Tự động (theo cấu hình)</option>
+                  {% for m in configured_models or [] %}
+                  <option value="{{ m }}">{{ m }}</option>
+                  {% endfor %}
+                </select>
+                <button id="btn-reset-rerun-model" type="button" class="btn btn-xs ai-model-reset hidden"
+                  title="Đặt lại về chế độ chọn model Tự động (theo cấu hình)">↺ Tự động</button>
+              </div>
+              <div class="ai-note-wrap">
+                <input id="ai-note" type="text" class="ai-note-input" maxlength="1000"
+                  placeholder="Ghi chú gửi cho AI theo bước chạy lại (vd: tập trung số liệu, đổi giọng văn súc tích hơn)...">
+                <button id="btn-clear-ai-note" type="button" class="btn-clear-ai-note hidden"
+                  title="Xóa ghi chú gửi cho AI">✕</button>
+              </div>
+            </div>
+            <div class="ai-rerun-bar">
+              <button class="btn btn-sm" data-rerun="all"
+                title="Chạy lại từ đầu: Đọc cấu trúc → Gán nhãn → Trích chọn → Biên soạn → G-Eval">AI: Chạy lại cả bài</button>
+              <button class="btn btn-sm" data-rerun="from_extract"
+                title="Giữ nguyên nhãn phong cách và chạy lại: Trích chọn → Biên soạn → G-Eval">AI: Từ Trích chọn</button>
+              <button class="btn btn-sm" data-rerun="from_abstract"
+                title="Giữ nguyên nhãn phong cách &amp; bản trích chọn, chạy lại: Biên soạn → G-Eval">AI: Từ Biên soạn</button>
+              <button class="btn btn-sm" data-rerun="judge"
+                title="Chỉ chấm lại điểm G-Eval cho bản biên soạn hiện tại">AI: Chấm G-Eval</button>
+              <button id="btn-stop-file-ai" type="button" class="btn btn-sm btn-stop-ai hidden"
+                title="Dừng chạy AI cho file hiện tại">⏹ Dừng AI</button>
+            </div>
           </div>
           <div class="version-bar" id="version-bar">
             <div class="version-bar-info">
@@ -312,8 +363,8 @@
                     class="badge"></span> <span id="stale-badge-extract" class="badge badge-stale hidden">⚠️ Cần chỉnh
                     sửa lại</span></h3>
               </div>
-              <p class="hint">Có thể tick/bỏ tick từng câu ở cột trái, hoặc xóa bớt thành phần phụ ở đầu câu ngay trong
-                ô dưới đây (hệ thống kiểm tra nguyên văn tức thì):</p>
+              <p class="hint">Có thể tick/bỏ tick từng câu ở cột trái, hoặc lược bỏ các phần không phải ý chính trong
+                câu ngay tại ô dưới đây — giữ nguyên văn &amp; đúng thứ tự gốc (hệ thống kiểm tra tức thì):</p>
               <textarea id="txt-extract" rows="8" spellcheck="false"></textarea>
               <div id="verbatim-bar" class="verbatim-bar"></div>
             </div>

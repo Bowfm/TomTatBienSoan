@@ -138,22 +138,34 @@ class FileService:
         return FileWorkspace(self.cfg.work_dir, path)
 
     def inspect_file(
-        self, docx_path: Path, force: bool = False, reset: bool = False
+        self,
+        docx_path: Path,
+        force: bool = False,
+        reset: bool = False,
+        *,
+        sync_suspicious: bool = True,
+        copy_units: bool = True,
     ) -> tuple[FileWorkspace, FileState, UnitsData | None]:
         """Kiểm tra và bóc tách các câu/đơn vị từ file .docx.
 
         - force: luôn chạy lại bước inspect.
         - reset: bỏ state cũ, bắt đầu từ state mặc định (dùng khi upload ghi đè).
+        - sync_suspicious: có đồng bộ trạng thái nghi hủy ngay trong bước inspect hay không.
+        - copy_units: deepcopy `units` từ cache RAM (đặt False ở luồng chỉ đọc như `get_file_detail`).
         """
         ws = FileWorkspace(self.cfg.work_dir, docx_path)
         st = ws.default_state() if reset else ws.load_state()
-        units = None if (force or reset) else ws.load_units()
+        units = None if (force or reset) else ws.load_units(copy_data=copy_units)
         if units is None and docx_path.exists():
             units = step_inspect(ws, self.cfg, st)
-        elif units is not None:
+        elif units is not None and sync_suspicious:
             sync_suspicious_state(st, units, work_dir=self.cfg.work_dir)
         if units and "total_words" in (units.get("budget") or {}):
-            units["budget"] = compute_budget(units["budget"]["total_words"], self.cfg)
+            new_budget = compute_budget(units["budget"]["total_words"], self.cfg)
+            if copy_units:
+                units["budget"] = new_budget
+            else:
+                units = {**units, "budget": new_budget}
         return ws, st, units
 
     def process(
@@ -167,6 +179,8 @@ class FileService:
         cancel_event: threading.Event | None = None,
         skip_suspicious: bool = False,
         allow_suspicious: bool = False,
+        user_note: str = "",
+        model_override: str | None = None,
     ) -> dict:
         """Chạy pipeline AI cho một file docx."""
         pipeline = Pipeline(self.cfg, client)
@@ -179,6 +193,8 @@ class FileService:
             cancel_event=cancel_event,
             skip_suspicious=skip_suspicious,
             allow_suspicious=allow_suspicious,
+            user_note=user_note,
+            model_override=model_override,
         )
 
     async def process_async(
@@ -192,6 +208,8 @@ class FileService:
         cancel_event: threading.Event | None = None,
         skip_suspicious: bool = False,
         allow_suspicious: bool = False,
+        user_note: str = "",
+        model_override: str | None = None,
     ) -> dict:
         """Chạy pipeline AI bất đồng bộ (asyncio) cho một file docx."""
         pipeline = Pipeline(self.cfg, client)
@@ -204,6 +222,8 @@ class FileService:
             cancel_event=cancel_event,
             skip_suspicious=skip_suspicious,
             allow_suspicious=allow_suspicious,
+            user_note=user_note,
+            model_override=model_override,
         )
 
     @staticmethod
@@ -360,7 +380,7 @@ class FileService:
                 if is_extract_stale:
                     st["stale_steps"] = []
                     st["stale_reason"] = None
-            elif is_label_stale and "extract" in (st.get("stale_steps") or []) and not create_version:
+            elif is_label_stale and bool(st.get("stale_steps")) and not create_version:
                 pass
             else:
                 if prev_ext_words == 0 and not (st.get("stale_steps") or []) and latest_clean and baseline_ext_words > 0:
@@ -847,7 +867,7 @@ class FileService:
     def get_file_detail(self, stem: str) -> dict:
         """Lấy chi tiết state, units (kèm kiểm tra cơ học mới nhất) và danh sách phiên bản của một file."""
         docx_path = self.resolve_file(stem)
-        ws, st, units_data = self.inspect_file(docx_path)
+        ws, st, units_data = self.inspect_file(docx_path, sync_suspicious=False, copy_units=False)
         sync_manual_label_metadata(st, (st.get("label") or {}).get("value", ""), self.cfg)
         if units_data:
             chk = run_checks(
@@ -1159,6 +1179,22 @@ class FileService:
                     act_str = str(d.get("action") or "")
                     err_str = str(d.get("error") or "")
                     err_low = err_str.lower()
+                    resp_str = str(d.get("response_text") or "")
+                    refusal_detected = bool(d.get("refusal_detected", False))
+                    if (
+                        not refusal_detected
+                        and not in_prog
+                        and str(d.get("provider") or "").strip().lower() == "openai_compat"
+                        and act_str in ("invalid_json", "retry_invalid_json", "")
+                        and resp_str.strip()
+                    ):
+                        from ..llm.openai_compat import _is_canned_refusal
+                        if _is_canned_refusal(resp_str):
+                            refusal_detected = True
+                            if act_str == "retry_invalid_json":
+                                act_str = "retry_refusal"
+                            elif act_str in ("invalid_json", ""):
+                                act_str = "refusal"
                     rate_limit_kind = str(d.get("rate_limit_kind") or "")
                     if not rate_limit_kind:
                         if act_str == "mark_exhausted_rpd" and _is_regional_rpm_429(err_low) and _is_zero_quota_limit_token(err_low):
@@ -1180,6 +1216,27 @@ class FileService:
                             or "resource_exhausted" in err_low
                         ):
                             rate_limit_kind = "rpm"
+                    effort_str = str(d.get("reasoning_effort") or "").strip().lower()
+                    reasoning_str = str(d.get("reasoning_text") or "")
+                    missing_reasoning = bool(d.get("missing_reasoning", False))
+                    missing_reasoning_warning = str(d.get("missing_reasoning_warning") or "")
+                    # Suy luận ngược cho các file log Proxy Web cũ đã ghi trước khi có cờ missing_reasoning
+                    if (
+                        not missing_reasoning
+                        and str(d.get("provider") or "").strip().lower() == "openai_compat"
+                        and str(d.get("status") or "").strip().lower() == "completed"
+                        and not in_prog
+                        and effort_str in ("medium", "high")
+                        and not reasoning_str.strip()
+                    ):
+                        missing_reasoning = True
+                        if not missing_reasoning_warning:
+                            m_lbl = str(d.get("model") or "model")
+                            missing_reasoning_warning = (
+                                f"Proxy trả về 0 ký tự suy luận (reasoning_text trống) cho '{m_lbl}' "
+                                f"dù đang yêu cầu reasoning_effort='{effort_str}' — nhiều khả năng "
+                                "Google Web đã bỏ qua pha Thinking hoặc hạ ngầm sang chế độ Fast."
+                            )
                     items.append({
                         "filename": lp.name,
                         "started_at": d.get("started_at", ""),
@@ -1188,19 +1245,33 @@ class FileService:
                         "attempt": attempt_num,
                         "net_try": net_try,
                         "model": d.get("model", ""),
+                        "requested_model": d.get("requested_model", ""),
+                        "model_downgraded": bool(d.get("model_downgraded", False)),
+                        "downgrade_warning": d.get("downgrade_warning", ""),
+                        "reasoning_effort": effort_str,
+                        "missing_reasoning": missing_reasoning,
+                        "missing_reasoning_warning": missing_reasoning_warning,
+                        "model_override": str(d.get("model_override") or ""),
                         "key_label": d.get("key_label", ""),
                         "in_progress": in_prog,
                         "status": d.get("status", ""),
                         "action": act_str,
+                        "refusal_detected": refusal_detected,
                         "rate_limit_kind": rate_limit_kind,
                         "strikes_429": d.get("strikes_429"),
                         "phase": d.get("phase", ""),
                         "background": bool(d.get("background", False)),
+                        "stream": bool(d.get("stream", False)),
+                        "stream_phase": str(d.get("stream_phase") or ""),
+                        "stream_text_chars": int(d.get("stream_text_chars") or 0),
+                        "stream_thought_chars": int(d.get("stream_thought_chars") or 0),
+                        "stream_reconnects": int(d.get("stream_reconnects") or 0),
                         "wait_s": d.get("wait_s", 0),
                         "wait_reason": d.get("wait_reason", ""),
                         "duration_s": dur,
                         "usage": d.get("usage") or {},
                         "error": err_str,
+                        "reasoning_text": reasoning_str,
                         "response_text": d.get("response_text", ""),
                         "prompt": d.get("prompt", ""),
                     })

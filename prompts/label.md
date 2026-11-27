@@ -45,3 +45,8 @@ Hãy đọc kỹ (các) văn bản gốc ở trên và xác định phong cách 
 {% if learned_label_memory %}
 {{ learned_label_memory }}
 {% endif %}
+{% if user_note %}
+
+## GHI CHÚ CỦA NGƯỜI DUYỆT (ưu tiên tuân thủ các yêu cầu liên quan đến gán nhãn phong cách)
+{{ user_note }}
+{% endif %}

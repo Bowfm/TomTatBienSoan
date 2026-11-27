@@ -17,7 +17,8 @@ import {
   syncPoolScalingUI,
   syncRunningProgressBar,
 } from "./sidebar.js";
-import { isStemBusy, store } from "./state.js";
+import { renderProxyLiveAccounts } from "./provider.js";
+import { formatPauseVi, isStemBusy, store } from "./state.js";
 import { $, api, showToast } from "./utils.js";
 
 let BATCH_POLL_TIMER = null; // dự phòng polling khi trình duyệt/kết nối không hỗ trợ SSE
@@ -28,6 +29,7 @@ let LAST_BATCH_ERR = -1;
 let LAST_CURRENT_UPDATED = "";
 let LAST_RUNNING_KEY = "";
 let LAST_QUEUED_KEY = "";
+let LAST_OUTAGE_TICK_KEY = "";
 let WAS_BATCH_ACTIVE = false;
 
 export async function uploadFiles(fileList, overwrite = false) {
@@ -209,7 +211,7 @@ export async function handleBatchStatus(st) {
   if (!st) return;
 
   if (st.pool_scaling) {
-    syncPoolScalingUI(st.pool_scaling);
+    syncPoolScalingUI(st.pool_scaling, { preserveAllowedWorkers: Boolean(st.allowed_workers) });
   }
   if (st.allowed_workers) {
     store.ALLOWED_WORKERS = Number(st.allowed_workers);
@@ -218,7 +220,9 @@ export async function handleBatchStatus(st) {
     renderRpdStatus(st.rpd_status);
   }
 
+  const prevRunning = new Set(store.RUNNING_STEMS);
   const prevQueued = new Set(store.QUEUED_STEMS);
+  const prevOutageQueued = new Set(store.QUEUED_OUTAGE_STEMS);
   const wasCurrentRunning = Boolean(store.CURRENT_STEM && store.RUNNING_STEMS.has(store.CURRENT_STEM));
   const wasCurrentBusy = Boolean(store.CURRENT_STEM && isStemBusy(store.CURRENT_STEM));
 
@@ -228,17 +232,29 @@ export async function handleBatchStatus(st) {
   const srvQueued = Array.isArray(st.queued_rerun_stems) ? st.queued_rerun_stems : [];
   const srvQueuedSteps = st.queued_rerun_steps || {};
   const srvQueuedPos = st.queued_rerun_positions || {};
+  const srvQueuedOutage = new Set(Array.isArray(st.queued_rerun_outage_stems) ? st.queued_rerun_outage_stems : []);
+  const srvQueuedOutageS = st.queued_rerun_outage_s || {};
   store.QUEUED_STEMS = new Set(
     [...srvQueued, ...store.LOCAL_QUEUED_STEMS].filter((s) => !store.RUNNING_STEMS.has(s))
   );
   const nextQueuedSteps = {};
   const nextQueuedPos = {};
+  const nextQueuedOutage = new Set();
+  const nextQueuedOutageS = {};
   for (const s of store.QUEUED_STEMS) {
     nextQueuedSteps[s] = srvQueuedSteps[s] || store.QUEUED_STEPS[s] || "";
     if (srvQueuedPos[s]) nextQueuedPos[s] = Number(srvQueuedPos[s]);
+    if (srvQueuedOutage.has(s)) {
+      nextQueuedOutage.add(s);
+      nextQueuedOutageS[s] = Number(srvQueuedOutageS[s] || 0);
+    }
   }
   store.QUEUED_STEPS = nextQueuedSteps;
   store.QUEUED_POSITIONS = nextQueuedPos;
+  store.QUEUED_OUTAGE_STEMS = nextQueuedOutage;
+  store.QUEUED_OUTAGE_S = nextQueuedOutageS;
+  store.OUTAGE_PAUSE_REMAINING_S = Number(st.outage_pause_remaining_s || 0);
+  store.OUTAGE_PAUSE_REASON = st.outage_pause_reason || "";
 
   const srvStopping = new Set(st.stopping_stems || []);
   for (const s of Array.from(store.STOPPING_STEMS)) {
@@ -252,19 +268,44 @@ export async function handleBatchStatus(st) {
     nextSteps[s] = serverSteps[s] || store.RUNNING_STEPS[s] || "";
   }
   store.RUNNING_STEPS = nextSteps;
+  const serverEndpoints = st.running_endpoints || {};
+  const nextEndpoints = {};
+  for (const s of store.RUNNING_STEMS) {
+    if (serverEndpoints[s]) nextEndpoints[s] = serverEndpoints[s];
+  }
+  store.RUNNING_ENDPOINTS = nextEndpoints;
+  if (Array.isArray(st.proxy_endpoints)) {
+    store.PROXY_ENDPOINTS = st.proxy_endpoints;
+    renderProxyLiveAccounts(store.PROXY_ENDPOINTS);
+  }
   store.BATCH_ACTIVE = Boolean(st.active);
   store.BATCH_STOPPED = Boolean(st.active && st.stopped);
 
-  // Thông báo khi một file đang chờ lượt bắt đầu được đẩy vào luồng chạy
+  // Thông báo khi một file đang chạy gặp bão 503 tự lùi vào hàng chờ, hoặc khi hết hạ nhiệt bắt đầu thăm dò lại
   for (const [rStem, pend] of store.PENDING_RERUN_JOBS.entries()) {
-    if (
-      pend &&
+    if (!pend) continue;
+    if (prevRunning.has(rStem) && store.QUEUED_OUTAGE_STEMS.has(rStem)) {
+      pend.notifiedStart = false;
+      if (!pend.notifiedOutage) {
+        pend.notifiedOutage = true;
+        const remS = Number(store.QUEUED_OUTAGE_S[rStem] || store.OUTAGE_PAUSE_REMAINING_S || 0);
+        showToast(
+          `⏸ Gặp bão 503 Google — '${pend.labelVi}' cho ${rStem}.docx đã tự vào hàng chờ${remS > 0 ? ` (còn ${formatPauseVi(remS)})` : ""} và sẽ tự thăm dò lại khi hết hạ nhiệt!`,
+          "warn"
+        );
+      }
+    } else if (
       !pend.notifiedStart &&
       prevQueued.has(rStem) &&
       store.RUNNING_STEMS.has(rStem)
     ) {
       pend.notifiedStart = true;
-      showToast(`▶ Đến lượt: Đang chạy '${pend.labelVi}' cho ${rStem}.docx...`);
+      pend.notifiedOutage = false;
+      if (prevOutageQueued.has(rStem)) {
+        showToast(`▶ Hết hạ nhiệt bão 503: Đang tự thăm dò lại '${pend.labelVi}' cho ${rStem}.docx...`);
+      } else {
+        showToast(`▶ Đến lượt: Đang chạy '${pend.labelVi}' cho ${rStem}.docx...`);
+      }
     }
   }
 
@@ -283,11 +324,15 @@ export async function handleBatchStatus(st) {
   }
 
   const runningKey = Array.from(store.RUNNING_STEMS)
-    .map((s) => `${s}:${store.RUNNING_STEPS[s] || ""}`)
+    .map((s) => `${s}:${store.RUNNING_STEPS[s] || ""}:${store.RUNNING_ENDPOINTS[s] || ""}`)
     .sort()
     .join("|");
   const queuedKey = Array.from(store.QUEUED_STEMS)
-    .map((s) => `${s}:${store.QUEUED_POSITIONS[s] || ""}:${store.QUEUED_STEPS[s] || ""}`)
+    .map((s) => `${s}:${store.QUEUED_POSITIONS[s] || ""}:${store.QUEUED_STEPS[s] || ""}:${store.QUEUED_OUTAGE_STEMS.has(s) ? "1" : "0"}`)
+    .sort()
+    .join("|");
+  const outageTickKey = Array.from(store.QUEUED_OUTAGE_STEMS)
+    .map((s) => `${s}:${store.QUEUED_OUTAGE_S[s] || 0}`)
     .sort()
     .join("|");
 
@@ -299,29 +344,54 @@ export async function handleBatchStatus(st) {
       .map((s) => {
         const sc = activeSteps[s];
         const sv = STEP_NAMES_VI[sc] || sc || "";
-        return sv ? `${s}.docx (${sv})` : `${s}.docx`;
+        const epTag = (st.running_endpoints || store.RUNNING_ENDPOINTS || {})[s] || "";
+        const meta = [sv, epTag].filter(Boolean).join(" · ");
+        return meta ? `${s}.docx (${meta})` : `${s}.docx`;
       })
       .join(", ");
     const queuedList = (st.queued_reruns || [])
       .map((q) => {
         const sv = STEP_NAMES_VI[q.step] || q.step || "";
-        return sv ? `${q.stem}.docx (${sv})` : `${q.stem}.docx`;
+        const oRem = q.outage_waiting && Number(q.outage_remaining_s || 0) > 0
+          ? `chờ 503 ${formatPauseVi(q.outage_remaining_s)}`
+          : q.outage_waiting
+            ? "chờ thăm dò 503"
+            : "";
+        const meta = [sv, oRem].filter(Boolean).join(", ");
+        return meta ? `${q.stem}.docx (${meta})` : `${q.stem}.docx`;
       })
       .join(", ");
     const maxW = Number(st.allowed_workers || store.ALLOWED_WORKERS || 0);
     const slotText = maxW > 0 ? `${store.RUNNING_STEMS.size}/${maxW}` : `${store.RUNNING_STEMS.size}`;
     const queuedSuffix = queuedList ? ` · Chờ lượt: ${queuedList}` : "";
+    const outagePauseS = Number(st.outage_pause_remaining_s || 0);
+    const retryPauseS = Number(st.retry_pause_remaining_s || 0);
     const retryRound = Number(st.retry_round || 0);
+    const retryUntilDraft = Boolean(st.retry_until_draft);
     const pendingRetryCnt = Number(st.pending_retry_count || 0);
+    const retryingCnt = Array.isArray(st.retrying_stems) ? st.retrying_stems.length : 0;
+    const retryModeTag = retryUntilDraft ? " (đến khi đủ nháp)" : "";
     const retrySuffix =
       retryRound > 0
-        ? ` · Tự chạy bù lỗi vòng ${retryRound}`
+        ? ` · Tự chạy bù lỗi vòng ${retryRound}${retryModeTag}`
         : pendingRetryCnt > 0
-          ? ` · Sẽ tự chạy bù ${pendingRetryCnt} file lỗi`
+          ? ` · Sẽ tự chạy bù ${pendingRetryCnt} file lỗi${retryModeTag}`
           : "";
-    setBatchProgress(
-      `⏳ Đang chạy song song ${slotText} luồng (${st.done_count + st.err_count}/${st.total} xong)${retrySuffix} — Đang xử lý: ${activeList || "..."}${queuedSuffix}`
-    );
+    if (outagePauseS > 0 && activeAll.length === 0) {
+      setBatchProgress(
+        `⏸ Tạm nghỉ bão 503 Google (còn ${formatPauseVi(outagePauseS)}) để bảo toàn RPD (${st.done_count + st.err_count}/${st.total} xong) — sẽ tự thăm dò lại khi hết hạ nhiệt...${queuedSuffix}`
+      );
+    } else if (retryPauseS > 0 && activeAll.length === 0) {
+      const waitCnt = Math.max(pendingRetryCnt, retryingCnt);
+      setBatchProgress(
+        `🔁 Nghỉ ${formatPauseVi(retryPauseS)} trước vòng tự chạy lại #${Math.max(1, retryRound)} (${st.done_count}/${st.total} đã có nháp · còn ${waitCnt} file lỗi chờ chạy lại${retryModeTag})...${queuedSuffix}`
+      );
+    } else {
+      const outageSuffix = outagePauseS > 0 ? ` · ⏸ Nghỉ bão 503: còn ${formatPauseVi(outagePauseS)}` : "";
+      setBatchProgress(
+        `⏳ Đang chạy song song ${slotText} luồng (${st.done_count + st.err_count}/${st.total} xong)${retrySuffix}${outageSuffix} — Đang xử lý: ${activeList || "..."}${queuedSuffix}`
+      );
+    }
     syncRerunButtonsState();
 
     const curUpdated = store.CURRENT_STEM ? ((st.running_updated || {})[store.CURRENT_STEM] || "") : "";
@@ -343,6 +413,7 @@ export async function handleBatchStatus(st) {
       LAST_BATCH_ERR = st.err_count;
       LAST_RUNNING_KEY = runningKey;
       LAST_QUEUED_KEY = queuedKey;
+      LAST_OUTAGE_TICK_KEY = outageTickKey;
       await loadFileList(true);
       if (store.CURRENT_STEM && (currentStepUpdated || currentFinishedJustNow || currentRerunFinished)) {
         await selectFile(store.CURRENT_STEM, {
@@ -351,9 +422,10 @@ export async function handleBatchStatus(st) {
           skipSidebarRender: true,
         });
       }
-    } else if (runningKey !== LAST_RUNNING_KEY || queuedKey !== LAST_QUEUED_KEY) {
+    } else if (runningKey !== LAST_RUNNING_KEY || queuedKey !== LAST_QUEUED_KEY || outageTickKey !== LAST_OUTAGE_TICK_KEY) {
       LAST_RUNNING_KEY = runningKey;
       LAST_QUEUED_KEY = queuedKey;
+      LAST_OUTAGE_TICK_KEY = outageTickKey;
       renderFileList();
     }
     for (const item of completedReruns) {
@@ -402,7 +474,11 @@ export async function handleBatchStatus(st) {
   ) {
     LAST_RUNNING_KEY = runningKey;
     LAST_QUEUED_KEY = queuedKey;
+    LAST_OUTAGE_TICK_KEY = outageTickKey;
     await loadFileList(true);
+  } else if (outageTickKey !== LAST_OUTAGE_TICK_KEY) {
+    LAST_OUTAGE_TICK_KEY = outageTickKey;
+    renderFileList();
   }
   if (
     store.CURRENT_STEM &&
@@ -471,6 +547,7 @@ export function startBatchPolling() {
   LAST_CURRENT_UPDATED = "";
   LAST_RUNNING_KEY = "";
   LAST_QUEUED_KEY = "";
+  LAST_OUTAGE_TICK_KEY = "";
 
   if (typeof EventSource === "undefined") {
     startBatchPollingFallback();

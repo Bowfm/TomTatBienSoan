@@ -56,6 +56,33 @@ EXTRACT_SCHEMA = {
                         "items": {"type": "integer"},
                         "description": "Danh sách id đơn vị được chọn theo thứ tự tăng dần.",
                     },
+                    "excerpts": {
+                        "type": "array",
+                        "description": (
+                            "Tùy chọn: chỉ liệt kê các id trong `ids` mà bạn chỉ muốn lấy MỘT PHẦN "
+                            "ý chính (bỏ các vế phụ/dẫn dắt/ví dụ không phải ý chính trong câu). "
+                            "Mọi id chọn nguyên cả câu KHÔNG cần đưa vào `excerpts`."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {
+                                    "type": "integer",
+                                    "description": "id đơn vị cần trích lọc phần ý chính (thuộc `ids`).",
+                                },
+                                "spans": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": (
+                                        "Một hoặc nhiều đoạn NGUYÊN VĂN 100% (chép chính xác từng ký tự, "
+                                        "không thêm/sửa chữ, không cắt giữa từ) nằm trong đơn vị `id` "
+                                        "theo đúng thứ tự gốc."
+                                    ),
+                                },
+                            },
+                            "required": ["id", "spans"],
+                        },
+                    },
                 },
                 "required": ["doc", "ids"],
             },
@@ -66,6 +93,15 @@ EXTRACT_SCHEMA = {
         },
     },
     "required": ["selections", "note"],
+}
+
+LABEL_EXTRACT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **LABEL_SCHEMA["properties"],
+        **EXTRACT_SCHEMA["properties"],
+    },
+    "required": [*LABEL_SCHEMA["required"], *EXTRACT_SCHEMA["required"]],
 }
 
 ABSTRACT_SCHEMA = {
@@ -80,7 +116,11 @@ ABSTRACT_SCHEMA = {
         },
         "note": {
             "type": "string",
-            "description": "Ghi chú ngắn về cách biên soạn hoặc cách đã sửa lỗi.",
+            "description": (
+                "Ghi chú ngắn về cách biên soạn hoặc cách đã sửa lỗi "
+                "(nếu văn bản gốc có nội dung phản động/xuyên tạc/chống phá chế độ, ghi rõ đã dẫn ngôi thứ ba "
+                "mang sắc thái phê phán, đặt ngoặc kép cụm từ quy chụp và tự rà soát từng câu độc lập)."
+            ),
         },
     },
     "required": ["abstract", "note"],
@@ -94,10 +134,11 @@ JUDGE_SCHEMA = {
             "items": {"type": "string"},
             "description": (
                 "Phải phân tích và liệt kê TRƯỚC mọi vấn đề cụ thể phát hiện được "
-                "(bịa ý/suy diễn, sai hoặc làm tròn số liệu, đổi dấu phẩy thập phân, "
-                "đổi lập trường, lẫn phát ngôn với sự kiện, bỏ sót ý chính/query, "
-                "lỗi mạch văn hoặc sai quy tắc phong cách). Mỗi mục ghi rõ `[Tiêu chí] chỗ sai -> cách sửa ngắn gọn`; "
-                "trả về [] nếu hoàn hảo."
+                "(bịa ý/suy diễn hoặc tự bịa luận điểm phản bác ngoài nguồn, sai hoặc làm tròn số liệu, "
+                "đổi dấu phẩy thập phân, đổi lập trường — gồm trung lập hóa quá mức, 'tuột' chủ ngữ dẫn "
+                "hoặc thiếu ngoặc kép cụm từ quy chụp với nội dung phản động/xuyên tạc, lẫn phát ngôn với sự kiện, "
+                "bỏ sót ý chính/query, lỗi mạch văn hoặc sai quy tắc phong cách). "
+                "Mỗi mục ghi rõ `[Tiêu chí] chỗ sai -> cách sửa ngắn gọn`; trả về [] nếu hoàn hảo."
             ),
         },
         "summary": {
