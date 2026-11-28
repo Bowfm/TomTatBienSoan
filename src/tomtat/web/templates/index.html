@@ -22,7 +22,7 @@
       <button id="btn-self-update" class="btn" title="Tải bản cập nhật code & prompt mới nhất từ GitHub">🔄 Cập
         nhật</button>
       <button id="btn-memory-modal" class="btn"
-        title="Xem kho bài tự học, đúc kết sổ tay quy tắc (Flash-Lite, 0 RPD model chính) và thống kê tự học file nghi hủy">🧠
+        title="{% if llm_provider == 'openai_compat' %}Xem kho bài tự học, đúc kết sổ tay quy tắc (Proxy Web) và thống kê tự học file nghi hủy{% else %}Xem kho bài tự học, đúc kết sổ tay quy tắc (Flash-Lite, 0 RPD model chính) và thống kê tự học file nghi hủy{% endif %}">🧠
         Bộ nhớ học</button>
       <button id="btn-logs" class="btn">📋 Xem log AI</button>
       <button id="btn-preview" class="btn">Xem trước bảng cuối</button>

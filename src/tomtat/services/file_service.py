@@ -867,7 +867,7 @@ class FileService:
         return {"ok": True, "summary": summary}
 
     def distill_rules_with_ai(self, client) -> dict:
-        """Chạy bước `distill_rules` (khóa cứng trên Flash-Lite) để đúc kết Sổ tay quy tắc."""
+        """Chạy bước `distill_rules` (AI Studio: khóa cứng Flash-Lite; Proxy Web: theo `openai_compat`) để đúc kết Sổ tay quy tắc."""
         mem = load_memory(self.cfg.work_dir)
         corrs = list(mem.get("label_corrections") or [])[:40]
         hist = list(mem.get("approved_history") or [])

@@ -1745,3 +1745,215 @@ def test_bug_084_frontend_approve_parallel_switch_and_no_redundant_current_reloa
         timeout=15,
     )
     assert res.returncode == 0, f"Node test failed:\n{res.stderr}\n{res.stdout}"
+
+
+def test_bug_113_memory_distill_provider_aware_api_and_ui(tmp_path):
+    """BUG-113:
+    - Ở chế độ Proxy Web (`llm.provider: openai_compat`), `/api/memory` phải trả đầy đủ
+      `llm_provider`, `distill_primary_model`, `distill_model_chain` (tôn trọng cả
+      `fallback_models_by_step.distill_rules: []`) và `distill_reasoning_effort` khớp
+      `OpenAICompatClient._reasoning_effort_for_step`.
+    - Ở chế độ Google AI Studio (`gemini`), `/api/memory` giữ nguyên khóa cứng Flash-Lite
+      (`gemini-3.5-flash-lite` -> `gemini-3.1-flash-lite`) theo bất biến `BUG-063`.
+    - Giao diện (`modals/memory.js::buildDistillUiMeta`, `index.html`, `provider.js::syncProviderBarUI`)
+      hiển thị đúng model Proxy (vd `gemini-deeper-analysis`, Thinking `medium`) thay vì nhãn
+      tĩnh `(Flash-Lite)` / `0 RPD lên model chính (Hydrogen / 3.8 / 3.6)`.
+    """
+    import shutil
+    import subprocess
+    import textwrap
+    import yaml
+
+    from tomtat.llm import OpenAICompatClient
+    from tomtat.web import create_app
+
+    # 1. Thiết lập workspace tạm có config.yaml + config.local.yaml dùng Proxy Web + gemini-deeper-analysis
+    base_cfg_txt = (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8")
+    (tmp_path / "config.yaml").write_text(base_cfg_txt, encoding="utf-8")
+    for sub in ("input", "output", "work"):
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    local_override = {
+        "paths": {
+            "input": str(tmp_path / "input"),
+            "output": str(tmp_path / "output"),
+            "work": str(tmp_path / "work"),
+            "prompts": str(PROJECT_ROOT / "prompts"),
+            "report": str(tmp_path / "output" / "baocao.xlsx"),
+        },
+        "llm": {"provider": "openai_compat"},
+        "openai_compat": {
+            "base_url": "http://127.0.0.1:4981/openai/v1",
+            "model": "gemini-deeper-analysis",
+            "fallback_models": ["gemini-everyday-help"],
+            "model_by_step": {
+                "judge": "gemini-auto",
+                "distill_rules": "gemini-deeper-analysis",
+            },
+            "reasoning_effort": {
+                "distill_rules": "low",
+            },
+            "reasoning_effort_by_model": {
+                "gemini-deeper-analysis": {
+                    "distill_rules": "medium",
+                },
+                "gemini-everyday-help": {
+                    "distill_rules": "high",
+                },
+            },
+        },
+    }
+    (tmp_path / "config.local.yaml").write_text(
+        yaml.safe_dump(local_override, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(root=tmp_path, include_local=True)
+    oc_client = OpenAICompatClient(cfg)
+    assert oc_client.models_chain_for_step("distill_rules") == [
+        "gemini-deeper-analysis",
+        "gemini-everyday-help",
+    ]
+    assert oc_client._reasoning_effort_for_step("distill_rules", "gemini-deeper-analysis") == "medium"
+    assert oc_client._reasoning_effort_for_step("distill_rules", "gemini-everyday-help") == "high"
+
+    app = create_app(cfg, mock=True)
+    tc = app.test_client()
+
+    r_mem = tc.get("/api/memory")
+    assert r_mem.status_code == 200
+    mem_json = r_mem.get_json()
+    assert mem_json["llm_provider"] == "openai_compat"
+    assert mem_json["distill_primary_model"] == "gemini-deeper-analysis"
+    assert mem_json["distill_model_chain"] == ["gemini-deeper-analysis", "gemini-everyday-help"]
+    assert mem_json["distill_reasoning_effort"] == "medium"
+
+    r_home = tc.get("/")
+    assert r_home.status_code == 200
+    home_html = r_home.get_data(as_text=True)
+    assert 'id="btn-memory-modal"' in home_html
+    assert "đúc kết sổ tay quy tắc (Proxy Web)" in home_html
+    assert "đúc kết sổ tay quy tắc (Flash-Lite" not in home_html
+
+    # 2. Kiểm tra fallback_models_by_step.distill_rules = [] không bị ghi đè bởi fallback_models chung
+    local_override["openai_compat"]["fallback_models_by_step"] = {"distill_rules": []}
+    (tmp_path / "config.local.yaml").write_text(
+        yaml.safe_dump(local_override, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    r_mem_no_fb = tc.get("/api/memory")
+    assert r_mem_no_fb.status_code == 200
+    no_fb_json = r_mem_no_fb.get_json()
+    assert no_fb_json["distill_model_chain"] == ["gemini-deeper-analysis"]
+
+    # 3. Chuyển về Google AI Studio (`gemini`) -> vẫn giữ khóa cứng Flash-Lite (BUG-063)
+    local_override["llm"]["provider"] = "gemini"
+    (tmp_path / "config.local.yaml").write_text(
+        yaml.safe_dump(local_override, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    r_mem_gem = tc.get("/api/memory")
+    assert r_mem_gem.status_code == 200
+    gem_json = r_mem_gem.get_json()
+    assert gem_json["llm_provider"] == "gemini"
+    assert gem_json["distill_primary_model"] == "gemini-3.5-flash-lite"
+    assert gem_json["distill_model_chain"] == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    assert gem_json["distill_reasoning_effort"] == ""
+
+    r_home_gem = tc.get("/")
+    assert r_home_gem.status_code == 200
+    assert "đúc kết sổ tay quy tắc (Flash-Lite, 0 RPD model chính)" in r_home_gem.get_data(as_text=True)
+
+    # 4. Kiểm thử runtime Node ESM trên `buildDistillUiMeta` & `syncProviderBarUI`
+    node_exe = shutil.which("node")
+    if not node_exe:
+        return
+
+    modules_dir = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules").as_uri()
+    script = textwrap.dedent(f"""
+    import assert from "node:assert/strict";
+
+    const mkEl = () => ({{
+      textContent: "",
+      title: "",
+      innerHTML: "",
+      classList: {{
+        _set: new Set(),
+        add(c) {{ this._set.add(c); }},
+        remove(c) {{ this._set.delete(c); }},
+        toggle(c, on) {{ if (on === undefined) {{ if (this._set.has(c)) this._set.delete(c); else this._set.add(c); }} else if (on) this._set.add(c); else this._set.delete(c); }},
+        contains(c) {{ return this._set.has(c); }},
+      }},
+      dataset: {{}},
+      addEventListener() {{}},
+    }});
+    const els = new Map([
+      ["btn-provider-gemini", mkEl()],
+      ["btn-provider-proxy", mkEl()],
+      ["rpd-gemini-section", mkEl()],
+      ["rpd-proxy-section", mkEl()],
+      ["btn-memory-modal", mkEl()],
+      ["proxy-status-pill", mkEl()],
+      ["proxy-health-pill", mkEl()],
+      ["proxy-live-accounts", mkEl()],
+    ]);
+    globalThis.document = {{
+      getElementById: (id) => els.get(id) || null,
+      querySelectorAll: () => [],
+      createElement: () => mkEl(),
+    }};
+    globalThis.window = {{}};
+
+    const {{ buildDistillUiMeta }} = await import("{modules_dir}/modals.js");
+    const {{ syncProviderBarUI }} = await import("{modules_dir}/provider.js");
+
+    const proxyUi = buildDistillUiMeta({{
+      llm_provider: "openai_compat",
+      distill_primary_model: "gemini-deeper-analysis",
+      distill_model_chain: ["gemini-deeper-analysis", "gemini-everyday-help"],
+      distill_reasoning_effort: "medium",
+    }});
+    assert.equal(proxyUi.isProxy, true);
+    assert.equal(proxyUi.buttonLabel, "✨ Đúc kết quy tắc mới (gemini-deeper-analysis)");
+    assert.ok(!proxyUi.buttonLabel.includes("Flash-Lite"));
+    assert.ok(proxyUi.buttonTitle.includes("Proxy Web"));
+    assert.ok(!proxyUi.buttonTitle.includes("Flash-Lite"));
+    assert.ok(proxyUi.noteLeadHtml.includes("Proxy Web"));
+    assert.ok(proxyUi.noteLeadHtml.includes("gemini-deeper-analysis → gemini-everyday-help"));
+    assert.ok(proxyUi.noteLeadHtml.includes("Thinking: <strong>medium</strong>"));
+    assert.ok(!proxyUi.noteLeadHtml.includes("0 RPD"));
+    assert.ok(!proxyUi.noteLeadHtml.includes("Hydrogen"));
+    assert.ok(!proxyUi.noteLeadHtml.includes("khóa cứng"));
+    assert.ok(proxyUi.runningTitle.includes("gemini-deeper-analysis"));
+    assert.ok(!proxyUi.runningTitle.includes("Flash-Lite"));
+    assert.equal(proxyUi.doneFallbackModel, "gemini-deeper-analysis");
+
+    const gemUi = buildDistillUiMeta({{
+      llm_provider: "gemini",
+      distill_primary_model: "gemini-3.5-flash-lite",
+      distill_model_chain: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+      distill_reasoning_effort: "",
+    }});
+    assert.equal(gemUi.isProxy, false);
+    assert.equal(gemUi.buttonLabel, "✨ Đúc kết quy tắc mới (Flash-Lite)");
+    assert.ok(gemUi.noteLeadHtml.includes("Model đúc kết khóa cứng"));
+    assert.ok(gemUi.noteLeadHtml.includes("0 RPD"));
+    assert.ok(gemUi.noteLeadHtml.includes("Hydrogen / 3.8 / 3.6"));
+    assert.equal(gemUi.doneFallbackModel, "Flash-Lite");
+
+    syncProviderBarUI("openai_compat", {{ primary_model: "gemini-deeper-analysis", base_url: "http://127.0.0.1:4981/openai/v1" }}, null);
+    assert.ok(els.get("btn-memory-modal").title.includes("Proxy Web"));
+    assert.ok(!els.get("btn-memory-modal").title.includes("Flash-Lite"));
+
+    syncProviderBarUI("gemini", null, null);
+    assert.ok(els.get("btn-memory-modal").title.includes("Flash-Lite"));
+    """)
+
+    proc = subprocess.run(
+        [node_exe, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"Node test failed:\n{proc.stderr}\n{proc.stdout}"

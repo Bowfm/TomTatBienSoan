@@ -11,4 +11,4 @@ export { closePreviewModal, openPreviewModal } from "./modals/preview.js";
 export { initUpdateChecker } from "./modals/update.js";
 export { openVersionsModal } from "./modals/versions.js";
 export { openRpdModal } from "./modals/rpd.js";
-export { openMemoryModal } from "./modals/memory.js";
+export { buildDistillUiMeta, openMemoryModal } from "./modals/memory.js";

@@ -333,6 +333,13 @@ export function syncProviderBarUI(provider, provInfo = null, probe = null) {
   if (secGem) secGem.classList.toggle("hidden", isProxy);
   if (secProxy) secProxy.classList.toggle("hidden", !isProxy);
 
+  const memBtn = $("btn-memory-modal");
+  if (memBtn) {
+    memBtn.title = isProxy
+      ? "Xem kho bài tự học, đúc kết sổ tay quy tắc (Proxy Web) và thống kê tự học file nghi hủy"
+      : "Xem kho bài tự học, đúc kết sổ tay quy tắc (Flash-Lite, 0 RPD model chính) và thống kê tự học file nghi hủy";
+  }
+
   if (isProxy) {
     const info = provInfo || store.PROVIDER_INFO || {};
     const urls = Array.isArray(info.base_urls) && info.base_urls.length > 0

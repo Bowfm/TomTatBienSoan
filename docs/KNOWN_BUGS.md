@@ -118,6 +118,7 @@
 | BUG-110 | 2026-11-28 | `src/tomtat/{config.py,llm/{base.py,openai_compat/{locks,pool,client,probe}.py},pipeline/orchestrator.py,services/{provider,batch,rerun}_service.py,web/{routes/{system,files}.py,static/}}` | Tính năng khóa tạm tài khoản Proxy Web (vô thời hạn hoặc hẹn giờ tự mở theo mốc reset Google Web) lưu bền vững tại `work/proxy_locked_accounts.json`, cho khóa/mở trực tiếp giữa batch kèm khóa mềm (soft-drain), tự co/giãn số luồng, tạm nghỉ đếm ngược khi khóa hết có hẹn giờ, và bỏ qua probe tài khoản đang khóa | `tests/regressions/test_llm_openai_compat.py::test_bug_110_*` |
 | BUG-111 | 2026-11-28 | `src/tomtat/{checks/{core,extract_checks,__init__}.py,models.py,state.py,services/{file,rerun}_service.py,web/{routes/review.py,templates/index.html,static/{styles/editor.css,modules/{state.js,editor.js,editor/{context,core,checks,excerpt,versions,rerun}.js}}}}` | Tick/bỏ tick 1 câu (hoặc tick xong bỏ tick ngay) làm bung trọn câu tất cả các câu vốn trích 1 phần (`excerpts`) khiến số từ tăng vọt (`S88719`: `376 → 471`, `+95 từ`), mất `excerpts` khi lưu version/rollback, và lỗi giả `not_verbatim` cho mẩu đánh số cuối câu (`"4."`); bổ sung suy diễn `excerpts` từ text đang có, giữ nhớ khi bỏ/tick lại, tô vàng đúng vùng chọn + nút `Cả câu` / hộp thoại `Chọn 1 phần` | `tests/regressions/test_pipeline_checks.py::test_bug_111_infer_excerpts_and_short_numbered_marker_boundary_check`, `tests/regressions/test_services_web.py::test_bug_111_toggle_unit_preserves_excerpts_memory_versions_and_partial_ui` |
 | BUG-112 | 2026-11-29 | `src/tomtat/checks/extract_checks.py` | Báo lỗi đỏ giả `not_verbatim` và mất `matched_units`/`matched_excerpts` (`S89621.docx` câu `[28]`–`[29]`: `Ford…chỉ công nhận...`) khi từ bắt đầu/kết thúc trích đoạn 1 phần nằm sát dấu câu không khoảng trắng (`…`, `.`, `:`, `-`, `(`, `/`) do `all_tok_index` chỉ tách theo khoảng trắng (`u_text.split()`); chuyển sang lập/tra chỉ mục bằng `_index_subtokens` (tách mọi chuỗi `isalnum()` liên tiếp đồng bộ 100% với `_is_word_boundary_match`) và hỗ trợ mẩu đánh số dính liền ở đầu/cuối đơn vị | `tests/regressions/test_pipeline_checks.py::test_bug_112_punctuation_glued_excerpt_indexing_and_strict_word_boundary` |
+| BUG-113 | 2026-11-29 | `src/tomtat/web/{routes/system.py,templates/index.html,static/modules/{modals/memory.js,modals.js,provider.js}}`, `src/tomtat/services/file_service.py` | Hộp thoại Bộ nhớ tự học & Sổ tay quy tắc hiển thị sai nhãn tĩnh `(Flash-Lite)` và `🔒 Model đúc kết khóa cứng ... · 0 RPD lên model chính (Hydrogen / 3.8 / 3.6)` khi đang chạy chế độ Proxy Web (`openai_compat`), đồng thời `/api/memory` thiếu `llm_provider`/`distill_reasoning_effort` và bỏ qua danh sách rỗng tường minh ở `fallback_models_by_step.distill_rules` | `tests/regressions/test_memory_suspicious.py::test_bug_113_memory_distill_provider_aware_api_and_ui` |
 
 ---
 
@@ -1797,6 +1798,21 @@
   - Việc kiểm tra nguyên văn ký tự-từng-ký tự (`u_text.find(anchor)` + `_is_word_boundary_match`), chặn cắt cụt giữa từ, chặn đảo thứ tự (`out_of_order`), và chặn chèn từ lạ `< 3` từ (`BUG-095`/`BUG-096`/`BUG-111`) PHẢI giữ nguyên nghiêm ngặt.
 - **Test hồi quy**:
   - `tests/regressions/test_pipeline_checks.py::test_bug_112_punctuation_glued_excerpt_indexing_and_strict_word_boundary`
+
+
+### BUG-113: Hộp thoại Bộ nhớ tự học hiển thị sai nhãn `(Flash-Lite)` & `0 RPD (Hydrogen / 3.8 / 3.6)` khi chạy Proxy Web (`openai_compat`)
+- **Ngày**: 2026-11-29
+- **File / Symbol**: `src/tomtat/web/routes/system.py` (`_resolve_openai_step_reasoning_effort`, `api_memory_info`, `api_memory_distill`), `src/tomtat/services/file_service.py` (`FileService.distill_rules_with_ai`), `src/tomtat/web/static/modules/modals/memory.js` (`buildDistillUiMeta`, `openMemoryModal`), `src/tomtat/web/static/modules/modals.js`, `src/tomtat/web/static/modules/provider.js` (`syncProviderBarUI`), `src/tomtat/web/templates/index.html` (`#btn-memory-modal`)
+- **Triệu chứng**: Khi dùng chế độ Proxy Web (`llm.provider: openai_compat`) và mở hộp thoại **Bộ nhớ tự học & Sổ tay quy tắc**, nút đúc kết vẫn ghi cứng `✨ Đúc kết quy tắc mới (Flash-Lite)`, dòng chú thích vẫn báo `🔒 Model đúc kết khóa cứng: ... · 0 RPD lên model chính (Hydrogen / 3.8 / 3.6)`, banner đang chạy báo `Đang đúc kết quy tắc bằng Flash-Lite...`, và tooltip nút `🧠 Bộ nhớ học` trên thanh công cụ vẫn ghi `(Flash-Lite, 0 RPD model chính)` — dù thực tế hệ thống đang gọi model cấu hình trong `openai_compat` (vd `gemini-deeper-analysis`).
+- **Nguyên nhân gốc**:
+  1. `GET /api/memory` không trả về `llm_provider`, `distill_primary_model`, `distill_reasoning_effort`, đồng thời dùng `fbs.get("distill_rules") or oc.get("fallback_models")` nên bỏ qua trường hợp `fallback_models_by_step.distill_rules: []` được khai báo rỗng tường minh.
+  2. `modals/memory.js` và `index.html` ghi cứng chuỗi tiếng Việt của chế độ Google AI Studio (`BUG-063`) cho cả hai provider.
+- **Bất biến cần bảo vệ (DO NOT break)**:
+  - `GET /api/memory` PHẢI trả đủ `llm_provider`, `distill_primary_model`, `distill_model_chain` (tôn trọng khóa tường minh trong `fallback_models_by_step` như `OpenAICompatClient.models_chain_for_step`), và `distill_reasoning_effort` (khớp `_reasoning_effort_for_step` trên Proxy Web, rỗng trên AI Studio).
+  - Khi `llm_provider === "openai_compat"`, `buildDistillUiMeta` và `#btn-memory-modal` PHẢI hiển thị đúng tên model thực tế và mức Thinking (nếu có) theo ngữ cảnh Proxy Web — tuyệt đối không hiện chữ `Flash-Lite`, `0 RPD`, hay `Hydrogen / 3.8 / 3.6`.
+  - Khi `llm_provider === "gemini"`, giữ nguyên 100% bất biến `BUG-063` (khóa cứng `gemini-3.5-flash-lite → gemini-3.1-flash-lite`, nhãn `(Flash-Lite)` và `0 RPD lên model chính (Hydrogen / 3.8 / 3.6)`).
+- **Test hồi quy**:
+  - `tests/regressions/test_memory_suspicious.py::test_bug_113_memory_distill_provider_aware_api_and_ui`
 ---
 
 ## Mẫu Ghi Lỗi Mới (Copy khi fix bug mới)

@@ -4,6 +4,50 @@ import { $, api, escapeHtml, showToast } from "../utils.js";
 import { stopLogsPolling } from "./logs.js";
 import { setPreviewModalWide } from "./shell.js";
 
+export function buildDistillUiMeta(memInfo) {
+  const isProxy = memInfo?.llm_provider === "openai_compat";
+  const rawChain = Array.isArray(memInfo?.distill_model_chain)
+    ? memInfo.distill_model_chain.map((m) => String(m || "").trim()).filter(Boolean)
+    : [];
+  const fallbackChain = isProxy
+    ? [String(memInfo?.distill_primary_model || "gemini-pro").trim() || "gemini-pro"]
+    : ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+  const chainList = rawChain.length ? rawChain : fallbackChain;
+  const primaryModel = String(memInfo?.distill_primary_model || chainList[0] || "").trim() || chainList[0];
+  const chainText = chainList.join(" → ");
+  const effort = String(memInfo?.distill_reasoning_effort || "").trim();
+
+  if (isProxy) {
+    const effortSuffix = effort ? ` (Thinking: ${effort})` : "";
+    const effortNoteHtml = effort ? ` · Thinking: <strong>${escapeHtml(effort)}</strong>` : "";
+    return {
+      isProxy: true,
+      primaryModel,
+      chainText,
+      effort,
+      buttonLabel: `✨ Đúc kết quy tắc mới (${primaryModel})`,
+      buttonTitle: `Dùng ${chainText} qua Proxy Web${effortSuffix} tổng hợp các ca sửa nhãn và bài duyệt thành quy tắc ngắn gọn`,
+      noteLeadHtml: `🔌 Model đúc kết (Proxy Web): <strong>${escapeHtml(chainText)}</strong>${effortNoteHtml}`,
+      runningTitle: `Đang đúc kết quy tắc bằng ${primaryModel}...`,
+      runningMessage: `Đang gọi ${chainText} qua Proxy Web${effortSuffix}...`,
+      doneFallbackModel: primaryModel,
+    };
+  }
+
+  return {
+    isProxy: false,
+    primaryModel,
+    chainText,
+    effort: "",
+    buttonLabel: "✨ Đúc kết quy tắc mới (Flash-Lite)",
+    buttonTitle: `Dùng ${chainText} tổng hợp các ca sửa nhãn và bài duyệt thành quy tắc ngắn gọn (tốn 1 lượt Flash-Lite, 0 RPD model chính)`,
+    noteLeadHtml: `🔒 Model đúc kết khóa cứng: <strong>${escapeHtml(chainText)}</strong> · <strong>0 RPD</strong> lên model chính (Hydrogen / 3.8 / 3.6).`,
+    runningTitle: "Đang đúc kết quy tắc bằng Flash-Lite...",
+    runningMessage: `Đang gọi ${chainText} (0 RPD model chính)...`,
+    doneFallbackModel: "Flash-Lite",
+  };
+}
+
 export async function openMemoryModal() {
   stopLogsPolling();
   setPreviewModalWide(true);
@@ -31,9 +75,7 @@ export async function openMemoryModal() {
       return;
     }
     const dr = memInfo.distilled_rules || {};
-    const chain = Array.isArray(memInfo.distill_model_chain) && memInfo.distill_model_chain.length
-      ? memInfo.distill_model_chain.join(" → ")
-      : "gemini-3.5-flash-lite → gemini-3.1-flash-lite";
+    const distillUi = buildDistillUiMeta(memInfo);
     const byStyle = memInfo.history_by_style || {};
     const stylePillsHtml = Object.entries(byStyle)
       .map(
@@ -138,12 +180,12 @@ export async function openMemoryModal() {
           <div class="mem-sec-head">
             <h4>2. Sổ tay quy tắc đúc kết (Phương án 3)</h4>
             <button type="button" id="btn-mem-distill" class="btn btn-sm btn-primary" ${busyOp ? "disabled" : ""}
-              title="Dùng ${escapeHtml(chain)} tổng hợp các ca sửa nhãn và bài duyệt thành quy tắc ngắn gọn (tốn 1 lượt Flash-Lite, 0 RPD model chính)">
-              ${busyOp ? "⏳ Đang xử lý..." : "✨ Đúc kết quy tắc mới (Flash-Lite)"}
+              title="${escapeHtml(distillUi.buttonTitle)}">
+              ${busyOp ? "⏳ Đang xử lý..." : escapeHtml(distillUi.buttonLabel)}
             </button>
           </div>
           <div class="mem-model-note">
-            🔒 Model đúc kết khóa cứng: <strong>${escapeHtml(chain)}</strong> · <strong>0 RPD</strong> lên model chính (Hydrogen / 3.8 / 3.6).
+            ${distillUi.noteLeadHtml}
             ${dr.updated_at ? ` · Cập nhật gần nhất: <em>${escapeHtml(dr.updated_at)}</em> (${escapeHtml(dr.model_used || "thủ công")})` : ""}
           </div>
           ${dr.summary ? `<div class="mem-distill-summary">💡 ${escapeHtml(dr.summary)}</div>` : ""}
@@ -242,8 +284,8 @@ export async function openMemoryModal() {
         busyOp = true;
         statusBanner = {
           tone: "info",
-          title: "Đang đúc kết quy tắc bằng Flash-Lite...",
-          message: `Đang gọi ${chain} (0 RPD model chính)...`,
+          title: distillUi.runningTitle,
+          message: distillUi.runningMessage,
         };
         renderContent();
         try {
@@ -252,7 +294,7 @@ export async function openMemoryModal() {
           if (res.rpd_status) renderRpdStatus(res.rpd_status);
           statusBanner = {
             tone: "ok",
-            title: `Đã đúc kết xong bằng ${res.model_used || "Flash-Lite"} (${res.duration_s || 0}s)`,
+            title: `Đã đúc kết xong bằng ${res.model_used || distillUi.doneFallbackModel} (${res.duration_s || 0}s)`,
             message: "Sổ tay quy tắc đã được lưu và bật tự động cho các lần chạy sau.",
           };
           await loadFileList(true);

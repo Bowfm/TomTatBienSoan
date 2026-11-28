@@ -9,6 +9,10 @@ from ...llm import (
     get_rpd_status,
     probe_openai_compat,
 )
+from ...llm.openai_compat.json_repair import (
+    _normalize_reasoning_effort,
+    _strip_model_prefix,
+)
 from ...services.client_service import get_live_client_if_any, make_client, reset_cached_client
 from ...services.provider_service import (
     get_provider_status,
@@ -132,6 +136,37 @@ def api_self_update():
     })
 
 
+def _resolve_openai_step_reasoning_effort(oc: dict, step: str, model: str) -> str:
+    """Tính mức `reasoning_effort` thực tế của một bước trên Proxy Web (khớp OpenAICompatClient)."""
+    rem = oc.get("reasoning_effort_by_model") or {}
+    if isinstance(rem, dict) and model:
+        m_key = _strip_model_prefix(model)
+        override = None
+        for mk, mv in rem.items():
+            if _strip_model_prefix(mk) == m_key:
+                override = mv
+                break
+        if isinstance(override, str):
+            norm = _normalize_reasoning_effort(override)
+            if norm:
+                return norm
+        elif isinstance(override, dict):
+            raw_m = override.get(step)
+            if raw_m is None and step == "label_extract":
+                raw_m = override.get("extract") or override.get("label")
+            if raw_m is None:
+                raw_m = override.get("default") or override.get("*")
+            if raw_m is not None:
+                return _normalize_reasoning_effort(raw_m) or ""
+    re_map = oc.get("reasoning_effort") or {}
+    if isinstance(re_map, dict):
+        raw = re_map.get(step)
+        if raw is None and step == "label_extract":
+            raw = re_map.get("extract") or re_map.get("label")
+        return _normalize_reasoning_effort(raw) or ""
+    return ""
+
+
 @bp.get("/api/memory")
 def api_memory_info():
     """Trả về thông tin chi tiết kho bộ nhớ tự học, sổ tay quy tắc và thống kê file nghi hủy."""
@@ -139,20 +174,29 @@ def api_memory_info():
     cfg.reload()
     svc = _service()
     provider = _cfg_mod.get_llm_provider(cfg)
+    distill_reasoning_effort = ""
     if provider == "openai_compat":
         oc = _cfg_mod.get_openai_compat_config(cfg)
         mbs = oc.get("model_by_step") or {}
         fbs = oc.get("fallback_models_by_step") or {}
-        distill_primary = mbs.get("distill_rules") or oc["model"]
-        distill_fallbacks = list(fbs.get("distill_rules") or oc.get("fallback_models") or [])
+        distill_primary = str(mbs.get("distill_rules") or oc["model"]).strip()
+        raw_fbs = fbs["distill_rules"] if "distill_rules" in fbs else (oc.get("fallback_models") or [])
+        distill_fallbacks = [str(m).strip() for m in (raw_fbs or []) if str(m or "").strip()]
+        distill_reasoning_effort = _resolve_openai_step_reasoning_effort(
+            oc, "distill_rules", distill_primary
+        )
     else:
         g = cfg.get("gemini") or {}
         mbs = g.get("model_by_step") or {}
         fbs = g.get("fallback_models_by_step") or {}
-        distill_primary = mbs.get("distill_rules") or "gemini-3.5-flash-lite"
-        distill_fallbacks = list(fbs.get("distill_rules") or ["gemini-3.1-flash-lite"])
+        distill_primary = str(mbs.get("distill_rules") or "gemini-3.5-flash-lite").strip()
+        raw_fbs = fbs["distill_rules"] if "distill_rules" in fbs else ["gemini-3.1-flash-lite"]
+        distill_fallbacks = [str(m).strip() for m in (raw_fbs or []) if str(m or "").strip()]
     info = svc.get_memory_info()
+    info["llm_provider"] = provider
+    info["distill_primary_model"] = distill_primary
     info["distill_model_chain"] = [distill_primary, *[m for m in distill_fallbacks if m != distill_primary]]
+    info["distill_reasoning_effort"] = distill_reasoning_effort
     return jsonify(info)
 
 
@@ -175,7 +219,7 @@ def api_memory_save_rules():
 
 @bp.post("/api/memory/distill")
 def api_memory_distill():
-    """Đúc kết Sổ tay quy tắc bằng model riêng `distill_rules` (Flash-Lite, 0 RPD model chính)."""
+    """Đúc kết Sổ tay quy tắc bằng model cấu hình cho `distill_rules` (AI Studio: Flash-Lite 0 RPD model chính; Proxy Web: theo `openai_compat`)."""
     cfg = _cfg()
     cfg.reload()
     svc = _service()
