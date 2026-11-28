@@ -24,6 +24,18 @@ import {
   selectionsPayload,
   updateUnitHighlights,
 } from "./checks.js";
+import {
+  cloneExcerptMap,
+  describeUnitDisplay,
+  excerptsPayload,
+  getActiveExcerptSpans,
+  getRememberedExcerptSpans,
+  normalizeExcerptMap,
+  openExcerptModal,
+  selectFullUnit,
+  setActiveExcerpt,
+  setRememberedExcerpt,
+} from "./excerpt.js";
 import { rerunStep, stopFileAI, syncAiRerunControlsUI, syncRerunButtonsState } from "./rerun.js";
 import { openSplitUnitModal } from "./split.js";
 import { isCurrentSuspiciousBlocked, renderSuspiciousBanner } from "./suspicious.js";
@@ -33,6 +45,7 @@ export async function selectFile(stem, opts = {}) {
   if (!stem) return;
   clearTimeout(editorCtx.checkTimer);
   ++editorCtx.autoSaveSeq;
+  ++editorCtx.assembleSeq;
   const reqSeq = ++editorCtx.selectFileReqSeq;
   const prevStem = store.CURRENT_STEM;
   if (!opts.onlyIfCurrent && !opts.silent) {
@@ -78,9 +91,13 @@ registerSelectFileHandler(selectFile);
 registerSyncRerunButtonsHandler(syncRerunButtonsState);
 registerStopFileHandler(stopFileAI);
 
-export function initSelectionsFromState() {
+export function initSelectionsFromState(opts = {}) {
   store.SELECTIONS = {};
-  if (!store.CURRENT_UNITS) return;
+  store.EXCERPTS = {};
+  if (!store.CURRENT_UNITS) {
+    if (opts.resetMemory !== false) store.EXCERPT_MEMORY = {};
+    return;
+  }
   for (const d of store.CURRENT_UNITS.docs || []) {
     store.SELECTIONS[d.n] = new Set();
   }
@@ -99,6 +116,28 @@ export function initSelectionsFromState() {
       if (!store.SELECTIONS[u.doc]) store.SELECTIONS[u.doc] = new Set();
       store.SELECTIONS[u.doc].add(Number(u.id));
     }
+  }
+
+  const savedExc = normalizeExcerptMap((store.CURRENT_STATE.extract || {}).excerpts);
+  const matchedExc = normalizeExcerptMap(
+    (store.CURRENT_STATE.checks && store.CURRENT_STATE.checks.matched_excerpts) || {}
+  );
+  // Ưu tiên excerpts khớp thực tế từ văn bản (tự cứu các file cũ / bản rollback bị thiếu trường excerpts)
+  for (const src of [savedExc, matchedExc]) {
+    for (const [dnKey, uMap] of Object.entries(src)) {
+      const dn = Number(dnKey);
+      const selSet = store.SELECTIONS[dn];
+      if (!selSet) continue;
+      for (const [uidKey, spans] of Object.entries(uMap || {})) {
+        const uid = Number(uidKey);
+        if (selSet.has(uid) && spans && spans.length) {
+          setActiveExcerpt(dn, uid, spans);
+        }
+      }
+    }
+  }
+  if (opts.resetMemory !== false) {
+    store.EXCERPT_MEMORY = cloneExcerptMap(store.EXCERPTS);
   }
 }
 
@@ -387,30 +426,69 @@ export function renderDocsUnits(opts = {}) {
         `;
         block.appendChild(head);
 
+        const busy = isStemBusy(store.CURRENT_STEM);
         for (const unit of d.units) {
           const row = document.createElement("div");
           const checked = selSet.has(unit.id);
-          row.className = "unit-item" + (checked ? " selected" : "");
+          const desc = describeUnitDisplay(d.n, unit, checked);
+          row.className =
+            "unit-item" + (checked ? " selected" : "") + (desc.isPartial ? " is-partial" : "");
           row.dataset.doc = d.n;
           row.dataset.uid = unit.id;
-          const canSplit = String(unit.text || "").trim().length >= 6;
+          const rawLen = String(unit.text || "").trim().length;
+          const canExcerpt = rawLen >= 4;
+          const canSplit = rawLen >= 6;
           row.innerHTML = `
             <label class="unit-main">
               <input type="checkbox" ${checked ? "checked" : ""}>
-              <span class="unit-id">[${unit.id}] (${unit.words}w)</span>
-              <span class="unit-text">${escapeHtml(unit.text)}</span>
+              <span class="unit-id">${desc.idHtml}</span>
+              <span class="unit-text">${desc.textHtml}</span>
             </label>
-            ${
-              canSplit
-                ? `<button type="button" class="btn-unit-split" title="Tách câu [${unit.id}] thành 2 câu">✂</button>`
-                : ""
-            }
+            <span class="unit-actions">
+              ${
+                desc.isPartial
+                  ? `<button type="button" class="btn-unit-full" title="Chuyển câu [${unit.id}] sang trích trọn cả câu (${desc.totalWords} từ)">Cả câu</button>`
+                  : ""
+              }
+              ${
+                canExcerpt
+                  ? `<button type="button" class="btn-unit-excerpt${desc.isPartial ? " is-active" : ""}" title="${
+                      desc.isPartial
+                        ? `Chỉnh sửa vùng trích 1 phần của câu [${unit.id}]`
+                        : `Chọn trích 1 phần ý chính của câu [${unit.id}]`
+                    }">${desc.isPartial ? "✎ 1 phần" : "1 phần"}</button>`
+                  : ""
+              }
+              ${
+                canSplit
+                  ? `<button type="button" class="btn-unit-split" title="Tách câu [${unit.id}] thành 2 câu">✂</button>`
+                  : ""
+              }
+            </span>
           `;
           const cb = row.querySelector("input");
           cb.addEventListener("change", () => onToggleUnit(d.n, unit.id, cb.checked));
+          const fullBtn = row.querySelector(".btn-unit-full");
+          if (fullBtn) {
+            fullBtn.disabled = busy;
+            fullBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              selectFullUnit(d.n, unit.id);
+            });
+          }
+          const excerptBtn = row.querySelector(".btn-unit-excerpt");
+          if (excerptBtn) {
+            excerptBtn.disabled = busy;
+            excerptBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              openExcerptModal(d.n, unit);
+            });
+          }
           const splitBtn = row.querySelector(".btn-unit-split");
           if (splitBtn) {
-            splitBtn.disabled = isStemBusy(store.CURRENT_STEM);
+            splitBtn.disabled = busy;
             splitBtn.addEventListener("click", (e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -428,7 +506,23 @@ export function renderDocsUnits(opts = {}) {
           const act = btn.dataset.docAct;
           const docObj = store.CURRENT_UNITS.docs.find((x) => x.n === dn);
           if (!docObj) return;
-          store.SELECTIONS[dn] = act === "all" ? new Set(docObj.units.map((u) => u.id)) : new Set();
+          if (act === "all") {
+            const prevSel = store.SELECTIONS[dn] || new Set();
+            store.SELECTIONS[dn] = new Set(docObj.units.map((u) => u.id));
+            for (const u of docObj.units) {
+              if (!prevSel.has(u.id)) {
+                const memSpans = getRememberedExcerptSpans(dn, u.id);
+                if (memSpans) setActiveExcerpt(dn, u.id, memSpans);
+              }
+            }
+          } else {
+            const curDocExc = (store.EXCERPTS && store.EXCERPTS[dn]) || {};
+            for (const [uidKey, spans] of Object.entries(curDocExc)) {
+              if (spans && spans.length) setRememberedExcerpt(dn, Number(uidKey), spans);
+            }
+            if (store.EXCERPTS) delete store.EXCERPTS[dn];
+            store.SELECTIONS[dn] = new Set();
+          }
           assembleFromSelections();
         });
       });
@@ -439,8 +533,20 @@ export function renderDocsUnits(opts = {}) {
 
 export async function onToggleUnit(docN, unitId, isChecked) {
   if (!store.SELECTIONS[docN]) store.SELECTIONS[docN] = new Set();
-  if (isChecked) store.SELECTIONS[docN].add(unitId);
-  else store.SELECTIONS[docN].delete(unitId);
+  if (isChecked) {
+    store.SELECTIONS[docN].add(unitId);
+    const remembered = getRememberedExcerptSpans(docN, unitId);
+    if (remembered) {
+      setActiveExcerpt(docN, unitId, remembered);
+    }
+  } else {
+    const active = getActiveExcerptSpans(docN, unitId);
+    if (active) {
+      setRememberedExcerpt(docN, unitId, active);
+    }
+    setActiveExcerpt(docN, unitId, null);
+    store.SELECTIONS[docN].delete(unitId);
+  }
   await assembleFromSelections();
 }
 
@@ -455,6 +561,7 @@ export async function autoSaveSilent(opts = {}) {
       extract: $("txt-extract").value,
       abstract: $("txt-abstract").value,
       selections: selectionsPayload(),
+      excerpts: excerptsPayload(),
       custom_edited: store.CUSTOM_EDITED,
       auto_save: true,
       create_version: false,
@@ -531,6 +638,7 @@ export async function saveDraft() {
         extract: $("txt-extract").value,
         abstract: $("txt-abstract").value,
         selections: selectionsPayload(),
+        excerpts: excerptsPayload(),
         custom_edited: store.CUSTOM_EDITED,
         note: noteVal,
         auto_save: false,

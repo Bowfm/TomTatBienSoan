@@ -90,9 +90,14 @@ export function syncRunningProgressBar(batchProgressText = null) {
         const sc = (store.QUEUED_STEPS || {})[s] || "";
         const sv = STEP_SHORT_VI[sc] || sc || "";
         const pos = (store.QUEUED_POSITIONS || {})[s];
+        const isProxyLockQ = store.QUEUED_PROXY_LOCK_STEMS.has(s);
         const isOutQ = store.QUEUED_OUTAGE_STEMS.has(s);
         const remQ = Number((store.QUEUED_OUTAGE_S || {})[s] || 0);
-        const outTag = isOutQ ? (remQ > 0 ? `chờ 503 ${formatPauseVi(remQ)}` : "chờ thăm dò 503") : "";
+        const outTag = isProxyLockQ
+          ? (remQ > 0 ? `chờ mở khóa Proxy ${formatPauseVi(remQ)}` : "chờ mở khóa Proxy")
+          : isOutQ
+            ? (remQ > 0 ? `chờ 503 ${formatPauseVi(remQ)}` : "chờ thăm dò 503")
+            : "";
         const meta = [sv, outTag || (pos ? `#${pos}` : "")].filter(Boolean).join(", ");
         return meta ? `${s}.docx (${meta})` : `${s}.docx`;
       });
@@ -100,10 +105,16 @@ export function syncRunningProgressBar(batchProgressText = null) {
     const allStopping = busyList.length > 0 && busyList.every((s) => store.STOPPING_STEMS.has(s));
     const maxW = getEffectiveAllowedWorkers();
     const slotDesc = maxW > 0 ? `${runningList.length}/${maxW} luồng` : `${runningList.length} file`;
-    const hasOutageQueued = Array.from(queuedSet).some((s) => store.QUEUED_OUTAGE_STEMS.has(s));
+    const hasProxyLockQueued = Array.from(queuedSet).some((s) => store.QUEUED_PROXY_LOCK_STEMS.has(s));
+    const hasOutageQueued = Array.from(queuedSet).some((s) => store.QUEUED_OUTAGE_STEMS.has(s) && !store.QUEUED_PROXY_LOCK_STEMS.has(s));
+    const proxyLockPauseS = Number(store.PROXY_LOCK_PAUSE_REMAINING_S || 0);
     const outagePauseS = Number(store.OUTAGE_PAUSE_REMAINING_S || 0);
     if (allStopping) {
       box.textContent = `⏳ Đang dừng AI: ${runningList.concat(queuedList).join(", ")}...`;
+    } else if (runningList.length === 0 && hasProxyLockQueued) {
+      box.textContent = proxyLockPauseS > 0
+        ? `⏸🔒 Đang chờ tài khoản Proxy tự mở khóa (còn ${formatPauseVi(proxyLockPauseS)}): ${queuedList.join(", ")}`
+        : `⏸🔒 Đang chờ tài khoản Proxy mở khóa: ${queuedList.join(", ")}`;
     } else if (runningList.length === 0 && hasOutageQueued) {
       box.textContent = outagePauseS > 0
         ? `⏸ Tạm nghỉ bão 503 Google (còn ${formatPauseVi(outagePauseS)}) để bảo toàn RPD — sẽ tự thăm dò lại khi hết hạ nhiệt: ${queuedList.join(", ")}`
@@ -301,9 +312,17 @@ export function syncPoolScalingUI(scaling, opts = {}) {
     if (autoOpt) {
       if (scaling.provider === "openai_compat") {
         const epN = Number(scaling.endpoint_count || 0);
-        autoOpt.textContent = epN > 1
-          ? `Tự động: ${rec} luồng (${epN} tài khoản Proxy)`
-          : `Tự động: ${rec} luồng (Proxy)`;
+        const actN = Number(scaling.active_endpoint_count ?? epN);
+        const lockN = Number(scaling.locked_endpoint_count || 0);
+        if (lockN > 0 && epN > 0) {
+          autoOpt.textContent = actN > 0
+            ? `Tự động: ${rec} luồng (${actN}/${epN} TK Proxy mở)`
+            : `Tự động: 0/${epN} TK Proxy mở (đang khóa hết)`;
+        } else {
+          autoOpt.textContent = epN > 1
+            ? `Tự động: ${rec} luồng (${epN} tài khoản Proxy)`
+            : `Tự động: ${rec} luồng (Proxy)`;
+        }
       } else {
         autoOpt.textContent = kCount > 0 ? `Tự động: ${rec} luồng (${kCount} keys)` : `Tự động (${rec} luồng)`;
       }
@@ -349,12 +368,18 @@ export async function loadFileList(keepCurrent = true, opts = {}) {
     const srvQueuedPos = data.queued_rerun_positions || {};
     const srvQueuedOutage = new Set(Array.isArray(data.queued_rerun_outage_stems) ? data.queued_rerun_outage_stems : []);
     const srvQueuedOutageS = data.queued_rerun_outage_s || {};
+    const srvQueuedProxyLock = new Set(
+      (Array.isArray(data.queued_reruns) ? data.queued_reruns : [])
+        .filter((q) => q && q.proxy_lock_waiting)
+        .map((q) => q.stem)
+    );
     store.QUEUED_STEMS = new Set(
       [...srvQueued, ...store.LOCAL_QUEUED_STEMS].filter((s) => !store.RUNNING_STEMS.has(s))
     );
     const nextQueuedSteps = {};
     const nextQueuedPos = {};
     const nextQueuedOutage = new Set();
+    const nextQueuedProxyLock = new Set();
     const nextQueuedOutageS = {};
     for (const s of store.QUEUED_STEMS) {
       nextQueuedSteps[s] = srvQueuedSteps[s] || store.QUEUED_STEPS[s] || "";
@@ -363,14 +388,26 @@ export async function loadFileList(keepCurrent = true, opts = {}) {
         nextQueuedOutage.add(s);
         nextQueuedOutageS[s] = Number(srvQueuedOutageS[s] || 0);
       }
+      if (srvQueuedProxyLock.has(s)) {
+        nextQueuedProxyLock.add(s);
+        nextQueuedOutage.add(s);
+        nextQueuedOutageS[s] = Number(srvQueuedOutageS[s] || 0);
+      }
     }
     store.QUEUED_STEPS = nextQueuedSteps;
     store.QUEUED_POSITIONS = nextQueuedPos;
     store.QUEUED_OUTAGE_STEMS = nextQueuedOutage;
+    store.QUEUED_PROXY_LOCK_STEMS = nextQueuedProxyLock;
     store.QUEUED_OUTAGE_S = nextQueuedOutageS;
     if (data.outage_pause_remaining_s !== undefined) {
       store.OUTAGE_PAUSE_REMAINING_S = Number(data.outage_pause_remaining_s || 0);
       store.OUTAGE_PAUSE_REASON = data.outage_pause_reason || "";
+    }
+    if (data.proxy_lock_pause_remaining_s !== undefined) {
+      store.PROXY_LOCK_PAUSE_REMAINING_S = Number(data.proxy_lock_pause_remaining_s || 0);
+      store.PROXY_LOCK_PAUSE_REASON = data.proxy_lock_pause_reason || "";
+      store.PROXY_LOCK_PAUSE_LABEL = data.proxy_lock_pause_label || "";
+      store.PROXY_LOCK_PAUSE_UNTIL_VI = data.proxy_lock_pause_until_vi || "";
     }
     const srvStopping = new Set(data.stopping_stems || []);
     for (const s of Array.from(store.STOPPING_STEMS)) {
@@ -527,6 +564,11 @@ function buildFileItemState(r, defaultPillText) {
   } else if (isQueued) {
     if (isStopping) {
       pillText = "⏳ Đang dừng...";
+    } else if (store.QUEUED_PROXY_LOCK_STEMS.has(stem)) {
+      const remS = Number((store.QUEUED_OUTAGE_S || {})[stem] || 0);
+      pillText = remS > 0
+        ? `⏸🔒 Chờ mở khóa Proxy (${formatPauseVi(remS)})`
+        : "⏸🔒 Chờ mở khóa Proxy";
     } else if (isStemOutageQueued(stem)) {
       const remS = Number((store.QUEUED_OUTAGE_S || {})[stem] || 0);
       pillText = remS > 0

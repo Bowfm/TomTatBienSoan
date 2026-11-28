@@ -31,6 +31,13 @@ export {
 } from "./editor/checks.js";
 export { openSplitUnitModal, resplitUnitsFromDocx } from "./editor/split.js";
 export {
+  applyUnitExcerpt,
+  describeUnitDisplay,
+  excerptsPayload,
+  openExcerptModal,
+  selectFullUnit,
+} from "./editor/excerpt.js";
+export {
   openManualDiscardModal,
   renderSuspiciousBanner,
   submitSuspiciousDecision,

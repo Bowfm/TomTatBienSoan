@@ -33,6 +33,19 @@ from .json_repair import (
     _unwrap_json_dict,
     _validate_and_normalize_schema,
 )
+from .locks import (
+    PROXY_LOCKS_FILENAME,
+    build_proxy_lock_reason,
+    format_remaining_vi,
+    format_unlock_at_vi,
+    get_active_proxy_locks,
+    get_proxy_lock_summary,
+    load_proxy_account_locks,
+    lock_proxy_account_on_disk,
+    normalize_proxy_url,
+    resolve_proxy_locks_path,
+    unlock_proxy_accounts_on_disk,
+)
 from .pool import _ProxyEndpointState
 from .probe import (
     _is_local_url,
@@ -46,4 +59,15 @@ __all__ = [
     "OpenAICompatClient",
     "probe_openai_compat",
     "_ProxyEndpointState",
+    "PROXY_LOCKS_FILENAME",
+    "build_proxy_lock_reason",
+    "format_remaining_vi",
+    "format_unlock_at_vi",
+    "get_active_proxy_locks",
+    "get_proxy_lock_summary",
+    "load_proxy_account_locks",
+    "lock_proxy_account_on_disk",
+    "normalize_proxy_url",
+    "resolve_proxy_locks_path",
+    "unlock_proxy_accounts_on_disk",
 ]

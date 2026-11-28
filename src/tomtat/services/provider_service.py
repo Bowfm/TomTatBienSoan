@@ -1,6 +1,7 @@
 """ProviderService — quản lý trạng thái, kiểm tra sức khỏe và lưu cấu hình nguồn AI (`config.local.yaml`)."""
 from __future__ import annotations
 
+import time
 from typing import Callable
 
 from .. import config as _cfg_mod
@@ -9,7 +10,17 @@ from ..llm import (
     get_configured_models,
     get_provider_summary,
     get_rpd_status,
+    lock_proxy_account_on_disk,
     probe_openai_compat,
+    unlock_proxy_accounts_on_disk,
+)
+from ..llm.openai_compat import (
+    _proxy_label,
+    _proxy_short_tag,
+    build_proxy_lock_reason,
+    format_unlock_at_vi,
+    get_proxy_lock_summary,
+    normalize_proxy_url,
 )
 from .client_service import get_live_client_if_any, reset_cached_client
 
@@ -33,6 +44,81 @@ _PROXY_FLAT_KEYS = (
     "reasoning_effort",
     "reasoning_effort_by_model",
 )
+
+
+def build_proxy_endpoints_snapshot(cfg: Config, live_client=None) -> list[dict]:
+    """Trả về danh sách trạng thái đầy đủ từng tài khoản Proxy (kết hợp RAM live client và trạng thái khóa tạm trên đĩa)."""
+    if live_client is not None and hasattr(live_client, "get_endpoints_status"):
+        return live_client.get_endpoints_status()
+    oc = _cfg_mod.get_openai_compat_config(cfg)
+    oc_urls = list(oc.get("base_urls") or ([] if not oc.get("base_url") else [oc["base_url"]]))
+    if not oc_urls:
+        return []
+    now_wall = time.time()
+    lock_sum = get_proxy_lock_summary(cfg, urls=oc_urls, now=now_wall)
+    locks_by_url = lock_sum["locks_by_url"]
+    out: list[dict] = []
+    for idx, u in enumerate(oc_urls, start=1):
+        meta = locks_by_url.get(u)
+        if meta is not None:
+            ue = meta.get("unlock_at_epoch")
+            rem_s = round(max(0.0, float(ue) - now_wall), 1) if ue is not None else None
+            out.append(
+                {
+                    "index": idx,
+                    "base_url": u,
+                    "label": _proxy_label(u),
+                    "short_label": _proxy_short_tag(u, idx),
+                    "in_flight": 0,
+                    "active_stem": "",
+                    "active_step": "",
+                    "active_model": "",
+                    "disabled": True,
+                    "fully_disabled": True,
+                    "disabled_kind": "manual_locked",
+                    "disabled_reason": build_proxy_lock_reason(meta, now=now_wall),
+                    "disabled_models": [],
+                    "cooldown_remaining_s": 0.0,
+                    "manual_locked": True,
+                    "draining": False,
+                    "locked_at": str(meta.get("locked_at") or ""),
+                    "locked_at_epoch": float(meta.get("locked_at_epoch") or 0.0),
+                    "unlock_at": str(meta.get("unlock_at") or ""),
+                    "unlock_at_epoch": ue,
+                    "unlock_at_vi": format_unlock_at_vi(ue, now=now_wall),
+                    "unlock_remaining_s": rem_s,
+                    "lock_note": str(meta.get("note") or ""),
+                }
+            )
+        else:
+            out.append(
+                {
+                    "index": idx,
+                    "base_url": u,
+                    "label": _proxy_label(u),
+                    "short_label": _proxy_short_tag(u, idx),
+                    "in_flight": 0,
+                    "active_stem": "",
+                    "active_step": "",
+                    "active_model": "",
+                    "disabled": False,
+                    "fully_disabled": False,
+                    "disabled_kind": "",
+                    "disabled_reason": "",
+                    "disabled_models": [],
+                    "cooldown_remaining_s": 0.0,
+                    "manual_locked": False,
+                    "draining": False,
+                    "locked_at": "",
+                    "locked_at_epoch": 0.0,
+                    "unlock_at": "",
+                    "unlock_at_epoch": None,
+                    "unlock_at_vi": "",
+                    "unlock_remaining_s": None,
+                    "lock_note": "",
+                }
+            )
+    return out
 
 
 def _is_batch_busy(mgr) -> bool:
@@ -108,7 +194,9 @@ def get_provider_status(
                     ok_urls,
                     only_kinds={"connection", "session_expired", "auth"},
                 )
-    if live_client is not None and hasattr(live_client, "get_endpoints_status"):
+    if provider == "openai_compat":
+        resp["live_endpoints"] = build_proxy_endpoints_snapshot(cfg, live_client=live_client)
+    elif live_client is not None and hasattr(live_client, "get_endpoints_status"):
         resp["live_endpoints"] = live_client.get_endpoints_status()
     return resp
 
@@ -291,4 +379,129 @@ def save_provider_config(
     }
     if payload.get("probe") and resp["llm_provider"] == "openai_compat":
         resp["probe"] = probe_fn(cfg)
+    if resp["llm_provider"] == "openai_compat":
+        resp["live_endpoints"] = build_proxy_endpoints_snapshot(cfg)
     return resp, 200
+
+
+def lock_proxy_account(
+    cfg: Config,
+    payload: dict,
+    *,
+    batch_mgr=None,
+    live_client_fn: Callable = get_live_client_if_any,
+) -> tuple[dict, int]:
+    """Khóa tạm 1 tài khoản Proxy (vô thời hạn hoặc kèm mốc hẹn giờ mở khóa); cho phép thao tác ngay khi batch đang chạy."""
+    cfg.reload()
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Dữ liệu yêu cầu không hợp lệ."}, 400
+
+    oc = _cfg_mod.get_openai_compat_config(cfg)
+    configured_urls = list(oc.get("base_urls") or ([] if not oc.get("base_url") else [oc["base_url"]]))
+    raw_url = payload.get("base_url") or payload.get("url") or ""
+    target_url = normalize_proxy_url(str(raw_url))
+    if not target_url:
+        return {"ok": False, "error": "Thiếu địa chỉ tài khoản Proxy cần khóa (base_url)."}, 400
+    if configured_urls and target_url not in configured_urls:
+        return {
+            "ok": False,
+            "error": f"Tài khoản Proxy '{target_url}' không nằm trong cấu hình hiện hành.",
+        }, 400
+
+    unlock_at = payload.get("unlock_at")
+    unlock_at_epoch = payload.get("unlock_at_epoch")
+    duration_minutes = payload.get("duration_minutes")
+    note = str(payload.get("note") or "").strip()
+
+    live_client = live_client_fn(cfg) if _cfg_mod.get_llm_provider(cfg) == "openai_compat" else None
+    try:
+        if live_client is not None and hasattr(live_client, "lock_account"):
+            entry = live_client.lock_account(
+                target_url,
+                unlock_at=unlock_at,
+                unlock_at_epoch=unlock_at_epoch,
+                duration_minutes=duration_minutes,
+                note=note,
+            )
+        else:
+            entry = lock_proxy_account_on_disk(
+                cfg,
+                target_url,
+                unlock_at=unlock_at,
+                unlock_at_epoch=unlock_at_epoch,
+                duration_minutes=duration_minutes,
+                note=note,
+            )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 400
+
+    if batch_mgr is not None and hasattr(batch_mgr, "notify_proxy_locks_changed"):
+        batch_mgr.notify_proxy_locks_changed()
+
+    keys = _cfg_mod.get_api_keys()
+    live_endpoints = build_proxy_endpoints_snapshot(cfg, live_client=live_client)
+    scaling = _cfg_mod.get_pool_scaling(cfg, api_keys=keys)
+    allowed_workers = (
+        batch_mgr.get_allowed_workers()
+        if batch_mgr is not None and hasattr(batch_mgr, "get_allowed_workers")
+        else scaling.get("effective_workers", scaling.get("recommended_workers", 1))
+    )
+    return {
+        "ok": True,
+        "entry": entry,
+        "provider_info": get_provider_summary(cfg),
+        "pool_scaling": scaling,
+        "allowed_workers": allowed_workers,
+        "live_endpoints": live_endpoints,
+    }, 200
+
+
+def unlock_proxy_account(
+    cfg: Config,
+    payload: dict,
+    *,
+    batch_mgr=None,
+    live_client_fn: Callable = get_live_client_if_any,
+) -> tuple[dict, int]:
+    """Mở khóa 1 hoặc toàn bộ tài khoản Proxy đang khóa tạm; tự xóa cờ cách ly runtime cũ và đánh thức batch ngay."""
+    cfg.reload()
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Dữ liệu yêu cầu không hợp lệ."}, 400
+
+    unlock_all = bool(payload.get("all"))
+    targets: list[str] | None = None
+    if not unlock_all:
+        if isinstance(payload.get("base_urls"), list):
+            targets = [normalize_proxy_url(str(u)) for u in payload["base_urls"] if normalize_proxy_url(str(u))]
+        else:
+            u = normalize_proxy_url(str(payload.get("base_url") or payload.get("url") or ""))
+            if not u:
+                return {"ok": False, "error": "Thiếu địa chỉ tài khoản Proxy cần mở khóa (hoặc gửi all=true)."}, 400
+            targets = [u]
+
+    live_client = live_client_fn(cfg) if _cfg_mod.get_llm_provider(cfg) == "openai_compat" else None
+    if live_client is not None and hasattr(live_client, "unlock_account"):
+        unlocked = live_client.unlock_account(base_urls=None if unlock_all else targets)
+    else:
+        unlocked = unlock_proxy_accounts_on_disk(cfg, base_urls=None if unlock_all else targets)
+
+    if batch_mgr is not None and hasattr(batch_mgr, "notify_proxy_locks_changed"):
+        batch_mgr.notify_proxy_locks_changed()
+
+    keys = _cfg_mod.get_api_keys()
+    live_endpoints = build_proxy_endpoints_snapshot(cfg, live_client=live_client)
+    scaling = _cfg_mod.get_pool_scaling(cfg, api_keys=keys)
+    allowed_workers = (
+        batch_mgr.get_allowed_workers()
+        if batch_mgr is not None and hasattr(batch_mgr, "get_allowed_workers")
+        else scaling.get("effective_workers", scaling.get("recommended_workers", 1))
+    )
+    return {
+        "ok": True,
+        "unlocked": unlocked,
+        "unlocked_count": len(unlocked),
+        "provider_info": get_provider_summary(cfg),
+        "pool_scaling": scaling,
+        "allowed_workers": allowed_workers,
+        "live_endpoints": live_endpoints,
+    }, 200

@@ -3648,3 +3648,121 @@ def test_bug_107_sensitive_controversial_three_groups_and_vietnam_direct_scope_c
     assert _lcp_len(jg_a, jg_b) < 250, "judge.md phá vỡ doc-first LCP < 250"
     for phrase in ("KHÔNG phải Việt Nam", "trung lập, thận trọng", "Đảng Cộng sản Việt Nam", "Nhà nước Việt Nam"):
         assert phrase in jg_a, f"judge.md thiếu tiêu chí phạm vi '{phrase}'"
+
+
+def test_bug_111_infer_excerpts_and_short_numbered_marker_boundary_check():
+    """BUG-111 (1):
+    - `check_extract` và `infer_excerpts_from_extract` nhận diện chính xác mẩu đánh số mục hợp lệ
+      ở đúng ranh giới đầu/cuối đơn vị (vd. '4.' ở cuối unit [3] nối nhảy cóc sang trích đoạn 1 phần
+      của unit [5], tương tự S88719) mà KHÔNG báo lỗi giả `not_verbatim`.
+    - `infer_excerpts_from_extract` suy diễn đúng toàn bộ `excerpts` từ văn bản trích chọn thuần
+      (kể cả trích đầu/giữa/cuối/nhiều vế trong 1 câu) và ghép ngược qua `assemble_extract` khớp 100%.
+    - Vẫn chặn tuyệt đối chèn 1–2 từ thường ngoại lai ('nước', 'đất nước') thành `ERROR not_verbatim`
+      (bảo toàn bất biến BUG-095 / BUG-096).
+    """
+    from tomtat.checks import CheckResult, check_extract, infer_excerpts_from_extract
+    from tomtat.config import load_config
+    from tomtat.units import assemble_extract, compute_budget
+
+    cfg = load_config()
+    units = [
+        {
+            "id": 1,
+            "para": 1,
+            "text": "Sau vài lần ngã sấp mặt nhưng tớ xin góp ý vài điều lập nghiệp như sau : 1.",
+            "words": 19,
+        },
+        {
+            "id": 2,
+            "para": 1,
+            "text": "Dốt Toán thì đừng làm doanh nghiệp.",
+            "words": 7,
+        },
+        {
+            "id": 3,
+            "para": 1,
+            "text": "Còn trẻ không nên sống gấp, sức yếu nên sống bầy đàn 4.",
+            "words": 13,
+        },
+        {
+            "id": 4,
+            "para": 1,
+            "text": "Làm kinh doanh truyền thống thì không có ăn đâu vì đối thủ rất nhiều.",
+            "words": 15,
+        },
+        {
+            "id": 5,
+            "para": 1,
+            "text": "Vì thế nên phải có sự khác biệt và sáng tạo để phù hợp điều kiện của mình trong việc duy trì thị phần.",
+            "words": 24,
+        },
+        {
+            "id": 6,
+            "para": 1,
+            "text": "Mục tiêu là đẩy mạnh đầu tư công, bỏ qua nhiều ví dụ rườm rà khác, và chuyển đổi số quốc gia.",
+            "words": 22,
+        },
+        {
+            "id": 7,
+            "para": 1,
+            "text": "Sống đơn giản để tránh họa nhân tai 12 .",
+            "words": 9,
+        },
+        {
+            "id": 8,
+            "para": 1,
+            "text": "Nếu thông thấu ba yếu tố này thì có thể mở doanh nghiệp được rồi.",
+            "words": 15,
+        },
+    ]
+    total_w = sum(u["words"] for u in units)
+    data = {
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "budget": compute_budget(total_w, cfg),
+    }
+
+    raw_sel = {1: [1, 2, 3, 5, 6, 7, 8]}
+    raw_exc = {
+        1: {
+            1: ["tớ xin góp ý vài điều lập nghiệp như sau : 1."],
+            3: ["4."],
+            5: ["phải có sự khác biệt và sáng tạo để phù hợp điều kiện của mình trong việc duy trì thị phần."],
+            6: ["Mục tiêu là đẩy mạnh đầu tư công", "và chuyển đổi số quốc gia."],
+            7: ["12 ."],
+        }
+    }
+    ext_text, words_map = assemble_extract(data, raw_sel, excerpts=raw_exc)
+
+    res = CheckResult()
+    check_extract(data, ext_text, cfg, res)
+    assert not any(i.code in ("not_verbatim", "out_of_order") for i in res.issues), (
+        f"Bản trích chọn hợp lệ có mẩu đánh số cuối câu bị báo lỗi giả: {[(i.code, i.message) for i in res.issues]}"
+    )
+    assert [u["id"] for u in res.matched_units] == [1, 2, 3, 5, 6, 7, 8]
+    assert res.matched_excerpts == {
+        "1": {
+            "1": ["tớ xin góp ý vài điều lập nghiệp như sau : 1."],
+            "3": ["4."],
+            "5": ["phải có sự khác biệt và sáng tạo để phù hợp điều kiện của mình trong việc duy trì thị phần."],
+            "6": ["Mục tiêu là đẩy mạnh đầu tư công", "và chuyển đổi số quốc gia."],
+            "7": ["12 ."],
+        }
+    }
+
+    inferred_sel, inferred_exc = infer_excerpts_from_extract(data, ext_text)
+    assert inferred_sel == raw_sel
+    assert inferred_exc == raw_exc
+    rebuilt_text, rebuilt_words = assemble_extract(data, inferred_sel, excerpts=inferred_exc)
+    assert rebuilt_text == ext_text
+    assert rebuilt_words == words_map
+
+    # Bảo toàn bất biến BUG-095 / BUG-096: chèn 1 từ hoặc 2 từ thường ngoại lai vẫn bị chặn ERROR not_verbatim
+    bad_1w = ext_text.replace("Dốt Toán thì đừng làm doanh nghiệp.", "Dốt Toán thì đừng làm doanh nghiệp. nước", 1)
+    res_bad1 = CheckResult()
+    check_extract(data, bad_1w, cfg, res_bad1)
+    assert any(i.code == "not_verbatim" for i in res_bad1.errors)
+
+    bad_2w = ext_text.replace("Dốt Toán thì đừng làm doanh nghiệp.", "Dốt Toán thì đừng làm doanh nghiệp. doanh nghiệp", 1)
+    res_bad2 = CheckResult()
+    check_extract(data, bad_2w, cfg, res_bad2)
+    assert any(i.code == "not_verbatim" for i in res_bad2.errors)

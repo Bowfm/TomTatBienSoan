@@ -10,7 +10,12 @@ from ...llm import (
     probe_openai_compat,
 )
 from ...services.client_service import get_live_client_if_any, make_client, reset_cached_client
-from ...services.provider_service import get_provider_status, save_provider_config
+from ...services.provider_service import (
+    get_provider_status,
+    lock_proxy_account,
+    save_provider_config,
+    unlock_proxy_account,
+)
 from ._helpers import get_cfg as _cfg, get_file_service as _service, is_mock_mode as _mock
 
 bp = Blueprint("system", __name__)
@@ -239,5 +244,31 @@ def api_provider_save_config():
         batch_mgr=current_app.config.get("TOMTAT_BATCH_MGR"),
         probe_fn=probe_openai_compat,
         reset_client_fn=reset_cached_client,
+    )
+    return jsonify(resp), code
+
+
+@bp.post("/api/provider/proxy-accounts/lock")
+def api_proxy_account_lock():
+    """Khóa tạm 1 tài khoản Proxy Web (vô thời hạn hoặc hẹn giờ mở khóa); cho phép khóa ngay khi batch đang chạy."""
+    payload = request.get_json(silent=True) or {}
+    resp, code = lock_proxy_account(
+        _cfg(),
+        payload,
+        batch_mgr=current_app.config.get("TOMTAT_BATCH_MGR"),
+        live_client_fn=get_live_client_if_any,
+    )
+    return jsonify(resp), code
+
+
+@bp.post("/api/provider/proxy-accounts/unlock")
+def api_proxy_account_unlock():
+    """Mở khóa 1 hoặc toàn bộ tài khoản Proxy Web đang khóa tạm; tự đánh thức batch đang tạm nghỉ/co luồng."""
+    payload = request.get_json(silent=True) or {}
+    resp, code = unlock_proxy_account(
+        _cfg(),
+        payload,
+        batch_mgr=current_app.config.get("TOMTAT_BATCH_MGR"),
+        live_client_fn=get_live_client_if_any,
     )
     return jsonify(resp), code

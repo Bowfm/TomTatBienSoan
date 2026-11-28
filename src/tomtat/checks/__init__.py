@@ -29,7 +29,7 @@ from .core import (
     _tokens_lower,
     is_heading_like,
 )
-from .extract_checks import check_extract
+from .extract_checks import check_extract, infer_excerpts_from_extract
 from .feedback import (
     needs_retry,
     quality_key,
@@ -75,6 +75,7 @@ __all__ = [
     "clean_multi_doc_abstract",
     # Extract
     "check_extract",
+    "infer_excerpts_from_extract",
     # Scoring
     "estimate_rouge2",
     "estimate_bartscore",

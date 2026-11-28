@@ -5,6 +5,7 @@ import { $, api, escapeHtml, showToast, withPreservedScroll } from "../utils.js"
 import { VERSION_SOURCE_VI, editorCtx } from "./context.js";
 import { initSelectionsFromState, renderEditor } from "./core.js";
 import { selectionsPayload } from "./checks.js";
+import { excerptsPayload } from "./excerpt.js";
 import { syncRerunButtonsState } from "./rerun.js";
 
 export function formatVersionTime(isoStr) {
@@ -250,6 +251,7 @@ export async function restoreVersion(ver = null) {
     payload.extract = $("txt-extract").value;
     payload.abstract = $("txt-abstract").value;
     payload.selections = selectionsPayload();
+    payload.excerpts = excerptsPayload();
     payload.custom_edited = store.CUSTOM_EDITED;
   }
   try {

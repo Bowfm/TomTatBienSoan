@@ -11,6 +11,8 @@ export const store = {
   CURRENT_UNITS: null,
   CURRENT_VERSIONS: [],
   SELECTIONS: {}, // {doc_n: Set(id)}
+  EXCERPTS: {}, // {doc_n: {uid: [span1, ...]}} — phần trích lọc đang dùng cho từng câu
+  EXCERPT_MEMORY: {}, // {doc_n: {uid: [span1, ...]}} — nhớ phần trích 1 phần khi bỏ tick rồi tick lại
   RUNNING_STEMS: new Set(), // tập các stem đang được AI xử lý (batch hoặc rerun)
   LOCAL_RERUN_STEMS: new Set(), // tập các stem đang được tab này chạy rerunStep
   QUEUED_STEMS: new Set(), // tập các stem đang chờ lượt khi đã chạy đủ số luồng cho phép
@@ -18,9 +20,14 @@ export const store = {
   QUEUED_STEPS: {}, // {stem: "label" | "extract" | "abstract" | "judge" | "all"}
   QUEUED_POSITIONS: {}, // {stem: 1, 2, ...}
   QUEUED_OUTAGE_STEMS: new Set(), // tập các stem đang chờ hạ nhiệt bão 503 trong hàng chờ rerun
-  QUEUED_OUTAGE_S: {}, // {stem: số giây còn lại chờ hạ nhiệt bão 503}
+  QUEUED_PROXY_LOCK_STEMS: new Set(), // tập các stem đang chờ tài khoản Proxy tự mở khóa theo giờ hẹn
+  QUEUED_OUTAGE_S: {}, // {stem: số giây còn lại chờ hạ nhiệt bão 503 hoặc chờ mở khóa Proxy}
   OUTAGE_PAUSE_REMAINING_S: 0, // số giây tạm nghỉ bão 503 còn lại (batch hoặc rerun đơn lẻ)
   OUTAGE_PAUSE_REASON: "",
+  PROXY_LOCK_PAUSE_REMAINING_S: 0, // số giây tạm nghỉ chờ tài khoản Proxy tự mở khóa theo giờ hẹn
+  PROXY_LOCK_PAUSE_REASON: "",
+  PROXY_LOCK_PAUSE_LABEL: "",
+  PROXY_LOCK_PAUSE_UNTIL_VI: "",
   PENDING_RERUN_JOBS: new Map(), // stem -> { jobId, step, labelVi, notifiedStart, notifiedOutage }
   SEEN_RERUN_JOB_IDS: new Set(), // các jobId đã xử lý hoàn tất/toast trên tab này
   ALLOWED_WORKERS: 3, // số luồng song song tối đa hiện cho phép (theo trạng thái chạy thực tế trên server)
@@ -58,7 +65,9 @@ export function isStemOutageQueued(stem) {
 
 export function formatPauseVi(sec) {
   const s = Math.max(1, Math.round(Number(sec) || 0));
-  const m = Math.floor(s / 60);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
   const r = s % 60;
+  if (h > 0) return m > 0 ? `${h}g${String(m).padStart(2, "0")}p` : `${h}g`;
   return m > 0 ? (r > 0 ? `${m}p${r}s` : `${m}p`) : `${r}s`;
 }

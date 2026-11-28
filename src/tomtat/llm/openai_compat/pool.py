@@ -12,6 +12,15 @@ from ..base import (
     sleep_with_cancel,
 )
 from .json_repair import _normalize_reasoning_effort, _strip_model_prefix
+from .locks import (
+    build_proxy_lock_reason,
+    format_remaining_vi,
+    format_unlock_at_vi,
+    load_proxy_account_locks,
+    lock_proxy_account_on_disk,
+    normalize_proxy_url,
+    unlock_proxy_accounts_on_disk,
+)
 from .probe import _proxy_label, _proxy_short_tag
 
 
@@ -29,6 +38,12 @@ class _ProxyEndpointState:
     disabled_kind: str = ""
     disabled_at: float = 0.0
     disabled_models: set[str] = field(default_factory=set)
+    manual_locked: bool = False
+    manual_locked_at: str = ""
+    manual_locked_at_epoch: float = 0.0
+    manual_unlock_at: str = ""
+    manual_unlock_at_epoch: float | None = None
+    manual_lock_note: str = ""
 
 class _OpenAIProxyPoolMixin:
 
@@ -112,7 +127,186 @@ class _OpenAIProxyPoolMixin:
                 self._rr_cursor = 0
             self._prev_strict_model = self.strict_model
             self._prev_require_reasoning = self.require_reasoning
+            self._sync_manual_locks_unlocked()
             self._pool_cond.notify_all()
+
+    @staticmethod
+    def _clear_runtime_health_unlocked(ep: _ProxyEndpointState) -> None:
+        ep.disabled_kind = ""
+        ep.disabled_reason = ""
+        ep.disabled_at = 0.0
+        ep.disabled_models.clear()
+        ep.rate_limited_until = 0.0
+
+    def _sync_manual_locks_unlocked(self, now: float | None = None) -> list[str]:
+        """Đồng bộ trạng thái khóa tạm từ đĩa vào RAM; tự mở và xóa cách ly cũ khi tới giờ hẹn.
+
+        Trả về danh sách URL vừa chuyển từ khóa -> mở khóa (do hết hạn hẹn giờ hoặc vừa mở tay).
+        """
+        cur_now = time.time() if now is None else float(now)
+        active_locks, expired_urls = load_proxy_account_locks(self.cfg, now=cur_now, prune_expired=True)
+        expired_set = set(expired_urls)
+        unlocked_now: list[str] = []
+        changed = False
+        for ep in self._endpoints:
+            meta = active_locks.get(ep.base_url)
+            if meta is not None:
+                new_unlock_ep = meta.get("unlock_at_epoch")
+                new_unlock_at = str(meta.get("unlock_at") or "")
+                new_note = str(meta.get("note") or "")
+                if (
+                    not ep.manual_locked
+                    or ep.manual_unlock_at_epoch != new_unlock_ep
+                    or ep.manual_unlock_at != new_unlock_at
+                    or ep.manual_lock_note != new_note
+                ):
+                    changed = True
+                ep.manual_locked = True
+                ep.manual_locked_at = str(meta.get("locked_at") or "")
+                ep.manual_locked_at_epoch = float(meta.get("locked_at_epoch") or 0.0)
+                ep.manual_unlock_at = new_unlock_at
+                ep.manual_unlock_at_epoch = float(new_unlock_ep) if new_unlock_ep is not None else None
+                ep.manual_lock_note = new_note
+            else:
+                was_locked = ep.manual_locked
+                if was_locked or ep.base_url in expired_set:
+                    ep.manual_locked = False
+                    ep.manual_locked_at = ""
+                    ep.manual_locked_at_epoch = 0.0
+                    ep.manual_unlock_at = ""
+                    ep.manual_unlock_at_epoch = None
+                    ep.manual_lock_note = ""
+                    # Khi mở khóa (tay hoặc tự động tới giờ), xóa sạch cờ cách ly/cooldown cũ để chạy lại mới từ đầu
+                    self._clear_runtime_health_unlocked(ep)
+                    unlocked_now.append(ep.base_url)
+                    changed = True
+        if changed:
+            self._pool_cond.notify_all()
+        return unlocked_now
+
+    def sync_manual_locks(self, now: float | None = None) -> list[str]:
+        with self._pool_lock:
+            return self._sync_manual_locks_unlocked(now=now)
+
+    def lock_account(
+        self,
+        base_url: str,
+        *,
+        unlock_at: str | None = None,
+        unlock_at_epoch: float | None = None,
+        duration_minutes: float | None = None,
+        note: str = "",
+        now: float | None = None,
+    ) -> dict:
+        """Khóa tạm 1 tài khoản Proxy (lưu xuống đĩa và đồng bộ nóng vào pool; request đang dở sẽ chạy nốt rồi ngưng)."""
+        u = normalize_proxy_url(base_url)
+        entry = lock_proxy_account_on_disk(
+            self.cfg,
+            u,
+            unlock_at=unlock_at,
+            unlock_at_epoch=unlock_at_epoch,
+            duration_minutes=duration_minutes,
+            note=note,
+            now=now,
+        )
+        with self._pool_lock:
+            self._sync_manual_locks_unlocked(now=now)
+            self._pool_cond.notify_all()
+        return entry
+
+    def unlock_account(
+        self,
+        base_urls: list[str] | str | None = None,
+        *,
+        now: float | None = None,
+    ) -> list[str]:
+        """Mở khóa 1 hoặc toàn bộ tài khoản Proxy đang khóa tạm và xóa sạch cách ly runtime cũ của chúng."""
+        removed = unlock_proxy_accounts_on_disk(self.cfg, base_urls=base_urls, now=now)
+        targets = (
+            None
+            if base_urls is None
+            else (
+                {normalize_proxy_url(base_urls)}
+                if isinstance(base_urls, str)
+                else {normalize_proxy_url(u) for u in base_urls if normalize_proxy_url(u)}
+            )
+        )
+        with self._pool_lock:
+            self._sync_manual_locks_unlocked(now=now)
+            for ep in self._endpoints:
+                if (targets is None or ep.base_url in targets) and not ep.manual_locked:
+                    self._clear_runtime_health_unlocked(ep)
+            self._pool_cond.notify_all()
+        return removed
+
+    def get_unlocked_endpoint_count(self, now: float | None = None) -> int:
+        with self._pool_lock:
+            self._sync_manual_locks_unlocked(now=now)
+            return sum(1 for ep in self._endpoints if not ep.manual_locked)
+
+    def get_all_locked_wait_info(self, now: float | None = None) -> dict | None:
+        """Nếu TẤT CẢ endpoint đều đang khóa tạm, trả về thông tin khóa (kèm mốc tự mở sớm nhất nếu có)."""
+        cur_now = time.time() if now is None else float(now)
+        with self._pool_lock:
+            self._sync_manual_locks_unlocked(now=cur_now)
+            if not self._endpoints:
+                return None
+            if any(not ep.manual_locked for ep in self._endpoints):
+                return None
+            earliest: dict | None = None
+            for idx, ep in enumerate(self._endpoints, start=1):
+                ue = ep.manual_unlock_at_epoch
+                if ue is not None and ue > cur_now:
+                    if earliest is None or ue < earliest["unlock_at_epoch"]:
+                        earliest = {
+                            "index": idx,
+                            "base_url": ep.base_url,
+                            "label": ep.label,
+                            "short_label": _proxy_short_tag(ep.base_url, idx),
+                            "unlock_at": ep.manual_unlock_at,
+                            "unlock_at_epoch": ue,
+                            "unlock_at_vi": format_unlock_at_vi(ue, now=cur_now),
+                            "remaining_s": round(max(0.0, ue - cur_now), 1),
+                            "note": ep.manual_lock_note,
+                        }
+            return {
+                "all_locked": True,
+                "total_endpoints": len(self._endpoints),
+                "has_schedule": earliest is not None,
+                "earliest_unlock": earliest,
+            }
+
+    def _build_all_locked_error_message_unlocked(self, now: float | None = None) -> tuple[str, dict | None]:
+        cur_now = time.time() if now is None else float(now)
+        total = len(self._endpoints)
+        earliest: dict | None = None
+        for idx, ep in enumerate(self._endpoints, start=1):
+            ue = ep.manual_unlock_at_epoch
+            if ue is not None and ue > cur_now:
+                if earliest is None or ue < earliest["unlock_at_epoch"]:
+                    earliest = {
+                        "index": idx,
+                        "base_url": ep.base_url,
+                        "label": ep.label,
+                        "short_label": _proxy_short_tag(ep.base_url, idx),
+                        "unlock_at": ep.manual_unlock_at,
+                        "unlock_at_epoch": ue,
+                        "unlock_at_vi": format_unlock_at_vi(ue, now=cur_now),
+                        "remaining_s": round(max(0.0, ue - cur_now), 1),
+                        "note": ep.manual_lock_note,
+                    }
+        if earliest is not None:
+            rem_vi = format_remaining_vi(earliest["remaining_s"])
+            msg = (
+                f"Tất cả {total} tài khoản Proxy đều đang bị khóa tạm — "
+                f"{earliest['short_label']} sẽ tự mở khóa lúc {earliest['unlock_at_vi']} (còn {rem_vi})."
+            )
+            return msg, earliest
+        msg = (
+            f"Tất cả {total} tài khoản Proxy đều đang bị khóa tạm (chưa hẹn giờ mở). "
+            "Hãy mở khóa ít nhất 1 tài khoản để chạy AI."
+        )
+        return msg, None
 
     def reset_endpoint_health(
         self,
@@ -120,23 +314,24 @@ class _OpenAIProxyPoolMixin:
         *,
         only_kinds: set[str] | frozenset[str] | None = None,
     ) -> None:
-        """Gỡ trạng thái cách ly của các endpoint Proxy (toàn bộ, theo `urls`, hoặc lọc theo `only_kinds`)."""
+        """Gỡ trạng thái cách ly runtime của các endpoint Proxy (KHÔNG bao giờ gỡ khóa tạm thủ công)."""
         target_set = {str(u).strip().rstrip("/") for u in urls} if urls is not None else None
         with self._pool_lock:
+            self._sync_manual_locks_unlocked()
             for ep in self._endpoints:
                 if target_set is not None and ep.base_url not in target_set:
                     continue
+                if ep.manual_locked:
+                    continue
                 if only_kinds is not None and ep.disabled_kind not in only_kinds:
                     continue
-                ep.disabled_kind = ""
-                ep.disabled_reason = ""
-                ep.disabled_at = 0.0
-                ep.disabled_models.clear()
-                ep.rate_limited_until = 0.0
+                self._clear_runtime_health_unlocked(ep)
             self._pool_cond.notify_all()
 
     @staticmethod
     def _is_endpoint_disabled_for_model_unlocked(ep: _ProxyEndpointState, model: str | None = None) -> bool:
+        if ep.manual_locked:
+            return True
         if not ep.disabled_reason:
             return False
         if ep.disabled_kind in ("downgrade", "missing_reasoning") and model and ep.disabled_models:
@@ -145,30 +340,77 @@ class _OpenAIProxyPoolMixin:
 
     def has_any_healthy_endpoint(self, model: str | None = None) -> bool:
         with self._pool_lock:
+            self._sync_manual_locks_unlocked()
             if not self._endpoints:
                 return False
-            if len(self._endpoints) == 1:
+            unlocked_eps = [ep for ep in self._endpoints if not ep.manual_locked]
+            if not unlocked_eps:
+                return False
+            if len(unlocked_eps) == 1:
                 return True
             if model is not None:
                 return any(
                     not self._is_endpoint_disabled_for_model_unlocked(ep, model)
-                    for ep in self._endpoints
+                    for ep in unlocked_eps
                 )
             primary_chain = [m for m in [self.model, *self.fallback_models] if m]
             if not primary_chain:
-                return any(not ep.disabled_reason for ep in self._endpoints)
+                return any(not ep.disabled_reason for ep in unlocked_eps)
             return any(
                 not self._is_endpoint_disabled_for_model_unlocked(ep, m)
                 for m in primary_chain
-                for ep in self._endpoints
+                for ep in unlocked_eps
             )
 
     def get_endpoints_status(self) -> list[dict]:
         with self._pool_lock:
+            now_wall = time.time()
+            self._sync_manual_locks_unlocked(now=now_wall)
             now = time.monotonic()
             primary_chain = [m for m in [self.model, *self.fallback_models] if m]
             out: list[dict] = []
             for idx, ep in enumerate(self._endpoints, start=1):
+                if ep.manual_locked:
+                    meta = {
+                        "locked_at": ep.manual_locked_at,
+                        "locked_at_epoch": ep.manual_locked_at_epoch,
+                        "unlock_at": ep.manual_unlock_at,
+                        "unlock_at_epoch": ep.manual_unlock_at_epoch,
+                        "note": ep.manual_lock_note,
+                    }
+                    unlock_rem = (
+                        round(max(0.0, float(ep.manual_unlock_at_epoch) - now_wall), 1)
+                        if ep.manual_unlock_at_epoch is not None
+                        else None
+                    )
+                    out.append(
+                        {
+                            "index": idx,
+                            "base_url": ep.base_url,
+                            "label": ep.label,
+                            "short_label": _proxy_short_tag(ep.base_url, idx),
+                            "in_flight": ep.in_flight,
+                            "active_stem": ep.active_stem if ep.in_flight > 0 else "",
+                            "active_step": ep.active_step if ep.in_flight > 0 else "",
+                            "active_model": ep.active_model if ep.in_flight > 0 else "",
+                            "disabled": True,
+                            "fully_disabled": True,
+                            "disabled_kind": "manual_locked",
+                            "disabled_reason": build_proxy_lock_reason(meta, now=now_wall),
+                            "disabled_models": [],
+                            "cooldown_remaining_s": 0.0,
+                            "manual_locked": True,
+                            "draining": ep.in_flight > 0,
+                            "locked_at": ep.manual_locked_at,
+                            "locked_at_epoch": ep.manual_locked_at_epoch,
+                            "unlock_at": ep.manual_unlock_at,
+                            "unlock_at_epoch": ep.manual_unlock_at_epoch,
+                            "unlock_at_vi": format_unlock_at_vi(ep.manual_unlock_at_epoch, now=now_wall),
+                            "unlock_remaining_s": unlock_rem,
+                            "lock_note": ep.manual_lock_note,
+                        }
+                    )
+                    continue
                 if not ep.disabled_reason:
                     fully_disabled = False
                 elif ep.disabled_kind in ("downgrade", "missing_reasoning") and ep.disabled_models and primary_chain:
@@ -194,6 +436,15 @@ class _OpenAIProxyPoolMixin:
                         "disabled_reason": ep.disabled_reason,
                         "disabled_models": sorted(ep.disabled_models),
                         "cooldown_remaining_s": round(max(0.0, ep.rate_limited_until - now), 1),
+                        "manual_locked": False,
+                        "draining": False,
+                        "locked_at": "",
+                        "locked_at_epoch": 0.0,
+                        "unlock_at": "",
+                        "unlock_at_epoch": None,
+                        "unlock_at_vi": "",
+                        "unlock_remaining_s": None,
+                        "lock_note": "",
                     }
                 )
             return out
@@ -257,15 +508,18 @@ class _OpenAIProxyPoolMixin:
         for_model: str | None = None,
     ) -> bool:
         with self._pool_lock:
-            n = len(self._endpoints)
-            if n == 0:
+            self._sync_manual_locks_unlocked()
+            unlocked_count = sum(1 for ep in self._endpoints if not ep.manual_locked)
+            if unlocked_count == 0:
                 return False
             for ep in self._endpoints:
+                if ep.manual_locked:
+                    continue
                 if ep.base_url in exclude_urls:
                     continue
                 if pin_url is not None and ep.base_url != pin_url:
                     continue
-                if n > 1 and self._is_endpoint_disabled_for_model_unlocked(ep, for_model):
+                if unlocked_count > 1 and self._is_endpoint_disabled_for_model_unlocked(ep, for_model):
                     continue
                 return True
             return False
@@ -282,17 +536,20 @@ class _OpenAIProxyPoolMixin:
         if not models_to_check:
             return False
         with self._pool_lock:
-            n = len(self._endpoints)
-            if n == 0:
+            self._sync_manual_locks_unlocked()
+            unlocked_count = sum(1 for ep in self._endpoints if not ep.manual_locked)
+            if unlocked_count == 0:
                 return False
             for m in models_to_check:
                 ex = excluded_by_model.get(m) or set()
                 for ep in self._endpoints:
+                    if ep.manual_locked:
+                        continue
                     if ep.base_url in ex:
                         continue
                     if pin_url is not None and ep.base_url != pin_url:
                         continue
-                    if n > 1 and self._is_endpoint_disabled_for_model_unlocked(ep, m):
+                    if unlocked_count > 1 and self._is_endpoint_disabled_for_model_unlocked(ep, m):
                         continue
                     return True
             return False
@@ -305,11 +562,14 @@ class _OpenAIProxyPoolMixin:
         for_model: str | None = None,
     ) -> bool:
         with self._pool_lock:
-            n = len(self._endpoints)
-            if n <= 1:
+            self._sync_manual_locks_unlocked()
+            unlocked_count = sum(1 for ep in self._endpoints if not ep.manual_locked)
+            if unlocked_count <= 1:
                 return False
             now = time.monotonic()
             for ep in self._endpoints:
+                if ep.manual_locked:
+                    continue
                 if ep.base_url == other_than or ep.base_url in exclude_urls:
                     continue
                 if self._is_endpoint_disabled_for_model_unlocked(ep, for_model):
@@ -326,8 +586,9 @@ class _OpenAIProxyPoolMixin:
         other_than: str,
     ) -> bool:
         with self._pool_lock:
-            n = len(self._endpoints)
-            if n <= 1:
+            self._sync_manual_locks_unlocked()
+            unlocked_count = sum(1 for ep in self._endpoints if not ep.manual_locked)
+            if unlocked_count <= 1:
                 return False
             now = time.monotonic()
             for m in candidate_models:
@@ -335,6 +596,8 @@ class _OpenAIProxyPoolMixin:
                     continue
                 ex = excluded_by_model.get(m) or set()
                 for ep in self._endpoints:
+                    if ep.manual_locked:
+                        continue
                     if ep.base_url == other_than or ep.base_url in ex:
                         continue
                     if self._is_endpoint_disabled_for_model_unlocked(ep, m):
@@ -409,125 +672,141 @@ class _OpenAIProxyPoolMixin:
         chosen: _ProxyEndpointState | None = None
         chosen_model = ""
         wait_s = 0.0
-        with self._pool_lock:
-            while True:
-                check_not_cancelled(cancel_ev)
-                n = len(self._endpoints)
-                models_to_check = [pin_model] if pin_model is not None else [m for m in candidate_models if m]
-                if n == 0 or not models_to_check:
-                    return None, "", 0.0
-                start = self._rr_cursor % n
-                ordered = [self._endpoints[(start + i) % n] for i in range(n)]
-                now = time.monotonic()
+        while True:
+            chosen = None
+            chosen_model = ""
+            wait_s = 0.0
+            with self._pool_lock:
+                while True:
+                    check_not_cancelled(cancel_ev)
+                    self._sync_manual_locks_unlocked()
+                    n = len(self._endpoints)
+                    unlocked_count = sum(1 for ep in self._endpoints if not ep.manual_locked)
+                    models_to_check = [pin_model] if pin_model is not None else [m for m in candidate_models if m]
+                    if n == 0 or unlocked_count == 0 or not models_to_check:
+                        return None, "", 0.0
+                    start = self._rr_cursor % n
+                    ordered = [self._endpoints[(start + i) % n] for i in range(n)]
+                    now = time.monotonic()
 
-                any_eligible = False
-                seen_higher_model_urls: set[str] = set()
-                ready_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
-                cooldown_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
+                    any_eligible = False
+                    seen_higher_model_urls: set[str] = set()
+                    ready_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
+                    cooldown_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
 
-                for m_idx, m in enumerate(models_to_check):
-                    ex = excluded_by_model.get(m) or set()
-                    eligible = [
-                        ep
-                        for ep in ordered
-                        if ep.base_url not in ex
-                        and (pin_url is None or ep.base_url == pin_url)
-                        and (n == 1 or not self._is_endpoint_disabled_for_model_unlocked(ep, m))
-                    ]
-                    if eligible:
-                        any_eligible = True
-                    # Chỉ lấy các tài khoản KHÔNG thuộc tầng model ưu tiên cao hơn ở các tầng dự phòng (m_idx > 0)
-                    tier_eps = (
-                        eligible
-                        if m_idx == 0
-                        else [ep for ep in eligible if ep.base_url not in seen_higher_model_urls]
-                    )
-                    for ep in eligible:
-                        seen_higher_model_urls.add(ep.base_url)
-                    idle_tier = [ep for ep in tier_eps if ep.in_flight == 0]
-                    if not idle_tier:
+                    for m_idx, m in enumerate(models_to_check):
+                        ex = excluded_by_model.get(m) or set()
+                        eligible = [
+                            ep
+                            for ep in ordered
+                            if not ep.manual_locked
+                            and ep.base_url not in ex
+                            and (pin_url is None or ep.base_url == pin_url)
+                            and (unlocked_count == 1 or not self._is_endpoint_disabled_for_model_unlocked(ep, m))
+                        ]
+                        if eligible:
+                            any_eligible = True
+                        # Chỉ lấy các tài khoản KHÔNG thuộc tầng model ưu tiên cao hơn ở các tầng dự phòng (m_idx > 0)
+                        tier_eps = (
+                            eligible
+                            if m_idx == 0
+                            else [ep for ep in eligible if ep.base_url not in seen_higher_model_urls]
+                        )
+                        for ep in eligible:
+                            seen_higher_model_urls.add(ep.base_url)
+                        idle_tier = [ep for ep in tier_eps if ep.in_flight == 0]
+                        if not idle_tier:
+                            continue
+                        ready_idle = [ep for ep in idle_tier if ep.rate_limited_until <= now]
+                        if ready_idle:
+                            ready_tiers.append((m, ready_idle))
+                        else:
+                            cooldown_tiers.append((m, idle_tier))
+
+                    if not any_eligible:
+                        return None, "", 0.0
+
+                    picked_pair: tuple[str, list[_ProxyEndpointState]] | None = None
+                    if ready_tiers:
+                        picked_pair = ready_tiers[0]
+                        if prefer_other_than and len(ready_tiers) > 1:
+                            t0_eps = ready_tiers[0][1]
+                            if all(
+                                e.base_url == prefer_other_than and e.next_dispatch_ts > now + 3.0
+                                for e in t0_eps
+                            ):
+                                for tm, teps in ready_tiers[1:]:
+                                    alt_now = [
+                                        e
+                                        for e in teps
+                                        if e.base_url != prefer_other_than and e.next_dispatch_ts <= now + 3.0
+                                    ]
+                                    if alt_now:
+                                        picked_pair = (tm, alt_now)
+                                        break
+                    elif cooldown_tiers:
+                        best_ep_global: _ProxyEndpointState | None = None
+                        best_m_global = ""
+                        best_key: tuple[float, int] | None = None
+                        for t_idx, (tm, teps) in enumerate(cooldown_tiers):
+                            for ep in teps:
+                                k = (max(now, ep.next_dispatch_ts), t_idx)
+                                if best_key is None or k < best_key:
+                                    best_key = k
+                                    best_ep_global = ep
+                                    best_m_global = tm
+                        if best_ep_global is not None:
+                            picked_pair = (best_m_global, [best_ep_global])
+
+                    if picked_pair is not None:
+                        chosen_model, pool_pick = picked_pair
+                        if prefer_other_than and len(pool_pick) > 1:
+                            alt_idle = [ep for ep in pool_pick if ep.base_url != prefer_other_than]
+                            if alt_idle:
+                                pool_pick = alt_idle
+                        chosen = min(pool_pick, key=lambda ep: max(now, ep.next_dispatch_ts))
+                        idx_chosen = self._endpoints.index(chosen)
+                        self._rr_cursor = (idx_chosen + 1) % n
+                        chosen.in_flight += 1
+                        chosen.active_stem = active_stem
+                        chosen.active_step = active_step
+                        chosen.active_model = str(chosen_model or "")
+                        if self.min_interval_s <= 0.0 and (not self.jitter_s or self.jitter_s[1] <= 0.0):
+                            wait_s = 0.0
+                        else:
+                            jitter = random.uniform(self.jitter_s[0], self.jitter_s[1]) if self.jitter_s else 0.0
+                            global_floor = (
+                                self._next_global_dispatch_ts
+                                if (unlocked_count > 1 and self.min_interval_s > 0.0)
+                                else 0.0
+                            )
+                            scheduled = max(now, chosen.next_dispatch_ts, global_floor)
+                            wait_s = max(0.0, scheduled - now)
+                            chosen.next_dispatch_ts = scheduled + self.min_interval_s + jitter
+                            if unlocked_count > 1 and self.min_interval_s > 0.0:
+                                stagger_s = min(4.0, self.min_interval_s / 3.0)
+                                self._next_global_dispatch_ts = scheduled + stagger_s
+                        break
+                    self._pool_cond.wait(timeout=0.15)
+
+            if wait_s > 0.0 and chosen is not None:
+                try:
+                    sleep_with_cancel(wait_s, cancel_ev)
+                except BaseException:
+                    self._release_endpoint(chosen)
+                    raise
+                # Kiểm tra lại sau khi chờ giãn nhịp: nếu tài khoản vừa bị khóa thủ công trong lúc ngủ thì nhường ngay
+                with self._pool_lock:
+                    self._sync_manual_locks_unlocked()
+                    if chosen.manual_locked:
+                        chosen.in_flight = max(0, chosen.in_flight - 1)
+                        if chosen.in_flight == 0:
+                            chosen.active_stem = ""
+                            chosen.active_step = ""
+                            chosen.active_model = ""
+                        self._pool_cond.notify_all()
                         continue
-                    ready_idle = [ep for ep in idle_tier if ep.rate_limited_until <= now]
-                    if ready_idle:
-                        ready_tiers.append((m, ready_idle))
-                    else:
-                        cooldown_tiers.append((m, idle_tier))
-
-                if not any_eligible:
-                    return None, "", 0.0
-
-                picked_pair: tuple[str, list[_ProxyEndpointState]] | None = None
-                if ready_tiers:
-                    # Ưu tiên tầng model cao nhất có tài khoản rảnh không dính rate-limit;
-                    # nếu tầng đó chỉ còn đúng cổng vừa lỗi đang hạ nhiệt >3s (prefer_other_than)
-                    # trong khi tầng dự phòng có cổng khác sẵn sàng ngay -> chuyển nhanh sang cổng rảnh.
-                    picked_pair = ready_tiers[0]
-                    if prefer_other_than and len(ready_tiers) > 1:
-                        t0_eps = ready_tiers[0][1]
-                        if all(
-                            e.base_url == prefer_other_than and e.next_dispatch_ts > now + 3.0
-                            for e in t0_eps
-                        ):
-                            for tm, teps in ready_tiers[1:]:
-                                alt_now = [
-                                    e
-                                    for e in teps
-                                    if e.base_url != prefer_other_than and e.next_dispatch_ts <= now + 3.0
-                                ]
-                                if alt_now:
-                                    picked_pair = (tm, alt_now)
-                                    break
-                elif cooldown_tiers:
-                    # Mọi tài khoản rảnh đều đang hạ nhiệt 429 -> chọn tài khoản hết cooldown sớm nhất
-                    best_ep_global: _ProxyEndpointState | None = None
-                    best_m_global = ""
-                    best_key: tuple[float, int] | None = None
-                    for t_idx, (tm, teps) in enumerate(cooldown_tiers):
-                        for ep in teps:
-                            k = (max(now, ep.next_dispatch_ts), t_idx)
-                            if best_key is None or k < best_key:
-                                best_key = k
-                                best_ep_global = ep
-                                best_m_global = tm
-                    if best_ep_global is not None:
-                        picked_pair = (best_m_global, [best_ep_global])
-
-                if picked_pair is not None:
-                    chosen_model, pool_pick = picked_pair
-                    if prefer_other_than and len(pool_pick) > 1:
-                        alt_idle = [ep for ep in pool_pick if ep.base_url != prefer_other_than]
-                        if alt_idle:
-                            pool_pick = alt_idle
-                    # Ưu tiên endpoint sẵn sàng ngay (hoặc sắp hết cooldown sớm nhất), hòa thì giữ thứ tự round-robin
-                    chosen = min(pool_pick, key=lambda ep: max(now, ep.next_dispatch_ts))
-                    idx_chosen = self._endpoints.index(chosen)
-                    self._rr_cursor = (idx_chosen + 1) % n
-                    chosen.in_flight += 1
-                    chosen.active_stem = active_stem
-                    chosen.active_step = active_step
-                    chosen.active_model = str(chosen_model or "")
-                    if self.min_interval_s <= 0.0 and (not self.jitter_s or self.jitter_s[1] <= 0.0):
-                        wait_s = 0.0
-                    else:
-                        jitter = random.uniform(self.jitter_s[0], self.jitter_s[1]) if self.jitter_s else 0.0
-                        global_floor = self._next_global_dispatch_ts if (n > 1 and self.min_interval_s > 0.0) else 0.0
-                        scheduled = max(now, chosen.next_dispatch_ts, global_floor)
-                        wait_s = max(0.0, scheduled - now)
-                        chosen.next_dispatch_ts = scheduled + self.min_interval_s + jitter
-                        if n > 1 and self.min_interval_s > 0.0:
-                            # Lệch pha nhẹ (~4s với min_interval_s=15s) để 2 tài khoản cùng 1 IP không bắn đúng 1 mili-giây
-                            stagger_s = min(4.0, self.min_interval_s / 3.0)
-                            self._next_global_dispatch_ts = scheduled + stagger_s
-                    break
-                self._pool_cond.wait(timeout=0.15)
-
-        if wait_s > 0.0 and chosen is not None:
-            try:
-                sleep_with_cancel(wait_s, cancel_ev)
-            except BaseException:
-                self._release_endpoint(chosen)
-                raise
-        return chosen, chosen_model, wait_s
+            return chosen, chosen_model, wait_s
 
     def _release_endpoint(self, ep: _ProxyEndpointState) -> None:
         with self._pool_lock:
@@ -546,13 +825,14 @@ class _OpenAIProxyPoolMixin:
         *,
         model: str | None = None,
     ) -> bool:
-        """Cách ly endpoint lỗi khi có >= 2 tài khoản Proxy; trả True nếu vẫn còn ít nhất 1 tài khoản khỏe.
+        """Cách ly endpoint lỗi khi có >= 2 tài khoản Proxy đang mở; trả True nếu vẫn còn ít nhất 1 tài khoản khỏe.
 
         Với lỗi phạm vi theo model (`downgrade`, `missing_reasoning`), ghi nhớ `model` vào `disabled_models`
         để vẫn có thể chuyển sang `fallback_models` trên chính tài khoản đó nếu cấu hình có fallback model.
         """
         with self._pool_lock:
-            if len(self._endpoints) <= 1:
+            unlocked_eps = [e for e in self._endpoints if not e.manual_locked]
+            if len(unlocked_eps) <= 1:
                 return False
             ep.disabled_kind = kind
             ep.disabled_reason = reason
@@ -564,19 +844,27 @@ class _OpenAIProxyPoolMixin:
             self._pool_cond.notify_all()
             return any(
                 not self._is_endpoint_disabled_for_model_unlocked(e, model)
-                for e in self._endpoints
+                for e in unlocked_eps
             )
 
     def _summarize_disabled_endpoints_error(self, model: str) -> str:
         with self._pool_lock:
-            disabled = [ep for ep in self._endpoints if ep.disabled_reason]
+            self._sync_manual_locks_unlocked()
+            if self._endpoints and all(ep.manual_locked for ep in self._endpoints):
+                msg, _ = self._build_all_locked_error_message_unlocked()
+                return msg
+            disabled = [ep for ep in self._endpoints if not ep.manual_locked and ep.disabled_reason]
+            locked_cnt = sum(1 for ep in self._endpoints if ep.manual_locked)
         if not disabled:
+            if locked_cnt > 0:
+                return f"Không còn tài khoản Proxy mở khả dụng cho model '{model}' ({locked_cnt} tài khoản đang khóa tạm)."
             return f"Không còn endpoint Proxy khả dụng cho model '{model}'."
         latest = max(disabled, key=lambda ep: ep.disabled_at)
+        lock_note = f" ({locked_cnt} tài khoản khác đang khóa tạm)" if locked_cnt > 0 else ""
         if len(disabled) == 1:
-            return latest.disabled_reason
+            return f"{latest.disabled_reason}{lock_note}"
         labels = ", ".join(ep.label for ep in disabled)
-        return f"Tất cả {len(disabled)} tài khoản Proxy ({labels}) đều không khả dụng. Lỗi gần nhất: {latest.disabled_reason}"
+        return f"Tất cả {len(disabled)} tài khoản Proxy đang mở ({labels}) đều không khả dụng{lock_note}. Lỗi gần nhất: {latest.disabled_reason}"
 
     def _reserve_pace_slot(self, cancel_ev: threading.Event | None) -> float:
         """Giữ lại helper tương thích ngược cho endpoint đầu tiên nếu được gọi trực tiếp."""

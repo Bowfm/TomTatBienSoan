@@ -85,6 +85,12 @@ export function formatSkippedLogLabels(lg) {
       body: `⏭ Lượt gọi trên ${modelText} (${keyText}) đã được hủy trước khi gửi lên Google${waitNote} vì hàng chờ hạ nhiệt 429 QPS kéo dài. Không tốn request / 0 RPD — hệ thống đã tự chuyển sang model dự phòng.`,
     };
   }
+  if (action === "all_proxy_locked") {
+    return {
+      badge: "🔒 Đã bỏ qua (chưa gọi Proxy — toàn bộ tài khoản Proxy đang bị khóa tạm)",
+      body: `🔒 Lượt gọi trên ${modelText} đã được dừng trước khi gửi lên Proxy vì toàn bộ tài khoản Proxy hiện đều đang ở trạng thái khóa tạm thủ công.`,
+    };
+  }
   return {
     badge: "⏭ Đã bỏ qua (chưa gọi API)",
     body: `⏭ Lượt gọi trên ${keyText} (${modelText}) đã được bỏ qua trước khi gửi lên Google${waitNote}. Không tốn request / 0 RPD.`,
@@ -444,6 +450,13 @@ function renderLogsToolbar(data) {
           proxyEps
             .map((ep) => {
               const tag = ep.short_label || ep.label || ep.base_url;
+              if (ep.manual_locked) {
+                if (ep.active_stem) {
+                  return `<span class="log-ep-badge is-locked" title="${escapeHtml(ep.disabled_reason || "Đang hoàn tất lượt cuối rồi khóa tạm")}">⏳🔒 ${escapeHtml(tag)} → <strong>${escapeHtml(ep.active_stem)}.docx</strong> (sắp khóa)</span>`;
+                }
+                const whenTxt = ep.unlock_at_vi ? ` (mở ${ep.unlock_at_vi})` : "";
+                return `<span class="log-ep-badge is-locked" title="${escapeHtml(ep.disabled_reason || "Đang khóa tạm thủ công")}">🔒 ${escapeHtml(tag)}: Đang khóa${escapeHtml(whenTxt)}</span>`;
+              }
               if (ep.disabled) {
                 const kVi = ep.disabled_kind === "missing_reasoning"
                   ? "Thiếu Thinking"

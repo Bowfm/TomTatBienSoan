@@ -308,6 +308,11 @@ class FileWorkspace:
                 "label": copy.deepcopy(lb),
                 "extract": {
                     "selections": copy.deepcopy(ext.get("selections") or {}),
+                    **(
+                        {"excerpts": copy.deepcopy(ext["excerpts"])}
+                        if isinstance(ext.get("excerpts"), dict) and ext.get("excerpts")
+                        else {}
+                    ),
                     "per_doc_words": copy.deepcopy(ext.get("per_doc_words") or {}),
                     "text": ext.get("text", ""),
                     "words": ext.get("words", 0),

@@ -15,6 +15,9 @@ _INLINE_SENT_END_RE = re.compile(r'[.!?…]+["”’\')\]]*(?=\s|$)')
 _EDGE_PUNCT = '.,;:!?…"\'“”‘’()[]{}<>«»-–—/\\|'
 _MIN_GLUED_PARTIAL_WORDS = 3
 _MAX_PARTIAL_STEPBACK = 4
+_SHORT_MARKER_RE = re.compile(
+    r"^(?:(?:\d{1,3}|[IVXLCDM]{1,5}|[a-zA-Z])\s*\.|(?:\(\d{1,3}\)|\([a-zA-Z]\)|\d{1,3}\)|[a-zA-Z]\)))$"
+)
 
 
 def _clean_index_token(tok: str) -> str:
@@ -104,6 +107,7 @@ class _UnitMatcherIndex:
         self.entries: list[tuple[int, int, int, int, str, int]] = []
         self.by_first_tok: dict[str, list[int]] = defaultdict(list)
         self.by_last_tok: dict[str, list[int]] = defaultdict(list)
+        self.by_boundary_marker: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
         self._all_tok_index: dict[str, list[int]] | None = None
 
         for a, b, dn, uid in spans:
@@ -115,6 +119,43 @@ class _UnitMatcherIndex:
             self.entries.append((a, b, dn, uid, u_text, u_words))
             self.by_first_tok[_first_space_token(u_text)].append(idx)
             self.by_last_tok[_last_space_token(u_text, len(u_text))].append(idx)
+            self._index_boundary_markers(idx, u_text)
+
+    def _index_boundary_markers(self, entry_idx: int, u_text: str) -> None:
+        """Lập chỉ mục các mẩu đánh số mục hợp lệ (vd. '4.', '12 .', 'I.', 'a)') nằm ở đúng đầu/cuối đơn vị gốc."""
+        u_len = len(u_text)
+        seen: set[tuple[int, int]] = set()
+
+        def _try_add(start_in_u: int, end_in_u: int) -> None:
+            if start_in_u < 0 or end_in_u <= start_in_u or end_in_u > u_len:
+                return
+            if start_in_u == 0 and end_in_u == u_len:
+                return
+            if (start_in_u, end_in_u) in seen:
+                return
+            piece = u_text[start_in_u:end_in_u]
+            if not _SHORT_MARKER_RE.fullmatch(piece):
+                return
+            if not _is_word_boundary_match(u_text, start_in_u, end_in_u):
+                return
+            seen.add((start_in_u, end_in_u))
+            self.by_boundary_marker[_first_space_token(piece)].append((entry_idx, start_in_u, end_in_u))
+
+        # Mẩu đánh số ở đầu đơn vị (1 token hoặc dạng "12 .")
+        sp1 = u_text.find(" ")
+        if sp1 > 0:
+            _try_add(0, sp1)
+            sp2 = u_text.find(" ", sp1 + 1)
+            if sp2 > sp1 + 1 and u_text[sp1 + 1:sp2] == ".":
+                _try_add(0, sp2)
+
+        # Mẩu đánh số ở cuối đơn vị (1 token như "... 4." hoặc 2 token như "... 12 .")
+        rsp1 = u_text.rfind(" ")
+        if rsp1 >= 0:
+            _try_add(rsp1 + 1, u_len)
+            if u_text[rsp1 + 1:] == "." and rsp1 > 0:
+                rsp2 = u_text.rfind(" ", 0, rsp1)
+                _try_add(0 if rsp2 < 0 else rsp2 + 1, u_len)
 
     @property
     def all_tok_index(self) -> dict[str, list[int]]:
@@ -181,6 +222,26 @@ class _UnitMatcherIndex:
 
         # 3. Khớp trích đoạn phần ý chính trong 1 đơn vị (đầu/giữa/cuối hoặc nhiều vế cùng câu, >= 3 từ)
         if allow_partial:
+            # 3a. Mẩu đánh số mục hợp lệ nằm đúng ranh giới đầu/cuối đơn vị (vd. "4." ở cuối câu nối với câu kế tiếp)
+            for k, start_in_u, end_in_u in self.by_boundary_marker.get(fw, ()):
+                a, b, _, _, u_text, _ = self.entries[k]
+                idx_src = a + start_in_u
+                end_src = a + end_in_u
+                if enforce_order and idx_src < min_src_pos:
+                    continue
+                marker = u_text[start_in_u:end_in_u]
+                cand_end_off = offset + len(marker)
+                if cand_end_off > n:
+                    continue
+                if cand_end_off < n and s[cand_end_off] != " ":
+                    continue
+                if cand_end_off == n and offset == 0:
+                    continue
+                if s.startswith(marker, offset):
+                    status = "lead_cut" if end_src == b else "partial"
+                    next_off = n if cand_end_off == n else cand_end_off + 1
+                    _record(next_off, marker, status, idx_src, end_src)
+
             p1 = s.find(" ", offset)
             if p1 > offset:
                 p2 = s.find(" ", p1 + 1)
@@ -471,6 +532,131 @@ class _UnitMatcherIndex:
         return self._strip_pinpoint_not_verbatim(s, pos)
 
 
+def _collect_unit_ranges(
+    spans: list[tuple[int, int, int, int]],
+    idx: int,
+    end: int,
+    matched: set[tuple[int, int]],
+    unit_ranges: dict[tuple[int, int], list[tuple[int, int]]],
+) -> None:
+    """Ghi nhận toàn bộ đơn vị và khoảng vị trí nguyên văn `[seg_a, seg_b)` đã khớp trong `source`."""
+    for a, b, dn, uid in spans:
+        if a < end and b > idx:
+            matched.add((dn, uid))
+            seg_a = max(idx, a)
+            seg_b = min(end, b)
+            if seg_a < seg_b:
+                unit_ranges[(dn, uid)].append((seg_a, seg_b))
+
+
+def _build_matched_excerpts(
+    source: str,
+    spans: list[tuple[int, int, int, int]],
+    unit_ranges: dict[tuple[int, int], list[tuple[int, int]]],
+) -> dict[int, dict[int, list[str]]]:
+    """Chuyển bản đồ khoảng vị trí đã khớp thành `excerpts` cho các đơn vị chỉ được trích một phần."""
+    unit_full = {(dn, uid): (a, b) for a, b, dn, uid in spans}
+    excerpts: dict[int, dict[int, list[str]]] = {}
+    for (dn, uid), raw_ranges in sorted(unit_ranges.items()):
+        full = unit_full.get((dn, uid))
+        if not full or not raw_ranges:
+            continue
+        a, b = full
+        sorted_r = sorted(raw_ranges)
+        merged: list[tuple[int, int]] = [sorted_r[0]]
+        for sa, sb in sorted_r[1:]:
+            pa, pb = merged[-1]
+            if sa <= pb or source[pb:sa].strip() == "":
+                merged[-1] = (pa, max(pb, sb))
+            else:
+                merged.append((sa, sb))
+        if len(merged) == 1 and merged[0] == (a, b):
+            continue
+        clean_spans = [source[sa:sb] for sa, sb in merged if sa < sb]
+        if clean_spans:
+            excerpts.setdefault(dn, {})[uid] = clean_spans
+    return excerpts
+
+
+def _match_extract_to_source(
+    data: dict,
+    extract: str,
+) -> tuple[
+    list[dict],
+    list[str],
+    list[str],
+    set[tuple[int, int]],
+    dict[int, dict[int, list[str]]],
+]:
+    """Đối chiếu nguyên văn và thứ tự bản trích chọn với văn bản gốc; đồng thời suy diễn `excerpts` từng đơn vị."""
+    source, spans = _source_index(data)
+    starts = {s for s, _, _, _ in spans}
+    ends = {t for _, t, _, _ in spans}
+    unit_index: _UnitMatcherIndex | None = None
+    pos = 0
+    not_verbatim: list[str] = []
+    out_of_order: list[str] = []
+    extract_sentences: list[dict] = []
+    matched: set[tuple[int, int]] = set()
+    unit_ranges: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+
+    for ln in lines_of(extract):
+        for s in split_sentences(ln):
+            s = norm(s)
+            if not s:
+                continue
+            idx = _find_word_boundary_in_source(source, s, pos)
+            if idx >= 0:
+                end = idx + len(s)
+                pos = end
+                _collect_unit_ranges(spans, idx, end, matched, unit_ranges)
+                at_valid_end = (end in ends) or _is_valid_sentence_end_in_source(source, end, s)
+                if (idx in starts) and at_valid_end:
+                    status = "ok"
+                elif (idx not in starts) and at_valid_end:
+                    status = "lead_cut"
+                else:
+                    status = "partial"
+                extract_sentences.append({"text": s, "status": status})
+            elif _find_word_boundary_in_source(source, s, 0) >= 0:
+                out_of_order.append(s)
+                extract_sentences.append({"text": s, "status": "out_of_order"})
+            else:
+                if unit_index is None:
+                    unit_index = _UnitMatcherIndex(source, spans)
+                pieces = unit_index.decompose(s, pos)
+                if pieces:
+                    for p_text, p_status, p_idx, p_end in pieces:
+                        if p_status in ("ok", "lead_cut", "partial"):
+                            pos = p_end
+                            _collect_unit_ranges(spans, p_idx, p_end, matched, unit_ranges)
+                        elif p_status == "out_of_order":
+                            out_of_order.append(p_text)
+                        else:
+                            not_verbatim.append(p_text)
+                        extract_sentences.append({"text": p_text, "status": p_status})
+                else:
+                    not_verbatim.append(s)
+                    extract_sentences.append({"text": s, "status": "not_verbatim"})
+
+    matched_excerpts = _build_matched_excerpts(source, spans, unit_ranges)
+    return extract_sentences, not_verbatim, out_of_order, matched, matched_excerpts
+
+
+def infer_excerpts_from_extract(
+    data: dict,
+    extract: str,
+) -> tuple[dict[int, list[int]], dict[int, dict[int, list[str]]]]:
+    """Suy diễn danh sách đơn vị đã khớp (`selections`) và phần trích lọc 1 phần (`excerpts`) từ văn bản trích chọn."""
+    if not extract or not extract.strip():
+        return {}, {}
+    _, _, _, matched, matched_excerpts = _match_extract_to_source(data, extract)
+    sel_map: dict[int, list[int]] = {}
+    for dn, uid in sorted(matched):
+        sel_map.setdefault(dn, []).append(uid)
+    return sel_map, matched_excerpts
+
+
 def check_extract(data: dict, extract: str, cfg: dict, res: CheckResult) -> None:
     g, e = cfg["grading"], cfg["extract"]
     mode = cfg.get("word_count", {}).get("mode", "whitespace_alnum")
@@ -513,53 +699,10 @@ def check_extract(data: dict, extract: str, cfg: dict, res: CheckResult) -> None
         )
 
     # nguyên văn và đúng thứ tự (hỗ trợ cả trọn câu lẫn trích lọc phần ý chính trong câu, đúng ranh giới từ)
-    source, spans = _source_index(data)
-    starts = {s for s, _, _, _ in spans}
-    ends = {t for _, t, _, _ in spans}
-    unit_index: _UnitMatcherIndex | None = None
-    pos = 0
-    not_verbatim, out_of_order = [], []
-    matched = set()
-    for ln in lines_of(extract):
-        for s in split_sentences(ln):
-            s = norm(s)
-            idx = _find_word_boundary_in_source(source, s, pos)
-            if idx >= 0:
-                end = idx + len(s)
-                pos = end
-                for (a, b, dn, uid) in spans:
-                    if a < end and b > idx:
-                        matched.add((dn, uid))
-                at_valid_end = (end in ends) or _is_valid_sentence_end_in_source(source, end, s)
-                if (idx in starts) and at_valid_end:
-                    status = "ok"
-                elif (idx not in starts) and at_valid_end:
-                    status = "lead_cut"
-                else:
-                    status = "partial"
-                res.extract_sentences.append({"text": s, "status": status})
-            elif _find_word_boundary_in_source(source, s, 0) >= 0:
-                out_of_order.append(s)
-                res.extract_sentences.append({"text": s, "status": "out_of_order"})
-            else:
-                if unit_index is None:
-                    unit_index = _UnitMatcherIndex(source, spans)
-                pieces = unit_index.decompose(s, pos)
-                if pieces:
-                    for p_text, p_status, p_idx, p_end in pieces:
-                        if p_status in ("ok", "lead_cut", "partial"):
-                            pos = p_end
-                            for (a, b, dn, uid) in spans:
-                                if a < p_end and b > p_idx:
-                                    matched.add((dn, uid))
-                        elif p_status == "out_of_order":
-                            out_of_order.append(p_text)
-                        else:
-                            not_verbatim.append(p_text)
-                        res.extract_sentences.append({"text": p_text, "status": p_status})
-                else:
-                    not_verbatim.append(s)
-                    res.extract_sentences.append({"text": s, "status": "not_verbatim"})
+    extract_sentences, not_verbatim, out_of_order, matched, matched_excerpts = _match_extract_to_source(
+        data, extract
+    )
+    res.extract_sentences.extend(extract_sentences)
     for s in not_verbatim[:5]:
         res.add(
             ERROR,
@@ -577,6 +720,11 @@ def check_extract(data: dict, extract: str, cfg: dict, res: CheckResult) -> None
     if len(not_verbatim) > 5 or len(out_of_order) > 5:
         res.add(ERROR, "more", "... còn nhiều câu khác cùng lỗi.", "extract")
     res.matched_units = [{"doc": dn, "id": uid} for dn, uid in sorted(matched)]
+    res.matched_excerpts = {
+        str(dn): {str(uid): sps for uid, sps in sorted(umap.items())}
+        for dn, umap in sorted(matched_excerpts.items())
+        if umap
+    }
     missing_headings: list[str] = []
     for d in data["docs"]:
         dn = d["n"]

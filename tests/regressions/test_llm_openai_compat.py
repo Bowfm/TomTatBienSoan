@@ -2684,3 +2684,394 @@ def test_bug_106_fallback_on_transient_errors_false_keeps_primary_on_timeout_but
     st_json = r_st.get_json()
     assert st_json["provider_info"]["fallback_on_transient_errors"] is False
     assert st_json["openai_compat"]["fallback_on_transient_errors"] is False
+
+
+def test_bug_110_proxy_account_lock_blocks_calls_probe_persists_and_auto_unlocks_on_schedule(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """BUG-110 (Core/Pool/Probe):
+    1. Khóa tạm tài khoản Proxy lưu bền vững xuống `work/proxy_locked_accounts.json`,
+       bỏ qua hoàn toàn tài khoản bị khóa ở mọi model/bước, không bị xóa bởi `reset_endpoint_health()`
+       và vẫn tồn tại qua lần khởi tạo `OpenAICompatClient` mới.
+    2. Kể cả khi chỉ cấu hình duy nhất 1 tài khoản (`n == 1`), khóa tạm PHẢI chặn tuyệt đối
+       (0 HTTP call) và ném `LLMAllProxyLockedError`.
+    3. `probe_openai_compat` bỏ qua hoàn toàn tài khoản đang khóa (0 HTTP probe tới cổng khóa),
+       báo xanh `all_ok=True` trên các tài khoản đang mở, và trả `all_locked=True` khi khóa hết.
+    4. Hẹn giờ mở khóa tự động (`unlock_at_epoch`): từ chối mốc quá khứ; khi tới giờ hẹn tự gỡ khóa
+       trên đĩa + RAM VÀ tự xóa sạch cách ly runtime cũ (`missing_reasoning`/`downgrade`) để chạy lại mới."""
+    from tomtat.llm import LLMAllProxyLockedError
+    from tomtat.llm.openai_compat import (
+        get_proxy_lock_summary,
+        lock_proxy_account_on_disk,
+        probe_openai_compat,
+        resolve_proxy_locks_path,
+        unlock_proxy_accounts_on_disk,
+    )
+    import tomtat.llm.openai_compat.probe as probe_mod
+
+    eps4 = [f"http://127.0.0.1:{p}/openai/v1" for p in (4981, 4982, 4983, 4984)]
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=eps4[0],
+        base_urls=eps4,
+        model="gemini-deeper-analysis",
+        fallback_models=["gemini-everyday-help"],
+        model_by_step={"judge": "gemini-auto"},
+        strict_model=True,
+        require_reasoning=True,
+        max_workers=4,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        backoff_base_s=0.0,
+        backoff_max_s=0.0,
+    )
+
+    # 1. Validate từ chối mốc giờ trong quá khứ
+    with pytest.raises(ValueError):
+        lock_proxy_account_on_disk(cfg, eps4[0], unlock_at_epoch=time.time() - 30.0)
+
+    # 2. Khóa vô thời hạn TK#1 (:4981) -> lưu trên đĩa, sống qua client mới & reset_endpoint_health()
+    entry = lock_proxy_account_on_disk(cfg, eps4[0], note="Hết limit Pro")
+    assert entry["base_url"] == eps4[0]
+    assert entry["unlock_at_epoch"] is None
+    assert resolve_proxy_locks_path(cfg).exists()
+
+    client = OpenAICompatClient(cfg)
+    client.reset_endpoint_health()
+    statuses = client.get_endpoints_status()
+    assert statuses[0]["manual_locked"] is True
+    assert statuses[0]["disabled_kind"] == "manual_locked"
+    assert statuses[0]["lock_note"] == "Hết limit Pro"
+    assert all(not s["manual_locked"] for s in statuses[1:])
+
+    called_urls: list[str] = []
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_key = url.rsplit("/chat/completions", 1)[0]
+        called_urls.append(ep_key)
+        m = payload["model"]
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{
+                    "message": {
+                        "content": '{"abstract": "OK.", "note": "OK"}',
+                        "reasoning_content": "Thinking...",
+                    }
+                }],
+            },
+        )
+
+    client._http_post = fake_post  # type: ignore[method-assign]
+    for _ in range(8):
+        client.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert eps4[0] not in called_urls
+    assert set(called_urls) == set(eps4[1:])
+
+    # 3. Probe bỏ qua hoàn toàn TK#1 đang khóa (0 HTTP probe tới :4981)
+    probed_urls: list[str] = []
+
+    def fake_probe_single(base_url, *, api_key, configured_model, hidden_set, timeout_s=5.0):
+        probed_urls.append(base_url)
+        return {
+            "ok": True,
+            "reachable": True,
+            "base_url": base_url,
+            "label": f"Proxy ({base_url})",
+            "configured_model": configured_model,
+            "model_matched": True,
+            "remote_models": ["gemini-deeper-analysis", "gemini-everyday-help"],
+            "hidden_models": [],
+            "status_code": 200,
+            "latency_ms": 12,
+            "error": "",
+        }
+
+    monkeypatch.setattr(probe_mod, "_probe_single_openai_endpoint", fake_probe_single)
+    pr = probe_openai_compat(cfg)
+    assert eps4[0] not in probed_urls
+    assert probed_urls == eps4[1:]
+    assert pr["ok"] is True
+    assert pr["all_ok"] is True
+    assert pr["healthy_endpoints"] == 3
+    assert pr["active_endpoints"] == 3
+    assert pr["locked_endpoints"] == 1
+    assert pr["total_endpoints"] == 4
+    assert pr["endpoints"][0]["manual_locked"] is True
+    assert pr["endpoints"][0]["skipped"] is True
+
+    # 4. Hẹn giờ mở khóa tự động trên TK#2 (:4982) đang bị cách ly runtime `missing_reasoning`
+    client._quarantine_endpoint(
+        client._endpoints[1], "missing_reasoning", "Thiếu Thinking cũ", model="gemini-deeper-analysis"
+    )
+    client.lock_account(eps4[1], unlock_at_epoch=time.time() + 0.25, note="Reset 22:30")
+    st_mid = client.get_endpoints_status()
+    assert st_mid[1]["manual_locked"] is True
+    assert st_mid[1]["unlock_at_epoch"] is not None
+
+    # Trong lúc khóa, :4982 không được gọi
+    called_urls.clear()
+    for _ in range(4):
+        client.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert eps4[0] not in called_urls and eps4[1] not in called_urls
+
+    # Chờ qua mốc hẹn giờ -> tự mở khóa & tự xóa sạch cách ly runtime cũ trên :4982
+    time.sleep(0.35)
+    st_after = client.get_endpoints_status()
+    assert st_after[1]["manual_locked"] is False
+    assert st_after[1]["disabled"] is False
+    assert st_after[1]["disabled_kind"] == ""
+    assert st_after[1]["disabled_models"] == []
+
+    # 5. Khóa tất cả 4 tài khoản -> probe trả all_locked=True (0 HTTP), generate_json ném LLMAllProxyLockedError
+    probed_urls.clear()
+    for u in eps4:
+        client.lock_account(u, note="Đều hết limit")
+    pr_all = probe_openai_compat(cfg)
+    assert probed_urls == []
+    assert pr_all["all_locked"] is True
+    assert pr_all["ok"] is False
+    assert pr_all["locked_endpoints"] == 4
+    assert pr_all["active_endpoints"] == 0
+
+    called_urls.clear()
+    with pytest.raises(LLMAllProxyLockedError) as ei_all:
+        client.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert ei_all.value.has_schedule is False
+    assert called_urls == []
+
+    # 6. Mở khóa tất cả & kiểm tra riêng trường hợp n == 1 (chỉ 1 tài khoản Proxy duy nhất)
+    unlocked = unlock_proxy_accounts_on_disk(cfg)
+    assert len(unlocked) == 4
+    assert get_proxy_lock_summary(cfg)["locked_endpoints"] == 0
+
+    single_dir = tmp_path / "single"
+    single_dir.mkdir(parents=True, exist_ok=True)
+    cfg_one = _make_proxy_cfg(
+        single_dir,
+        base_url=eps4[0],
+        base_urls=[eps4[0]],
+        model="gemini-deeper-analysis",
+        max_workers=1,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+    )
+    c_one = OpenAICompatClient(cfg_one)
+    c_one.lock_account(eps4[0], unlock_at_epoch=time.time() + 120.0)
+    one_calls: list[str] = []
+    c_one._http_post = lambda *a, **kw: one_calls.append("hit")  # type: ignore[method-assign]
+    with pytest.raises(LLMAllProxyLockedError) as ei_one:
+        c_one.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert ei_one.value.has_schedule is True
+    assert ei_one.value.unlock_in_s > 0
+    assert one_calls == []
+
+
+def test_bug_110_live_batch_soft_drain_dynamic_scaling_scheduled_pause_and_api_ui_contract(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """BUG-110 (API / BatchManager / UI Contract):
+    1. API `/api/provider/proxy-accounts/lock` & `/unlock` cho phép khóa/mở NGAY KHI BATCH ĐANG CHẠY
+       (không trả 409), tự co/giãn `allowed_workers` & `pool_scaling` theo số tài khoản mở,
+       và giữ nguyên request đang dở trên tài khoản vừa khóa (soft-drain) rồi không giao thêm việc.
+    2. Khi khóa hết toàn bộ tài khoản:
+       - Không có hẹn giờ -> `BatchManager.start()` chặn ngay (`all_proxy_locked=True`),
+         `/api/file/<stem>/rerun` trả HTTP 400 (`all_proxy_locked=True`).
+       - Có ít nhất 1 tài khoản hẹn giờ mở khóa -> `BatchManager.start()` vào chế độ tạm nghỉ
+         (`waiting_proxy_unlock=True`), `status()` báo `proxy_lock_pause_remaining_s`,
+         và tự động đánh thức chạy hoàn tất khi tới giờ hẹn.
+    3. Kiểm tra hợp đồng giao diện Web (`provider.js`, `batch.js`, `sidebar.js`, `state.js`, `logs.js`, `app.js`, `layout.css`)."""
+    from docx import Document
+    from tomtat.config import get_pool_scaling
+    from tomtat.llm.openai_compat import OpenAICompatClient
+    from tomtat.services.batch_service import BatchManager
+    from tomtat.web import create_app
+
+    eps3 = [f"http://127.0.0.1:{p}/openai/v1" for p in (4981, 4982, 4983)]
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=eps3[0],
+        base_urls=eps3,
+        model="gemini-deeper-analysis",
+        fallback_models=[],
+        max_workers=3,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        backoff_base_s=0.0,
+        backoff_max_s=0.0,
+        strict_model=False,
+        require_reasoning=False,
+    )
+    cfg.input_dir.mkdir(parents=True, exist_ok=True)
+    cfg.work_dir.mkdir(parents=True, exist_ok=True)
+    cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    cfg.prompts_dir.mkdir(parents=True, exist_ok=True)
+
+    for stem in ("S11001", "S11002", "S11003", "S11004"):
+        d = Document()
+        d.add_paragraph(f"Nội dung mẫu {stem} đủ dài để chạy kiểm thử tính năng khóa tài khoản.")
+        d.save(cfg.input_dir / f"{stem}.docx")
+
+    # 1. Kiểm tra API lock/unlock + get_pool_scaling + /api/provider/status
+    app = create_app(cfg, mock=False)
+    tc = app.test_client()
+
+    r_st0 = tc.get("/api/provider/status")
+    assert r_st0.status_code == 200
+    d0 = r_st0.get_json()
+    assert len(d0["live_endpoints"]) == 3
+    assert d0["pool_scaling"]["active_endpoint_count"] == 3
+    assert d0["pool_scaling"]["recommended_workers"] == 3
+
+    # Khóa TK#1 không hẹn giờ -> scaling tự co xuống 2 luồng, nhưng giữ trần max_workers=3
+    r_lk1 = tc.post(
+        "/api/provider/proxy-accounts/lock",
+        json={"base_url": eps3[0], "note": "Hết limit Pro"},
+    )
+    assert r_lk1.status_code == 200
+    dl1 = r_lk1.get_json()
+    assert dl1["ok"] is True
+    assert dl1["pool_scaling"]["active_endpoint_count"] == 2
+    assert dl1["pool_scaling"]["locked_endpoint_count"] == 1
+    assert dl1["pool_scaling"]["recommended_workers"] == 2
+    assert dl1["pool_scaling"]["max_workers"] == 3
+    assert dl1["allowed_workers"] == 2
+    assert dl1["live_endpoints"][0]["manual_locked"] is True
+
+    # Từ chối mốc hẹn giờ quá khứ qua API
+    r_bad = tc.post(
+        "/api/provider/proxy-accounts/lock",
+        json={"base_url": eps3[1], "unlock_at_epoch": time.time() - 10.0},
+    )
+    assert r_bad.status_code == 400
+
+    # Khóa hết cả 3 tài khoản không hẹn giờ -> /api/batch/start và /api/file/<stem>/rerun đều chặn rõ ràng
+    assert tc.post("/api/provider/proxy-accounts/lock", json={"base_url": eps3[1]}).status_code == 200
+    assert tc.post("/api/provider/proxy-accounts/lock", json={"base_url": eps3[2]}).status_code == 200
+    assert get_pool_scaling(cfg)["active_endpoint_count"] == 0
+
+    r_b_blocked = tc.post("/api/batch/start", json={"stems": ["S11001"], "mock": False})
+    assert r_b_blocked.status_code == 200
+    assert r_b_blocked.get_json()["ok"] is False
+    assert r_b_blocked.get_json()["all_proxy_locked"] is True
+
+    r_re_blocked = tc.post("/api/file/S11001/rerun", json={"step": "all", "mock": False})
+    assert r_re_blocked.status_code == 400
+    assert r_re_blocked.get_json()["all_proxy_locked"] is True
+
+    # Mở khóa tất cả qua API
+    r_ua = tc.post("/api/provider/proxy-accounts/unlock", json={"all": True})
+    assert r_ua.status_code == 200
+    assert r_ua.get_json()["unlocked_count"] == 3
+    assert r_ua.get_json()["pool_scaling"]["active_endpoint_count"] == 3
+
+    # 2. Soft-drain & dynamic concurrency mid-batch + scheduled pause & auto-resume
+    live_client = OpenAICompatClient(cfg)
+    ep1_started = threading.Event()
+    ep1_release = threading.Event()
+    calls_by_ep: dict[str, int] = {u: 0 for u in eps3}
+    c_lock = threading.Lock()
+
+    def fake_post_batch(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_key = url.rsplit("/chat/completions", 1)[0]
+        with c_lock:
+            calls_by_ep[ep_key] = calls_by_ep.get(ep_key, 0) + 1
+            hit_n = calls_by_ep[ep_key]
+        if ep_key == eps3[0] and hit_n == 1:
+            ep1_started.set()
+            ep1_release.wait(timeout=4.0)
+        else:
+            time.sleep(0.05)
+        return _FakeResp(
+            200,
+            {
+                "model": "gemini-deeper-analysis",
+                "requested_model": "gemini-deeper-analysis",
+                "choices": [{
+                    "message": {
+                        "content": '{"abstract": "Tóm tắt chuẩn.", "note": "OK"}',
+                        "reasoning_content": "Thinking...",
+                    }
+                }],
+            },
+        )
+
+    live_client._http_post = fake_post_batch  # type: ignore[method-assign]
+
+    def fake_process_file(docx_path, cfg_in, client_in, **kwargs):
+        client_in.generate_json("abstract", "Sys", f"Prompt {docx_path.stem}", ABSTRACT_SCHEMA)
+        return {"skipped": False, "state": {"status": "da_co_nhap", "abstract": {"text": "Tóm tắt chuẩn."}}}
+
+    monkeypatch.setattr("tomtat.services.batch_service.process_file", fake_process_file)
+    monkeypatch.setattr("tomtat.services.batch_service.get_live_client_if_any", lambda _c=None: live_client)
+
+    mgr = BatchManager(cfg, client_factory=lambda _c, force_mock=False: live_client)
+    res_start = mgr.start(["S11001", "S11002", "S11003", "S11004"], concurrency=None, use_mock=False)
+    assert res_start["ok"] is True
+    assert ep1_started.wait(timeout=3.0), "TK#1 phải bắt đầu xử lý lượt đầu tiên"
+
+    # Khóa TK#1 NGAY KHI ĐANG CHẠY -> kiểm tra draining=True & allowed_workers tụt từ 3 -> 2
+    live_client.lock_account(eps3[0], note="Chạm limit giữa batch")
+    mgr.notify_proxy_locks_changed()
+    st_draining = live_client.get_endpoints_status()
+    assert st_draining[0]["manual_locked"] is True
+    assert st_draining[0]["draining"] is True
+    assert mgr.get_allowed_workers() == 2
+
+    # Thả cho lượt đang dở trên TK#1 hoàn tất -> toàn bộ 4 file xong, TK#1 chỉ chạy đúng 1 lượt đang dở đó
+    ep1_release.set()
+    deadline = time.time() + 6.0
+    while mgr.status()["active"] and time.time() < deadline:
+        time.sleep(0.05)
+    st_done = mgr.status()
+    assert st_done["active"] is False
+    assert st_done["done_count"] == 4
+    assert st_done["err_count"] == 0
+    assert calls_by_ep[eps3[0]] == 1, f"TK#1 không được nhận thêm lượt thứ 2 sau khi khóa: {calls_by_ep}"
+
+    # 3. Khóa hết cả 3 tài khoản KÈM HẸN GIỜ MỞ (+0.45s trên TK#2) -> batch tạm nghỉ rồi tự chạy xong khi hết giờ
+    live_client.lock_account(eps3[0], note="Khóa vô thời hạn")
+    live_client.lock_account(eps3[1], unlock_at_epoch=time.time() + 0.45, note="Reset sớm")
+    live_client.lock_account(eps3[2], unlock_at_epoch=time.time() + 60.0, note="Reset muộn")
+
+    calls_before = calls_by_ep[eps3[1]]
+    res_wait = mgr.start(["S11001"], concurrency=None, use_mock=False)
+    assert res_wait["ok"] is True
+    assert res_wait.get("waiting_proxy_unlock") is True
+
+    # Trong lúc chưa tới giờ hẹn -> đang tạm nghỉ chờ mở khóa, chưa gọi TK#2
+    st_paused = mgr.status()
+    assert st_paused["active"] is True
+    assert st_paused["proxy_lock_pause_label"] == "TK#2 :4982"
+    assert calls_by_ep[eps3[1]] == calls_before
+
+    # Chờ quá mốc +0.45s -> batch tự đánh thức và hoàn tất S11001 trên TK#2
+    deadline2 = time.time() + 5.0
+    while mgr.status()["active"] and time.time() < deadline2:
+        time.sleep(0.05)
+    st_resumed = mgr.status()
+    assert st_resumed["active"] is False
+    assert st_resumed["done_count"] == 1
+    assert st_resumed["err_count"] == 0
+    assert calls_by_ep[eps3[1]] == calls_before + 1
+
+    # 4. Kiểm tra hợp đồng Frontend JS/CSS
+    static_root = PROJECT_ROOT / "src" / "tomtat" / "web" / "static"
+    prov_js = (static_root / "modules" / "provider.js").read_text(encoding="utf-8")
+    assert "/api/provider/proxy-accounts/lock" in prov_js
+    assert "/api/provider/proxy-accounts/unlock" in prov_js
+    assert "openProxyLockModal" in prov_js
+    assert "proxy-lock-modal" in prov_js
+    assert "btn-proxy-modal-unlock-all" in prov_js
+    assert "data-preset-hours" in prov_js
+    batch_js = (static_root / "modules" / "batch.js").read_text(encoding="utf-8")
+    assert "proxy_lock_pause_remaining_s" in batch_js
+    assert "proxy_lock_stopped_reason" in batch_js
+    layout_css = (static_root / "styles" / "layout.css").read_text(encoding="utf-8")
+    assert ".rpd-pill.rpd-locked" in layout_css
+    assert ".proxy-accounts-panel" in layout_css
+

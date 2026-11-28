@@ -11,6 +11,7 @@ import { $, api, showToast } from "../utils.js";
 import { STALE_PART_NAMES_VI, STEP_NAMES_VI, editorCtx } from "./context.js";
 import { initSelectionsFromState, renderEditor, selectFile } from "./core.js";
 import { selectionsPayload } from "./checks.js";
+import { excerptsPayload } from "./excerpt.js";
 import { isCurrentSuspiciousBlocked } from "./suspicious.js";
 import { syncVersionControls } from "./versions.js";
 
@@ -108,7 +109,7 @@ export function syncRerunButtonsState() {
   if (resplitBtn) {
     resplitBtn.disabled = isBusy;
   }
-  document.querySelectorAll(".btn-unit-split").forEach((b) => {
+  document.querySelectorAll(".btn-unit-split, .btn-unit-full, .btn-unit-excerpt").forEach((b) => {
     b.disabled = isBusy;
   });
   const stopFileBtn = $("btn-stop-file-ai");
@@ -287,6 +288,7 @@ export async function rerunStep(step, targetStem = null) {
     if ($("txt-abstract")) reqPayload.abstract = $("txt-abstract").value;
     if (step === "abstract" || step === "from_abstract" || step === "judge") {
       reqPayload.selections = selectionsPayload();
+      reqPayload.excerpts = excerptsPayload();
       reqPayload.custom_edited = store.CUSTOM_EDITED;
     }
     if (!skipAiControls) {

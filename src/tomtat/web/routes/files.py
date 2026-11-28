@@ -53,6 +53,10 @@ def api_files():
     queued_reruns: list[dict] = []
     outage_pause_remaining_s: int = 0
     outage_pause_reason: str = ""
+    proxy_lock_pause_remaining_s: int = 0
+    proxy_lock_pause_reason: str = ""
+    proxy_lock_pause_label: str = ""
+    proxy_lock_pause_until_vi: str = ""
     allowed_workers = scaling.get("recommended_workers", 1)
     rpd_status = None
     mgr = current_app.config.get("TOMTAT_BATCH_MGR")
@@ -71,6 +75,10 @@ def api_files():
         queued_reruns = bst.get("queued_reruns", [])
         outage_pause_remaining_s = int(bst.get("outage_pause_remaining_s", 0) or 0)
         outage_pause_reason = str(bst.get("outage_pause_reason") or "")
+        proxy_lock_pause_remaining_s = int(bst.get("proxy_lock_pause_remaining_s", 0) or 0)
+        proxy_lock_pause_reason = str(bst.get("proxy_lock_pause_reason") or "")
+        proxy_lock_pause_label = str(bst.get("proxy_lock_pause_label") or "")
+        proxy_lock_pause_until_vi = str(bst.get("proxy_lock_pause_until_vi") or "")
         allowed_workers = bst.get("allowed_workers", allowed_workers)
         rpd_status = bst.get("rpd_status")
     _ensure_orphans_cleaned(svc, running_stems)
@@ -120,6 +128,10 @@ def api_files():
         "queued_reruns": queued_reruns,
         "outage_pause_remaining_s": outage_pause_remaining_s,
         "outage_pause_reason": outage_pause_reason,
+        "proxy_lock_pause_remaining_s": proxy_lock_pause_remaining_s,
+        "proxy_lock_pause_reason": proxy_lock_pause_reason,
+        "proxy_lock_pause_label": proxy_lock_pause_label,
+        "proxy_lock_pause_until_vi": proxy_lock_pause_until_vi,
     })
 
 

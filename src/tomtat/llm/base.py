@@ -75,15 +75,23 @@ def get_provider_summary(cfg: dict) -> dict:
 
     provider = get_llm_provider(cfg)
     if provider == "openai_compat":
+        from .openai_compat.locks import get_proxy_lock_summary
+
         oc = get_openai_compat_config(cfg)
+        urls = list(oc.get("base_urls") or [])
+        lock_sum = get_proxy_lock_summary(cfg, urls=urls)
         return {
             "provider": "openai_compat",
             "primary_model": oc["model"],
             "fallback_models": list(oc["fallback_models"]),
             "configured_models": _get_openai_compat_models_chain(cfg),
             "base_url": oc["base_url"],
-            "base_urls": list(oc.get("base_urls") or []),
-            "endpoint_count": len(oc.get("base_urls") or []),
+            "base_urls": urls,
+            "endpoint_count": len(urls),
+            "active_endpoint_count": lock_sum["active_endpoints"],
+            "locked_endpoint_count": lock_sum["locked_endpoints"],
+            "all_endpoints_locked": lock_sum["all_locked"],
+            "earliest_unlock": lock_sum["earliest_unlock"],
             "has_api_key": bool(oc["api_key"]),
             "strict_model": bool(oc["strict_model"]),
             "require_reasoning": bool(oc.get("require_reasoning", False)),
@@ -132,6 +140,27 @@ class LLMAllModelsOutageError(LLMError):
         super().__init__(message)
         self.retry_after_s = max(0.0, float(retry_after_s or 0.0))
         self.outage_models = list(outage_models or [])
+
+
+class LLMAllProxyLockedError(LLMError):
+    """Toàn bộ tài khoản Proxy Web hiện đều đang bị khóa tạm thủ công."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        unlock_in_s: float = 0.0,
+        unlock_at: str = "",
+        unlock_at_epoch: float = 0.0,
+        earliest_label: str = "",
+        has_schedule: bool = False,
+    ):
+        super().__init__(message)
+        self.unlock_in_s = max(0.0, float(unlock_in_s or 0.0))
+        self.unlock_at = str(unlock_at or "")
+        self.unlock_at_epoch = float(unlock_at_epoch or 0.0)
+        self.earliest_label = str(earliest_label or "")
+        self.has_schedule = bool(has_schedule)
 
 
 class LLMCancelledError(Exception):

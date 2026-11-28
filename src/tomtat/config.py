@@ -488,8 +488,14 @@ def get_pool_scaling(cfg: dict | None = None, api_keys: list[str] | None = None)
     worker_cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0 else None
 
     if provider == "openai_compat":
+        from .llm.openai_compat.locks import get_proxy_lock_summary
+
         oc = get_openai_compat_config(cfg)
-        endpoint_count = len(oc.get("base_urls") or [])
+        urls = list(oc.get("base_urls") or [])
+        endpoint_count = len(urls)
+        lock_sum = get_proxy_lock_summary(cfg, urls=urls)
+        active_endpoint_count = int(lock_sum.get("active_endpoints", endpoint_count))
+        locked_endpoint_count = int(lock_sum.get("locked_endpoints", 0))
         oc_cap = max(1, int(oc.get("max_workers") or 1))
         if worker_cap:
             proxy_ceiling = max(worker_cap, min(endpoint_count, MAX_PROXY_WORKERS))
@@ -497,17 +503,32 @@ def get_pool_scaling(cfg: dict | None = None, api_keys: list[str] | None = None)
         else:
             eff_cap = min(oc_cap, MAX_PROXY_WORKERS)
         raw_workers = cfg.get("workers") if cfg else None
-        if endpoint_count >= 2:
+        if locked_endpoint_count > 0:
+            if active_endpoint_count >= 1:
+                recommended_workers = min(eff_cap, active_endpoint_count)
+            elif endpoint_count >= 2:
+                recommended_workers = min(eff_cap, endpoint_count)
+            else:
+                recommended_workers = min(1, eff_cap)
+        elif endpoint_count >= 2:
             recommended_workers = min(eff_cap, endpoint_count)
         elif isinstance(raw_workers, int) and not isinstance(raw_workers, bool) and raw_workers > 0:
             recommended_workers = min(raw_workers, eff_cap)
         else:
             recommended_workers = min(1, eff_cap)
+        effective_workers = (
+            min(eff_cap, active_endpoint_count)
+            if (locked_endpoint_count > 0 and endpoint_count > 0)
+            else max(1, recommended_workers)
+        )
         options = list(range(1, eff_cap + 1))
         return {
             "provider": "openai_compat",
             "key_count": len(api_keys),
             "endpoint_count": endpoint_count,
+            "active_endpoint_count": active_endpoint_count,
+            "locked_endpoint_count": locked_endpoint_count,
+            "effective_workers": effective_workers,
             "recommended_workers": max(1, recommended_workers),
             "max_concurrent_calls": max(2, eff_cap + 1),
             "concurrency_options": options or [1],

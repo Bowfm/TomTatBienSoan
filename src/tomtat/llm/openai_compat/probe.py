@@ -184,7 +184,13 @@ def _probe_single_openai_endpoint(
 
 
 def probe_openai_compat(cfg: dict, timeout_s: float = 5.0) -> dict:
-    """Kiểm tra kết nối thực tế tới một hoặc nhiều máy chủ OpenAI-compatible bằng `GET {base_url}/models`."""
+    """Kiểm tra kết nối thực tế tới một hoặc nhiều máy chủ OpenAI-compatible bằng `GET {base_url}/models`.
+
+    Các tài khoản đang bị khóa tạm thủ công (`proxy_locked_accounts.json`) sẽ được bỏ qua hoàn toàn
+    (không gửi HTTP request thăm dò và không tính là lỗi kết nối).
+    """
+    from .locks import build_proxy_lock_reason, format_remaining_vi, format_unlock_at_vi, get_proxy_lock_summary
+
     oc = get_openai_compat_config(cfg)
     urls = list(oc.get("base_urls") or ([] if not oc.get("base_url") else [oc["base_url"]]))
     api_key = oc["api_key"]
@@ -195,6 +201,7 @@ def probe_openai_compat(cfg: dict, timeout_s: float = 5.0) -> dict:
         return {
             "ok": False,
             "all_ok": False,
+            "all_locked": False,
             "reachable": False,
             "base_url": "",
             "base_urls": [],
@@ -208,79 +215,163 @@ def probe_openai_compat(cfg: dict, timeout_s: float = 5.0) -> dict:
             "partial_warning": "",
             "endpoints": [],
             "healthy_endpoints": 0,
+            "active_endpoints": 0,
+            "locked_endpoints": 0,
             "total_endpoints": 0,
+            "earliest_unlock": None,
         }
 
-    if len(urls) == 1:
+    now_wall = time.time()
+    lock_summary = get_proxy_lock_summary(cfg, urls=urls, now=now_wall)
+    locks_by_url = lock_summary["locks_by_url"]
+    unlocked_urls = lock_summary["unlocked_urls"]
+
+    def _make_locked_entry(u: str) -> dict:
+        meta = locks_by_url.get(u) or {}
+        ue = meta.get("unlock_at_epoch")
+        rem_s = round(max(0.0, float(ue) - now_wall), 1) if ue is not None else None
+        return {
+            "ok": False,
+            "skipped": True,
+            "manual_locked": True,
+            "reachable": None,
+            "base_url": u,
+            "label": _proxy_label(u),
+            "configured_model": configured_model,
+            "remote_models": [],
+            "hidden_models": [],
+            "status_code": None,
+            "latency_ms": 0,
+            "error": "",
+            "locked_at": str(meta.get("locked_at") or ""),
+            "unlock_at": str(meta.get("unlock_at") or ""),
+            "unlock_at_epoch": ue,
+            "unlock_at_vi": format_unlock_at_vi(ue, now=now_wall),
+            "unlock_remaining_s": rem_s,
+            "lock_note": str(meta.get("note") or ""),
+            "disabled_reason": build_proxy_lock_reason(meta, now=now_wall),
+        }
+
+    if not unlocked_urls:
+        locked_entries = [_make_locked_entry(u) for u in urls]
+        earliest = lock_summary["earliest_unlock"]
+        if earliest is not None:
+            err_msg = (
+                f"Tất cả {len(urls)} tài khoản Proxy đang bị khóa tạm — "
+                f"{earliest['short_label']} sẽ tự mở lúc {earliest['unlock_at_vi']} "
+                f"(còn {format_remaining_vi(earliest['remaining_s'])})."
+            )
+        else:
+            err_msg = f"Tất cả {len(urls)} tài khoản Proxy đang bị khóa tạm (chưa hẹn giờ mở)."
+        return {
+            "ok": False,
+            "all_ok": False,
+            "all_locked": True,
+            "reachable": False,
+            "base_url": urls[0],
+            "base_urls": list(urls),
+            "configured_model": configured_model,
+            "model_matched": False,
+            "remote_models": [],
+            "hidden_models": [],
+            "status_code": None,
+            "latency_ms": 0,
+            "error": err_msg,
+            "partial_warning": "",
+            "endpoints": locked_entries,
+            "healthy_endpoints": 0,
+            "active_endpoints": 0,
+            "locked_endpoints": len(urls),
+            "total_endpoints": len(urls),
+            "earliest_unlock": earliest,
+        }
+
+    probed_by_url: dict[str, dict] = {}
+    if len(unlocked_urls) == 1:
+        u0 = unlocked_urls[0]
         single = _probe_single_openai_endpoint(
-            urls[0],
+            u0,
             api_key=api_key,
             configured_model=configured_model,
             hidden_set=hidden_set,
             timeout_s=timeout_s,
         )
-        single["base_urls"] = list(urls)
-        single["all_ok"] = bool(single["ok"])
-        single["partial_warning"] = ""
-        single["endpoints"] = [dict(single)]
-        single["healthy_endpoints"] = 1 if single["ok"] else 0
-        single["total_endpoints"] = 1
-        return single
+        single["manual_locked"] = False
+        single["skipped"] = False
+        probed_by_url[u0] = single
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(unlocked_urls))) as ex:
+            futs = [
+                (
+                    u,
+                    ex.submit(
+                        _probe_single_openai_endpoint,
+                        u,
+                        api_key=api_key,
+                        configured_model=configured_model,
+                        hidden_set=hidden_set,
+                        timeout_s=timeout_s,
+                    ),
+                )
+                for u in unlocked_urls
+            ]
+            for u, f in futs:
+                item = f.result()
+                item["manual_locked"] = False
+                item["skipped"] = False
+                probed_by_url[u] = item
 
-    with ThreadPoolExecutor(max_workers=min(8, len(urls))) as ex:
-        futs = [
-            ex.submit(
-                _probe_single_openai_endpoint,
-                u,
-                api_key=api_key,
-                configured_model=configured_model,
-                hidden_set=hidden_set,
-                timeout_s=timeout_s,
-            )
-            for u in urls
-        ]
-        endpoints = [f.result() for f in futs]
-
-    healthy = [ep for ep in endpoints if ep.get("ok")]
-    failed = [ep for ep in endpoints if not ep.get("ok")]
+    endpoints: list[dict] = [
+        _make_locked_entry(u) if u in locks_by_url else probed_by_url[u]
+        for u in urls
+    ]
+    active_eps = [ep for ep in endpoints if not ep.get("manual_locked")]
+    healthy = [ep for ep in active_eps if ep.get("ok")]
+    failed = [ep for ep in active_eps if not ep.get("ok")]
     all_models: list[str] = []
     hidden_out: list[str] = []
     for ep in healthy:
         for m in ep.get("remote_models") or []:
             if m not in all_models:
                 all_models.append(m)
-    for ep in endpoints:
+    for ep in active_eps:
         for hm in ep.get("hidden_models") or []:
             if hm not in hidden_out:
                 hidden_out.append(hm)
 
     model_matched = bool(healthy) and all(bool(ep.get("model_matched")) for ep in healthy)
-    latency_ms = max((int(ep.get("latency_ms") or 0) for ep in (healthy or endpoints)), default=0)
+    latency_ms = max((int(ep.get("latency_ms") or 0) for ep in (healthy or active_eps)), default=0)
     err_str = ""
     partial_warn = ""
+    locked_cnt = len(urls) - len(active_eps)
     if not healthy:
         err_str = " | ".join(f"{ep['label']}: {ep['error']}" for ep in failed)
     elif failed:
+        lock_note = f" ({locked_cnt} đang khóa)" if locked_cnt > 0 else ""
         partial_warn = (
-            f"{len(failed)}/{len(endpoints)} tài khoản Proxy lỗi: "
+            f"{len(failed)}/{len(active_eps)} tài khoản Proxy lỗi{lock_note}: "
             + " | ".join(f"{ep['label']}: {ep['error']}" for ep in failed)
         )
 
     return {
         "ok": bool(healthy),
-        "all_ok": len(healthy) == len(endpoints),
-        "reachable": any(bool(ep.get("reachable")) for ep in endpoints),
+        "all_ok": len(healthy) == len(active_eps),
+        "all_locked": False,
+        "reachable": any(bool(ep.get("reachable")) for ep in active_eps),
         "base_url": urls[0],
         "base_urls": list(urls),
         "configured_model": configured_model,
         "model_matched": model_matched,
         "remote_models": all_models,
         "hidden_models": hidden_out,
-        "status_code": 200 if healthy else (endpoints[0].get("status_code") if endpoints else None),
+        "status_code": 200 if healthy else (active_eps[0].get("status_code") if active_eps else None),
         "latency_ms": latency_ms,
         "error": err_str,
         "partial_warning": partial_warn,
         "endpoints": endpoints,
         "healthy_endpoints": len(healthy),
-        "total_endpoints": len(endpoints),
+        "active_endpoints": len(active_eps),
+        "locked_endpoints": len(urls) - len(active_eps),
+        "total_endpoints": len(urls),
+        "earliest_unlock": lock_summary["earliest_unlock"],
     }

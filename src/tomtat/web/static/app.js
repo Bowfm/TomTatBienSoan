@@ -22,7 +22,12 @@ import {
   openRpdModal,
   openVersionsModal,
 } from "./modules/modals.js";
-import { openProxyConfigModal, probeProxyStatus, switchLLMProvider } from "./modules/provider.js";
+import {
+  openProxyConfigModal,
+  probeProxyStatus,
+  registerProxyLockChangedHandler,
+  switchLLMProvider,
+} from "./modules/provider.js";
 import {
   approvedFiles,
   deleteFiles,
@@ -30,6 +35,7 @@ import {
   loadFileList,
   moveFile,
   renderFileList,
+  syncPoolScalingUI,
   syncRunningProgressBar,
 } from "./modules/sidebar.js";
 import { store } from "./modules/state.js";
@@ -143,6 +149,15 @@ window.addEventListener("DOMContentLoaded", () => {
       openProxyConfigModal(() => loadFileList(true))
     );
   }
+  registerProxyLockChangedHandler((res) => {
+    if (res && res.pool_scaling) {
+      syncPoolScalingUI(res.pool_scaling, { preserveAllowedWorkers: res.allowed_workers != null });
+    }
+    if (res && res.allowed_workers != null) {
+      store.ALLOWED_WORKERS = Number(res.allowed_workers);
+    }
+    syncRunningProgressBar();
+  });
   if ($("rpd-models-list")) {
     $("rpd-models-list").addEventListener("click", (e) => {
       const pill = e.target.closest(".rpd-pill[data-model]");

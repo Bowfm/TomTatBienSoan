@@ -29,6 +29,7 @@ class CheckResult:
     issues: list[Issue] = field(default_factory=list)
     extract_sentences: list[dict] = field(default_factory=list)
     matched_units: list[dict] = field(default_factory=list)
+    matched_excerpts: dict = field(default_factory=dict)
 
     def add(self, level: str, code: str, message: str, target: str = "abstract") -> None:
         self.issues.append(Issue(level, code, message, target))
@@ -60,6 +61,7 @@ class CheckResult:
             "n_warnings": len(self.warnings),
             "extract_sentences": self.extract_sentences,
             "matched_units": self.matched_units,
+            "matched_excerpts": self.matched_excerpts,
         }
 
     def text_report(self) -> str:

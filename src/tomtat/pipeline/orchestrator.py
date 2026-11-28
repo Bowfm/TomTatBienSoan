@@ -13,6 +13,7 @@ from ..docx_io import DocxError
 from ..llm import (
     BaseClient,
     LLMAllModelsOutageError,
+    LLMAllProxyLockedError,
     LLMCancelledError,
     LLMError,
     bind_cancel_event,
@@ -918,6 +919,33 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         return {"skipped": False, "cancelled": True, "state": st}
     except (DocxError, LLMError) as exc:
         failed_step = st.get("current_step")
+        if isinstance(exc, LLMAllProxyLockedError) and exc.has_schedule:
+            # Tạm nghỉ chờ tài khoản Proxy tự mở theo giờ hẹn: không đóng dấu lỗi đỏ lên file
+            st["current_step"] = None
+            st["error_message"] = None
+            if (st.get("extract") or {}).get("text") and (st.get("abstract") or {}).get("text"):
+                u_cur = ws.load_units()
+                if u_cur:
+                    finalize_status(u_cur, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
+                else:
+                    st["status"] = STATUS_PENDING
+            else:
+                st["status"] = STATUS_PENDING
+            ws.save_state(st)
+            res_locked: dict = {
+                "skipped": False,
+                "state": st,
+                "error": str(exc),
+                "all_proxy_locked": True,
+                "proxy_lock_has_schedule": True,
+                "proxy_unlock_in_s": float(getattr(exc, "unlock_in_s", 0.0) or 0.0),
+                "proxy_unlock_at": str(getattr(exc, "unlock_at", "") or ""),
+                "proxy_unlock_at_epoch": float(getattr(exc, "unlock_at_epoch", 0.0) or 0.0),
+                "proxy_unlock_label": str(getattr(exc, "earliest_label", "") or ""),
+            }
+            if failed_step:
+                res_locked["failed_step"] = failed_step
+            return res_locked
         st["status"] = STATUS_PENDING if isinstance(exc, DocxError) else STATUS_ERROR
         st["current_step"] = None
         st["error_message"] = str(exc)
@@ -930,6 +958,9 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             res_err["all_models_outage"] = True
             res_err["outage_retry_after_s"] = float(getattr(exc, "retry_after_s", 0.0) or 0.0)
             res_err["outage_models"] = list(getattr(exc, "outage_models", []) or [])
+        if isinstance(exc, LLMAllProxyLockedError):
+            res_err["all_proxy_locked"] = True
+            res_err["proxy_lock_has_schedule"] = False
         return res_err
     except Exception as exc:  # noqa: BLE001
         st["status"] = STATUS_ERROR

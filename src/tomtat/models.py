@@ -36,6 +36,7 @@ class LabelStep(TypedDict, total=False):
 
 class ExtractStep(TypedDict, total=False):
     selections: dict[str, list[int]]
+    excerpts: dict[str, dict[str, list[str]]]
     text: str
     words: int
     compress: float

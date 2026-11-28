@@ -3,6 +3,13 @@ import { isStemBusy, store } from "../state.js";
 import { $, api, escapeHtml, showToast } from "../utils.js";
 import { editorCtx } from "./context.js";
 import { autoSaveSilent, renderDocsUnits, setStepBadge } from "./core.js";
+import {
+  describeUnitDisplay,
+  excerptsPayload,
+  normalizeExcerptMap,
+  selectFullUnit,
+  setRememberedExcerpt,
+} from "./excerpt.js";
 import { isCurrentSuspiciousBlocked } from "./suspicious.js";
 import { syncVersionControls } from "./versions.js";
 
@@ -14,25 +21,49 @@ export function selectionsPayload() {
   return out;
 }
 
-export async function assembleFromSelections() {
+export async function assembleFromSelections(opts = {}) {
   if (!store.CURRENT_STEM) return;
+  clearTimeout(editorCtx.checkTimer);
+  const seq = ++editorCtx.assembleSeq;
+  const fullUnits = Array.isArray(opts.fullUnits) ? opts.fullUnits : [];
+  const overrideUnits = Array.isArray(opts.overrideUnits) ? opts.overrideUnits : [];
   try {
     const data = await api(`/api/file/${encodeURIComponent(store.CURRENT_STEM)}/assemble`, {
       method: "POST",
       body: JSON.stringify({
         selections: selectionsPayload(),
+        current_extract: $("txt-extract") ? $("txt-extract").value : "",
+        excerpts: excerptsPayload(),
+        full_units: fullUnits,
+        override_units: overrideUnits,
         style: $("sel-style").value,
         abstract: $("txt-abstract").value,
       }),
     });
+    if (seq !== editorCtx.assembleSeq) return;
     store.CUSTOM_EDITED = false;
+    const nextExcerpts = normalizeExcerptMap(
+      data.excerpts || (data.checks && data.checks.matched_excerpts) || {}
+    );
+    store.EXCERPTS = nextExcerpts;
+    for (const u of fullUnits) {
+      setRememberedExcerpt(Number(u.doc), Number(u.id), null);
+    }
+    for (const [dnKey, uMap] of Object.entries(nextExcerpts)) {
+      const dn = Number(dnKey);
+      for (const [uidKey, spans] of Object.entries(uMap || {})) {
+        setRememberedExcerpt(dn, Number(uidKey), spans);
+      }
+    }
     $("txt-extract").value = data.extract || "";
     renderDocsUnits({ preserveScroll: true });
     renderChecks(data.checks);
     syncVersionControls();
     await autoSaveSilent();
   } catch (err) {
-    showToast(err.message, true);
+    if (seq === editorCtx.assembleSeq) {
+      showToast(err.message, true);
+    }
   }
 }
 
@@ -56,12 +87,40 @@ export async function runLiveCheck() {
       }),
     });
     if (data.checks && data.checks.matched_units) {
-      store.SELECTIONS = {};
-      for (const d of store.CURRENT_UNITS.docs || []) store.SELECTIONS[d.n] = new Set();
+      const prevExcerpts = store.EXCERPTS || {};
+      const nextSelections = {};
+      for (const d of store.CURRENT_UNITS.docs || []) nextSelections[d.n] = new Set();
       for (const u of data.checks.matched_units) {
-        if (!store.SELECTIONS[u.doc]) store.SELECTIONS[u.doc] = new Set();
-        store.SELECTIONS[u.doc].add(Number(u.id));
+        if (!nextSelections[u.doc]) nextSelections[u.doc] = new Set();
+        nextSelections[u.doc].add(Number(u.id));
       }
+      const nextExcerpts = normalizeExcerptMap(data.checks.matched_excerpts || {});
+
+      // Giữ nhớ phần trích 1 phần của các câu vừa rời khỏi bản trích chọn
+      for (const [dnKey, uMap] of Object.entries(prevExcerpts)) {
+        const dn = Number(dnKey);
+        for (const [uidKey, spans] of Object.entries(uMap || {})) {
+          const uid = Number(uidKey);
+          if (!(nextSelections[dn] && nextSelections[dn].has(uid)) && spans && spans.length) {
+            setRememberedExcerpt(dn, uid, spans);
+          }
+        }
+      }
+      // Đồng bộ trí nhớ với các câu đang khớp hiện tại (nếu người duyệt tự gõ trả về trọn câu -> xóa trí nhớ cũ)
+      for (const [dnKey, selSet] of Object.entries(nextSelections)) {
+        const dn = Number(dnKey);
+        for (const uid of selSet) {
+          const curSpans = nextExcerpts[dn] && nextExcerpts[dn][uid];
+          if (curSpans && curSpans.length) {
+            setRememberedExcerpt(dn, uid, curSpans);
+          } else {
+            setRememberedExcerpt(dn, uid, null);
+          }
+        }
+      }
+
+      store.SELECTIONS = nextSelections;
+      store.EXCERPTS = nextExcerpts;
       updateUnitHighlights();
     }
     renderChecks(data.checks);
@@ -72,13 +131,68 @@ export async function runLiveCheck() {
 }
 
 export function updateUnitHighlights() {
+  const unitLookup = {};
+  for (const d of (store.CURRENT_UNITS && store.CURRENT_UNITS.docs) || []) {
+    unitLookup[d.n] = {};
+    for (const u of d.units || []) {
+      unitLookup[d.n][u.id] = u;
+    }
+  }
+  const busy = isStemBusy(store.CURRENT_STEM);
   document.querySelectorAll(".unit-item").forEach((el) => {
     const dn = Number(el.dataset.doc);
     const uid = Number(el.dataset.uid);
-    const on = store.SELECTIONS[dn] && store.SELECTIONS[dn].has(uid);
-    el.classList.toggle("selected", Boolean(on));
+    const on = Boolean(store.SELECTIONS[dn] && store.SELECTIONS[dn].has(uid));
+    const unit = unitLookup[dn] && unitLookup[dn][uid];
     const cb = el.querySelector("input");
-    if (cb) cb.checked = Boolean(on);
+    if (cb) cb.checked = on;
+
+    if (!unit) {
+      el.classList.toggle("selected", on);
+      el.classList.remove("is-partial");
+      return;
+    }
+
+    const desc = describeUnitDisplay(dn, unit, on);
+    el.classList.toggle("selected", on);
+    el.classList.toggle("is-partial", desc.isPartial);
+
+    const idEl = el.querySelector(".unit-id");
+    if (idEl) idEl.innerHTML = desc.idHtml;
+    const txtEl = el.querySelector(".unit-text");
+    if (txtEl) txtEl.innerHTML = desc.textHtml;
+
+    const actions = el.querySelector(".unit-actions");
+    if (actions) {
+      let fullBtn = actions.querySelector(".btn-unit-full");
+      if (desc.isPartial) {
+        if (!fullBtn) {
+          fullBtn = document.createElement("button");
+          fullBtn.type = "button";
+          fullBtn.className = "btn-unit-full";
+          fullBtn.textContent = "Cả câu";
+          fullBtn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            selectFullUnit(dn, unit.id);
+          });
+          actions.insertBefore(fullBtn, actions.firstChild);
+        }
+        fullBtn.disabled = busy;
+        fullBtn.title = `Chuyển câu [${unit.id}] sang trích trọn cả câu (${desc.totalWords} từ)`;
+      } else if (fullBtn) {
+        fullBtn.remove();
+      }
+      const excBtn = actions.querySelector(".btn-unit-excerpt");
+      if (excBtn) {
+        excBtn.disabled = busy;
+        excBtn.classList.toggle("is-active", desc.isPartial);
+        excBtn.textContent = desc.isPartial ? "✎ 1 phần" : "1 phần";
+        excBtn.title = desc.isPartial
+          ? `Chỉnh sửa vùng trích 1 phần của câu [${unit.id}]`
+          : `Chọn trích 1 phần ý chính của câu [${unit.id}]`;
+      }
+    }
   });
 }
 

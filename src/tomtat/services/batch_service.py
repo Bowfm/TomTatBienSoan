@@ -16,16 +16,19 @@ from ..llm import (
     BaseClient,
     GeminiClient,
     LLMAllModelsOutageError,
+    LLMAllProxyLockedError,
     LLMAntiSweepError,
     MockClient,
     OpenAICompatClient,
     bind_cancel_event,
     get_key_rpd_details,
     get_provider_summary,
+    get_proxy_lock_summary,
     get_rpd_status,
     lock_quota_on_disk,
     unlock_quota_on_disk,
 )
+from ..llm.openai_compat import format_remaining_vi, format_unlock_at_vi
 from ..docx_io import DocxError
 from ..llm.base import _safe_key_id
 from ..pipeline import process_file
@@ -236,6 +239,13 @@ class BatchManager:
         self._retry_pause_until: float = 0.0
         self._retry_round_successes: int = 0
         self._empty_retry_rounds: int = 0
+        self._proxy_lock_pause_until: float = 0.0
+        self._proxy_lock_pause_reason: str = ""
+        self._proxy_lock_pause_label: str = ""
+        self._proxy_lock_pause_until_vi: str = ""
+        self._proxy_lock_stopped_reason: str = ""
+        self._batch_use_mock: bool = False
+        self._proxy_lock_change_seq: int = 0
         self.executor: ThreadPoolExecutor | None = None
 
     def _is_retry_until_draft_enabled(self, client: object | None = None) -> bool:
@@ -341,6 +351,79 @@ class BatchManager:
                         j["outage_unlock_seq"] = int(getattr(j_cli, "_outage_unlock_seq", 0) or 0)
             self._slot_cv.notify_all()
 
+    def _compute_proxy_lock_wait_unlocked(
+        self,
+        client: object | None,
+        now: float,
+    ) -> tuple[float, str, str, str, float]:
+        """Kiểm tra nếu toàn bộ tài khoản Proxy đều đang bị khóa tạm có hẹn giờ mở khóa.
+
+        Trả về `(wait_s, reason, short_label, unlock_at_vi, unlock_at_epoch)`.
+        """
+        if self._batch_use_mock:
+            return 0.0, "", "", "", 0.0
+        is_proxy = (
+            getattr(client, "provider", "") == "openai_compat"
+            if client is not None
+            else _cfg_mod.get_llm_provider(self.cfg) == "openai_compat"
+        )
+        if not is_proxy:
+            return 0.0, "", "", "", 0.0
+        if client is not None and hasattr(client, "get_all_locked_wait_info"):
+            lock_info = client.get_all_locked_wait_info(now=now)
+        else:
+            lock_sum = get_proxy_lock_summary(self.cfg, now=now)
+            lock_info = lock_sum if lock_sum.get("all_locked") else None
+        if not lock_info or not lock_info.get("has_schedule"):
+            return 0.0, "", "", "", 0.0
+        earliest = lock_info.get("earliest_unlock") or {}
+        ue = float(earliest.get("unlock_at_epoch") or 0.0)
+        rem = max(0.0, ue - now)
+        if rem <= 0.0:
+            return 0.0, "", "", "", 0.0
+        lbl = str(earliest.get("short_label") or earliest.get("label") or "Proxy")
+        when_vi = str(earliest.get("unlock_at_vi") or format_unlock_at_vi(ue, now=now))
+        total_n = int(lock_info.get("total_endpoints") or 0)
+        reason = (
+            f"Tất cả {total_n} tài khoản Proxy đang khóa tạm — "
+            f"chờ {lbl} tự mở lúc {when_vi}."
+        )
+        return rem, reason, lbl, when_vi, ue
+
+    def notify_proxy_locks_changed(self) -> None:
+        """Đánh thức batch và các rerun đang tạm nghỉ/co luồng khi người dùng khóa hoặc mở khóa tài khoản Proxy."""
+        live = get_live_client_if_any(self.cfg)
+        if live is not None and hasattr(live, "sync_manual_locks"):
+            try:
+                live.sync_manual_locks()
+            except Exception:
+                pass
+        now_n = time.time()
+        with self._slot_cv:
+            self._proxy_lock_change_seq += 1
+            wait_s, reason, lbl, when_vi, ue = self._compute_proxy_lock_wait_unlocked(live, now_n)
+            if wait_s <= 0.0:
+                self._proxy_lock_pause_until = 0.0
+                self._proxy_lock_pause_reason = ""
+                self._proxy_lock_pause_label = ""
+                self._proxy_lock_pause_until_vi = ""
+            elif self.is_active:
+                self._proxy_lock_pause_until = ue
+                self._proxy_lock_pause_reason = reason
+                self._proxy_lock_pause_label = lbl
+                self._proxy_lock_pause_until_vi = when_vi
+            for j in self._queued_reruns:
+                if j.get("proxy_lock_waiting"):
+                    if wait_s <= 0.0:
+                        j["outage_until"] = 0.0
+                        j["proxy_lock_waiting"] = False
+                        j["outage_waiting"] = False
+                        j["outage_reason"] = ""
+                    else:
+                        j["outage_until"] = ue
+                        j["outage_reason"] = reason
+            self._slot_cv.notify_all()
+
     def _is_stem_suspicious_blocked(
         self, stem: str, files_map: dict[str, Path] | None = None
     ) -> tuple[bool, list[str]]:
@@ -360,6 +443,32 @@ class BatchManager:
             self._rerun_requested_concurrency = None
 
     def _allowed_workers_unlocked(self, requested_concurrency: int | None = None) -> int:
+        if _cfg_mod.get_llm_provider(self.cfg) == "openai_compat" and not self._batch_use_mock:
+            scaling = get_pool_scaling(self.cfg)
+            locked_eps = int(scaling.get("locked_endpoint_count") or 0)
+            endpoint_count = int(scaling.get("endpoint_count") or 0)
+            if locked_eps > 0 and endpoint_count > 0:
+                full_cap = max(1, int(scaling.get("max_workers") or 1))
+                active_eps = int(scaling.get("active_endpoint_count", 0))
+                desired = full_cap
+                if self.is_active and self._batch_requested_concurrency:
+                    desired = min(desired, self._batch_requested_concurrency)
+                elif (
+                    not self.is_active
+                    and requested_concurrency is None
+                    and self._rerun_requested_concurrency
+                    and (self.rerun_stems or self._queued_reruns)
+                ):
+                    desired = min(desired, self._rerun_requested_concurrency)
+                if requested_concurrency is not None:
+                    try:
+                        req_n = int(requested_concurrency)
+                    except (TypeError, ValueError):
+                        req_n = 0
+                    if req_n > 0:
+                        desired = min(desired, req_n)
+                return max(0, min(desired, active_eps))
+
         limit = clamp_workers(None, self.cfg)
         if self.is_active and self._batch_requested_concurrency:
             limit = min(limit, self._batch_requested_concurrency)
@@ -636,8 +745,42 @@ class BatchManager:
                     ),
                 }
 
+            provider_now = _cfg_mod.get_llm_provider(self.cfg)
+            proxy_wait_at_start: dict | None = None
+            proxy_lock_sum: dict | None = None
+            if provider_now == "openai_compat" and not use_mock:
+                proxy_lock_sum = get_proxy_lock_summary(self.cfg)
+                if proxy_lock_sum.get("all_locked"):
+                    if not proxy_lock_sum.get("has_schedule"):
+                        total_ep = int(proxy_lock_sum.get("total_endpoints") or 0)
+                        return {
+                            "ok": False,
+                            "all_proxy_locked": True,
+                            "message": (
+                                f"Tất cả {total_ep} tài khoản Proxy đều đang bị khóa tạm (chưa hẹn giờ mở). "
+                                "Hãy mở khóa ít nhất 1 tài khoản để chạy AI."
+                            ),
+                        }
+                    proxy_wait_at_start = proxy_lock_sum.get("earliest_unlock")
+
             self.is_active = True
             self.stop_requested = False
+            self._batch_use_mock = bool(use_mock)
+            self._proxy_lock_stopped_reason = ""
+            if proxy_wait_at_start is not None:
+                self._proxy_lock_pause_until = float(proxy_wait_at_start.get("unlock_at_epoch") or 0.0)
+                self._proxy_lock_pause_label = str(proxy_wait_at_start.get("short_label") or "")
+                self._proxy_lock_pause_until_vi = str(proxy_wait_at_start.get("unlock_at_vi") or "")
+                total_ep = int((proxy_lock_sum or {}).get("total_endpoints") or 0)
+                self._proxy_lock_pause_reason = (
+                    f"Tất cả {total_ep} tài khoản Proxy đang khóa tạm — "
+                    f"chờ {self._proxy_lock_pause_label} tự mở lúc {self._proxy_lock_pause_until_vi}."
+                )
+            else:
+                self._proxy_lock_pause_until = 0.0
+                self._proxy_lock_pause_label = ""
+                self._proxy_lock_pause_until_vi = ""
+                self._proxy_lock_pause_reason = ""
             self.stems = list(runnable_stems)
             self.total = len(runnable_stems)
             self.done_count = 0
@@ -683,10 +826,19 @@ class BatchManager:
             self._empty_retry_rounds = 0
             scaling = get_pool_scaling(self.cfg)
             # Luôn kẹp theo trần cứng max_workers (chặn cả khi gọi API trực tiếp với concurrency lớn)
-            requested_conc = clamp_workers(concurrency, self.cfg)
+            if provider_now == "openai_compat" and not use_mock:
+                full_cap = max(1, int(scaling.get("max_workers") or 1))
+                if concurrency is None or concurrency <= 0:
+                    requested_conc = full_cap
+                else:
+                    requested_conc = max(1, min(int(concurrency), full_cap))
+                active_ep_n = int(scaling.get("active_endpoint_count", scaling.get("endpoint_count", 1)))
+                eff_concurrency = max(0, min(requested_conc, active_ep_n, len(runnable_stems)))
+            else:
+                requested_conc = clamp_workers(concurrency, self.cfg)
+                eff_concurrency = max(1, min(requested_conc, len(runnable_stems)))
             self._batch_requested_concurrency = requested_conc
             self._rerun_requested_concurrency = None
-            eff_concurrency = max(1, min(requested_conc, len(runnable_stems)))
             from ..llm.base import _effective_semaphore_limit
             BaseClient.ensure_concurrency_limit(
                 _effective_semaphore_limit(self.cfg, scaling, requested_workers=requested_conc)
@@ -700,6 +852,30 @@ class BatchManager:
             if skipped_susp
             else ""
         )
+        if proxy_wait_at_start is not None:
+            rem_vi = format_remaining_vi(float(proxy_wait_at_start.get("remaining_s") or 0.0))
+            return {
+                "ok": True,
+                "waiting_proxy_unlock": True,
+                "skipped_suspicious": skipped_susp,
+                "message": (
+                    f"Tất cả tài khoản Proxy đang khóa tạm — đã đưa {len(runnable_stems)} file vào chế độ tạm nghỉ, "
+                    f"sẽ tự động chạy khi {proxy_wait_at_start.get('short_label')} mở lúc "
+                    f"{proxy_wait_at_start.get('unlock_at_vi')} (còn {rem_vi}){skip_note}."
+                ),
+            }
+        if provider_now == "openai_compat" and not use_mock:
+            locked_ep_n = int(scaling.get("locked_endpoint_count") or 0)
+            active_ep_n = int(scaling.get("active_endpoint_count") or 0)
+            lock_note = f", {locked_ep_n} TK đang khóa tạm" if locked_ep_n > 0 else ""
+            return {
+                "ok": True,
+                "skipped_suspicious": skipped_susp,
+                "message": (
+                    f"Đã khởi động xử lý {len(runnable_stems)} file trên {max(1, eff_concurrency)} luồng "
+                    f"({active_ep_n} TK Proxy mở{lock_note}){skip_note}."
+                ),
+            }
         return {
             "ok": True,
             "skipped_suspicious": skipped_susp,
@@ -801,6 +977,38 @@ class BatchManager:
                     return
             else:
                 self._consecutive_proxy_deadline_errors = 0
+            is_all_proxy_locked = isinstance(exc_caught, LLMAllProxyLockedError) or bool(
+                isinstance(res, dict) and res.get("all_proxy_locked")
+            )
+            if is_all_proxy_locked:
+                has_sched = bool(
+                    (isinstance(exc_caught, LLMAllProxyLockedError) and exc_caught.has_schedule)
+                    or (isinstance(res, dict) and res.get("proxy_lock_has_schedule"))
+                )
+                if has_sched and not self.stop_requested and stem not in self._batch_cancelled_by_user:
+                    if stem not in self._batch_pending:
+                        self._batch_pending.appendleft(stem)
+                    ue = float(
+                        (getattr(exc_caught, "unlock_at_epoch", 0.0) if isinstance(exc_caught, LLMAllProxyLockedError) else 0.0)
+                        or (res.get("proxy_unlock_at_epoch") if isinstance(res, dict) else 0.0)
+                        or 0.0
+                    )
+                    lbl = str(
+                        (getattr(exc_caught, "earliest_label", "") if isinstance(exc_caught, LLMAllProxyLockedError) else "")
+                        or (res.get("proxy_unlock_label") if isinstance(res, dict) else "")
+                        or ""
+                    )
+                    if ue > time.time():
+                        self._proxy_lock_pause_until = ue
+                        self._proxy_lock_pause_label = lbl
+                        self._proxy_lock_pause_until_vi = format_unlock_at_vi(ue)
+                        self._proxy_lock_pause_reason = err_msg
+                    return
+                self._proxy_lock_stopped_reason = err_msg
+                self._batch_pending.clear()
+                self._pending_retry_stems.clear()
+                self.retrying_stems.clear()
+                return
             is_all_outage = isinstance(exc_caught, LLMAllModelsOutageError) or bool(
                 isinstance(res, dict) and res.get("all_models_outage")
             )
@@ -1094,6 +1302,49 @@ class BatchManager:
                     if not self._batch_pending and not in_flight:
                         break
                     now_dispatch = time.time()
+                    if getattr(client, "provider", "") == "openai_compat" and not self.stop_requested:
+                        lock_info = (
+                            client.get_all_locked_wait_info(now=now_dispatch)
+                            if hasattr(client, "get_all_locked_wait_info")
+                            else None
+                        )
+                        if lock_info is not None:
+                            if lock_info.get("has_schedule"):
+                                earliest = lock_info.get("earliest_unlock") or {}
+                                ue = float(earliest.get("unlock_at_epoch") or 0.0)
+                                lbl = str(earliest.get("short_label") or earliest.get("label") or "Proxy")
+                                when_vi = str(earliest.get("unlock_at_vi") or format_unlock_at_vi(ue, now=now_dispatch))
+                                self._proxy_lock_pause_until = ue
+                                self._proxy_lock_pause_label = lbl
+                                self._proxy_lock_pause_until_vi = when_vi
+                                self._proxy_lock_pause_reason = (
+                                    f"Tất cả {lock_info.get('total_endpoints')} tài khoản Proxy đang khóa tạm — "
+                                    f"chờ {lbl} tự mở lúc {when_vi}."
+                                )
+                                rem_lock = max(0.05, ue - now_dispatch)
+                                self._slot_cv.wait(timeout=min(0.5, rem_lock))
+                                continue
+                            # Tất cả tài khoản đều bị khóa vô thời hạn -> đợi các file đang chạy dở hoàn tất rồi dừng sạch
+                            self._proxy_lock_pause_until = 0.0
+                            self._proxy_lock_pause_label = ""
+                            self._proxy_lock_pause_until_vi = ""
+                            self._proxy_lock_pause_reason = ""
+                            self._proxy_lock_stopped_reason = (
+                                f"Tất cả {lock_info.get('total_endpoints')} tài khoản Proxy đã bị khóa tạm "
+                                "(chưa hẹn giờ mở) — đã dừng giao thêm file mới."
+                            )
+                            self._batch_pending.clear()
+                            self._pending_retry_stems.clear()
+                            self.retrying_stems.clear()
+                            if not in_flight:
+                                break
+                            self._slot_cv.wait(timeout=0.1)
+                            continue
+                        if self._proxy_lock_pause_until > 0.0:
+                            self._proxy_lock_pause_until = 0.0
+                            self._proxy_lock_pause_label = ""
+                            self._proxy_lock_pause_until_vi = ""
+                            self._proxy_lock_pause_reason = ""
                     if self._outage_pause_until > now_dispatch and not self.stop_requested:
                         # Kiểm tra xem người dùng có vừa mở hạ nhiệt thủ công trong modal RPD không
                         cur_u_seq = int(getattr(client, "_outage_unlock_seq", 0) or 0)
@@ -1128,10 +1379,15 @@ class BatchManager:
                         if self._need_outage_probe and self._active_slots_unlocked() >= 1:
                             break
                         # Nếu đang có file ở vòng retry >= 2 đang chạy thì giữ 1 luồng để tránh va chạm 429 QPS
-                        # (riêng Proxy Web >= 2 tài khoản độc lập đã khóa in_flight<=1 & giãn nhịp riêng từng cổng nên giữ đủ luồng)
+                        # (riêng Proxy Web >= 2 tài khoản đang mở đã khóa in_flight<=1 & giãn nhịp riêng từng cổng nên giữ đủ luồng)
+                        unlocked_proxy_n = (
+                            client.get_unlocked_endpoint_count()
+                            if hasattr(client, "get_unlocked_endpoint_count")
+                            else len(getattr(client, "base_urls", []) or [])
+                        )
                         keep_multi_account_proxy = (
                             getattr(client, "provider", "") == "openai_compat"
-                            and len(getattr(client, "base_urls", []) or []) >= 2
+                            and unlocked_proxy_n >= 2
                         )
                         if not keep_multi_account_proxy and any(self._retry_counts.get(r_s, 0) >= 2 for r_s in self.running_stems):
                             break
@@ -1170,6 +1426,7 @@ class BatchManager:
 
         with self._slot_cv:
             self.is_active = False
+            self._batch_use_mock = False
             self._batch_requested_concurrency = None
             self._sync_rerun_concurrency_on_idle_unlocked()
             self._batch_pending.clear()
@@ -1179,6 +1436,10 @@ class BatchManager:
             self.running_stems.clear()
             self._outage_pause_until = 0.0
             self._outage_pause_reason = ""
+            self._proxy_lock_pause_until = 0.0
+            self._proxy_lock_pause_label = ""
+            self._proxy_lock_pause_until_vi = ""
+            self._proxy_lock_pause_reason = ""
             self._outage_probe_in_flight = self._has_running_rerun_probe_unlocked()
             if not any(j.get("outage_waiting") for j in self._queued_reruns):
                 self._need_outage_probe = False
@@ -1235,15 +1496,25 @@ class BatchManager:
             is_non_lite_step = llm_step not in (None, "judge")
             outage_wait_s = 0.0
             outage_reason = ""
+            proxy_lock_waiting = False
+            proxy_lock_until = 0.0
             if allow_outage_queue and llm_step is not None:
-                outage_wait_s, outage_reason = self._compute_rerun_outage_wait_unlocked(
-                    client,
-                    llm_step,
-                    now_ts,
-                    include_batch_pause=True,
-                )
+                p_wait_s, p_reason, _, _, p_ue = self._compute_proxy_lock_wait_unlocked(client, now_ts)
+                if p_wait_s > 0.0:
+                    outage_wait_s = p_wait_s
+                    outage_reason = p_reason
+                    proxy_lock_waiting = True
+                    proxy_lock_until = p_ue
+                else:
+                    outage_wait_s, outage_reason = self._compute_rerun_outage_wait_unlocked(
+                        client,
+                        llm_step,
+                        now_ts,
+                        include_batch_pause=True,
+                    )
             must_wait_probe = bool(
                 allow_outage_queue
+                and not proxy_lock_waiting
                 and is_non_lite_step
                 and (
                     self._outage_probe_in_flight
@@ -1258,7 +1529,7 @@ class BatchManager:
                 self._need_outage_probe = False
                 self._outage_probe_in_flight = True
                 is_probe_now = True
-            if outage_wait_s > 0.0 and is_non_lite_step:
+            if outage_wait_s > 0.0 and not proxy_lock_waiting and is_non_lite_step:
                 self._need_outage_probe = True
 
             cancel_ev = threading.Event()
@@ -1277,7 +1548,8 @@ class BatchManager:
                 "done_ev": done_ev,
                 "status": "running" if can_run_now else "queued",
                 "outage_waiting": bool(is_outage_paused),
-                "outage_until": (now_ts + outage_wait_s) if outage_wait_s > 0.0 else 0.0,
+                "proxy_lock_waiting": bool(proxy_lock_waiting),
+                "outage_until": proxy_lock_until if proxy_lock_waiting else ((now_ts + outage_wait_s) if outage_wait_s > 0.0 else 0.0),
                 "outage_reason": outage_reason if is_outage_paused else "",
                 "outage_retries": 0,
                 "outage_unlock_seq": int(getattr(client, "_outage_unlock_seq", 0) or 0),
@@ -1297,7 +1569,7 @@ class BatchManager:
                 self._queued_reruns.append(job)
             self._slot_cv.notify_all()
 
-        BaseClient.ensure_concurrency_limit(allowed)
+        BaseClient.ensure_concurrency_limit(max(1, allowed))
         return True, None, job
 
     def abort_unstarted_rerun(self, job_id: str) -> None:
@@ -1371,8 +1643,21 @@ class BatchManager:
                                 self._slot_cv.wait(timeout=min(0.25, max(0.02, wait_rem)))
                                 continue
 
-                            # Kiểm tra lại client trước khi thả (phòng trường hợp probe khác vừa kéo dài hạ nhiệt)
+                            # Kiểm tra lại client trước khi thả (phòng trường hợp probe khác vừa kéo dài hạ nhiệt hoặc toàn bộ Proxy đang khóa)
                             if job.get("allow_outage_queue") and j_llm_step is not None:
+                                p_wait_s, p_reason, _, _, p_ue = self._compute_proxy_lock_wait_unlocked(j_client, now_w)
+                                if p_wait_s > 0.0:
+                                    job["outage_waiting"] = True
+                                    job["proxy_lock_waiting"] = True
+                                    job["outage_until"] = p_ue
+                                    job["outage_reason"] = p_reason
+                                    self._slot_cv.wait(timeout=min(0.5, max(0.05, p_wait_s)))
+                                    continue
+                                if job.get("proxy_lock_waiting"):
+                                    job["proxy_lock_waiting"] = False
+                                    job["outage_waiting"] = False
+                                    job["outage_until"] = 0.0
+                                    job["outage_reason"] = ""
                                 has_cli_api = hasattr(j_client, "get_earliest_outage_remaining_s")
                                 re_wait_s, re_reason = self._compute_rerun_outage_wait_unlocked(
                                     j_client,
@@ -1400,6 +1685,32 @@ class BatchManager:
                                 continue
 
                             allowed = self._allowed_workers_unlocked(concurrency)
+                            if (
+                                allowed <= 0
+                                and not job.get("proxy_lock_waiting")
+                                and getattr(j_client, "provider", "") == "openai_compat"
+                            ):
+                                lock_now = (
+                                    j_client.get_all_locked_wait_info(now=now_w)
+                                    if hasattr(j_client, "get_all_locked_wait_info")
+                                    else None
+                                )
+                                if lock_now is not None and not lock_now.get("has_schedule"):
+                                    self._remove_queued_job_unlocked(job)
+                                    if self._cancel_events.get(stem) is cancel_ev:
+                                        self._cancel_events.pop(stem, None)
+                                        self._stopping_stems.discard(stem)
+                                    job["status"] = "error"
+                                    job["outage_waiting"] = False
+                                    job["proxy_lock_waiting"] = False
+                                    job["outage_until"] = 0.0
+                                    job["outage_reason"] = ""
+                                    job["proxy_lock_abort_error"] = (
+                                        f"Tất cả {lock_now.get('total_endpoints')} tài khoản Proxy đang bị khóa tạm "
+                                        "(chưa hẹn giờ mở). Hãy mở khóa ít nhất 1 tài khoản để chạy AI."
+                                    )
+                                    self._slot_cv.notify_all()
+                                    break
                             first_ready = None
                             for q_item in self._queued_reruns:
                                 if (not q_item.get("outage_waiting")) or float(q_item.get("outage_until") or 0.0) <= now_w:
@@ -1431,6 +1742,17 @@ class BatchManager:
                                 self._slot_cv.notify_all()
                                 break
                             self._slot_cv.wait(timeout=0.1)
+
+                if job.get("proxy_lock_abort_error"):
+                    err_payload = {
+                        "error": str(job["proxy_lock_abort_error"]),
+                        "all_proxy_locked": True,
+                    }
+                    job["status"] = "error"
+                    job["result"] = err_payload
+                    job["status_code"] = 400
+                    self._record_finished_rerun(job, err_payload)
+                    return err_payload, 400
 
                 if not acquired_slot or cancel_ev.is_set() or job.get("cancelled"):
                     payload, code = on_cancelled()
@@ -1660,6 +1982,10 @@ class BatchManager:
             self.retrying_stems.clear()
             self._outage_pause_until = 0.0
             self._outage_pause_reason = ""
+            self._proxy_lock_pause_until = 0.0
+            self._proxy_lock_pause_label = ""
+            self._proxy_lock_pause_until_vi = ""
+            self._proxy_lock_pause_reason = ""
             self._retry_pause_until = 0.0
             self._outage_probe_in_flight = False
             self._need_outage_probe = False
@@ -1726,6 +2052,7 @@ class BatchManager:
                     "position": idx,
                     "queued_at": j["queued_at"],
                     "outage_waiting": bool(j.get("outage_waiting")),
+                    "proxy_lock_waiting": bool(j.get("proxy_lock_waiting")),
                     "outage_remaining_s": (
                         max(0, int(round(float(j.get("outage_until") or 0.0) - now_st)))
                         if j.get("outage_waiting")
@@ -1742,10 +2069,35 @@ class BatchManager:
                 if (is_active and self._outage_pause_until > now_st)
                 else 0
             )
+            batch_proxy_lock_rem = (
+                max(1, int(-(-(self._proxy_lock_pause_until - now_st) // 1)))
+                if (is_active and self._proxy_lock_pause_until > now_st)
+                else 0
+            )
+            rerun_proxy_lock_items = [
+                q for q in queued_reruns if q.get("proxy_lock_waiting") and q["outage_remaining_s"] > 0
+            ]
+            if batch_proxy_lock_rem > 0:
+                proxy_lock_pause_remaining_s = batch_proxy_lock_rem
+                proxy_lock_pause_reason = self._proxy_lock_pause_reason
+                proxy_lock_pause_label = self._proxy_lock_pause_label
+                proxy_lock_pause_until_vi = self._proxy_lock_pause_until_vi
+            elif rerun_proxy_lock_items:
+                best_rq = min(rerun_proxy_lock_items, key=lambda q: q["outage_remaining_s"])
+                proxy_lock_pause_remaining_s = int(best_rq["outage_remaining_s"])
+                proxy_lock_pause_reason = str(best_rq.get("outage_reason") or "")
+                proxy_lock_pause_label = self._proxy_lock_pause_label
+                proxy_lock_pause_until_vi = self._proxy_lock_pause_until_vi
+            else:
+                proxy_lock_pause_remaining_s = 0
+                proxy_lock_pause_reason = ""
+                proxy_lock_pause_label = ""
+                proxy_lock_pause_until_vi = ""
+            proxy_lock_stopped_reason = self._proxy_lock_stopped_reason
             rerun_outage_rems = [
                 q["outage_remaining_s"]
                 for q in queued_reruns
-                if q["outage_waiting"] and q["outage_remaining_s"] > 0
+                if q["outage_waiting"] and not q.get("proxy_lock_waiting") and q["outage_remaining_s"] > 0
             ]
             if batch_outage_rem > 0:
                 outage_pause_remaining_s = batch_outage_rem
@@ -1798,28 +2150,10 @@ class BatchManager:
         proxy_endpoints: list[dict] = []
         running_endpoints: dict[str, str] = {}
         if provider == "openai_compat":
-            live_cli = get_live_client_if_any(self.cfg)
-            if live_cli is not None and hasattr(live_cli, "get_endpoints_status"):
-                proxy_endpoints = live_cli.get_endpoints_status()
-            else:
-                from ..llm.openai_compat import _proxy_label, _proxy_short_tag
+            from .provider_service import build_proxy_endpoints_snapshot
 
-                oc_urls = list(prov_info.get("base_urls") or [])
-                proxy_endpoints = [
-                    {
-                        "index": idx,
-                        "base_url": u,
-                        "label": _proxy_label(u),
-                        "short_label": _proxy_short_tag(u, idx),
-                        "in_flight": 0,
-                        "active_stem": "",
-                        "active_step": "",
-                        "disabled": False,
-                        "disabled_kind": "",
-                        "disabled_reason": "",
-                    }
-                    for idx, u in enumerate(oc_urls, start=1)
-                ]
+            live_cli = get_live_client_if_any(self.cfg)
+            proxy_endpoints = build_proxy_endpoints_snapshot(self.cfg, live_client=live_cli)
             for ep_st in proxy_endpoints:
                 a_stem = str(ep_st.get("active_stem") or "")
                 if a_stem:
@@ -1860,6 +2194,11 @@ class BatchManager:
             "batch_pending_count": batch_pending_count,
             "outage_pause_remaining_s": outage_pause_remaining_s,
             "outage_pause_reason": outage_pause_reason,
+            "proxy_lock_pause_remaining_s": proxy_lock_pause_remaining_s,
+            "proxy_lock_pause_reason": proxy_lock_pause_reason,
+            "proxy_lock_pause_label": proxy_lock_pause_label,
+            "proxy_lock_pause_until_vi": proxy_lock_pause_until_vi,
+            "proxy_lock_stopped_reason": proxy_lock_stopped_reason,
             "recent_rerun_results": recent_results,
             "stopping_stems": stopping_list,
             "completed": completed_list,

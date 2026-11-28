@@ -12,6 +12,7 @@ from ..checks import (
     SUSPICIOUS_DECISION_PENDING,
     SUSPICIOUS_DECISION_VALID,
     evaluate_suspicious_rules,
+    infer_excerpts_from_extract,
     run_checks,
     sync_suspicious_state,
 )
@@ -57,6 +58,7 @@ from ..units import (
     assemble_extract,
     compute_budget,
     inspect_docx,
+    normalize_excerpts,
     normalize_selections,
     shift_selections_after_split,
     split_unit_in_data,
@@ -91,6 +93,37 @@ def _format_manual_extract_stale_reason(base_words: int, new_words: int) -> str:
     if diff < 0:
         return f"{_EXTRACT_STALE_PREFIX} (bớt {-diff} từ: {base_words} → {new_words} từ)"
     return f"{_EXTRACT_STALE_PREFIX} (thay đổi nội dung, giữ nguyên {new_words} từ)"
+
+
+def _serialize_excerpts(
+    exc_map: dict[int, dict[int, list[str]]] | None,
+) -> dict[str, dict[str, list[str]]]:
+    """Chuẩn hóa khóa `{doc: {uid: [spans]}}` sang chuỗi JSON nhất quán."""
+    if not exc_map:
+        return {}
+    out: dict[str, dict[str, list[str]]] = {}
+    for dn, umap in sorted(exc_map.items()):
+        if not umap:
+            continue
+        clean_u = {str(uid): list(sps) for uid, sps in sorted(umap.items()) if sps}
+        if clean_u:
+            out[str(dn)] = clean_u
+    return out
+
+
+def _parse_unit_pair_set(items: list[dict] | None) -> set[tuple[int, int]]:
+    """Chuyển danh sách `[{doc, id}, ...]` sang tập `(doc_n, unit_id)` an toàn."""
+    pairs: set[tuple[int, int]] = set()
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        try:
+            dn = int(item.get("doc", 1))
+            uid = int(item.get("id"))
+        except (TypeError, ValueError):
+            continue
+        pairs.add((dn, uid))
+    return pairs
 
 
 class FileService:
@@ -236,6 +269,7 @@ class FileService:
         selections: dict | None = None,
         custom_edited: bool | None = None,
         cfg: dict | None = None,
+        excerpts: dict | None = None,
     ) -> None:
         style = nfc(style).strip()
         extract = nfc(extract)
@@ -244,11 +278,28 @@ class FileService:
         ext = st.setdefault("extract", {})
         if selections is not None:
             ext["selections"] = selections
+        if excerpts is not None:
+            if units_data:
+                exc_clean, _ = normalize_excerpts(units_data, excerpts=excerpts)
+                exc_ser = _serialize_excerpts(exc_clean)
+            elif isinstance(excerpts, dict):
+                exc_ser = copy.deepcopy(excerpts)
+            else:
+                exc_ser = {}
+            if exc_ser:
+                ext["excerpts"] = exc_ser
+            else:
+                ext.pop("excerpts", None)
+        elif not extract.strip():
+            ext.pop("excerpts", None)
         total = (units_data.get("budget") or {}).get("total_words", 0) if units_data else 0
         n_ext = count_words(extract)
         ext["text"] = extract
         ext["words"] = n_ext
         ext["compress"] = round(n_ext / total, 4) if total else 0.0
+        if units_data and len(units_data.get("docs") or []) == 1:
+            dn_only = str(units_data["docs"][0].get("n", 1))
+            ext["per_doc_words"] = {dn_only: n_ext}
         if custom_edited is not None:
             ext["custom_edited"] = bool(custom_edited)
         ab = st.setdefault("abstract", {})
@@ -268,6 +319,7 @@ class FileService:
         create_version: bool = True,
         source: str = "user",
         dismiss_stale: bool = False,
+        excerpts: dict | None = None,
     ) -> dict:
         """Lưu bản nháp hiện tại và (tùy chọn) ghi thêm một phiên bản lịch sử."""
         docx_path = self.resolve_file(stem)
@@ -305,6 +357,7 @@ class FileService:
             selections=selections,
             custom_edited=custom_edited,
             cfg=self.cfg,
+            excerpts=excerpts,
         )
         chk = run_checks(
             units_data,
@@ -317,6 +370,10 @@ class FileService:
             work_dir=self.cfg.work_dir,
             exclude_stem=stem,
         )
+        if chk.matched_excerpts:
+            st["extract"]["excerpts"] = copy.deepcopy(chk.matched_excerpts)
+        elif not st["extract"].get("text", "").strip() or excerpts is None:
+            st["extract"].pop("excerpts", None)
         st["checks"] = chk.to_dict()
         sync_suspicious_state(st, units_data, work_dir=self.cfg.work_dir)
         if st["status"] not in (STATUS_APPROVED, STATUS_EXPORTED):
@@ -474,6 +531,7 @@ class FileService:
                 selections=current_draft.get("selections"),
                 custom_edited=current_draft.get("custom_edited"),
                 cfg=self.cfg,
+                excerpts=current_draft.get("excerpts"),
             )
 
         if version is None:
@@ -606,6 +664,10 @@ class FileService:
             work_dir=self.cfg.work_dir,
             exclude_stem=stem,
         )
+        if chk.matched_excerpts:
+            st["extract"]["excerpts"] = copy.deepcopy(chk.matched_excerpts)
+        else:
+            st["extract"].pop("excerpts", None)
         st["checks"] = chk.to_dict()
 
         if not chk.ok:
@@ -1105,9 +1167,18 @@ class FileService:
         return {"checks": chk.to_dict()}
 
     def assemble_extract_from_selections(
-        self, stem: str, selections: dict, style: str = "", abstract: str = ""
+        self,
+        stem: str,
+        selections: dict,
+        style: str = "",
+        abstract: str = "",
+        *,
+        current_extract: str | None = None,
+        excerpts: dict | None = None,
+        full_units: list[dict] | None = None,
+        override_units: list[dict] | None = None,
     ) -> dict:
-        """Ghép bản trích chọn từ danh sách ID đơn vị được chọn và chạy kiểm tra cơ học."""
+        """Ghép bản trích chọn từ danh sách ID đơn vị được chọn, bảo toàn các câu trích 1 phần (`excerpts`)."""
         docx_path = self.resolve_file(stem)
         ws = self.get_workspace(docx_path)
         st = ws.load_state()
@@ -1116,8 +1187,57 @@ class FileService:
             raise ValueError("File chưa được inspect.")
         if "total_words" in (units_data.get("budget") or {}):
             units_data["budget"] = compute_budget(units_data["budget"]["total_words"], self.cfg)
+
         sel_clean, id_errors = normalize_selections(units_data, selections)
-        text, per_doc_words = assemble_extract(units_data, sel_clean)
+        full_set = _parse_unit_pair_set(full_units)
+        override_set = _parse_unit_pair_set(override_units)
+
+        base_text = (
+            nfc(current_extract)
+            if current_extract is not None
+            else nfc((st.get("extract") or {}).get("text") or "")
+        )
+        inferred_sel, inferred_exc = infer_excerpts_from_extract(units_data, base_text)
+        inferred_present = {
+            (dn, uid) for dn, ids in inferred_sel.items() for uid in ids
+        }
+        payload_exc, exc_warnings = (
+            normalize_excerpts(units_data, excerpts=excerpts)
+            if excerpts is not None
+            else ({}, [])
+        )
+        state_exc, _ = normalize_excerpts(
+            units_data, excerpts=(st.get("extract") or {}).get("excerpts")
+        )
+
+        effective_exc: dict[int, dict[int, list[str]]] = {}
+        for dn, ids in sel_clean.items():
+            for uid in ids:
+                pair = (dn, uid)
+                if pair in full_set:
+                    continue
+                if pair in override_set:
+                    sps = (payload_exc.get(dn) or {}).get(uid)
+                    if sps:
+                        effective_exc.setdefault(dn, {})[uid] = sps
+                    continue
+                if pair in inferred_present:
+                    sps = (inferred_exc.get(dn) or {}).get(uid)
+                    if sps:
+                        effective_exc.setdefault(dn, {})[uid] = sps
+                    continue
+                if excerpts is not None:
+                    sps = (payload_exc.get(dn) or {}).get(uid)
+                    if sps:
+                        effective_exc.setdefault(dn, {})[uid] = sps
+                else:
+                    sps = (state_exc.get(dn) or {}).get(uid)
+                    if sps:
+                        effective_exc.setdefault(dn, {})[uid] = sps
+
+        text, per_doc_words = assemble_extract(
+            units_data, sel_clean, excerpts=effective_exc
+        )
         chk = run_checks(
             units_data,
             style,
@@ -1132,8 +1252,10 @@ class FileService:
         return {
             "extract": text,
             "selections": {str(k): v for k, v in sel_clean.items()},
+            "excerpts": _serialize_excerpts(effective_exc),
             "per_doc_words": {str(k): v for k, v in per_doc_words.items()},
             "id_errors": id_errors,
+            "excerpt_warnings": exc_warnings,
             "checks": chk.to_dict(),
         }
 
@@ -1170,6 +1292,10 @@ class FileService:
             work_dir=self.cfg.work_dir,
             exclude_stem=stem,
         )
+        if chk.matched_excerpts:
+            ext["excerpts"] = copy.deepcopy(chk.matched_excerpts)
+        elif ext_text.strip() or not ext.get("excerpts"):
+            ext.pop("excerpts", None)
         st["checks"] = chk.to_dict()
         sync_suspicious_state(st, new_units, work_dir=self.cfg.work_dir)
         ws.save_state(st)
@@ -1220,6 +1346,10 @@ class FileService:
             for k in remapped:
                 remapped[k] = sorted(set(remapped[k]))
             ext["selections"] = remapped
+            if chk.matched_excerpts:
+                ext["excerpts"] = copy.deepcopy(chk.matched_excerpts)
+            else:
+                ext.pop("excerpts", None)
             total = int((new_units.get("budget") or {}).get("total_words") or 0)
             ext["words"] = count_words(ext_text)
             ext["compress"] = round(ext["words"] / total, 4) if total else 0.0

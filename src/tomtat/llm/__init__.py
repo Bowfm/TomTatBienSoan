@@ -5,6 +5,7 @@ Re-exports tất cả symbol public để mọi caller import từ `tomtat.llm` 
 from .base import (
     BaseClient,
     LLMAllModelsOutageError,
+    LLMAllProxyLockedError,
     LLMAntiSweepError,
     LLMCancelledError,
     LLMError,
@@ -27,7 +28,14 @@ from .base import (
 )
 from .gemini import GeminiClient
 from .mock import MockClient
-from .openai_compat import OpenAICompatClient, probe_openai_compat
+from .openai_compat import (
+    OpenAICompatClient,
+    get_active_proxy_locks,
+    get_proxy_lock_summary,
+    lock_proxy_account_on_disk,
+    probe_openai_compat,
+    unlock_proxy_accounts_on_disk,
+)
 from .quota import (
     DEFAULT_MIN_INTERVAL_S,
     DEFAULT_RPD_LIMITS,
@@ -51,6 +59,7 @@ __all__ = [
     "DEFAULT_RPM_LIMITS",
     "DEFAULT_TIMEOUT_S",
     "LLMAllModelsOutageError",
+    "LLMAllProxyLockedError",
     "LLMAntiSweepError",
     "LLMCancelledError",
     "LLMError",
@@ -59,6 +68,10 @@ __all__ = [
     "MockClient",
     "OpenAICompatClient",
     "probe_openai_compat",
+    "get_active_proxy_locks",
+    "get_proxy_lock_summary",
+    "lock_proxy_account_on_disk",
+    "unlock_proxy_accounts_on_disk",
     "bind_cancel_event",
     "bind_model_override",
     "check_not_cancelled",

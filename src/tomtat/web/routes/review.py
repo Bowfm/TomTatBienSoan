@@ -48,7 +48,7 @@ def api_check(stem: str):
 
 @bp.post("/api/file/<stem>/assemble")
 def api_assemble(stem: str):
-    """Ghép bản trích chọn từ các ID đơn vị được tick trên giao diện."""
+    """Ghép bản trích chọn từ các ID đơn vị được tick trên giao diện (giữ nguyên các câu trích 1 phần)."""
     svc = _service()
     payload = request.get_json(force=True) or {}
     try:
@@ -57,6 +57,10 @@ def api_assemble(stem: str):
             selections=payload.get("selections") or {},
             style=payload.get("style") or "",
             abstract=payload.get("abstract") or "",
+            current_extract=payload.get("current_extract"),
+            excerpts=payload.get("excerpts"),
+            full_units=payload.get("full_units"),
+            override_units=payload.get("override_units"),
         )
         return jsonify(res)
     except FileNotFoundError as exc:
@@ -142,6 +146,7 @@ def api_save(stem: str):
             custom_edited=bool(payload.get("custom_edited", False)),
             create_version=create_version,
             dismiss_stale=bool(payload.get("dismiss_stale", False)),
+            excerpts=payload.get("excerpts"),
         )
         return jsonify({
             "ok": True,
@@ -178,10 +183,10 @@ def api_restore(stem: str):
             return jsonify({"error": "Số phiên bản phải >= 1."}), 400
 
     current_draft = None
-    if any(k in payload for k in ("style", "extract", "abstract", "selections")):
+    if any(k in payload for k in ("style", "extract", "abstract", "selections", "excerpts")):
         current_draft = {
             k: payload[k]
-            for k in ("style", "extract", "abstract", "selections", "custom_edited")
+            for k in ("style", "extract", "abstract", "selections", "excerpts", "custom_edited")
             if k in payload
         }
 

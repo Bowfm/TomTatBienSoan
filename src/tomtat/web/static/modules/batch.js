@@ -234,12 +234,18 @@ export async function handleBatchStatus(st) {
   const srvQueuedPos = st.queued_rerun_positions || {};
   const srvQueuedOutage = new Set(Array.isArray(st.queued_rerun_outage_stems) ? st.queued_rerun_outage_stems : []);
   const srvQueuedOutageS = st.queued_rerun_outage_s || {};
+  const srvQueuedProxyLock = new Set(
+    (Array.isArray(st.queued_reruns) ? st.queued_reruns : [])
+      .filter((q) => q && q.proxy_lock_waiting)
+      .map((q) => q.stem)
+  );
   store.QUEUED_STEMS = new Set(
     [...srvQueued, ...store.LOCAL_QUEUED_STEMS].filter((s) => !store.RUNNING_STEMS.has(s))
   );
   const nextQueuedSteps = {};
   const nextQueuedPos = {};
   const nextQueuedOutage = new Set();
+  const nextQueuedProxyLock = new Set();
   const nextQueuedOutageS = {};
   for (const s of store.QUEUED_STEMS) {
     nextQueuedSteps[s] = srvQueuedSteps[s] || store.QUEUED_STEPS[s] || "";
@@ -248,13 +254,23 @@ export async function handleBatchStatus(st) {
       nextQueuedOutage.add(s);
       nextQueuedOutageS[s] = Number(srvQueuedOutageS[s] || 0);
     }
+    if (srvQueuedProxyLock.has(s)) {
+      nextQueuedProxyLock.add(s);
+      nextQueuedOutage.add(s);
+      nextQueuedOutageS[s] = Number(srvQueuedOutageS[s] || 0);
+    }
   }
   store.QUEUED_STEPS = nextQueuedSteps;
   store.QUEUED_POSITIONS = nextQueuedPos;
   store.QUEUED_OUTAGE_STEMS = nextQueuedOutage;
+  store.QUEUED_PROXY_LOCK_STEMS = nextQueuedProxyLock;
   store.QUEUED_OUTAGE_S = nextQueuedOutageS;
   store.OUTAGE_PAUSE_REMAINING_S = Number(st.outage_pause_remaining_s || 0);
   store.OUTAGE_PAUSE_REASON = st.outage_pause_reason || "";
+  store.PROXY_LOCK_PAUSE_REMAINING_S = Number(st.proxy_lock_pause_remaining_s || 0);
+  store.PROXY_LOCK_PAUSE_REASON = st.proxy_lock_pause_reason || "";
+  store.PROXY_LOCK_PAUSE_LABEL = st.proxy_lock_pause_label || "";
+  store.PROXY_LOCK_PAUSE_UNTIL_VI = st.proxy_lock_pause_until_vi || "";
 
   const srvStopping = new Set(st.stopping_stems || []);
   for (const s of Array.from(store.STOPPING_STEMS)) {
@@ -352,19 +368,24 @@ export async function handleBatchStatus(st) {
     const queuedList = (st.queued_reruns || [])
       .map((q) => {
         const sv = STEP_NAMES_VI[q.step] || q.step || "";
-        const oRem = q.outage_waiting && Number(q.outage_remaining_s || 0) > 0
-          ? `chờ 503 ${formatPauseVi(q.outage_remaining_s)}`
-          : q.outage_waiting
-            ? "chờ thăm dò 503"
-            : "";
+        const oRem = q.proxy_lock_waiting && Number(q.outage_remaining_s || 0) > 0
+          ? `chờ mở khóa Proxy ${formatPauseVi(q.outage_remaining_s)}`
+          : q.outage_waiting && Number(q.outage_remaining_s || 0) > 0
+            ? `chờ 503 ${formatPauseVi(q.outage_remaining_s)}`
+            : q.outage_waiting
+              ? "chờ thăm dò 503"
+              : "";
         const meta = [sv, oRem].filter(Boolean).join(", ");
         return meta ? `${q.stem}.docx (${meta})` : `${q.stem}.docx`;
       })
       .join(", ");
-    const maxW = Number(st.allowed_workers || store.ALLOWED_WORKERS || 0);
+    const maxW = Number(st.allowed_workers ?? store.ALLOWED_WORKERS ?? 0);
     const slotText = maxW > 0 ? `${store.RUNNING_STEMS.size}/${maxW}` : `${store.RUNNING_STEMS.size}`;
     const queuedSuffix = queuedList ? ` · Chờ lượt: ${queuedList}` : "";
     const outagePauseS = Number(st.outage_pause_remaining_s || 0);
+    const proxyLockPauseS = Number(st.proxy_lock_pause_remaining_s || 0);
+    const proxyLockLbl = st.proxy_lock_pause_label || "Proxy";
+    const proxyLockUntil = st.proxy_lock_pause_until_vi || "";
     const retryPauseS = Number(st.retry_pause_remaining_s || 0);
     const retryRound = Number(st.retry_round || 0);
     const retryUntilDraft = Boolean(st.retry_until_draft);
@@ -377,7 +398,12 @@ export async function handleBatchStatus(st) {
         : pendingRetryCnt > 0
           ? ` · Sẽ tự chạy bù ${pendingRetryCnt} file lỗi${retryModeTag}`
           : "";
-    if (outagePauseS > 0 && activeAll.length === 0) {
+    if (proxyLockPauseS > 0 && activeAll.length === 0) {
+      const whenTxt = proxyLockUntil ? ` lúc ${proxyLockUntil}` : "";
+      setBatchProgress(
+        `⏸🔒 Tất cả tài khoản Proxy đang khóa tạm — chờ ${proxyLockLbl} tự mở${whenTxt} (còn ${formatPauseVi(proxyLockPauseS)} · ${st.done_count + st.err_count}/${st.total} xong)...${queuedSuffix}`
+      );
+    } else if (outagePauseS > 0 && activeAll.length === 0) {
       setBatchProgress(
         `⏸ Tạm nghỉ bão 503 Google (còn ${formatPauseVi(outagePauseS)}) để bảo toàn RPD (${st.done_count + st.err_count}/${st.total} xong) — sẽ tự thăm dò lại khi hết hạ nhiệt...${queuedSuffix}`
       );
@@ -387,9 +413,12 @@ export async function handleBatchStatus(st) {
         `🔁 Nghỉ ${formatPauseVi(retryPauseS)} trước vòng tự chạy lại #${Math.max(1, retryRound)} (${st.done_count}/${st.total} đã có nháp · còn ${waitCnt} file lỗi chờ chạy lại${retryModeTag})...${queuedSuffix}`
       );
     } else {
+      const proxyPauseSuffix = proxyLockPauseS > 0
+        ? ` · ⏸🔒 Sẽ tạm nghỉ chờ ${proxyLockLbl} mở${proxyLockUntil ? ` lúc ${proxyLockUntil}` : ""} (còn ${formatPauseVi(proxyLockPauseS)})`
+        : "";
       const outageSuffix = outagePauseS > 0 ? ` · ⏸ Nghỉ bão 503: còn ${formatPauseVi(outagePauseS)}` : "";
       setBatchProgress(
-        `⏳ Đang chạy song song ${slotText} luồng (${st.done_count + st.err_count}/${st.total} xong)${retrySuffix}${outageSuffix} — Đang xử lý: ${activeList || "..."}${queuedSuffix}`
+        `⏳ Đang chạy song song ${slotText} luồng (${st.done_count + st.err_count}/${st.total} xong)${retrySuffix}${proxyPauseSuffix}${outageSuffix} — Đang xử lý: ${activeList || "..."}${queuedSuffix}`
       );
     }
     syncRerunButtonsState();
@@ -508,6 +537,11 @@ export async function handleBatchStatus(st) {
       : "";
     if (st.stopped) {
       showToast(`⏹ Đã dừng theo yêu cầu (đã xong ${st.done_count}/${st.total} file)${suspNote}.`, "warn");
+    } else if (st.proxy_lock_stopped_reason) {
+      showToast(
+        `🔒 ${st.proxy_lock_stopped_reason} (đã xong ${st.done_count}/${st.total} file)${suspNote}`,
+        "warn"
+      );
     } else if (st.total > 0) {
       showToast(
         `Hoàn tất chạy AI: thành công ${st.done_count}/${st.total} file` +

@@ -6,9 +6,10 @@ import time
 from typing import Callable
 
 from .. import STYLES
+from .. import config as _cfg_mod
 from ..checks import resolve_suspicious_status
 from ..config import Config, clamp_workers
-from ..llm import get_configured_models, get_rpd_status, normalize_model_override
+from ..llm import get_configured_models, get_proxy_lock_summary, get_rpd_status, normalize_model_override
 from ..pipeline import sync_manual_label_metadata
 from ..state import STATUS_ERROR, FileWorkspace
 from ..textutil import count_words, nfc
@@ -163,6 +164,23 @@ def _persist_screen_edits_before_rerun(
         if "custom_edited" in payload:
             ext_d["custom_edited"] = bool(payload["custom_edited"])
         u_comp = ws.load_units(copy_data=False)
+        if u_comp:
+            from ..checks import infer_excerpts_from_extract
+            from ..units import normalize_excerpts
+
+            if isinstance(payload.get("excerpts"), dict):
+                exc_clean, _ = normalize_excerpts(u_comp, excerpts=payload["excerpts"])
+            else:
+                _, exc_clean = infer_excerpts_from_extract(u_comp, new_ext_text)
+            exc_ser = {
+                str(dn): {str(uid): list(sps) for uid, sps in sorted(umap.items()) if sps}
+                for dn, umap in sorted(exc_clean.items())
+                if umap
+            }
+            if exc_ser:
+                ext_d["excerpts"] = exc_ser
+            else:
+                ext_d.pop("excerpts", None)
         total_w = ((u_comp or {}).get("budget") or {}).get("total_words", 0)
         if total_w:
             ext_d["compress"] = round(ext_d["words"] / total_w, 4)
@@ -285,6 +303,29 @@ def execute_file_rerun(
     if busy_msg:
         return {"error": busy_msg, "already_running": True}, 409
 
+    if _cfg_mod.get_llm_provider(cfg) == "openai_compat" and not use_mock:
+        lock_sum = get_proxy_lock_summary(cfg)
+        if lock_sum.get("all_locked"):
+            if not lock_sum.get("has_schedule"):
+                total_ep = int(lock_sum.get("total_endpoints") or 0)
+                return {
+                    "error": (
+                        f"Tất cả {total_ep} tài khoản Proxy đều đang bị khóa tạm (chưa hẹn giờ mở). "
+                        "Hãy mở khóa ít nhất 1 tài khoản trước khi chạy AI."
+                    ),
+                    "all_proxy_locked": True,
+                }, 400
+            if not async_mode:
+                earliest = lock_sum.get("earliest_unlock") or {}
+                return {
+                    "error": (
+                        f"Tất cả {lock_sum.get('total_endpoints')} tài khoản Proxy đều đang bị khóa tạm "
+                        f"(tài khoản mở sớm nhất: {earliest.get('short_label')} lúc {earliest.get('unlock_at_vi')})."
+                    ),
+                    "all_proxy_locked": True,
+                    "proxy_lock_has_schedule": True,
+                }, 400
+
     try:
         client = client_factory(cfg, force_mock=use_mock)
     except RuntimeError as exc:
@@ -374,6 +415,7 @@ def execute_file_rerun(
                 and not out.get("suspicious_blocked")
                 and not out.get("validation_error")
                 and not out.get("all_models_outage")
+                and not out.get("all_proxy_locked")
                 and not ev.is_set()
                 and str(((out.get("state") or {}).get("status")) or "") == STATUS_ERROR
                 and not _is_unrecoverable_batch_error(str(out.get("error") or ""))

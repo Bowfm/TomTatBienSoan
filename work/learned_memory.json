@@ -1,7 +1,16 @@
 {
-  "total_approved_learned": 743,
-  "updated_at": "2026-11-28T04:30:26",
+  "total_approved_learned": 745,
+  "updated_at": "2026-11-28T13:18:42",
   "label_corrections": [
+    {
+      "stem": "S89781",
+      "ai_guessed": "sinh hoạt hằng ngày",
+      "ai_confidence": "trung_binh",
+      "human_approved": "báo chí - công luận",
+      "label_corrected": true,
+      "snippet": "[VB1] TIN SÉT ĐÁNH Tin giờ chót, bà thẩm phán Tối Cao Pháp Viện Ruth Bader Ginsburg đã qua đời ngày Thứ Sáu 18/9/2020. Việc bà qua đời 46 ngày trước ngày bầu cử sẽ là yếu tố bất ngờ cực kỳ quan trọng, có thể thay đổi hoàn toàn cuộc cờ và lật ngược tất cả mọi dự đoán, mọi thăm dò dư luận. … Hai chính đảng có thể sẽ gặp hai cơn ác mộng:",
+      "learned_at": "2026-11-28T13:16:26"
+    },
     {
       "stem": "S91684",
       "ai_guessed": "sinh hoạt hằng ngày",
@@ -813,26 +822,26 @@
     ],
     "báo chí - công luận": [
       {
-        "stem": "S91551",
+        "stem": "S89758",
         "style": "báo chí - công luận",
         "n_docs": 1,
-        "compress": 0.389,
-        "ratio_bt": 0.635,
-        "extract_sample": "(PLO)- Thủ tướng Hungary Viktor Orban \"luôn tin tưởng kế hoạch A của mình\" và lần này, ông đặt cược toàn bộ niềm tin vào kịch bản Tổng thống Mỹ Donald Trump sẽ tái đắc cử.\nTrong buổi trả lời phỏng vấn các PVReutersngày 25-9, ông Orban dự đoán một cách đầy tự tin rằng ông Trump sẽ giành chiến thắng trong cuộc bầu cử tổng thống Mỹ diễn ra vào ngày 3-11 tới.\nTrong trường hợp ứng cử viên của đảng Dân chủ - cựu Phó Tổng thống Mỹ Joe Biden - đắc cử (điều mà không Orban nghĩ sẽ không thể xảy ra), \"mức độ cởi mở, tử tế và giúp đỡ lẫn nhau (giữa Budapest và Washington - PV) có lẽ sẽ thấp hơn\" - ông Orban nói.\nKhi được hỏi về tác động của cuộc bầu cử ở Mỹ tới Liên minh châu Âu (EU), ông Orban cho rằng",
-        "abstract_sample": "Đặt cược ông Trump tái đắc cử, Hungary không lo kế hoạch B\n\nNgày 25-9, trả lời phỏng vấn Reuters, Thủ tướng Hungary Viktor Orban tự tin dự đoán Tổng thống Mỹ Donald Trump sẽ thắng cử ngày 3-11 tới. Tin tưởng \"kế hoạch A của mình\", ông cho rằng nếu ứng cử viên đảng Dân chủ Joe Biden đắc cử, \"mức độ cởi mở, tử tế và giúp đỡ lẫn nhau\" giữa Budapest và Washington có lẽ sẽ thấp hơn.\n\nVới Liên minh châu Âu (EU), ông Orban cho rằng ông Trump thắng cử sẽ bất lợi cho chính trị gia theo chủ nghĩa thể chế, nhưng là lựa chọn tốt nhất nếu EU chỉ là cộng đồng các quốc gia thành viên. Khi đó, EU cần bình thường hóa thương mại và làm rõ quan điểm về sự hiện diện quân sự lâu dài của Mỹ tại châu Âu. Ông cũng cho biết \"trong không quá năm năm\", Hungary sẽ đáp ứng yêu cầu của ông Trump và Tổ chức Hiệp ước Bắc Đại Tây Dương (NATO) chi ít nhất 2% GDP cho quốc phòng.\n\nNgoài ra, ông Orban phản đối EU trừng phạt",
+        "compress": 0.354,
+        "ratio_bt": 0.612,
+        "extract_sample": "- Liên quan đến Trung Quốc, báo Le Monde nước Pháp đăng một loạt bài bắt đầu bằng hàng tựa đậm trên trang nhất : « Duy Ngô Nhĩ : Bắc Kinh theo dõi đến tận trong nhà ».\n- Le Monde điều tra về chiến dịch đưa hàng trăm ngàn cán bộ sống chung với từng gia đình, để theo dõi, báo cáo nhất cử nhất động của người Duy Ngô Nhĩ, kể cả trẻ em. Phụ nữ Duy Ngô Nhĩ sống trong nỗi sợ bị sách nhiễu và cưỡng dâm, nhất là khi chồng bị đi cải tạo.\n- Tân Cương là thí điểm của chính sách «năm cùng» nhằm nô lệ hóa cả một dân tộc, bắt đầu từ năm 2016 và tăng cường từ năm 2017, là năm mà đảng Cộng Sản Tàu họp Đại Hội 19, và chính sách này được thực hiện theo quy mô lớn kể từ 2019. Hơn một triệu đảng viên người Hán đ",
+        "abstract_sample": "Le Monde phản ánh chính sách \"năm cùng\" tại Tân Cương\n\nBáo Le Monde của Pháp đăng loạt bài \"Duy Ngô Nhĩ: Bắc Kinh theo dõi đến tận trong nhà\", điều tra chiến dịch đưa hàng trăm ngàn cán bộ sống chung để theo dõi từng gia đình người Duy Ngô Nhĩ, kể cả trẻ em, và phản ánh nỗi sợ bị sách nhiễu, cưỡng dâm của phụ nữ khi chồng đi cải tạo.\n\nTheo Le Monde, chính sách \"năm cùng\" thí điểm tại Tân Cương từ 2016, tăng cường từ 2017 dịp Đại hội 19 Đảng Cộng sản Trung Quốc và triển khai quy mô lớn từ 2019, huy động hơn một triệu đảng viên người Hán để \"thống nhất các sắc tộc vào một gia đình\". Mỗi gia đình phải sống chung với cán bộ một tuần mỗi tháng theo tiêu chuẩn \"5 cùng: cùng ăn, cùng nấu ăn, cùng sống chung, cùng học và ngủ chung một phòng\". Nhà chính trị học Timothy Rose coi đây là cách \"nới rộng trại cải tạo, vươn ra ngoài hàng rào kẽm gai\", còn Le Monde cho rằng chính sách mang danh \"chống k",
         "edits_note": "",
-        "learned_at": "2026-11-28T04:30:26"
+        "learned_at": "2026-11-28T13:16:37"
       },
       {
-        "stem": "S91573",
+        "stem": "S89781",
         "style": "báo chí - công luận",
         "n_docs": 1,
-        "compress": 0.356,
-        "ratio_bt": 0.66,
-        "extract_sample": "Giuliani: Ông lớn có hoa hồng 10% là Biden\nNgoài Cục Điều tra Liên bang (FBI), Giuliani là bên thứ ba ở Mỹ sở hữu độc quyền thông tin về ổ cứng được cho là của con trai Hunter của ông Joe Biden. Tờ New York Post đã có được một phần thông tin từ ổ cứng mà ông Giuliani chia sẻ. Bắt đầu vào thứ Tư tuần trước, tờ báo này đã tiết lộ chi tiết câu chuyện Hunter Biden đã thảo luận về hoạt động liên kết và chia sẻ hoa hồng với công ty Burisma của Ukraine và Năng lượng Hoa Tín (Huaxin Energy) của Trung Quốc.\nNgày 17/10, ông Giuliani trả lời phỏng vấn với Fox News liên quan đến có hay không bằng chứng nào cho thấy ông Joe Biden có liên hệ với các doanh nghiệp quốc tế này. Ông Giuliani đáp rằng ông lớn ",
-        "abstract_sample": "Ông Giuliani cáo buộc ông Joe Biden liên quan giao dịch hoa hồng\nTheo Epoch Times, ngoài Cục Điều tra Liên bang (FBI), ông Giuliani là bên thứ ba ở Mỹ sở hữu độc quyền thông tin về ổ cứng được cho là của Hunter Biden, con trai ông Joe Biden. Từ thứ Tư tuần trước, tờ New York Post đã tiết lộ một phần thông tin từ ổ cứng mà ông Giuliani chia sẻ về việc Hunter Biden thảo luận hoạt động liên kết và chia sẻ hoa hồng với công ty Burisma của Ukraine cùng Năng lượng Hoa Tín (Huaxin Energy) của Trung Quốc.\nNgày 17/10, trả lời phỏng vấn Fox News, ông Giuliani cáo buộc \"ông lớn\" được hưởng 10% hoa hồng trong email của Hunter Biden chính là ông Joe Biden. Trước đó, Fox News công bố email ngày 13/5/2017 của đại lý CEFC China Energy Co. tại Mỹ, tổ chức bị bài viết gán ghép có bối cảnh Đảng Cộng sản Trung Quốc, gửi Hunter về \"đãi ngộ lương\" và phân bổ vốn chủ sở hữu cho 6 cá nhân, gồm người thứ sáu ghi",
+        "compress": 0.399,
+        "ratio_bt": 0.621,
+        "extract_sample": "Tin giờ chót, bà thẩm phán Tối Cao Pháp Viện Ruth Bader Ginsburg đã qua đời ngày Thứ Sáu 18/9/2020.\nViệc bà qua đời 46 ngày trước ngày bầu cử sẽ là yếu tố bất ngờ cực kỳ quan trọng, có thể thay đổi hoàn toàn cuộc cờ và lật ngược tất cả mọi dự đoán, mọi thăm dò dư luận.\nTổng Thống Trump gặp được cơ hội ngàn năm một thuở, có thể bổ nhiệm và được phê chuẩn, một thẩm phán bảo thủ, nghiêng cán cân Tối Cao Pháp Viện qua phía bảo thủ tới mức thống trị tuyệt đối 6-3.\nPhe Dân Chủ sẽ bằng mọi giá phải chống lại vì sự sống còn của đảng này và cả khuynh hướng cấp tiến.\nKịch bản rõ ràng nhất trong những ngày và tuần tới:\n- Tổng Thống Trump sẽ bổ nhiệm một tân thẩm phán và thượng viện Cộng Hòa sẽ lo đếm p",
+        "abstract_sample": "Tác động tới bầu cử Mỹ sau khi Thẩm phán Ginsburg qua đời\n\nNgày thứ Sáu 18/9/2020, Thẩm phán Tối cao Pháp viện Mỹ Ruth Bader Ginsburg qua đời, 46 ngày trước bầu cử. Tác giả Vũ Linh nhận định sự kiện này có thể thay đổi hoàn toàn cuộc cờ và lật ngược mọi dự đoán, thăm dò dư luận. Theo ông, Tổng thống Trump có cơ hội bổ nhiệm một thẩm phán bảo thủ, nghiêng cán cân Tối cao Pháp viện tới mức 6-3, buộc phe Dân chủ phải chống lại bằng mọi giá vì sự sống còn của đảng và khuynh hướng cấp tiến.\n\nTác giả dự báo Tổng thống Trump sẽ bổ nhiệm tân thẩm phán còn Thượng viện Cộng hòa nắm 53 phiếu lo đếm túc số; nếu 3 nghị sĩ Cộng hòa chống sẽ cần phiếu Phó Tổng thống Mike Pence, nếu 4 nghị sĩ chống ông Trump sẽ thất bại, còn phe Dân chủ sẽ vận động biểu tình. Ác mộng với phe Dân chủ là ông Trump bổ nhiệm thẩm phán chống phá thai như bà Amy Barrett, còn với phe Cộng hòa là ông thất bại rồi ông Biden đắc ",
         "edits_note": "",
-        "learned_at": "2026-11-28T04:30:17"
+        "learned_at": "2026-11-28T13:16:26"
       }
     ],
     "chính luận": [
@@ -862,6 +871,68 @@
   },
   "schema_version": 2,
   "approved_history": [
+    {
+      "stem": "S89758",
+      "n_docs": 1,
+      "ai_guessed": "báo chí - công luận",
+      "ai_confidence": "cao",
+      "human_approved": "báo chí - công luận",
+      "label_corrected": false,
+      "snippet": "=================================== LE MONDE: TÀU CỘNG ĐÃ “HÁN HOÁ\" DÂN TỘC DUY NGÔ NHĨ BẰNG CÁCH NÀO? =================================== * CHÍNH SÁCH ĐỒNG HÓA \"5 CÙNG\": CÙNG ĂN, CÙNG NẤU ĂN, CÙNG SỐNG CHUNG, CÙNG HỌC, CÙNG NGỦ CHUNG MỘT PHÒNG - Liên quan đến Trung Quốc, báo Le Monde nước Pháp đăng một loạt bài bắt đầu bằng hàng tựa đậm trên trang nhất : « Duy Ngô Nhĩ : Bắc Kinh theo dõi đến tận trong nhà ». Bắc Kinh tiến thêm một bước trong chính sách kiểm soát và trấn áp có hệ thống cộng đồng Hồi giáo tại Tân Cương. - Le Monde điều tra về chiến dịch đưa hàng trăm ngàn cán bộ  … đến số phận người Duy Ngô Nhĩ, đồng đạo \"anh em Hồi giáo\" của mình theo đúng với lời dạy trong kinh Koran. Đa số các nhà nước của các quốc gia Hồi giáo chỉ dùng đến những lời răn trong kinh Koran khi nó \"có lợi\" cho việc nắm lấy quyền lực của chính mình mà thôi. (Mich Long sưu tầm - Từ báo Le Monde - Pháp quốc)",
+      "features": {
+        "total_words": 1274,
+        "n_docs": 1,
+        "n_units": 51,
+        "avg_words_per_unit": 24.98,
+        "short_unit_ratio": 0.039,
+        "url_count": 0,
+        "url_density": 0.0,
+        "semicolon_count": 0,
+        "semicolon_density": 0.0,
+        "digit_ratio": 0.005,
+        "noise_ratio": 0.016,
+        "vocab_div": 0.365,
+        "upper_ratio": 0.076
+      },
+      "compress": 0.354,
+      "ratio_bt": 0.612,
+      "extract_sample": "- Liên quan đến Trung Quốc, báo Le Monde nước Pháp đăng một loạt bài bắt đầu bằng hàng tựa đậm trên trang nhất : « Duy Ngô Nhĩ : Bắc Kinh theo dõi đến tận trong nhà ».\n- Le Monde điều tra về chiến dịch đưa hàng trăm ngàn cán bộ sống chung với từng gia đình, để theo dõi, báo cáo nhất cử nhất động của người Duy Ngô Nhĩ, kể cả trẻ em. Phụ nữ Duy Ngô Nhĩ sống trong nỗi sợ bị sách nhiễu và cưỡng dâm, nhất là khi chồng bị đi cải tạo.\n- Tân Cương là thí điểm của chính sách «năm cùng» nhằm nô lệ hóa cả một dân tộc, bắt đầu từ năm 2016 và tăng cường từ năm 2017, là năm mà đảng Cộng Sản Tàu họp Đại Hội 19, và chính sách này được thực hiện theo quy mô lớn kể từ 2019. Hơn một triệu đảng viên người Hán đ",
+      "abstract_sample": "Le Monde phản ánh chính sách \"năm cùng\" tại Tân Cương\n\nBáo Le Monde của Pháp đăng loạt bài \"Duy Ngô Nhĩ: Bắc Kinh theo dõi đến tận trong nhà\", điều tra chiến dịch đưa hàng trăm ngàn cán bộ sống chung để theo dõi từng gia đình người Duy Ngô Nhĩ, kể cả trẻ em, và phản ánh nỗi sợ bị sách nhiễu, cưỡng dâm của phụ nữ khi chồng đi cải tạo.\n\nTheo Le Monde, chính sách \"năm cùng\" thí điểm tại Tân Cương từ 2016, tăng cường từ 2017 dịp Đại hội 19 Đảng Cộng sản Trung Quốc và triển khai quy mô lớn từ 2019, huy động hơn một triệu đảng viên người Hán để \"thống nhất các sắc tộc vào một gia đình\". Mỗi gia đình phải sống chung với cán bộ một tuần mỗi tháng theo tiêu chuẩn \"5 cùng: cùng ăn, cùng nấu ăn, cùng sống chung, cùng học và ngủ chung một phòng\". Nhà chính trị học Timothy Rose coi đây là cách \"nới rộng trại cải tạo, vươn ra ngoài hàng rào kẽm gai\", còn Le Monde cho rằng chính sách mang danh \"chống k",
+      "abstract_edited": false,
+      "edits_note": "",
+      "learned_at": "2026-11-28T13:16:37"
+    },
+    {
+      "stem": "S89781",
+      "n_docs": 1,
+      "ai_guessed": "sinh hoạt hằng ngày",
+      "ai_confidence": "trung_binh",
+      "human_approved": "báo chí - công luận",
+      "label_corrected": true,
+      "snippet": "TIN SÉT ĐÁNH Tin giờ chót, bà thẩm phán Tối Cao Pháp Viện Ruth Bader Ginsburg đã qua đời ngày Thứ Sáu 18/9/2020. Việc bà qua đời 46 ngày trước ngày bầu cử sẽ là yếu tố bất ngờ cực kỳ quan trọng, có thể thay đổi hoàn toàn cuộc cờ và lật ngược tất cả mọi dự đoán, mọi thăm dò dư luận. Tổng Thống Trump gặp được cơ hội ngàn năm một thuở, có thể bổ nhiệm và được phê chuẩn, một thẩm phán bảo thủ, nghiêng cán cân Tối Cao Pháp Viện qua phía bảo thủ tới mức thống trị tuyệt đối 6-3. Tổng Thống Trump và thượng viện Cộng Hòa sẽ bị áp lực rất mạnh của khối cử tri bảo thủ để nắm lấy cơ hội ngà …  phủ Mỹ trong thời gian sau bầu cử vào tháng 11 này sẽ có sự thay đổi rất lớn, và chắc chắn sẽ cứng rắn và quyết liệt hơn, đặc biệt là các chính sách đối với Trung cộng. Trong bài viết sau mình sẽ phân tích về những chính sách đối nội và đối ngoại có thể của chính phủ Mỹ trong nhiệm kỳ tổng thống mới 2020-2024.",
+      "features": {
+        "total_words": 1237,
+        "n_docs": 1,
+        "n_units": 42,
+        "avg_words_per_unit": 29.45,
+        "short_unit_ratio": 0.048,
+        "url_count": 0,
+        "url_density": 0.0,
+        "semicolon_count": 3,
+        "semicolon_density": 0.036,
+        "digit_ratio": 0.009,
+        "noise_ratio": 0.0,
+        "vocab_div": 0.304,
+        "upper_ratio": 0.061
+      },
+      "compress": 0.399,
+      "ratio_bt": 0.621,
+      "extract_sample": "Tin giờ chót, bà thẩm phán Tối Cao Pháp Viện Ruth Bader Ginsburg đã qua đời ngày Thứ Sáu 18/9/2020.\nViệc bà qua đời 46 ngày trước ngày bầu cử sẽ là yếu tố bất ngờ cực kỳ quan trọng, có thể thay đổi hoàn toàn cuộc cờ và lật ngược tất cả mọi dự đoán, mọi thăm dò dư luận.\nTổng Thống Trump gặp được cơ hội ngàn năm một thuở, có thể bổ nhiệm và được phê chuẩn, một thẩm phán bảo thủ, nghiêng cán cân Tối Cao Pháp Viện qua phía bảo thủ tới mức thống trị tuyệt đối 6-3.\nPhe Dân Chủ sẽ bằng mọi giá phải chống lại vì sự sống còn của đảng này và cả khuynh hướng cấp tiến.\nKịch bản rõ ràng nhất trong những ngày và tuần tới:\n- Tổng Thống Trump sẽ bổ nhiệm một tân thẩm phán và thượng viện Cộng Hòa sẽ lo đếm p",
+      "abstract_sample": "Tác động tới bầu cử Mỹ sau khi Thẩm phán Ginsburg qua đời\n\nNgày thứ Sáu 18/9/2020, Thẩm phán Tối cao Pháp viện Mỹ Ruth Bader Ginsburg qua đời, 46 ngày trước bầu cử. Tác giả Vũ Linh nhận định sự kiện này có thể thay đổi hoàn toàn cuộc cờ và lật ngược mọi dự đoán, thăm dò dư luận. Theo ông, Tổng thống Trump có cơ hội bổ nhiệm một thẩm phán bảo thủ, nghiêng cán cân Tối cao Pháp viện tới mức 6-3, buộc phe Dân chủ phải chống lại bằng mọi giá vì sự sống còn của đảng và khuynh hướng cấp tiến.\n\nTác giả dự báo Tổng thống Trump sẽ bổ nhiệm tân thẩm phán còn Thượng viện Cộng hòa nắm 53 phiếu lo đếm túc số; nếu 3 nghị sĩ Cộng hòa chống sẽ cần phiếu Phó Tổng thống Mike Pence, nếu 4 nghị sĩ chống ông Trump sẽ thất bại, còn phe Dân chủ sẽ vận động biểu tình. Ác mộng với phe Dân chủ là ông Trump bổ nhiệm thẩm phán chống phá thai như bà Amy Barrett, còn với phe Cộng hòa là ông thất bại rồi ông Biden đắc ",
+      "abstract_edited": false,
+      "edits_note": "",
+      "learned_at": "2026-11-28T13:16:26"
+    },
     {
       "stem": "S91551",
       "n_docs": 1,
@@ -16391,6 +16462,136 @@
   ],
   "suspicious_history": [
     {
+      "stem": "S88331",
+      "decision": "valid",
+      "source": "auto_flagged",
+      "user_reason": "",
+      "triggered_rules": [
+        "consecutive_dup_units"
+      ],
+      "features": {
+        "total_words": 2596,
+        "n_docs": 1,
+        "n_units": 98,
+        "avg_words_per_unit": 26.49,
+        "short_unit_ratio": 0.0,
+        "url_count": 0,
+        "url_density": 0.0,
+        "semicolon_count": 3,
+        "semicolon_density": 0.017,
+        "digit_ratio": 0.007,
+        "noise_ratio": 0.004,
+        "vocab_div": 0.295,
+        "upper_ratio": 0.051
+      },
+      "snippet": "Các trí thức đương đại Trung Quốc chắc chắn đang bị mắc vào một cảnh ngộ khốn đốn về tinh thần và tự do. Một mặt, rất nhiều học giả đã hợp tác với nhu cầu của c.hính phủ, hoặc rao giảng những lời sai trái, hoặc vòng vo Tam Quốc, hoặc im lặng để tự bảo vệ mình. Mặt khác, một nhóm giới tinh hoa chân chính đã bị chính quyền đàn áp vì tuân thủ đạo đức, chính nghĩa, và họ đã phải trả một cái giá rất lớn bằng sự nghiệp, gia đình và sự an toàn tính mạng. Sống trong thời loạn thế, nếu trí thức muốn theo đuổi cảnh giới nhân cách của nhóm đặc biệt được định hình bởi văn hóa truyền thống n … càng thấy rõ lòng sắt son của những nghĩa sĩ yêu nước. Trung Hòa Theo Điền Vân - Epoch Times tiếng Trung Trí thức Trung Quốc đã đánh mất tinh thần truyền thống? Sống trong thời loạn thế, nếu trí thức muốn theo đuổi cảnh giới nhân cách được định hình bởi văn hóa truyền thống này, họ cần có lòng dũng cảm cực lớn.",
+      "decided_at": "2026-11-28T13:18:42"
+    },
+    {
+      "stem": "S88301",
+      "decision": "valid",
+      "source": "auto_flagged",
+      "user_reason": "",
+      "triggered_rules": [
+        "url_dump"
+      ],
+      "features": {
+        "total_words": 2190,
+        "n_docs": 1,
+        "n_units": 90,
+        "avg_words_per_unit": 24.33,
+        "short_unit_ratio": 0.022,
+        "url_count": 11,
+        "url_density": 0.1,
+        "semicolon_count": 1,
+        "semicolon_density": 0.007,
+        "digit_ratio": 0.033,
+        "noise_ratio": 0.01,
+        "vocab_div": 0.323,
+        "upper_ratio": 0.051
+      },
+      "snippet": "[BI QUAN VỀ TRIỂN VỌNG DÂN CHỦ? HÃY ĐỌC LẠI LỊCH SỬ] *Thể chế dân chủ tự do dường như đang đứng trước viễn cảnh vô cùng bi quan. Các nền dân chủ “của tương lai” đang có xu hướng ngả sang thể chế độc tài. Trong khi đó, các nền dân chủ lâu đời ở phương Tây đang bị phong trào dân tuý lấn át.* * Giáo sư Sheri Berman thuộc Đại học Barnard (New York, Mỹ) không nghĩ vậy. Ông cho rằng những người đang bi quan về tương lai của nền dân chủ nên nhìn lại lịch sử châu Âu và thế giới*. * Sheri Berman là tác giả của cuốn “Nền Dân chủ và Chế độ độc tài ở châu Âu: Từ thời kỳ trước Cách mạng Pháp … 90267198080374/) Link bài Dân chủ và độc tài - Cái nào có sức mạnh?: [https://www.facebook.com/groups/cafekubuagroup/permalink/991817647925329/](https://www.facebook.com/groups/cafekubuagroup/permalink/991817647925329/) Ảnh: “Tự do dẫn dắt chúng ta” (Liberty Leading the People) của Eugène Delacroix (1798-1863).",
+      "decided_at": "2026-11-28T13:17:49"
+    },
+    {
+      "stem": "S88261",
+      "decision": "valid",
+      "source": "auto_flagged",
+      "user_reason": "",
+      "triggered_rules": [
+        "url_dump"
+      ],
+      "features": {
+        "total_words": 2163,
+        "n_docs": 1,
+        "n_units": 80,
+        "avg_words_per_unit": 27.04,
+        "short_unit_ratio": 0.037,
+        "url_count": 10,
+        "url_density": 0.089,
+        "semicolon_count": 0,
+        "semicolon_density": 0.0,
+        "digit_ratio": 0.013,
+        "noise_ratio": 0.001,
+        "vocab_div": 0.305,
+        "upper_ratio": 0.075
+      },
+      "snippet": "NHÌN TỪ XA. TỔ QUỐC (Thơ Nguyễn Duy viết năm 1988) Xứ sở bao dung sao thật lắm thần dân lìa xứ Mặc kệ cỏ hoang cánh đồng gái goá chen nhau sang nước người làm thuê Biển Thái Bình bồng bềnh thuyền định mệnh nhắm mắt đưa chân không hẹn ngày về Cả nước đang xôn xao về vụ 39 người chết trong xe container trên đường nhập cư lậu vào nước Anh. https://m.thanhnien.vn/the-gioi/vu-39-nguoi-chet-trong-container-tai-anh-canh-sat-mo-rong-dieu-tra-1141573.amp Cảnh sát Anh đang điều tra nhưng có lẽ xác suất rất cao là phần lớn, hoặc tất cả, những người chết đều là người Việt Nam. Họ đang trên  … mục tiêu dân chủ hóa đó. Không thể chấp nhận chuyện đã sang thế kỷ 21 mà người Việt vẫn còn phải bỏ xác trên đường vượt biên để chạy trốn chế độ cộng sản toàn trị. Tại đây, ngay trên chính mảnh đất Việt Nam này, chúng ta sẽ cùng nhau \"DỰNG LẠI NGƯỜI, DỰNG LẠI NHÀ\", để Tổ quốc Việt Nam phải là một nơi đáng sống.",
+      "decided_at": "2026-11-28T13:17:35"
+    },
+    {
+      "stem": "S89314",
+      "decision": "valid",
+      "source": "auto_flagged",
+      "user_reason": "",
+      "triggered_rules": [
+        "url_dump"
+      ],
+      "features": {
+        "total_words": 1874,
+        "n_docs": 1,
+        "n_units": 60,
+        "avg_words_per_unit": 31.23,
+        "short_unit_ratio": 0.083,
+        "url_count": 10,
+        "url_density": 0.068,
+        "semicolon_count": 0,
+        "semicolon_density": 0.0,
+        "digit_ratio": 0.02,
+        "noise_ratio": 0.01,
+        "vocab_div": 0.254,
+        "upper_ratio": 0.185
+      },
+      "snippet": "DÂN CHỦ TRONG TỔ CHỨC Tôi thường nói: Những người đấu tranh DÂN CHỦ nên nhớ rằng: chưa có DÂN CHỦ (nói rõ hơn là DÂN CHỦ ĐA NGUYÊN) trong TỔ CHỨC mình thì đừng mong có DÂN CHỦ ĐA NGUYÊN trong xã hội VN được. Trước đây, đã có rất nhiều \"tổ chức\" mời tôi tham gia vào \"tổ chức\" của họ, nhưng khi tôi hỏi \"tổ chức\" của bạn đã có DỰ ÁN gì không? Cương Lĩnh của \"tổ chức\" bạn đâu? Họ người trả lời: “Có tổ chức mà coi như không có, không có tổ chức mà coi như có”. Còn có người lại trả lời rất độc đoán như thế này: “Đó là bí mật. Nếu bạn tham gia thì bạn chỉ được biết nhiệm vụ của ban là  … s://www.facebook.com/photo.php?fbid=110760287323501&set=a.110731520659711&type=3) Và bài phản biện của tôi về bài của TS Nguyễn Ngọc Chu LÀM THẾ NÀO ĐỂ QUỐC HỘI LÀ CỦA DÂN CHỨ KHÔNG PHẢI GẦN DÂN?: https://www.facebook.com/thaison.com.vn/posts/143369784062551 KHAI SÁNG KỶ NGUYÊN THỨ HAI: http://bit.ly/KSKNTH_pdf",
+      "decided_at": "2026-11-28T13:17:20"
+    },
+    {
+      "stem": "S89396",
+      "decision": "valid",
+      "source": "auto_flagged",
+      "user_reason": "",
+      "triggered_rules": [
+        "vocab_list"
+      ],
+      "features": {
+        "total_words": 1144,
+        "n_docs": 1,
+        "n_units": 36,
+        "avg_words_per_unit": 31.78,
+        "short_unit_ratio": 0.028,
+        "url_count": 0,
+        "url_density": 0.0,
+        "semicolon_count": 0,
+        "semicolon_density": 0.0,
+        "digit_ratio": 0.004,
+        "noise_ratio": 0.001,
+        "vocab_div": 0.37,
+        "upper_ratio": 0.064
+      },
+      "snippet": "Ban Mê Thuột hay Buôn Ma Thuột? Viết những dòng này tôi hoàn toàn không phủ nhận sự hiện diện của người Ê đê và Jarai trên đất cao nguyên trung phần VN từ lâu đời, tôi chỉ muốn làm sáng tỏ cho một âm mưu chính trị nếu không thể đòi lại tên thật cho mảnh đất này là Ban Mê Thuột, cũng như hằng trăm ngàn người khác đã bị mất tên Sài Gòn. Nhiều người kể chuyện mang tính lý luận để thuyết phục rằng, phải gọi là Buôn Ma Thuột mới đúng, vì nơi đó nguyên thủy có nhiều người thượng Ê Đê. Nhiều người gọi nơi đây là Xứ Thượng cho nó nên thơ nếu không muốn gọi là Buôn. Buôn nghĩa là Làng và … o mày biết để mà sợ. Sự kỳ thị chủng tộc giữa người Việt nam với nhau, cụ thể là người Thượng và Kinh chỉ có thể hòa giải khi nhà cầm quyền CS sập đổ và được thay thế bởi một chính quyền biết trân trọng người dân, biết cách duy trì tập quán, văn hóa tốt đẹp của những cộng đồng sắc tộc khắp nơi trên toàn cõi VN.",
+      "decided_at": "2026-11-28T13:17:08"
+    },
+    {
       "stem": "S92651",
       "decision": "valid",
       "source": "auto_flagged",
@@ -16651,6 +16852,16 @@
   ],
   "suspicious_calibration_disabled": false,
   "suspicious_rule_stats": {
+    "consecutive_dup_units": {
+      "rule_id": "consecutive_dup_units",
+      "label_vi": "Lặp câu / đoạn nguyên văn liên tiếp",
+      "hard": false,
+      "tp": 0,
+      "fp": 1,
+      "total": 1,
+      "precision": 0.0,
+      "suppressed": false
+    },
     "low_vocab_diversity": {
       "rule_id": "low_vocab_diversity",
       "label_vi": "Độ đa dạng từ vựng quá thấp",
@@ -16666,8 +16877,18 @@
       "label_vi": "Danh sách đường link / URL liên kết",
       "hard": false,
       "tp": 0,
-      "fp": 3,
-      "total": 3,
+      "fp": 6,
+      "total": 6,
+      "precision": 0.0,
+      "suppressed": true
+    },
+    "vocab_list": {
+      "rule_id": "vocab_list",
+      "label_vi": "Danh sách từ vựng / giải nghĩa cơ học",
+      "hard": false,
+      "tp": 0,
+      "fp": 1,
+      "total": 1,
       "precision": 0.0,
       "suppressed": false
     }

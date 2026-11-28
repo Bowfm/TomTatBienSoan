@@ -5373,3 +5373,458 @@ assert.equal(getEffectiveAllowedWorkers(), 1);
 """
     proc = subprocess.run([node_exe, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Node BUG-086 check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+
+def test_bug_111_toggle_unit_preserves_excerpts_memory_versions_and_partial_ui(tmp_path):
+    """BUG-111 (2):
+    - Tick hoặc bỏ tick 1 câu (hoặc tick xong bỏ tick ngay câu đó) TUYỆT ĐỐI không làm bung trọn câu
+      các câu vốn chỉ trích 1 phần (`excerpts`) hoặc các câu người duyệt đã tự cắt bớt tay trong `#txt-extract`,
+      kể cả với file cũ / sau rollback vốn không có trường `extract.excerpts` trong `state.json`.
+    - `save_draft_version` lưu đầy đủ `extract.excerpts` vào `drafts/vNNN.json` để rollback giữ nguyên;
+      `split_unit` và `_persist_screen_edits_before_rerun` đồng bộ đúng `excerpts`.
+    - Hỗ trợ đầy đủ chọn trích 1 phần (`override_units`) ↔ chọn trọn cả câu (`full_units`),
+      giữ nhớ phần trích 1 phần khi bỏ tick rồi tick lại (`EXCERPT_MEMORY`), tô vàng đúng vùng chọn
+      & làm mờ phần bỏ trên cột trái (`describeUnitDisplay`), và chống race `assembleSeq`.
+    """
+    import shutil
+    import subprocess
+    from docx import Document
+
+    from tomtat.config import load_config
+    from tomtat.services.file_service import FileService
+    from tomtat.services.rerun_service import _persist_screen_edits_before_rerun
+    from tomtat.state import FileWorkspace
+    from tomtat.units import annotated_source_text, assemble_extract, compute_budget
+    from tomtat.web.app import create_app
+
+    inp = tmp_path / "input"
+    out = tmp_path / "output"
+    wrk = tmp_path / "work"
+    inp.mkdir()
+    out.mkdir()
+    wrk.mkdir()
+
+    units = [
+        {
+            "id": 1,
+            "para": 1,
+            "text": "Sau vài lần ngã sấp mặt vì vỡ trận nhưng tớ đây xin góp ý vài điều lập nghiệp như sau : 1.",
+            "words": 23,
+        },
+        {
+            "id": 2,
+            "para": 1,
+            "text": "Ngu thì còn lâu mới chết.",
+            "words": 6,
+        },
+        {
+            "id": 3,
+            "para": 1,
+            "text": "Còn Trẻ không nên sống Gấp, Sức yếu nên sống bầy đàn 4.",
+            "words": 13,
+        },
+        {
+            "id": 4,
+            "para": 1,
+            "text": "Kinh doanh cần kiên trì, không được từ bỏ mà chỉ thay đổi phương pháp.",
+            "words": 15,
+        },
+        {
+            "id": 5,
+            "para": 1,
+            "text": "Vì thế nên phải có sự khác biệt và sáng tạo để phù hợp điều kiện của mình trong việc duy trì thị phần.",
+            "words": 24,
+        },
+        {
+            "id": 6,
+            "para": 1,
+            "text": "Đầu tư liên tục vào bản thân, bỏ qua các thói xấu vụn vặt, và nâng cao công nghệ nhân sự.",
+            "words": 21,
+        },
+    ]
+    total_w = sum(u["words"] for u in units)
+
+    docx_path = inp / "S88719.docx"
+    doc = Document()
+    tbl = doc.add_table(rows=4, cols=1)
+    tbl.rows[0].cells[0].text = ""
+    tbl.rows[1].cells[0].text = " ".join(u["text"] for u in units)
+    tbl.rows[2].cells[0].text = ""
+    tbl.rows[3].cells[0].text = ""
+    doc.save(str(docx_path))
+
+    cfg = load_config()
+    cfg["paths"] = {"input": str(inp), "output": str(out), "work": str(wrk)}
+
+    ws = FileWorkspace(wrk, docx_path)
+    units_data = {
+        "file": "S88719.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "ai_extract": "",
+        "ai_abstract": "",
+        "budget": compute_budget(total_w, cfg),
+    }
+    ws.save_units(units_data)
+
+    init_sel = {1: [1, 3, 4, 5]}
+    init_exc = {
+        1: {
+            1: ["tớ đây xin góp ý vài điều lập nghiệp như sau : 1."],
+            3: ["4."],
+            5: ["phải có sự khác biệt và sáng tạo để phù hợp điều kiện của mình trong việc duy trì thị phần."],
+        }
+    }
+    init_text, init_words = assemble_extract(units_data, init_sel, excerpts=init_exc)
+    init_w = init_words[1]
+    assert init_w < sum(units[i - 1]["words"] for i in init_sel[1])
+
+    st = ws.default_state()
+    st["label"]["value"] = "sinh hoạt hằng ngày"
+    st["extract"] = {
+        "selections": {"1": [1, 3, 4, 5]},
+        "excerpts": {
+            "1": {
+                "1": init_exc[1][1],
+                "3": init_exc[1][3],
+                "5": init_exc[1][5],
+            }
+        },
+        "text": init_text,
+        "words": init_w,
+        "compress": round(init_w / total_w, 4),
+        "per_doc_words": {"1": init_w},
+        "custom_edited": False,
+    }
+    st["abstract"]["text"] = "Tác giả góp ý cần kiên trì, thay đổi phương pháp, tạo khác biệt và sáng tạo để duy trì thị phần."
+    ws.save_state(st)
+
+    # 1. Lưu version v001 phải giữ nguyên extract.excerpts trong drafts/v001.json và rollback giữ nguyên
+    v1 = ws.save_draft_version(st, source="ai:pipeline")
+    snap_v1 = ws.get_draft_version(v1)
+    assert snap_v1 and snap_v1["extract"].get("excerpts") == st["extract"]["excerpts"]
+
+    app = create_app(cfg)
+    tc = app.test_client()
+
+    # 2. Giả lập file cũ / sau rollback bị thiếu trường `extract.excerpts` trong state.json (như S88719 v006)
+    st_legacy = ws.load_state()
+    st_legacy["extract"].pop("excerpts", None)
+    ws.save_state(st_legacy)
+
+    # 2a. Tick thêm câu [2] (6 từ) -> số từ tăng ĐÚNG +6 từ (không bung 3 câu đang trích 1 phần!)
+    r_tick = tc.post(
+        "/api/file/S88719/assemble",
+        json={
+            "selections": {"1": [1, 2, 3, 4, 5]},
+            "current_extract": init_text,
+            "excerpts": {},
+            "style": "sinh hoạt hằng ngày",
+            "abstract": st["abstract"]["text"],
+        },
+    ).get_json()
+    assert r_tick["checks"]["metrics"]["extract_words"] == init_w + 6
+    assert "Sau vài lần ngã sấp mặt" not in r_tick["extract"]
+    assert "Còn Trẻ không nên sống Gấp" not in r_tick["extract"]
+    assert "Vì thế nên" not in r_tick["extract"]
+    assert sorted(r_tick["excerpts"]["1"].keys()) == ["1", "3", "5"]
+
+    # 2b. Ngay sau đó bỏ tick câu [2] -> quay về Y HỆT số từ và nội dung ban đầu!
+    r_untick = tc.post(
+        "/api/file/S88719/assemble",
+        json={
+            "selections": {"1": [1, 3, 4, 5]},
+            "current_extract": r_tick["extract"],
+            "excerpts": r_tick["excerpts"],
+            "style": "sinh hoạt hằng ngày",
+            "abstract": st["abstract"]["text"],
+        },
+    ).get_json()
+    assert r_untick["extract"] == init_text
+    assert r_untick["checks"]["metrics"]["extract_words"] == init_w
+    assert not any(i["code"] == "not_verbatim" for i in r_untick["checks"]["issues"])
+
+    # 3. Người dùng tự cắt bớt tay câu [4] trong #txt-extract rồi bấm tick thêm câu [2] -> giữ nguyên phần tự cắt tay!
+    manual_cut_extract = init_text.replace(
+        "Kinh doanh cần kiên trì, không được từ bỏ mà chỉ thay đổi phương pháp.",
+        "Kinh doanh cần kiên trì",
+    )
+    r_manual = tc.post(
+        "/api/file/S88719/assemble",
+        json={
+            "selections": {"1": [1, 2, 3, 4, 5]},
+            "current_extract": manual_cut_extract,
+            "excerpts": r_untick["excerpts"],
+            "style": "sinh hoạt hằng ngày",
+            "abstract": st["abstract"]["text"],
+        },
+    ).get_json()
+    assert "Kinh doanh cần kiên trì" in r_manual["extract"]
+    assert "không được từ bỏ" not in r_manual["extract"]
+    assert r_manual["excerpts"]["1"]["4"] == ["Kinh doanh cần kiên trì"]
+
+    # 4. Bấm nút "Cả câu" (`full_units`) cho riêng câu [5] -> CHỈ câu [5] bung thêm 3 từ ("Vì thế nên"), câu [1] & [3] giữ nguyên
+    r_full5 = tc.post(
+        "/api/file/S88719/assemble",
+        json={
+            "selections": {"1": [1, 3, 4, 5]},
+            "current_extract": init_text,
+            "excerpts": r_untick["excerpts"],
+            "full_units": [{"doc": 1, "id": 5}],
+            "style": "sinh hoạt hằng ngày",
+            "abstract": st["abstract"]["text"],
+        },
+    ).get_json()
+    assert r_full5["checks"]["metrics"]["extract_words"] == init_w + 3
+    assert "Vì thế nên phải có sự khác biệt" in r_full5["extract"]
+    assert "Sau vài lần ngã sấp mặt" not in r_full5["extract"]
+    assert "5" not in r_full5["excerpts"].get("1", {})
+
+    # 5. Mở hộp thoại "Chọn 1 phần" (`override_units`) chọn 2 đoạn rời nhau trong câu [6] -> áp dụng chính xác 2 đoạn đó
+    r_ov6 = tc.post(
+        "/api/file/S88719/assemble",
+        json={
+            "selections": {"1": [1, 3, 4, 5, 6]},
+            "current_extract": init_text,
+            "excerpts": {
+                "1": {
+                    **r_untick["excerpts"]["1"],
+                    "6": ["Đầu tư liên tục vào bản thân", "và nâng cao công nghệ nhân sự."],
+                }
+            },
+            "override_units": [{"doc": 1, "id": 6}],
+            "style": "sinh hoạt hằng ngày",
+            "abstract": st["abstract"]["text"],
+        },
+    ).get_json()
+    assert "Đầu tư liên tục vào bản thân và nâng cao công nghệ nhân sự." in r_ov6["extract"]
+    assert "bỏ qua các thói xấu vụn vặt" not in r_ov6["extract"]
+    assert r_ov6["excerpts"]["1"]["6"] == ["Đầu tư liên tục vào bản thân", "và nâng cao công nghệ nhân sự."]
+
+    # 6. Bỏ tick câu trích 1 phần [5], rồi tick lại kèm trí nhớ `excerpts` -> khôi phục đúng 21w (không bung 24w)
+    r_drop5 = tc.post(
+        "/api/file/S88719/assemble",
+        json={
+            "selections": {"1": [1, 3, 4]},
+            "current_extract": init_text,
+            "excerpts": {"1": {"1": init_exc[1][1], "3": init_exc[1][3]}},
+            "style": "sinh hoạt hằng ngày",
+            "abstract": st["abstract"]["text"],
+        },
+    ).get_json()
+    assert "khác biệt và sáng tạo" not in r_drop5["extract"]
+    r_retick5 = tc.post(
+        "/api/file/S88719/assemble",
+        json={
+            "selections": {"1": [1, 3, 4, 5]},
+            "current_extract": r_drop5["extract"],
+            "excerpts": {"1": {"1": init_exc[1][1], "3": init_exc[1][3], "5": init_exc[1][5]}},
+            "style": "sinh hoạt hằng ngày",
+            "abstract": st["abstract"]["text"],
+        },
+    ).get_json()
+    assert r_retick5["extract"] == init_text
+    assert r_retick5["checks"]["metrics"]["extract_words"] == init_w
+
+    # 7. _persist_screen_edits_before_rerun đồng bộ excerpts để annotated_source_text bọc đúng 【...】
+    svc = FileService(cfg)
+    _persist_screen_edits_before_rerun(
+        svc,
+        cfg,
+        docx_path,
+        {
+            "style": "sinh hoạt hằng ngày",
+            "extract": init_text,
+            "selections": {"1": [1, 3, 4, 5]},
+            "excerpts": r_untick["excerpts"],
+        },
+        step="from_abstract",
+        restart=False,
+    )
+    st_after_persist = ws.load_state()
+    assert st_after_persist["extract"].get("excerpts") == r_untick["excerpts"]
+    merged = annotated_source_text(
+        units_data,
+        st_after_persist["extract"]["selections"],
+        extract_text=st_after_persist["extract"]["text"],
+        excerpts=st_after_persist["extract"].get("excerpts"),
+    )
+    assert "Vì thế nên 【phải có sự khác biệt" in merged
+
+    # 8. Frontend Node ES module: tô vàng đúng vùng chọn, trí nhớ bỏ/tick lại, nút Cả câu, snap ranh giới từ & chống race assembleSeq
+    node_exe = shutil.which("node")
+    if not node_exe:
+        return
+
+    modules_dir = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+
+const elements = new Map();
+function makeEl(id, extra = {{}}) {{
+  const cls = new Set();
+  const listeners = {{}};
+  const el = {{
+    id,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    disabled: false,
+    dataset: {{}},
+    style: {{}},
+    scrollTop: 0,
+    classList: {{
+      add: (...cs) => cs.forEach((c) => cls.add(c)),
+      remove: (...cs) => cs.forEach((c) => cls.delete(c)),
+      toggle: (c, f) => (f ? cls.add(c) : cls.delete(c)),
+      contains: (c) => cls.has(c),
+    }},
+    addEventListener: (ev, fn) => {{ (listeners[ev] ||= []).push(fn); }},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    appendChild: () => {{}},
+    ...extra,
+  }};
+  if (id) elements.set(id, el);
+  return el;
+}}
+
+makeEl("sel-style", {{ value: "sinh hoạt hằng ngày" }});
+const txtExtract = makeEl("txt-extract", {{ value: "phải có sự khác biệt và sáng tạo." }});
+makeEl("txt-abstract", {{ value: "" }});
+makeEl("docs-container");
+makeEl("m-total");
+makeEl("m-ext");
+makeEl("ext-word-inline");
+makeEl("m-compress");
+makeEl("m-abs");
+makeEl("abs-word-inline");
+makeEl("m-abs-target");
+makeEl("abs-target-inline");
+makeEl("m-ratio-label");
+makeEl("m-ratio");
+makeEl("m-edit-cov");
+makeEl("verbatim-bar");
+makeEl("issues-list");
+makeEl("toast");
+
+const assembleCalls = [];
+const deferredResolvers = [];
+globalThis.fetch = (url, opts = {{}}) => {{
+  const body = opts.body ? JSON.parse(opts.body) : {{}};
+  if (url.includes("/assemble")) {{
+    assembleCalls.push(body);
+    return new Promise((resolve) => {{
+      deferredResolvers.push((payload) =>
+        resolve({{
+          ok: true,
+          status: 200,
+          json: async () => payload,
+          text: async () => JSON.stringify(payload),
+        }})
+      );
+    }});
+  }}
+  return Promise.resolve({{
+    ok: true,
+    status: 200,
+    json: async () => ({{ ok: true, state: {{}}, versions: [] }}),
+    text: async () => JSON.stringify({{ ok: true, state: {{}}, versions: [] }}),
+  }});
+}};
+
+globalThis.document = {{
+  getElementById: (id) => elements.get(id) || null,
+  createElement: () => makeEl(""),
+  createDocumentFragment: () => ({{ appendChild: () => {{}} }}),
+  querySelectorAll: () => [],
+}};
+
+const {{ store }} = await import("{modules_dir}/state.js");
+const {{ initSelectionsFromState, onToggleUnit }} = await import("{modules_dir}/editor/core.js");
+const {{
+  describeUnitDisplay,
+  mergeTextRanges,
+  selectFullUnit,
+  snapRangeToWordBoundaries,
+}} = await import("{modules_dir}/editor/excerpt.js");
+
+const unit17 = {{
+  id: 17,
+  para: 1,
+  text: "Vì thế nên phải có sự khác biệt và sáng tạo để phù hợp thị phần.",
+  words: 16,
+}};
+store.CURRENT_STEM = "S88719";
+store.CURRENT_UNITS = {{ docs: [{{ n: 1, words: 16, units: [unit17] }}], budget: {{ total_words: 16 }} }};
+store.CURRENT_STATE = {{
+  stem: "S88719",
+  extract: {{
+    selections: {{ "1": [17] }},
+    text: "phải có sự khác biệt và sáng tạo để phù hợp thị phần.",
+  }},
+  checks: {{
+    matched_units: [{{ doc: 1, id: 17 }}],
+    matched_excerpts: {{ "1": {{ "17": ["phải có sự khác biệt và sáng tạo để phù hợp thị phần."] }} }},
+  }},
+}};
+
+// 8a. Khởi tạo từ file cũ thiếu extract.excerpts -> tự lấy từ checks.matched_excerpts & tô sáng đúng vùng chọn
+initSelectionsFromState();
+const desc = describeUnitDisplay(1, unit17, true);
+assert.equal(desc.isPartial, true);
+assert.equal(desc.keptWords, 13);
+assert.ok(desc.idHtml.includes("13/16w · 1 phần"), `Unexpected idHtml: ${{desc.idHtml}}`);
+assert.ok(
+  desc.textHtml.includes('<span class="unit-excerpt-omitted">Vì thế nên </span><mark class="unit-excerpt-kept">phải có sự khác biệt và sáng tạo để phù hợp thị phần.</mark>'),
+  `Unexpected textHtml: ${{desc.textHtml}}`
+);
+
+// 8b. snapRangeToWordBoundaries tự bám ranh giới từ khi kéo chuột cắt giữa từ
+const snapped = snapRangeToWordBoundaries("Vì thế nên phải có sự khác biệt", 13, 25);
+assert.equal("Vì thế nên phải có sự khác biệt".slice(snapped.start, snapped.end), "phải có sự khác");
+const snapped2 = snapRangeToWordBoundaries("Vì thế nên phải có sự khác biệt", 13, 28);
+assert.equal("Vì thế nên phải có sự khác biệt".slice(snapped2.start, snapped2.end), "phải có sự khác biệt");
+const mergedRanges = mergeTextRanges("Một hai ba bốn năm", [{{ start: 0, end: 3 }}, {{ start: 4, end: 7 }}, {{ start: 11, end: 18 }}]);
+assert.equal(mergedRanges.length, 2);
+assert.equal("Một hai ba bốn năm".slice(mergedRanges[0].start, mergedRanges[0].end), "Một hai");
+assert.equal("Một hai ba bốn năm".slice(mergedRanges[1].start, mergedRanges[1].end), "bốn năm");
+
+// 8c. Bỏ tick rồi tick lại ngay (race order: response #1 về SAU response #2) -> khôi phục excerpt nhớ & chống ghi đè ngược
+const pDrop = onToggleUnit(1, 17, false);
+assert.ok(store.EXCERPT_MEMORY[1][17], "Phải ghi nhớ excerpt khi bỏ tick");
+const pRetick = onToggleUnit(1, 17, true);
+assert.equal(assembleCalls.length, 2);
+assert.deepEqual(assembleCalls[1].excerpts, {{ "1": {{ "17": ["phải có sự khác biệt và sáng tạo để phù hợp thị phần."] }} }});
+
+// Trả response #2 trước, rồi mới trả response #1 trễ -> response #1 PHẢI bị bỏ qua (không xóa rỗng txtExtract)
+deferredResolvers[1]({{
+  extract: "phải có sự khác biệt và sáng tạo để phù hợp thị phần.",
+  excerpts: {{ "1": {{ "17": ["phải có sự khác biệt và sáng tạo để phù hợp thị phần."] }} }},
+  checks: {{ metrics: {{ extract_words: 13 }}, issues: [] }},
+}});
+await pRetick;
+deferredResolvers[0]({{
+  extract: "",
+  excerpts: {{}},
+  checks: {{ metrics: {{ extract_words: 0 }}, issues: [] }},
+}});
+await pDrop;
+assert.equal(txtExtract.value, "phải có sự khác biệt và sáng tạo để phù hợp thị phần.");
+
+// 8d. Bấm nút "Cả câu" -> xóa cả EXCERPTS lẫn EXCERPT_MEMORY và gửi full_units
+const pFull = selectFullUnit(1, 17);
+assert.deepEqual(assembleCalls[2].full_units, [{{ doc: 1, id: 17 }}]);
+assert.equal(Boolean(store.EXCERPT_MEMORY[1] && store.EXCERPT_MEMORY[1][17]), false);
+deferredResolvers[2]({{
+  extract: unit17.text,
+  excerpts: {{}},
+  checks: {{ metrics: {{ extract_words: 16 }}, issues: [] }},
+}});
+await pFull;
+assert.equal(txtExtract.value, unit17.text);
+"""
+    proc = subprocess.run([node_exe, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node BUG-111 check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"

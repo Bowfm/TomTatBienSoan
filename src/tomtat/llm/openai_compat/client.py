@@ -12,6 +12,7 @@ import requests
 from ...textutil import nfc
 from ..base import (
     BaseClient,
+    LLMAllProxyLockedError,
     LLMCancelledError,
     LLMError,
     LLMResult,
@@ -64,6 +65,24 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
         self._prev_strict_model: bool | None = None
         self._prev_require_reasoning: bool | None = None
         self.sync_config(cfg)
+
+    def _raise_if_all_proxy_locked(self) -> None:
+        """Ném LLMAllProxyLockedError nếu toàn bộ tài khoản Proxy đều đang bị khóa tạm thủ công."""
+        with self._pool_lock:
+            self._sync_manual_locks_unlocked()
+            if not self._endpoints or any(not ep.manual_locked for ep in self._endpoints):
+                return
+            msg, earliest = self._build_all_locked_error_message_unlocked()
+        if earliest is not None:
+            raise LLMAllProxyLockedError(
+                msg,
+                unlock_in_s=float(earliest["remaining_s"]),
+                unlock_at=str(earliest["unlock_at"]),
+                unlock_at_epoch=float(earliest["unlock_at_epoch"]),
+                earliest_label=str(earliest["short_label"]),
+                has_schedule=True,
+            )
+        raise LLMAllProxyLockedError(msg, has_schedule=False)
 
     def _build_payload(
         self,
@@ -217,6 +236,7 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
             raise LLMError("Chưa cấu hình model nào trong mục openai_compat.")
         if not self.base_urls:
             raise LLMError("Chưa cấu hình openai_compat.base_url.")
+        self._raise_if_all_proxy_locked()
 
         headers: dict[str, str] = {
             "Content-Type": "application/json",
@@ -320,6 +340,18 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                         active_step=step,
                     )
                     if ep is None:
+                        all_locked_info = self.get_all_locked_wait_info()
+                        if all_locked_info is not None:
+                            record.update(
+                                in_progress=False,
+                                phase="done",
+                                status="skipped",
+                                action="all_proxy_locked",
+                                duration_s=round(time.time() - t_start, 3),
+                                error=self._summarize_disabled_endpoints_error(wait_model),
+                            )
+                            write_log(log_dir, record, secrets, log_path=log_path)
+                            self._raise_if_all_proxy_locked()
                         if not last_err:
                             last_err = self._summarize_disabled_endpoints_error(wait_model)
                         record.update(
@@ -1021,4 +1053,5 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                 continue
             break
 
+        self._raise_if_all_proxy_locked()
         raise LLMError(last_err or f"Không gọi được model trên máy chủ OpenAI-compatible ({self.base_url}).")
