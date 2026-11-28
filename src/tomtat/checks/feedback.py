@@ -27,6 +27,8 @@ def run_checks(
     suspicious_note: str | None = None,
     work_dir: Path | None = None,
     exclude_stem: str = "",
+    extract_selections=None,
+    extract_excerpts=None,
 ) -> CheckResult:
     """Kiểm tra toàn bộ. style/extract/abstract có thể rỗng (kiểm tra từng phần).
 
@@ -70,7 +72,14 @@ def run_checks(
         res.add(ERROR, "label_missing", "Chưa có nhãn phong cách chức năng.", "label")
     elif style not in STYLES:
         res.add(ERROR, "label_invalid", f"Nhãn '{style}' không thuộc 5 giá trị hợp lệ.", "label")
-    check_extract(data, extract, cfg, res)
+    check_extract(
+        data,
+        extract,
+        cfg,
+        res,
+        extract_selections=extract_selections,
+        extract_excerpts=extract_excerpts,
+    )
     check_abstract(data, style, extract, abstract, cfg, res)
     return res
 

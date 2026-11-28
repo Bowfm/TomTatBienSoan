@@ -709,6 +709,8 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
             suspicious_note=st.get("suspicious_note"),
             work_dir=ws.dir.parent,
             exclude_stem=ws.stem,
+            extract_selections=(st.get("extract") or {}).get("selections"),
+            extract_excerpts=(st.get("extract") or {}).get("excerpts"),
         )
         key = quality_key(chk, target_mid)
         if key < best_key:
@@ -892,6 +894,8 @@ def finalize_status(units_data: UnitsData, st: FileState, cfg: dict,
         suspicious_note=st.get("suspicious_note"),
         work_dir=work_dir,
         exclude_stem=str(st.get("stem") or ""),
+        extract_selections=(st.get("extract") or {}).get("selections"),
+        extract_excerpts=(st.get("extract") or {}).get("excerpts"),
     )
     st["checks"] = chk.to_dict()
     mismatch_stop = (

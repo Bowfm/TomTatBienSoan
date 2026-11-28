@@ -717,6 +717,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             )
             prev_ext_text = (st.get("extract") or {}).get("text", "")
             prev_ext_sels = (st.get("extract") or {}).get("selections") or {}
+            prev_ext_excs = (st.get("extract") or {}).get("excerpts")
             prev_ext_words = (st.get("extract") or {}).get("words", 0)
             has_valid_extract = False
             if prev_ext_text and prev_ext_sels and prev_ext_words > 0:
@@ -730,6 +731,8 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     suspicious_note=st.get("suspicious_note"),
                     work_dir=ws.dir.parent,
                     exclude_stem=ws.stem,
+                    extract_selections=prev_ext_sels,
+                    extract_excerpts=prev_ext_excs,
                 )
                 has_valid_extract = len(chk_prev.of(level="error", target="extract")) == 0
 
@@ -841,6 +844,8 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     suspicious_note=st.get("suspicious_note"),
                     work_dir=ws.dir.parent,
                     exclude_stem=ws.stem,
+                    extract_selections=(st.get("extract") or {}).get("selections"),
+                    extract_excerpts=(st.get("extract") or {}).get("excerpts"),
                 )
                 has_valid_abstract = chk_abs.ok
                 if not has_valid_abstract:

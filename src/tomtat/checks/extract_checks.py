@@ -1,12 +1,19 @@
 """Kiểm tra cơ học bản trích chọn: nén, nguyên văn, đúng thứ tự, ROUGE-2."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import defaultdict
 import heapq
 import re
 
 from ..textutil import _no_split_after_dot, count_words, lines_of, norm, split_sentences
-from ..units import detect_doc_section_headings, find_extract_numbered_sequence_gaps
+from ..units import (
+    assemble_extract,
+    detect_doc_section_headings,
+    find_extract_numbered_sequence_gaps,
+    normalize_excerpts,
+    normalize_selections,
+)
 from .core import ERROR, WARNING, CheckResult
 from .scoring import estimate_rouge2
 
@@ -131,6 +138,7 @@ class _UnitMatcherIndex:
     def __init__(self, source: str, spans: list[tuple[int, int, int, int]]) -> None:
         self.source = source
         self.entries: list[tuple[int, int, int, int, str, int]] = []
+        self.entry_starts: list[int] = []
         self.by_first_tok: dict[str, list[int]] = defaultdict(list)
         self.by_last_tok: dict[str, list[int]] = defaultdict(list)
         self.by_boundary_marker: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
@@ -143,6 +151,7 @@ class _UnitMatcherIndex:
             u_words = count_words(u_text)
             idx = len(self.entries)
             self.entries.append((a, b, dn, uid, u_text, u_words))
+            self.entry_starts.append(a)
             self.by_first_tok[_first_space_token(u_text)].append(idx)
             self.by_last_tok[_last_space_token(u_text, len(u_text))].append(idx)
             self._index_boundary_markers(idx, u_text)
@@ -201,6 +210,27 @@ class _UnitMatcherIndex:
                         idx_map[sub].append(k)
             self._all_tok_index = idx_map
         return self._all_tok_index
+
+    def _lookup_candidates(self, text_anchor: str) -> list[int]:
+        """Tra nhanh danh sách chỉ số đơn vị gốc có thể chứa `text_anchor` qua chỉ mục subtoken."""
+        tok_map = self.all_tok_index
+        seen_k: set[str] = set()
+        keys: list[str] = []
+        for sub in _index_subtokens(text_anchor):
+            if sub not in seen_k:
+                seen_k.add(sub)
+                keys.append(sub)
+        if not keys:
+            return []
+        lists = [tok_map.get(k) for k in keys]
+        if not all(lists):
+            return []
+        lists_sorted = sorted(lists, key=len)  # type: ignore[arg-type]
+        cand_ids = lists_sorted[0]
+        if len(lists_sorted) >= 2 and len(cand_ids) > 8:
+            second_set = set(lists_sorted[1])
+            cand_ids = [cid for cid in cand_ids if cid in second_set]
+        return cand_ids
 
     def _iter_transitions(
         self,
@@ -274,26 +304,141 @@ class _UnitMatcherIndex:
                     _record(next_off, marker, status, idx_src, end_src)
 
             p1 = s.find(" ", offset)
+            p2 = s.find(" ", p1 + 1) if p1 > offset else -1
+
+            # 3b. Trích đoạn ngắn 1–2 từ đi cùng đoạn >= 3 từ trong CÙNG một đơn vị
+            #     (vd. tiêu đề ngắn "Đẹp da" + bỏ chú thích ảnh + "Nước đậu đỏ rang..." trong cùng câu [28])
+            short_cands: list[tuple[int, str]] = []
             if p1 > offset:
-                p2 = s.find(" ", p1 + 1)
+                c1 = s[offset:p1]
+                if 1 <= count_words(c1) < _MIN_GLUED_PARTIAL_WORDS:
+                    short_cands.append((p1, c1))
+                c2_end = n if p2 < 0 else p2
+                c2 = s[offset:c2_end]
+                if 1 <= count_words(c2) < _MIN_GLUED_PARTIAL_WORDS:
+                    short_cands.append((c2_end, c2))
+            elif offset > 0:
+                c_last = s[offset:n]
+                if 1 <= count_words(c_last) < _MIN_GLUED_PARTIAL_WORDS:
+                    short_cands.append((n, c_last))
+
+            # 3b-i. Đoạn ngắn 1–2 từ đứng trước đoạn >= 3 từ trong CÙNG đơn vị `k`
+            for cand_end_off, cand_text in short_cands:
+                if cand_end_off >= n:
+                    continue
+                after_off = cand_end_off + 1
+                q1 = s.find(" ", after_off)
+                if q1 <= after_off:
+                    continue
+                q2 = s.find(" ", q1 + 1)
+                if q2 <= q1 + 1:
+                    continue
+                q3 = s.find(" ", q2 + 1)
+                next_anchor = s[after_off:] if q3 < 0 else s[after_off:q3]
+                cand_w = count_words(cand_text)
+                for k in self._lookup_candidates(next_anchor):
+                    a, b, _, _, u_text, _ = self.entries[k]
+                    if enforce_order and b <= min_src_pos:
+                        continue
+                    # Tìm vị trí muộn nhất của `next_anchor` trong `u_text` (tối đa khoảng phía trước cho `cand_text`)
+                    next_pos = -1
+                    sf_n = max(0, min_src_pos - a) if enforce_order else 0
+                    while True:
+                        hit = u_text.find(next_anchor, sf_n)
+                        if hit < 0:
+                            break
+                        if _is_word_boundary_match(u_text, hit, hit + len(next_anchor)):
+                            next_pos = hit
+                        sf_n = hit + 1
+                    if next_pos <= 0:
+                        continue
+                    min_u = max(0, min_src_pos - a) if enforce_order else 0
+                    if next_pos - min_u < len(cand_text):
+                        continue
+                    sf_c = min_u
+                    while sf_c <= next_pos - len(cand_text):
+                        st_u = u_text.find(cand_text, sf_c, next_pos)
+                        if st_u < 0:
+                            break
+                        en_u = st_u + len(cand_text)
+                        if _is_word_boundary_match(u_text, st_u, en_u):
+                            one_word_ok = (
+                                cand_w >= 2
+                                or st_u == 0
+                                or cand_text[-1] in ":.,;)-–—"
+                                or (st_u > 0 and u_text[st_u - 1] in ":.;-–—…(\"'“")
+                            )
+                            if one_word_ok:
+                                _record(after_off, cand_text, "partial", a + st_u, a + en_u)
+                                break
+                        sf_c = st_u + 1
+
+            # 3b-ii. Đoạn ngắn 1–2 từ nối sau một đoạn trích 1 phần trước đó trong CÙNG đơn vị (a < min_src_pos < b)
+            if enforce_order and min_src_pos > 0 and short_cands:
+                pos_idx = bisect_right(self.entry_starts, min_src_pos) - 1
+                if 0 <= pos_idx < len(self.entries):
+                    a, b, _, _, u_text, _ = self.entries[pos_idx]
+                    if a < min_src_pos < b:
+                        rem_start = min_src_pos - a
+                        u_len = len(u_text)
+                        for cand_end_off, cand_text in short_cands:
+                            cand_w = count_words(cand_text)
+                            sf_c = rem_start
+                            while sf_c <= u_len - len(cand_text):
+                                st_u = u_text.find(cand_text, sf_c)
+                                if st_u < 0:
+                                    break
+                                en_u = st_u + len(cand_text)
+                                if _is_word_boundary_match(u_text, st_u, en_u):
+                                    if cand_w >= 2 or en_u == u_len or _SHORT_MARKER_RE.fullmatch(cand_text):
+                                        st_lbl = "lead_cut" if en_u == u_len else "partial"
+                                        nxt_o = n if cand_end_off == n else cand_end_off + 1
+                                        _record(nxt_o, cand_text, st_lbl, a + st_u, a + en_u)
+                                        break
+                                sf_c = st_u + 1
+
+            # 3c. Tiêu đề / cụm mở đầu 2 từ nằm đúng đầu đơn vị gốc (`start_in_u == 0` hoặc sau bullet phi chữ-số)
+            #     ngay cả khi nối sang đơn vị kế tiếp (vd. "Đẹp da" tách từ "Đẹp da - Ảnh minh họa: Internet." + câu sau)
+            if p1 > offset:
+                c2_end = n if p2 < 0 else p2
+                if c2_end < n or offset > 0:
+                    c2_text = s[offset:c2_end]
+                    if count_words(c2_text) == 2:
+                        c2_len = len(c2_text)
+                        for k in self.by_first_tok.get(fw, ()):
+                            a, b, _, _, u_text, _ = self.entries[k]
+                            if enforce_order and a < min_src_pos:
+                                continue
+                            if (
+                                c2_len < len(u_text)
+                                and u_text.startswith(c2_text)
+                                and _is_word_boundary_match(u_text, 0, c2_len)
+                            ):
+                                nxt_o = n if c2_end == n else c2_end + 1
+                                _record(nxt_o, c2_text, "partial", a, a + c2_len)
+                        # Hỗ trợ đơn vị bắt đầu bằng ký hiệu trang trí/bullet liền chữ (vd. "▪️Đẹp da - ...")
+                        for k in self._lookup_candidates(c2_text):
+                            a, b, _, _, u_text, _ = self.entries[k]
+                            if enforce_order and b <= min_src_pos:
+                                continue
+                            st_u = u_text.find(c2_text)
+                            if (
+                                0 < st_u <= 4
+                                and not any(ch.isalnum() for ch in u_text[:st_u])
+                                and (not enforce_order or a + st_u >= min_src_pos)
+                                and st_u + c2_len < len(u_text)
+                                and _is_word_boundary_match(u_text, st_u, st_u + c2_len)
+                            ):
+                                nxt_o = n if c2_end == n else c2_end + 1
+                                _record(nxt_o, c2_text, "partial", a + st_u, a + st_u + c2_len)
+
+            if p1 > offset:
                 if p2 > p1 + 1:
                     p3 = s.find(" ", p2 + 1)
                     anchor = s[offset:] if p3 < 0 else s[offset:p3]
                     anchor_len = len(anchor)
-                    tok_map = self.all_tok_index
-                    seen_k: set[str] = set()
-                    keys: list[str] = []
-                    for sub in _index_subtokens(anchor):
-                        if sub not in seen_k:
-                            seen_k.add(sub)
-                            keys.append(sub)
-                    lists = [tok_map.get(k) for k in keys]
-                    if keys and all(lists):
-                        lists_sorted = sorted(lists, key=len)  # type: ignore[arg-type]
-                        cand_ids = lists_sorted[0]
-                        if len(lists_sorted) >= 2 and len(cand_ids) > 8:
-                            second_set = set(lists_sorted[1])
-                            cand_ids = [cid for cid in cand_ids if cid in second_set]
+                    cand_ids = self._lookup_candidates(anchor)
+                    if cand_ids:
                         for k in cand_ids:
                             a, b, _, _, u_text, _ = self.entries[k]
                             if enforce_order and b <= min_src_pos:
@@ -693,7 +838,65 @@ def infer_excerpts_from_extract(
     return sel_map, matched_excerpts
 
 
-def check_extract(data: dict, extract: str, cfg: dict, res: CheckResult) -> None:
+def _try_verify_known_excerpts(
+    data: dict,
+    extract: str,
+    known_selections=None,
+    known_excerpts=None,
+) -> tuple[list[dict], set[tuple[int, int]], dict[int, dict[int, list[str]]]] | None:
+    """Xác minh trực tiếp khi `extract` khớp 100% nguyên văn với kết quả `assemble_extract(data, sel, excerpts)`.
+
+    Bảo đảm toán học: mọi `span` trong `known_excerpts` đều được `normalize_excerpts` kiểm tra nguyên văn 100%
+    đúng ranh giới từ và đúng thứ tự gốc; nếu `extract` bị chỉnh sửa dù chỉ 1 ký tự khác bản ghép chuẩn thì
+    hàm trả về `None` để chạy đầy đủ bộ kiểm tra `_match_extract_to_source`.
+    """
+    if not known_selections or not extract.strip():
+        return None
+    sel_clean, _ = normalize_selections(data, known_selections)
+    if not any(sel_clean.values()):
+        return None
+    exc_clean, _ = normalize_excerpts(data, known_selections, excerpts=known_excerpts)
+    rebuilt, _ = assemble_extract(data, sel_clean, excerpts=exc_clean)
+    rebuilt_lines = [norm(ln) for ln in lines_of(rebuilt) if norm(ln)]
+    extract_lines = [norm(ln) for ln in lines_of(extract) if norm(ln)]
+    if rebuilt_lines != extract_lines:
+        return None
+
+    extract_sentences: list[dict] = []
+    matched: set[tuple[int, int]] = set()
+    matched_excerpts: dict[int, dict[int, list[str]]] = {}
+    for d in data.get("docs") or ():
+        dn = int(d["n"])
+        ids = sel_clean.get(dn) or []
+        if not ids:
+            continue
+        units_by_id = {int(u["id"]): norm(u["text"]) for u in (d.get("units") or ())}
+        doc_exc = exc_clean.get(dn) or {}
+        for uid in ids:
+            u_norm = units_by_id.get(uid)
+            if not u_norm:
+                continue
+            matched.add((dn, uid))
+            if uid in doc_exc:
+                sps = doc_exc[uid]
+                matched_excerpts.setdefault(dn, {})[uid] = list(sps)
+                for sp in sps:
+                    is_lead_cut = len(sps) == 1 and u_norm.endswith(sp) and not u_norm.startswith(sp)
+                    extract_sentences.append({"text": sp, "status": "lead_cut" if is_lead_cut else "partial"})
+            else:
+                extract_sentences.append({"text": u_norm, "status": "ok"})
+    return extract_sentences, matched, matched_excerpts
+
+
+def check_extract(
+    data: dict,
+    extract: str,
+    cfg: dict,
+    res: CheckResult,
+    *,
+    extract_selections=None,
+    extract_excerpts=None,
+) -> None:
     g, e = cfg["grading"], cfg["extract"]
     mode = cfg.get("word_count", {}).get("mode", "whitespace_alnum")
     total = data["budget"]["total_words"]
@@ -735,9 +938,19 @@ def check_extract(data: dict, extract: str, cfg: dict, res: CheckResult) -> None
         )
 
     # nguyên văn và đúng thứ tự (hỗ trợ cả trọn câu lẫn trích lọc phần ý chính trong câu, đúng ranh giới từ)
-    extract_sentences, not_verbatim, out_of_order, matched, matched_excerpts = _match_extract_to_source(
-        data, extract
+    verified = _try_verify_known_excerpts(
+        data,
+        extract,
+        known_selections=extract_selections,
+        known_excerpts=extract_excerpts,
     )
+    if verified is not None:
+        extract_sentences, matched, matched_excerpts = verified
+        not_verbatim, out_of_order = [], []
+    else:
+        extract_sentences, not_verbatim, out_of_order, matched, matched_excerpts = _match_extract_to_source(
+            data, extract
+        )
     res.extract_sentences.extend(extract_sentences)
     for s in not_verbatim[:5]:
         res.add(

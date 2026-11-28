@@ -38,6 +38,8 @@ def api_check(stem: str):
             style=payload.get("style", ""),
             extract=payload.get("extract", ""),
             abstract=payload.get("abstract", ""),
+            selections=payload.get("selections"),
+            excerpts=payload.get("excerpts"),
         )
         return jsonify(res)
     except FileNotFoundError as exc:

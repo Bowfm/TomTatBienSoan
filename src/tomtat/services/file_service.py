@@ -369,6 +369,8 @@ class FileService:
             suspicious_note=st.get("suspicious_note"),
             work_dir=self.cfg.work_dir,
             exclude_stem=stem,
+            extract_selections=(st.get("extract") or {}).get("selections"),
+            extract_excerpts=(st.get("extract") or {}).get("excerpts"),
         )
         if chk.matched_excerpts:
             st["extract"]["excerpts"] = copy.deepcopy(chk.matched_excerpts)
@@ -663,6 +665,8 @@ class FileService:
             suspicious_note=st.get("suspicious_note"),
             work_dir=self.cfg.work_dir,
             exclude_stem=stem,
+            extract_selections=(st.get("extract") or {}).get("selections"),
+            extract_excerpts=(st.get("extract") or {}).get("excerpts"),
         )
         if chk.matched_excerpts:
             st["extract"]["excerpts"] = copy.deepcopy(chk.matched_excerpts)
@@ -771,6 +775,8 @@ class FileService:
                 suspicious_note=st.get("suspicious_note"),
                 work_dir=self.cfg.work_dir,
                 exclude_stem=docx_path.stem,
+                extract_selections=(st.get("extract") or {}).get("selections"),
+                extract_excerpts=(st.get("extract") or {}).get("excerpts"),
             )
             if not chk.ok:
                 failed += 1
@@ -942,6 +948,8 @@ class FileService:
                 suspicious_note=st.get("suspicious_note"),
                 work_dir=self.cfg.work_dir,
                 exclude_stem=stem,
+                extract_selections=(st.get("extract") or {}).get("selections"),
+                extract_excerpts=(st.get("extract") or {}).get("excerpts"),
             )
             st["checks"] = chk.to_dict()
         sync_suspicious_state(st, units_data, work_dir=self.cfg.work_dir)
@@ -1032,6 +1040,8 @@ class FileService:
                 suspicious_note=st.get("suspicious_note"),
                 work_dir=self.cfg.work_dir,
                 exclude_stem=stem,
+                extract_selections=(st.get("extract") or {}).get("selections"),
+                extract_excerpts=(st.get("extract") or {}).get("excerpts"),
             )
             st["checks"] = chk.to_dict()
         ws.save_state(st)
@@ -1143,7 +1153,16 @@ class FileService:
             server_started_epoch=server_started_epoch,
         )
 
-    def check_content(self, stem: str, style: str, extract: str, abstract: str) -> dict:
+    def check_content(
+        self,
+        stem: str,
+        style: str,
+        extract: str,
+        abstract: str,
+        *,
+        selections: dict | None = None,
+        excerpts: dict | None = None,
+    ) -> dict:
         """Kiểm tra cơ học tức thì cho nội dung nhãn / trích chọn / biên soạn của một file."""
         docx_path = self.resolve_file(stem)
         ws = self.get_workspace(docx_path)
@@ -1153,6 +1172,7 @@ class FileService:
             raise ValueError("File chưa được inspect.")
         if "total_words" in (units_data.get("budget") or {}):
             units_data["budget"] = compute_budget(units_data["budget"]["total_words"], self.cfg)
+        st_ext = st.get("extract") or {}
         chk = run_checks(
             units_data,
             style,
@@ -1163,6 +1183,8 @@ class FileService:
             suspicious_note=st.get("suspicious_note"),
             work_dir=self.cfg.work_dir,
             exclude_stem=stem,
+            extract_selections=selections if selections is not None else st_ext.get("selections"),
+            extract_excerpts=excerpts if excerpts is not None else st_ext.get("excerpts"),
         )
         return {"checks": chk.to_dict()}
 
@@ -1248,6 +1270,8 @@ class FileService:
             suspicious_note=st.get("suspicious_note"),
             work_dir=self.cfg.work_dir,
             exclude_stem=stem,
+            extract_selections=sel_clean,
+            extract_excerpts=effective_exc,
         )
         return {
             "extract": text,

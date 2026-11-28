@@ -3911,3 +3911,154 @@ assert.ok(
 """
         proc = subprocess.run([node_exe, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"Node BUG-112 check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+
+def test_bug_114_short_partial_excerpts_same_unit_heading_and_verified_assembly_fastpath():
+    """BUG-114:
+    1) Lớp 2 (`_UnitMatcherIndex`): Không cần metadata `excerpts` vẫn nhận diện chính xác các trích đoạn
+       ngắn 1–2 từ hợp lệ:
+       - Tiêu đề ngắn 2 từ ("Đẹp da") + bỏ chú thích ảnh giữa câu + phần ý chính cuối cùng câu [28].
+       - Tiêu đề ngắn 2 từ ở đầu đơn vị (kể cả sau bullet "▪️Giảm cân") nối sang đơn vị khác.
+       - Đoạn 1–2 từ ở giữa hoặc cuối câu đi cùng đoạn >= 3 từ trong cùng 1 đơn vị.
+    2) Lớp 1 (`_try_verify_known_excerpts`): Khi `run_checks` / `check_extract` nhận `(extract_selections,
+       extract_excerpts)` và bản ghép từ `normalize_excerpts` + `assemble_extract` khớp nguyên văn 100%
+       với `extract`, TUYỆT ĐỐI không bao giờ báo lỗi giả `not_verbatim`/`out_of_order` (kể cả nhiều
+       trích đoạn 1 từ hợp lệ ở nhiều câu khác nhau).
+    3) Bảo toàn chặt an toàn: sửa dù 1 chữ, đưa `excerpts` giả không nguyên văn, cắt cụt giữa từ,
+       đảo thứ tự hoặc chèn từ lạ `< 3` từ PHẢI luôn bị chặn nghiêm bằng `ERROR not_verbatim`/`out_of_order`.
+    """
+    from tomtat.checks import CheckResult, check_extract, infer_excerpts_from_extract, run_checks
+    from tomtat.config import load_config
+    from tomtat.units import assemble_extract, compute_budget
+
+    cfg = load_config()
+    units = [
+        {
+            "id": 1,
+            "para": 1,
+            "text": "Đẹp da Hàm lượng chất chống oxy hóa trong đậu đỏ rang giúp da sáng, đẹp - Ảnh minh họa: Internet Nước đậu đỏ rang được biết đến là loại thức uống rất tốt cho làn da, giúp loại bỏ các tế bào chết, từ đó làm sạch da, mang đến một làn da trắng sáng nhờ các chất chống oxy hóa tuyệt vời.",
+            "words": 63,
+        },
+        {
+            "id": 2,
+            "para": 1,
+            "text": "▪️Giảm cân - Ảnh minh họa nguồn tổng hợp trên mạng xã hội.",
+            "words": 12,
+        },
+        {
+            "id": 3,
+            "para": 1,
+            "text": "Protein có nhiều trong hạt đậu đỏ rang giúp tăng cảm giác no lâu và hỗ trợ kiểm soát cân nặng hiệu quả.",
+            "words": 24,
+        },
+        {
+            "id": 4,
+            "para": 1,
+            "text": "Ngoài ra nước đậu đỏ rang còn hỗ trợ tiêu hóa rất tốt nhờ lượng chất xơ dồi dào, theo nhiều nghiên cứu, cho sức khỏe.",
+            "words": 26,
+        },
+        {
+            "id": 5,
+            "para": 1,
+            "text": "Các vitamin nhóm B giúp tăng cường trao đổi chất bền bỉ mỗi ngày.",
+            "words": 14,
+        },
+    ]
+    total_w = sum(u["words"] for u in units)
+    data = {
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "budget": compute_budget(total_w, cfg),
+    }
+
+    # 1. Ca chính xác trong ảnh ("Đẹp da" + bỏ chú thích ảnh + "Nước đậu đỏ rang...") — KHÔNG truyền known excerpts
+    u1_s1 = "Đẹp da"
+    u1_s2 = (
+        "Nước đậu đỏ rang được biết đến là loại thức uống rất tốt cho làn da, "
+        "giúp loại bỏ các tế bào chết, từ đó làm sạch da, mang đến một làn da trắng sáng "
+        "nhờ các chất chống oxy hóa tuyệt vời."
+    )
+    ext_exact, _ = assemble_extract(data, {1: [1]}, excerpts={1: {1: [u1_s1, u1_s2]}})
+    res_plain = CheckResult()
+    check_extract(data, ext_exact, cfg, res_plain)
+    assert not any(i.code in ("not_verbatim", "out_of_order") for i in res_plain.issues), (
+        f"Ca 'Đẹp da' bị báo lỗi giả: {[(i.code, i.message) for i in res_plain.issues]}"
+    )
+    assert [u["id"] for u in res_plain.matched_units] == [1]
+    assert res_plain.matched_excerpts == {"1": {"1": [u1_s1, u1_s2]}}
+    inf_sel, inf_exc = infer_excerpts_from_extract(data, ext_exact)
+    assert inf_sel == {1: [1]} and inf_exc == {1: {1: [u1_s1, u1_s2]}}
+
+    # 2. Kết hợp nhiều ca ngắn 1–2 từ cùng dòng (KHÔNG truyền known excerpts):
+    #    - [1]: 2 từ đầu ("Đẹp da") + phần cuối trong cùng câu [1]
+    #    - [2]: 2 từ sau bullet ("Giảm cân") nối sang câu [3]
+    #    - [3]: 1 từ đầu ("Protein") + phần sau trong cùng câu [3]
+    #    - [4]: đoạn >= 3 từ + 3 từ cuối ("cho sức khỏe.") / 2 từ cuối ("sức khỏe.") trong cùng câu [4]
+    combo_sel = {1: [1, 2, 3, 4]}
+    combo_exc = {
+        1: {
+            1: [u1_s1, u1_s2],
+            2: ["Giảm cân"],
+            3: ["Protein", "giúp tăng cảm giác no lâu và hỗ trợ kiểm soát cân nặng hiệu quả."],
+            4: ["nước đậu đỏ rang còn hỗ trợ tiêu hóa rất tốt", "sức khỏe."],
+        }
+    }
+    ext_combo, _ = assemble_extract(data, combo_sel, excerpts=combo_exc)
+    res_combo = CheckResult()
+    check_extract(data, ext_combo, cfg, res_combo)
+    assert not any(i.code in ("not_verbatim", "out_of_order") for i in res_combo.issues), (
+        f"Tổ hợp trích đoạn ngắn hợp lệ bị báo lỗi giả: {[(i.code, i.message) for i in res_combo.issues]}"
+    )
+    assert [u["id"] for u in res_combo.matched_units] == [1, 2, 3, 4]
+    assert res_combo.matched_excerpts == {"1": {str(k): v for k, v in combo_exc[1].items()}}
+
+    # 3. Lớp 1 (verified fast-path qua run_checks): kể cả tổ hợp 1 từ rời nhau trên nhiều câu vẫn đạt 0 lỗi nguyên văn
+    tiny_sel = {1: [1, 3, 5]}
+    tiny_exc = {1: {1: ["Đẹp"], 3: ["Protein"], 5: ["vitamin"]}}
+    ext_tiny, _ = assemble_extract(data, tiny_sel, excerpts=tiny_exc)
+    chk_ok = run_checks(
+        data,
+        "khoa học",
+        ext_tiny,
+        "",
+        cfg,
+        extract_selections=tiny_sel,
+        extract_excerpts=tiny_exc,
+    )
+    assert not any(i.code in ("not_verbatim", "out_of_order") for i in chk_ok.issues)
+    assert [u["id"] for u in chk_ok.matched_units] == [1, 3, 5]
+    assert chk_ok.matched_excerpts == {"1": {"1": ["Đẹp"], "3": ["Protein"], "5": ["vitamin"]}}
+
+    # 3b. Hàng rào bảo mật Lớp 1: sửa dù chỉ 1 chữ trong extract -> KHÔNG được lọt qua fast-path, BẮT BUỘC báo not_verbatim
+    chk_tampered = run_checks(
+        data,
+        "khoa học",
+        ext_tiny.replace("vitamin", "vitaminn"),
+        "",
+        cfg,
+        extract_selections=tiny_sel,
+        extract_excerpts=tiny_exc,
+    )
+    assert any(i.code == "not_verbatim" for i in chk_tampered.errors)
+
+    # 3c. Hàng rào bảo mật Lớp 1: excerpts giả không có trong bản gốc -> normalize_excerpts bác bỏ, báo not_verbatim
+    chk_fake = run_checks(
+        data,
+        "khoa học",
+        "Đẹp Protein giả_mạo",
+        "",
+        cfg,
+        extract_selections=tiny_sel,
+        extract_excerpts={1: {1: ["Đẹp"], 3: ["Protein"], 5: ["giả_mạo"]}},
+    )
+    assert any(i.code == "not_verbatim" for i in chk_fake.errors)
+
+    # 4. Hàng rào Lớp 2: sửa chữ / chèn từ lạ giữa câu vẫn bị chặn ERROR not_verbatim
+    bad_typo = ext_exact.replace("Đẹp da Nước", "Đẹp daa Nước", 1)
+    res_typo = CheckResult()
+    check_extract(data, bad_typo, cfg, res_typo)
+    assert any(i.code == "not_verbatim" for i in res_typo.errors)
+
+    bad_insert = ext_combo.replace("tuyệt vời. Giảm cân", "tuyệt vời. lạ_hoắc Giảm cân", 1)
+    res_ins = CheckResult()
+    check_extract(data, bad_insert, cfg, res_ins)
+    assert any(i.code == "not_verbatim" for i in res_ins.errors)

@@ -84,6 +84,8 @@ export async function runLiveCheck() {
         style: $("sel-style").value,
         extract: $("txt-extract").value,
         abstract: $("txt-abstract").value,
+        selections: selectionsPayload(),
+        excerpts: excerptsPayload(),
       }),
     });
     if (data.checks && data.checks.matched_units) {
