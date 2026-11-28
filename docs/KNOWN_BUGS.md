@@ -117,6 +117,7 @@
 | BUG-109 | 2026-11-28 | `src/tomtat/{proxy_sync,updater,web/app}.py`, `.gitignore`, `.agents/{push_helper,verify_guard}.py`, `tools/gemini-web-proxy/{proxy.env.example,start_proxy.bat}`, `{setup,cap_nhat,day_cap_nhat,dong_goi_chia_se}.bat`, `README.md`, `docs/{GEMINI_WEB_PROXY,ARCHITECTURE}.md` | Gộp kiến trúc 2 thư mục trùng lặp (`tools/` + `work/` từ `BUG-105`) về **1 thư mục duy nhất `tools/gemini-web-proxy/`** theo yêu cầu người dùng (`proxy.env.example` lên Git; `proxy*.env` & `cookies*/` được `.gitignore` + `updater.py` + `push_helper.py` + `verify_guard.py` bảo vệ tuyệt đối, kèm tự di trú 1 lần cookie cũ từ `work/gemini-web-proxy/` và nâng cấp `setup.bat` + hướng dẫn GitHub) | `tests/regressions/test_updater_scripts.py::test_bug_109_single_folder_proxy_protection_migration_push_guard_and_setup_contract` |
 | BUG-110 | 2026-11-28 | `src/tomtat/{config.py,llm/{base.py,openai_compat/{locks,pool,client,probe}.py},pipeline/orchestrator.py,services/{provider,batch,rerun}_service.py,web/{routes/{system,files}.py,static/}}` | Tính năng khóa tạm tài khoản Proxy Web (vô thời hạn hoặc hẹn giờ tự mở theo mốc reset Google Web) lưu bền vững tại `work/proxy_locked_accounts.json`, cho khóa/mở trực tiếp giữa batch kèm khóa mềm (soft-drain), tự co/giãn số luồng, tạm nghỉ đếm ngược khi khóa hết có hẹn giờ, và bỏ qua probe tài khoản đang khóa | `tests/regressions/test_llm_openai_compat.py::test_bug_110_*` |
 | BUG-111 | 2026-11-28 | `src/tomtat/{checks/{core,extract_checks,__init__}.py,models.py,state.py,services/{file,rerun}_service.py,web/{routes/review.py,templates/index.html,static/{styles/editor.css,modules/{state.js,editor.js,editor/{context,core,checks,excerpt,versions,rerun}.js}}}}` | Tick/bỏ tick 1 câu (hoặc tick xong bỏ tick ngay) làm bung trọn câu tất cả các câu vốn trích 1 phần (`excerpts`) khiến số từ tăng vọt (`S88719`: `376 → 471`, `+95 từ`), mất `excerpts` khi lưu version/rollback, và lỗi giả `not_verbatim` cho mẩu đánh số cuối câu (`"4."`); bổ sung suy diễn `excerpts` từ text đang có, giữ nhớ khi bỏ/tick lại, tô vàng đúng vùng chọn + nút `Cả câu` / hộp thoại `Chọn 1 phần` | `tests/regressions/test_pipeline_checks.py::test_bug_111_infer_excerpts_and_short_numbered_marker_boundary_check`, `tests/regressions/test_services_web.py::test_bug_111_toggle_unit_preserves_excerpts_memory_versions_and_partial_ui` |
+| BUG-112 | 2026-11-29 | `src/tomtat/checks/extract_checks.py` | Báo lỗi đỏ giả `not_verbatim` và mất `matched_units`/`matched_excerpts` (`S89621.docx` câu `[28]`–`[29]`: `Ford…chỉ công nhận...`) khi từ bắt đầu/kết thúc trích đoạn 1 phần nằm sát dấu câu không khoảng trắng (`…`, `.`, `:`, `-`, `(`, `/`) do `all_tok_index` chỉ tách theo khoảng trắng (`u_text.split()`); chuyển sang lập/tra chỉ mục bằng `_index_subtokens` (tách mọi chuỗi `isalnum()` liên tiếp đồng bộ 100% với `_is_word_boundary_match`) và hỗ trợ mẩu đánh số dính liền ở đầu/cuối đơn vị | `tests/regressions/test_pipeline_checks.py::test_bug_112_punctuation_glued_excerpt_indexing_and_strict_word_boundary` |
 
 ---
 
@@ -1781,6 +1782,21 @@
 - **Test hồi quy**:
   - `tests/regressions/test_pipeline_checks.py::test_bug_111_infer_excerpts_and_short_numbered_marker_boundary_check`
   - `tests/regressions/test_services_web.py::test_bug_111_toggle_unit_preserves_excerpts_memory_versions_and_partial_ui`
+
+
+### BUG-112: Báo lỗi đỏ giả `not_verbatim` khi trích đoạn 1 phần bắt đầu/kết thúc ngay sau dấu câu dính liền không khoảng trắng (`S89621.docx`: `Ford…chỉ công nhận...`)
+- **Ngày**: 2026-11-29
+- **File / Symbol**: `src/tomtat/checks/extract_checks.py` (`_index_subtokens`, `_LEADING_GLUED_MARKER_RE`, `_TRAILING_GLUED_MARKER_RE`, `_UnitMatcherIndex._index_boundary_markers`, `_UnitMatcherIndex.all_tok_index`, `_UnitMatcherIndex._iter_transitions`)
+- **Triệu chứng**: Ở `S89621.docx`, AI trích lọc hợp lệ 100% nguyên văn phần đầu câu `[28]` (`"Vì thế, ... còn hầu hết các quốc gia"`) nối tiếp phần sau câu `[29]` (`"chỉ công nhận Cộng hòa Trung Hoa..."` — trong câu `[29]` gốc viết liền `"Johnson, Nixon, Ford…chỉ công nhận..."` không có khoảng trắng sau dấu `…`), nhưng `check_extract` vẫn báo đỏ `[LỖI] Bản trích chọn có câu không phải nguyên văn bản gốc`, đánh rớt cả `[28]` và `[29]` khỏi `matched_units` / `matched_excerpts`, và chặn duyệt bài.
+- **Nguyên nhân gốc**:
+  - `_is_word_boundary_match` (dùng chung cho cả `normalize_excerpts` lẫn `_UnitMatcherIndex`) coi mọi ký tự không phải `isalnum()` (`…`, `.`, `:`, `-`, `(`, `/`...) là ranh giới từ hợp lệ, nên `normalize_excerpts` và `assemble_extract` ghép hợp lệ trích đoạn bắt đầu tại `"chỉ"`.
+  - Tuy nhiên `_UnitMatcherIndex.all_tok_index` trước đây chỉ tách từ bằng khoảng trắng (`u_text.split()`) rồi gọi `_clean_index_token(tok)` (chỉ bóc ký tự ngoài 2 đầu), nên `"Ford…chỉ"` chỉ được lập chỉ mục dưới khóa `"Ford…chỉ"`, hoàn toàn thiếu khóa `"chỉ"` cho câu `[29]`. Tương tự xảy ra với mọi cặp dính dấu câu như `11.Càng`, `Thứ nhất:phải`, `CHND-Trung Hoa`, `(chỉ ...)`.
+- **Bất biến cần bảo vệ (DO NOT break)**:
+  - `_UnitMatcherIndex.all_tok_index` và khóa tra cứu `anchor` trong `_iter_transitions` PHẢI tách mọi chuỗi `isalnum()` liên tiếp bằng `_index_subtokens(...)` — đồng bộ toán học 100% với định nghĩa ranh giới từ của `_is_word_boundary_match` (mọi đoạn nguyên văn khớp ranh giới từ đều chắc chắn được lập chỉ mục và tìm ra, bất kể dính dấu câu `…`, `.`, `:`, `-`, `/`, `(`, `“`, emoji/bullet).
+  - `_index_boundary_markers` hỗ trợ cả mẩu đánh số mục có khoảng trắng lẫn dính liền (`11.Càng`, `mồm.2.`).
+  - Việc kiểm tra nguyên văn ký tự-từng-ký tự (`u_text.find(anchor)` + `_is_word_boundary_match`), chặn cắt cụt giữa từ, chặn đảo thứ tự (`out_of_order`), và chặn chèn từ lạ `< 3` từ (`BUG-095`/`BUG-096`/`BUG-111`) PHẢI giữ nguyên nghiêm ngặt.
+- **Test hồi quy**:
+  - `tests/regressions/test_pipeline_checks.py::test_bug_112_punctuation_glued_excerpt_indexing_and_strict_word_boundary`
 ---
 
 ## Mẫu Ghi Lỗi Mới (Copy khi fix bug mới)

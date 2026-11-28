@@ -18,6 +18,12 @@ _MAX_PARTIAL_STEPBACK = 4
 _SHORT_MARKER_RE = re.compile(
     r"^(?:(?:\d{1,3}|[IVXLCDM]{1,5}|[a-zA-Z])\s*\.|(?:\(\d{1,3}\)|\([a-zA-Z]\)|\d{1,3}\)|[a-zA-Z]\)))$"
 )
+_LEADING_GLUED_MARKER_RE = re.compile(
+    r"^(?:(?:\d{1,3}|[IVXLCDM]{1,5})\s*\.|(?:\(\d{1,3}\)|\d{1,3}\)))"
+)
+_TRAILING_GLUED_MARKER_RE = re.compile(
+    r"(?:(?:\d{1,3}|[IVXLCDM]{1,5})\s*\.|(?:\(\d{1,3}\)|\d{1,3}\)))$"
+)
 
 
 def _clean_index_token(tok: str) -> str:
@@ -32,6 +38,26 @@ def _clean_index_token(tok: str) -> str:
     if start < end:
         return tok[start:end]
     return tok.strip(_EDGE_PUNCT)
+
+
+def _index_subtokens(text: str) -> list[str]:
+    """Tách mọi chuỗi ký tự `isalnum()` liên tiếp để đồng bộ 100% với `_is_word_boundary_match`.
+
+    Bảo đảm lập chỉ mục đầy đủ cả khi từ nằm sát dấu câu không khoảng trắng trong câu gốc
+    (vd. `Ford…chỉ`, `11.Càng`, `béo.Protein`, `CHND-Trung`, `(C.HNDTH)`, `a/b`, `▪️Trong`).
+    """
+    tokens: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and not text[i].isalnum():
+            i += 1
+        start = i
+        while i < n and text[i].isalnum():
+            i += 1
+        if i > start:
+            tokens.append(text[start:i])
+    return tokens
 
 
 def _is_word_boundary_match(text: str, idx: int, end: int) -> bool:
@@ -141,21 +167,27 @@ class _UnitMatcherIndex:
             seen.add((start_in_u, end_in_u))
             self.by_boundary_marker[_first_space_token(piece)].append((entry_idx, start_in_u, end_in_u))
 
-        # Mẩu đánh số ở đầu đơn vị (1 token hoặc dạng "12 .")
+        # Mẩu đánh số ở đầu đơn vị (có khoảng trắng hoặc dính liền như "11.Càng...")
         sp1 = u_text.find(" ")
         if sp1 > 0:
             _try_add(0, sp1)
             sp2 = u_text.find(" ", sp1 + 1)
             if sp2 > sp1 + 1 and u_text[sp1 + 1:sp2] == ".":
                 _try_add(0, sp2)
+        m_lead = _LEADING_GLUED_MARKER_RE.match(u_text)
+        if m_lead:
+            _try_add(0, m_lead.end())
 
-        # Mẩu đánh số ở cuối đơn vị (1 token như "... 4." hoặc 2 token như "... 12 .")
+        # Mẩu đánh số ở cuối đơn vị (vd. "... 4.", "... 12 .", hoặc dính liền "...mồm.2.")
         rsp1 = u_text.rfind(" ")
         if rsp1 >= 0:
             _try_add(rsp1 + 1, u_len)
             if u_text[rsp1 + 1:] == "." and rsp1 > 0:
                 rsp2 = u_text.rfind(" ", 0, rsp1)
                 _try_add(0 if rsp2 < 0 else rsp2 + 1, u_len)
+        m_trail = _TRAILING_GLUED_MARKER_RE.search(u_text)
+        if m_trail:
+            _try_add(m_trail.start(), u_len)
 
     @property
     def all_tok_index(self) -> dict[str, list[int]]:
@@ -163,11 +195,10 @@ class _UnitMatcherIndex:
             idx_map: dict[str, list[int]] = defaultdict(list)
             for k, (_, _, _, _, u_text, _) in enumerate(self.entries):
                 seen_toks: set[str] = set()
-                for tok in u_text.split():
-                    clean = _clean_index_token(tok)
-                    if clean and clean not in seen_toks:
-                        seen_toks.add(clean)
-                        idx_map[clean].append(k)
+                for sub in _index_subtokens(u_text):
+                    if sub not in seen_toks:
+                        seen_toks.add(sub)
+                        idx_map[sub].append(k)
             self._all_tok_index = idx_map
         return self._all_tok_index
 
@@ -247,17 +278,22 @@ class _UnitMatcherIndex:
                 p2 = s.find(" ", p1 + 1)
                 if p2 > p1 + 1:
                     p3 = s.find(" ", p2 + 1)
-                    t1 = s[offset:p1]
-                    t2 = s[p1 + 1:p2]
-                    t3 = s[p2 + 1:] if p3 < 0 else s[p2 + 1:p3]
                     anchor = s[offset:] if p3 < 0 else s[offset:p3]
                     anchor_len = len(anchor)
                     tok_map = self.all_tok_index
-                    keys = [_clean_index_token(t) for t in (t1, t2, t3)]
-                    keys = [k for k in keys if k]
+                    seen_k: set[str] = set()
+                    keys: list[str] = []
+                    for sub in _index_subtokens(anchor):
+                        if sub not in seen_k:
+                            seen_k.add(sub)
+                            keys.append(sub)
                     lists = [tok_map.get(k) for k in keys]
                     if keys and all(lists):
-                        cand_ids = min(lists, key=len)  # type: ignore[arg-type]
+                        lists_sorted = sorted(lists, key=len)  # type: ignore[arg-type]
+                        cand_ids = lists_sorted[0]
+                        if len(lists_sorted) >= 2 and len(cand_ids) > 8:
+                            second_set = set(lists_sorted[1])
+                            cand_ids = [cid for cid in cand_ids if cid in second_set]
                         for k in cand_ids:
                             a, b, _, _, u_text, _ = self.entries[k]
                             if enforce_order and b <= min_src_pos:

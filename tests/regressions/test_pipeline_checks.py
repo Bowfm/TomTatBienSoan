@@ -3766,3 +3766,148 @@ def test_bug_111_infer_excerpts_and_short_numbered_marker_boundary_check():
     res_bad2 = CheckResult()
     check_extract(data, bad_2w, cfg, res_bad2)
     assert any(i.code == "not_verbatim" for i in res_bad2.errors)
+
+
+def test_bug_112_punctuation_glued_excerpt_indexing_and_strict_word_boundary():
+    """BUG-112:
+    - `_UnitMatcherIndex.all_tok_index` và `_iter_transitions` dùng `_index_subtokens` (tách mọi chuỗi
+      `isalnum()` liên tiếp, đồng bộ 100% với `_is_word_boundary_match`) để không bỏ sót đơn vị gốc
+      khi từ bắt đầu/kết thúc trích đoạn nằm sát dấu câu không khoảng trắng (vd. `Ford…chỉ` ở `S89621`,
+      `11.Càng`, `Thứ nhất:phải`, `CHND-Trung Hoa`, `(chỉ ...)`).
+    - `_index_boundary_markers` nhận cả mẩu đánh số dính liền ở đầu/cuối đơn vị (`11.Càng`, `mồm.2.`).
+    - Bảo toàn tuyệt đối chặn cắt cụt giữa từ, sửa chữ, đảo thứ tự (`out_of_order`) và chèn từ lạ `< 3` từ.
+    """
+    import shutil
+    import subprocess
+
+    from tomtat.checks import CheckResult, check_extract, infer_excerpts_from_extract
+    from tomtat.config import load_config
+    from tomtat.units import assemble_extract, compute_budget
+
+    cfg = load_config()
+    units = [
+        {
+            "id": 1,
+            "para": 1,
+            "text": "Vì thế, một thời gian dài sau thế chiến II, trừ khối Cộng sản, còn hầu hết các quốc gia Anh, Pháp, Đức, Italia, TBN, Australia, Nhật…, mấy đời Tổng Thống Mỹ từ Roosevelt, Truman, Eisenhower, Kennedy.",
+            "words": 37,
+        },
+        {
+            "id": 2,
+            "para": 1,
+            "text": "Johnson, Nixon, Ford…chỉ công nhận Cộng hòa Trung Hoa của Tường Giới Thạch là nhà nước hợp pháp, đại diên cho Trung Quốc trong Thường trực HĐ Bảo an LHQ, có đại sứ ở hàng trăm quốc gia.",
+            "words": 38,
+        },
+        {
+            "id": 3,
+            "para": 1,
+            "text": "Ghi chú thêm:mục tiêu trọng tâm là giữ vững ổn định vĩ mô (kể cả trong bối cảnh biến động toàn cầu).",
+            "words": 21,
+        },
+        {
+            "id": 4,
+            "para": 1,
+            "text": "11.Càng ít nhiễm các thói xấu tính xấu thì càng dễ giữ uy tín lâu dài.",
+            "words": 16,
+        },
+        {
+            "id": 5,
+            "para": 1,
+            "text": "Hai thực thể CHND-Trung Hoa đại lục và Đài Loan cùng tồn tại song song.",
+            "words": 15,
+        },
+    ]
+    total_w = sum(u["words"] for u in units)
+    data = {
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "budget": compute_budget(total_w, cfg),
+    }
+
+    # 1. Exact S89621 case (unit [1] partial + unit [2] partial sau 'Ford…chỉ') + các ca dính ':', '(', '.', '-'
+    sel = {1: [1, 2, 3, 4, 5]}
+    exc = {
+        1: {
+            1: ["Vì thế, một thời gian dài sau thế chiến II, trừ khối Cộng sản, còn hầu hết các quốc gia"],
+            2: [
+                "chỉ công nhận Cộng hòa Trung Hoa của Tường Giới Thạch là nhà nước hợp pháp, đại diên cho Trung Quốc trong Thường trực HĐ Bảo an LHQ, có đại sứ ở hàng trăm quốc gia."
+            ],
+            3: ["mục tiêu trọng tâm là giữ vững ổn định vĩ mô", "kể cả trong bối cảnh biến động toàn cầu"],
+            4: ["Càng ít nhiễm các thói xấu tính xấu thì càng dễ giữ uy tín lâu dài."],
+            5: ["Trung Hoa đại lục và Đài Loan cùng tồn tại song song."],
+        }
+    }
+    ext_text, words_map = assemble_extract(data, sel, excerpts=exc)
+
+    res = CheckResult()
+    check_extract(data, ext_text, cfg, res)
+    assert not any(i.code in ("not_verbatim", "out_of_order") for i in res.issues), (
+        f"Trích đoạn hợp lệ sau dấu câu dính liền bị báo lỗi giả: {[(i.code, i.message) for i in res.issues]}"
+    )
+    assert [u["id"] for u in res.matched_units] == [1, 2, 3, 4, 5]
+    assert res.matched_excerpts == {
+        "1": {str(k): v for k, v in exc[1].items()}
+    }
+
+    inf_sel, inf_exc = infer_excerpts_from_extract(data, ext_text)
+    assert inf_sel == sel
+    assert inf_exc == exc
+    rebuilt, rebuilt_w = assemble_extract(data, inf_sel, excerpts=inf_exc)
+    assert rebuilt == ext_text
+    assert rebuilt_w == words_map
+
+    # 2. Mẩu đánh số dính liền đầu câu ('11.' tách khỏi '11.Càng...') nối sang trích đoạn unit [5]
+    glued_marker_ext, _ = assemble_extract(
+        data,
+        {1: [4, 5]},
+        excerpts={1: {4: ["11."], 5: ["Trung Hoa đại lục và Đài Loan cùng tồn tại song song."]}},
+    )
+    res_gm = CheckResult()
+    check_extract(data, glued_marker_ext, cfg, res_gm)
+    assert not any(i.code in ("not_verbatim", "out_of_order") for i in res_gm.issues)
+    assert [u["id"] for u in res_gm.matched_units] == [4, 5]
+
+    # 3. Các hàng rào âm tính bắt buộc:
+    # 3a. Cắt cụt giữa từ ('hỉ công nhận...') -> ERROR not_verbatim
+    mid_cut_ext = ext_text.replace("chỉ công nhận Cộng hòa", "hỉ công nhận Cộng hòa", 1)
+    res_mc = CheckResult()
+    check_extract(data, mid_cut_ext, cfg, res_mc)
+    assert any(i.code == "not_verbatim" for i in res_mc.errors)
+
+    # 3b. Đảo thứ tự unit [2] lên trước unit [1] trên cùng dòng -> ERROR out_of_order (không báo nhầm not_verbatim)
+    swapped_ext = f"{exc[1][2][0]} {exc[1][1][0]}"
+    res_sw = CheckResult()
+    check_extract(data, swapped_ext, cfg, res_sw)
+    assert any(i.code == "out_of_order" for i in res_sw.errors)
+    assert not any(i.code == "not_verbatim" for i in res_sw.errors)
+
+    # 3c. Chèn từ lạ 1 từ ('nước') giữa 2 trích đoạn dính liền -> ERROR not_verbatim
+    hal_ext = ext_text.replace("hầu hết các quốc gia chỉ công nhận", "hầu hết các quốc gia nước chỉ công nhận", 1)
+    res_hal = CheckResult()
+    check_extract(data, hal_ext, cfg, res_hal)
+    assert any(i.code == "not_verbatim" for i in res_hal.errors)
+
+    # 4. Frontend highlight `describeUnitDisplay` tô đúng sau 'Ford…chỉ'
+    node_exe = shutil.which("node")
+    if node_exe:
+        modules_dir = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules").as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+const {{ store }} = await import("{modules_dir}/state.js");
+const {{ describeUnitDisplay }} = await import("{modules_dir}/editor/excerpt.js");
+const u2 = {{
+  id: 29,
+  text: "Johnson, Nixon, Ford…chỉ công nhận Cộng hòa Trung Hoa là nhà nước hợp pháp.",
+  words: 15,
+}};
+store.SELECTIONS = {{ 1: new Set([29]) }};
+store.EXCERPTS = {{ 1: {{ 29: ["chỉ công nhận Cộng hòa Trung Hoa là nhà nước hợp pháp."] }} }};
+const d = describeUnitDisplay(1, u2, true);
+assert.equal(d.isPartial, true);
+assert.equal(d.keptWords, 12);
+assert.ok(
+  d.textHtml.includes('<span class="unit-excerpt-omitted">Johnson, Nixon, Ford…</span><mark class="unit-excerpt-kept">chỉ công nhận Cộng hòa Trung Hoa là nhà nước hợp pháp.</mark>'),
+  `Unexpected textHtml: ${{d.textHtml}}`
+);
+"""
+        proc = subprocess.run([node_exe, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"Node BUG-112 check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
