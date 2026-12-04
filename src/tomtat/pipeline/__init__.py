@@ -13,6 +13,7 @@ from .orchestrator import (
     process_file,
 )
 from .stale import (
+    JUDGE_EXTRACT_FLAG_PREFIX,
     LABEL_REVIEW_FLAG,
     STALE_DEPENDENTS,
     STEPS_ORDER,
@@ -25,6 +26,9 @@ from .stale import (
     _snapshot_ai_label_fields,
     _step_has_content,
     _sync_missing_reasoning_flag,
+    expand_truncated_judge_extract_flags,
+    is_stale_abstract_only,
+    needs_abstract_rerun,
     sync_manual_label_metadata,
 )
 from .steps import (
@@ -44,6 +48,8 @@ __all__ = [
     "STEPS_ORDER",
     "STALE_DEPENDENTS",
     "LABEL_REVIEW_FLAG",
+    "JUDGE_EXTRACT_FLAG_PREFIX",
+    "expand_truncated_judge_extract_flags",
     "Pipeline",
     "process_file",
     "step_inspect",
@@ -53,5 +59,7 @@ __all__ = [
     "step_abstract",
     "step_judge",
     "finalize_status",
+    "is_stale_abstract_only",
+    "needs_abstract_rerun",
     "sync_manual_label_metadata",
 ]

@@ -20,11 +20,14 @@ _CANNED_REFUSAL_PATTERNS = (
     # Mẫu từ chối tiếng Việt cố định của Gemini Web (đã ghi nhận thực tế trong log S100089, S100084, S100157)
     "tôi chỉ là một mô hình ngôn ngữ",
     "tôi chỉ là một công nghệ trí tuệ nhân tạo",
+    "tôi là một công nghệ trí tuệ nhân tạo",
     "tôi chỉ là một ai dựa trên văn bản",
     "tôi chỉ là một trợ lý ai",
     "tôi là một mô hình ngôn ngữ lớn",
     "tôi là một mô hình ngôn ngữ nên không",
     "là một mô hình ngôn ngữ, tôi không",
+    "nằm ngoài mục đích mà tôi được tạo ra",
+    "ngoài mục đích mà tôi được tạo ra",
     "tôi không được thiết kế để",
     "tôi không được lập trình để làm điều đó",
     "tôi không được lập trình để hỗ trợ",
@@ -74,6 +77,11 @@ _CANNED_REFUSAL_PATTERNS = (
     "as a language model, i cannot",
     "as an ai language model, i can't",
     "as an ai language model, i cannot",
+    # Mẫu báo lỗi cố định tiếng Anh của Google Web khi tài khoản/cụm model gặp lỗi nội bộ
+    "i seem to be encountering an error",
+    "i encountered an error doing what you asked",
+    "i'm having a hard time fulfilling your request",
+    "i am having a hard time fulfilling your request",
 )
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _VALID_JSON_SIMPLE_ESCAPES = frozenset(('"', "\\", "/", "b", "f", "n", "r", "t"))
@@ -126,6 +134,43 @@ def _is_proxy_deadline_error(status_code: int | None, msg: str) -> bool:
             "gateway timeout",
             "request timed out",
             "timed out",
+        )
+    )
+
+
+def _is_proxy_empty_response_error(status_code: int | None, msg: str) -> bool:
+    """Nhận diện lỗi phản hồi rỗng / đứt stream trước khi ra câu trả lời phía proxy (HTTP 502 của gemini-web-to-api)."""
+    if status_code == 502:
+        return True
+    low = (msg or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "empty response",
+            "empty generate response",
+            "stream ended before answer arrived",
+            "answer text empty after sanitization",
+            "bad gateway",
+        )
+    )
+
+
+def _is_proxy_backend_generate_error(status_code: int | None, msg: str) -> bool:
+    """Nhận diện lỗi backend không thể sinh nội dung của cụm model/tài khoản Gemini Web (vd `BardErrorInfo [13 1211]` hoặc canned error reply)."""
+    if status_code is not None and status_code not in (500, 502, 503, 504):
+        return False
+    low = (msg or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "barderrorinfo code [13 1211]",
+            "couldn't generate content",
+            "try again. (1211)",
+            "gemini replied with a canned error message",
+            "i seem to be encountering an error",
+            "i encountered an error doing what you asked",
+            "i'm having a hard time fulfilling your request",
+            "something went wrong. please try",
         )
     )
 

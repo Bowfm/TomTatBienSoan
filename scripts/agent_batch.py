@@ -32,6 +32,7 @@ from tomtat.checks import (
 )
 from tomtat.config import Config, load_config
 from tomtat.pipeline import step_inspect
+from tomtat.pipeline.stale import LABEL_REVIEW_FLAG, _add_flag, _remove_flag
 from tomtat.report import collect_rows
 from tomtat.services.file_service import FileService
 from tomtat.state import (
@@ -52,6 +53,7 @@ from tomtat.units import (
     compute_budget,
     detect_doc_numbered_sequences,
     detect_doc_section_headings,
+    ensure_excerpt_terminal_punctuation,
     ensure_extract_headings,
     normalize_excerpts,
     normalize_selections,
@@ -264,6 +266,7 @@ def _clean_api_error_flags(flags: list | None) -> list[str]:
         if not str(f).startswith("Gọi Gemini thất bại")
         and not str(f).startswith("Gọi Gemini tạm nghỉ")
         and not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
+        and not str(f).startswith("Thiếu suy luận (Thinking) ở bước")
     ]
 
 
@@ -337,6 +340,7 @@ def apply_results(
                 })
                 continue
             exc_map, _ = normalize_excerpts(un, raw_sel, excerpts=spec.get("excerpts"))
+            exc_map = ensure_excerpt_terminal_punctuation(un, sel_map, excerpts=exc_map)
             sel_map, _ = ensure_extract_headings(un, sel_map)
             ext_text, per_doc_w = assemble_extract(un, sel_map, excerpts=exc_map)
             ext_sel = {str(k): v for k, v in sel_map.items()}
@@ -395,23 +399,60 @@ def apply_results(
 
         cur_lb = st.get("label") or {}
         keep_manual_label = bool(cur_lb.get("manual_edited") and nfc(str(cur_lb.get("value") or "")).strip() == style)
+        updated_label_obj: dict | None = None
+        need_label_review_flag: bool | None = None
         if not keep_manual_label and style in STYLES:
             conf = nfc(str(spec.get("confidence") or "cao")).strip() or "cao"
             reason = nfc(str(spec.get("label_reason") or cur_lb.get("reason") or f"Gán nhãn phong cách '{style}' bởi {model_tag}.")).strip()
-            per_doc = spec.get("per_doc") or [
-                {"doc": d["n"], "label": style, "words": d["words"], "reason": reason}
-                for d in un["docs"]
-            ]
-            st["label"] = {
+            doc_words = {int(d["n"]): int(d.get("words") or 0) for d in un["docs"]}
+            raw_per_doc = spec.get("per_doc")
+            if isinstance(raw_per_doc, list) and raw_per_doc:
+                per_doc = []
+                for item in raw_per_doc:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        dn = int(item.get("doc", 1))
+                    except (TypeError, ValueError):
+                        dn = 1
+                    lb_doc = nfc(str(item.get("label") or style)).strip()
+                    per_doc.append({
+                        "doc": dn,
+                        "label": lb_doc,
+                        "words": doc_words.get(dn, int(item.get("words") or 0)),
+                        "reason": nfc(str(item.get("reason") or reason)).strip(),
+                    })
+            else:
+                per_doc = [
+                    {"doc": d["n"], "label": style, "words": d["words"], "reason": reason}
+                    for d in un["docs"]
+                ]
+            style_words: dict[str, int] = {}
+            for item in per_doc:
+                lb_doc = item.get("label", "")
+                if lb_doc in STYLES:
+                    style_words[lb_doc] = style_words.get(lb_doc, 0) + int(item.get("words") or 0)
+            majority = max(style_words, key=style_words.get) if style_words else style
+
+            ok_conf = set(cfg.get("label", {}).get("ok_confidence", ["cao"]))
+            need_label_review_flag = bool(
+                conf not in ok_conf or (style in STYLES and majority in STYLES and style != majority)
+            )
+            _remove_flag(st, LABEL_REVIEW_FLAG)
+            if need_label_review_flag:
+                _add_flag(st, LABEL_REVIEW_FLAG)
+
+            updated_label_obj = {
                 "value": style,
                 "model_label": style,
-                "computed_majority": style,
+                "computed_majority": majority,
                 "per_doc": per_doc,
                 "confidence": conf,
                 "reason": reason,
                 "model_used": model_tag,
                 "manual_edited": False,
             }
+            st["label"] = dict(updated_label_obj)
         ws.save_state(st)
 
         note = nfc(str(spec.get("note") or "Biên soạn trực tiếp qua Agent batch")).strip()
@@ -426,10 +467,16 @@ def apply_results(
             create_version=True,
             source=f"ai:{model_tag}",
             dismiss_stale=True,
+            excerpts=(exc_serialized if (not keep_extract and exc_serialized) else None),
         )
 
         st_after = ws.load_state()
         metrics_after = (save_res.get("checks") or {}).get("metrics") or {}
+        if updated_label_obj is not None:
+            st_after["label"] = dict(updated_label_obj)
+            _remove_flag(st_after, LABEL_REVIEW_FLAG)
+            if need_label_review_flag:
+                _add_flag(st_after, LABEL_REVIEW_FLAG)
         st_after["model_used"] = model_tag
         st_after["abstract"]["model_used"] = model_tag
         st_after["extract"]["rouge2_est"] = metrics_after.get("rouge2_est")
@@ -447,6 +494,9 @@ def apply_results(
         snap_path = ws.drafts_dir / f"v{ver:03d}.json"
         snap = read_json(snap_path)
         if snap:
+            if updated_label_obj is not None:
+                snap["label"] = dict(updated_label_obj)
+                snap["flags"] = list(st_after.get("flags") or [])
             snap["model_used"] = model_tag
             snap["abstract"]["model_used"] = model_tag
             snap["extract"]["rouge2_est"] = metrics_after.get("rouge2_est")

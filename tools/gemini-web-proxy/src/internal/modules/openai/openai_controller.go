@@ -72,6 +72,9 @@ func (h *OpenAIController) GetModelData() []models.ModelData {
 // @Router /openai/v1/models [get]
 func (h *OpenAIController) HandleModels(c fiber.Ctx) error {
 	data := h.GetModelData()
+	if h.service != nil && h.service.ToolFlag40Rejected() {
+		c.Set("X-Gemini-Tool40-Rejected", "1")
+	}
 
 	return c.JSON(models.ModelListResponse{
 		Object: "list",
@@ -221,6 +224,9 @@ func (h *OpenAIController) HandleChatCompletions(c fiber.Ctx) error {
 	defer cancel()
 
 	response, err := h.service.CreateChatCompletion(ctx, req)
+	if h.service != nil && h.service.ToolFlag40Rejected() {
+		c.Set("X-Gemini-Tool40-Rejected", "1")
+	}
 	if err != nil {
 		h.logRequestError("CreateChatCompletion failed", err, req.Model)
 		return openAIRequestError(c, err)

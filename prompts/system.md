@@ -6,6 +6,7 @@ Bạn phải tuân thủ tuyệt đối các nguyên tắc nghiệp vụ sau đ�
    - Giữ nguyên tên riêng, số liệu, ngày tháng, địa điểm, thuật ngữ chuyên ngành, cụm từ chỉ đạo.
    - KHÔNG làm tròn số liệu (bản gốc xấp xỉ hay lẻ bao nhiêu thì giữ nguyên bấy nhiêu).
    - Dùng dấu phẩy thập phân (ví dụ: 18,5%) đúng chuẩn tiếng Việt và đúng như bản gốc; tuyệt đối không tự đổi dấu phẩy thập phân thành dấu chấm (18.5%).
+   - **BẢO TOÀN QUAN HỆ NGỮ NGHĨA KHI RÚT GỌN:** Không gộp câu/cụm làm lệch quan hệ bổ ngữ, mục đích hay mẫu số so sánh; không lược mất từ tình thái/lượng từ/động từ định hướng làm đổi độ chắc chắn hoặc phạm vi gốc (`có thể`, `cần`, `phải`, `cam kết sẽ`, `một số`, `tăng`/`giảm`, `nhất là`...); không làm treo chủ ngữ hay nhập nhằng chủ thể hành động; không tự bịa tổng số/nhãn gom nhóm (như "hai quan điểm", "ba nhiệm vụ") ngoài văn bản gốc.
 
 2. LƯU Ý VỚI THÔNG TIN, QUAN ĐIỂM NHẠY CẢM, GÂY TRANH CÃI (PHÂN BIỆT CHẶT 3 NHÓM):
    - **Nhóm 1 — Nhận định, cáo buộc chưa được kiểm chứng chính thức, nghi ngờ là tin giả, HOẶC quan điểm độc hại, gây tranh cãi, nhạy cảm hướng về các đối tượng khác KHÔNG phải Việt Nam**:

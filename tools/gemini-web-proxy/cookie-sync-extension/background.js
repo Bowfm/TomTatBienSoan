@@ -38,7 +38,7 @@ async function getConfig() {
     apiKey: (saved.apiKey || defs.apiKey || "").trim(),
     endpoints: Array.isArray(defs.endpoints) ? defs.endpoints : [],
     keepaliveMinutes: Number(defs.keepaliveMinutes || 15),
-    mode: saved.mode || "auto", // "auto" | "acc1" | "acc2" | "acc3" | "acc4"
+    mode: saved.mode || "auto", // "auto" | "acc1" .. "acc8"
     lastMatchedId: saved.lastMatchedId || "",
     enabled: saved.enabled !== false,
   };
@@ -107,7 +107,7 @@ async function probeEndpointStatus(ep, apiKey) {
         method: "GET",
         headers: { Authorization: `Bearer ${apiKey}` },
       },
-      3500
+      2500
     );
     const data = await resp.json().catch(() => ({}));
     return {
@@ -160,10 +160,8 @@ function setBadge(text, color) {
 }
 
 function badgeForEndpoint(epId) {
-  if (epId === "acc1") return "1";
-  if (epId === "acc2") return "2";
-  if (epId === "acc3") return "3";
-  if (epId === "acc4") return "4";
+  const m = /^acc(\d+)$/i.exec(String(epId || ""));
+  if (m) return m[1];
   return "OK";
 }
 
@@ -180,7 +178,7 @@ async function resolveTargetEndpoint(cfg, localFingerprint) {
     return { target: pinned || null, reason: pinned ? "pinned" : "invalid_pin", probes: [] };
   }
   // Ưu tiên kiểm tra duy nhất cổng đã từng khớp của profile này trước để tránh
-  // gửi fan-out tới cả 4 container mỗi lần sự kiện cookie đổi.
+  // gửi fan-out tới tất cả container mỗi lần sự kiện cookie đổi.
   if (cfg.lastMatchedId) {
     const rememberedEp = cfg.endpoints.find((e) => e.id === cfg.lastMatchedId);
     if (rememberedEp) {
@@ -220,7 +218,8 @@ async function performSync({ triggerRefresh = false, reason = "manual" } = {}) {
   }
   syncInFlight = (async () => {
     const cfg = await getConfig();
-    if (!cfg.enabled && reason !== "manual") {
+    const isExplicitTrigger = reason === "manual" || reason === "autosync";
+    if (!cfg.enabled && !isExplicitTrigger) {
       return await saveLastState({ ok: true, status: "paused", message: "Đang tạm tắt tự động đồng bộ." });
     }
     if (!cfg.apiKey) {
@@ -233,7 +232,7 @@ async function performSync({ triggerRefresh = false, reason = "manual" } = {}) {
       await new Promise((r) => setTimeout(r, 1200));
     }
 
-    const ck = await collectGeminiCookies();
+    let ck = await collectGeminiCookies();
     if (!ck.psid || !ck.psidts) {
       setBadge("OUT", "#d97706");
       return await saveLastState({
@@ -257,7 +256,7 @@ async function performSync({ triggerRefresh = false, reason = "manual" } = {}) {
 
     // Với sự kiện tự động khi Chrome đổi cookie phụ (SIDCC/1PSIDCC...), bỏ qua nếu cặp
     // __Secure-1PSID + __Secure-1PSIDTS không đổi và mới đồng bộ thành công trong vòng 5 phút.
-    const pairDigest = await sha256Prefix12(`${ck.psid}|${ck.psidts}`);
+    let pairDigest = await sha256Prefix12(`${ck.psid}|${ck.psidts}`);
     if (String(reason || "").startsWith("cookie:")) {
       const prev = (await chrome.storage.local.get("lastState")).lastState || {};
       const lastOkMs = prev.lastSyncAt ? Date.parse(prev.lastSyncAt) : 0;
@@ -276,12 +275,12 @@ async function performSync({ triggerRefresh = false, reason = "manual" } = {}) {
         localFingerprint: ck.fingerprint,
         cookieCount: ck.count,
         message: onlineLabels.length
-          ? `Không tự khớp được tài khoản (${ck.fingerprint}) với ${onlineLabels.join(", ")}. Hãy chọn cổng cố định bên dưới nếu đây là tài khoản mới.`
-          : "Không kết nối được tới container Proxy nào (4981–4984). Hãy kiểm tra Docker đang chạy.",
+          ? `Không tự khớp được tài khoản (${ck.fingerprint}) với ${onlineLabels.join(", ")}. Nếu đây là tài khoản mới, bấm "📋 Copy Cookie" rồi thêm trong Web UI → Cấu hình Proxy.`
+          : "Không kết nối được tới container Proxy nào (4981–4988). Hãy kiểm tra Docker đang chạy.",
       });
     }
 
-    try {
+    const pushToProxy = async (cookieSnap) => {
       const resp = await fetchWithTimeout(
         `${target.url}/admin/cookies`,
         {
@@ -290,7 +289,7 @@ async function performSync({ triggerRefresh = false, reason = "manual" } = {}) {
             "Content-Type": "application/json",
             Authorization: `Bearer ${cfg.apiKey}`,
           },
-          body: JSON.stringify({ cookies: ck.header }),
+          body: JSON.stringify({ cookies: cookieSnap.header }),
         },
         20000
       );
@@ -300,6 +299,25 @@ async function performSync({ triggerRefresh = false, reason = "manual" } = {}) {
         data = rawText ? JSON.parse(rawText) : {};
       } catch (_) {
         data = {};
+      }
+      return { resp, rawText, data };
+    };
+
+    try {
+      let { resp, rawText, data } = await pushToProxy(ck);
+      // Khi Chrome profile vừa mở lại sau nhiều giờ ngủ, bộ máy DBSC đôi khi cần thêm ~2s
+      // để hoàn tất challenge TPM và ghi __Secure-1PSIDTS mới vào kho cookie. Nếu lần đẩy đầu
+      // bị Google từ chối (HTTP 400) trong chế độ làm mới DBSC, thử lại đúng 1 nhịp.
+      if (!resp.ok && resp.status === 400 && triggerRefresh) {
+        await new Promise((r) => setTimeout(r, 2000));
+        await triggerBrowserDbscRefresh();
+        await new Promise((r) => setTimeout(r, 1200));
+        const refreshedCk = await collectGeminiCookies();
+        if (refreshedCk.psid && refreshedCk.psidts && refreshedCk.hasSid) {
+          ck = refreshedCk;
+          pairDigest = await sha256Prefix12(`${ck.psid}|${ck.psidts}`);
+          ({ resp, rawText, data } = await pushToProxy(ck));
+        }
       }
       if (!resp.ok) {
         setBadge("ERR", "#dc2626");
@@ -358,6 +376,41 @@ async function performSync({ triggerRefresh = false, reason = "manual" } = {}) {
   }
 }
 
+async function finishAutoSyncTab(sender, { ok = false, minimize = true } = {}) {
+  if (!ok || !sender || !sender.tab || sender.tab.id == null) {
+    return "kept_open";
+  }
+  const tabId = sender.tab.id;
+  const windowId = sender.tab.windowId;
+  try {
+    if (windowId != null && chrome.tabs && typeof chrome.tabs.query === "function") {
+      const tabs = await chrome.tabs.query({ windowId });
+      if (Array.isArray(tabs) && tabs.length > 1) {
+        // Profile đã mở sẵn các tab làm việc khác -> tự đóng sạch tab kích hoạt thừa
+        setTimeout(() => {
+          try {
+            chrome.tabs.remove(tabId).catch?.(() => {});
+          } catch (_) {}
+        }, 500);
+        return "closed_tab";
+      }
+    }
+    if (minimize && windowId != null && chrome.windows && typeof chrome.windows.update === "function") {
+      // Profile vừa mới bật lên (chỉ có 1 tab trạng thái) -> giữ sống để alarm DBSC 15p chạy ngầm,
+      // đồng thời thu nhỏ gọn xuống taskbar để không che màn hình.
+      setTimeout(() => {
+        try {
+          chrome.windows.update(windowId, { state: "minimized" }).catch?.(() => {});
+        } catch (_) {}
+      }, 700);
+      return "minimized";
+    }
+  } catch (_) {
+    // Bỏ qua nếu cửa sổ/tab đã bị người dùng đóng trước đó
+  }
+  return "kept_open";
+}
+
 async function ensureAlarm() {
   const cfg = await getConfig().catch(() => ({ keepaliveMinutes: 15 }));
   const period = Math.max(5, Number(cfg.keepaliveMinutes || 15));
@@ -393,8 +446,28 @@ chrome.cookies.onChanged.addListener((changeInfo) => {
   }, 4000);
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
+  if (msg.type === "AUTO_SYNC_TRIGGER") {
+    (async () => {
+      try {
+        await ensureAlarm();
+        const state = await performSync({ triggerRefresh: true, reason: "autosync" });
+        const action = await finishAutoSyncTab(sender, {
+          ok: Boolean(state?.ok),
+          minimize: msg.minimize !== false,
+        });
+        sendResponse({ ok: Boolean(state?.ok), state, action });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: String(err?.message || err),
+          action: "kept_open",
+        });
+      }
+    })();
+    return true;
+  }
   if (msg.type === "GET_STATUS") {
     (async () => {
       const cfg = await getConfig();
@@ -411,6 +484,40 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         cookieCount: ck.count,
         probes,
       });
+    })();
+    return true;
+  }
+  if (msg.type === "GET_COOKIE_HEADER") {
+    (async () => {
+      try {
+        if (msg.refresh) {
+          await triggerBrowserDbscRefresh();
+          await new Promise((r) => setTimeout(r, 800));
+        }
+        const ck = await collectGeminiCookies();
+        if (!ck.psid || !ck.psidts) {
+          sendResponse({
+            ok: false,
+            error: "Profile Chrome này chưa đăng nhập gemini.google.com (thiếu __Secure-1PSID / __Secure-1PSIDTS).",
+          });
+          return;
+        }
+        if (!ck.hasSid) {
+          sendResponse({
+            ok: false,
+            error: `Chỉ đọc được ${ck.count} cookies (thiếu SID/HSID/SSID). Hãy bấm Tải lại (↻) tiện ích trong chrome://extensions rồi thử lại.`,
+          });
+          return;
+        }
+        sendResponse({
+          ok: true,
+          header: ck.header,
+          count: ck.count,
+          fingerprint: ck.fingerprint,
+        });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err?.message || err) });
+      }
     })();
     return true;
   }

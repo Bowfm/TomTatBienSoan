@@ -31,8 +31,60 @@ from ..llm import (
 from ..llm.openai_compat import format_remaining_vi, format_unlock_at_vi
 from ..docx_io import DocxError
 from ..llm.base import _safe_key_id
-from ..pipeline import process_file
-from ..state import DONE_STATUSES, STATUS_ERROR, STATUS_PENDING, FileWorkspace, discover_docx_files
+from ..pipeline import needs_abstract_rerun, process_file
+from ..state import (
+    DONE_STATUSES,
+    STATUS_APPROVED,
+    STATUS_DRAFT,
+    STATUS_ERROR,
+    STATUS_EXPORTED,
+    STATUS_PENDING,
+    FileWorkspace,
+    discover_docx_files,
+)
+
+
+def is_state_eligible_for_judge_backfill(st: dict | None) -> bool:
+    """Trả True nếu file ở trạng thái `Đã có nháp` (đạt kiểm tra cơ học, không stale abstract)
+    và chưa có điểm G-Eval hoặc đang bị đánh dấu cần chấm lại (`stale` `judge`, BUG-128)."""
+    if not isinstance(st, dict):
+        return False
+    if str(st.get("status") or "") != STATUS_DRAFT:
+        return False
+    susp_dec = str(st.get("suspicious_decision") or "").strip().lower()
+    if susp_dec == "invalid":
+        return False
+    if bool(st.get("is_suspicious")) and susp_dec != "valid":
+        return False
+    if needs_abstract_rerun(st):
+        return False
+    ext_txt = str(((st.get("extract") or {}).get("text")) or "").strip()
+    abs_txt = str(((st.get("abstract") or {}).get("text")) or "").strip()
+    if not (ext_txt and abs_txt):
+        return False
+    chk = st.get("checks")
+    if isinstance(chk, dict):
+        if chk.get("ok") is False or int(chk.get("n_errors") or 0) > 0:
+            return False
+    judge = st.get("judge")
+    has_judge = isinstance(judge, dict) and judge.get("average") is not None
+    stale = st.get("stale_steps") or []
+    return (not has_judge) or ("judge" in stale)
+
+
+def _format_judge_wait_reason_vi(wait_info: dict) -> str:
+    kind = str(wait_info.get("kind") or "")
+    lbl = str(wait_info.get("label") or "Proxy")
+    when_vi = str(wait_info.get("unlock_at_vi") or "")
+    when_part = f" lúc {when_vi}" if when_vi else ""
+    kind_map = {
+        "missing_reasoning": "mất Thinking — tự thử lại mỗi 10 phút",
+        "downgrade": "hạ cấp model",
+        "refusal": "tạm nghỉ do từ chối 0-Thinking",
+        "manual_locked": "đang khóa tạm hẹn giờ",
+    }
+    kind_txt = kind_map.get(kind, "tạm nghỉ")
+    return f"Chấm bù G-Eval tạm nghỉ ({kind_txt}) — chờ {lbl} tự thăm dò{when_part}."
 
 
 def _is_unrecoverable_batch_error(err_msg: str) -> bool:
@@ -245,8 +297,18 @@ class BatchManager:
         self._proxy_lock_pause_until_vi: str = ""
         self._proxy_lock_stopped_reason: str = ""
         self._batch_use_mock: bool = False
+        self._batch_mode: str = "pipeline"
         self._proxy_lock_change_seq: int = 0
         self.executor: ThreadPoolExecutor | None = None
+
+    def _is_stem_eligible_for_judge_backfill(self, stem: str, files_map: dict[str, Path]) -> bool:
+        docx_path = files_map.get(stem) or (self.cfg.input_dir / f"{stem}.docx")
+        try:
+            ws = FileWorkspace(self.cfg.work_dir, docx_path)
+            st = ws.load_state()
+        except Exception:
+            return False
+        return is_state_eligible_for_judge_backfill(st)
 
     def _is_retry_until_draft_enabled(self, client: object | None = None) -> bool:
         if bool(self.cfg.get("batch_retry_until_draft", False)):
@@ -437,6 +499,22 @@ class BatchManager:
         st = ws.load_state() if has_state else {}
         info = resolve_suspicious_status(st, units_data, work_dir=self.cfg.work_dir)
         return info["blocked_auto"], info["suspicious_reasons"]
+
+    def _is_stem_stale_abstract(
+        self, stem: str, files_map: dict[str, Path] | None = None
+    ) -> bool:
+        """Kiểm tra nhanh file chưa duyệt có đang mang cờ stale cần chạy lại từ Biên soạn hay không."""
+        docx_path = (files_map or {}).get(stem) or (self.cfg.input_dir / f"{stem}.docx")
+        ws = FileWorkspace(self.cfg.work_dir, docx_path)
+        if not ws.state_path.exists():
+            return False
+        try:
+            st = ws.load_state()
+        except Exception:
+            return False
+        if st.get("status") in (STATUS_APPROVED, STATUS_EXPORTED):
+            return False
+        return needs_abstract_rerun(st)
 
     def _sync_rerun_concurrency_on_idle_unlocked(self) -> None:
         if not self.rerun_stems and not self._queued_reruns:
@@ -655,17 +733,49 @@ class BatchManager:
                 newly_queued.append(s)
         return newly_queued
 
-    def start(self, stems: list[str], concurrency: int | None = None, use_mock: bool = False) -> dict:
+    def start(
+        self,
+        stems: list[str],
+        concurrency: int | None = None,
+        use_mock: bool = False,
+        priority_stems: list[str] | None = None,
+        mode: str = "pipeline",
+    ) -> dict:
+        norm_mode = "judge" if str(mode or "").strip().lower() == "judge" else "pipeline"
+        is_judge_mode = norm_mode == "judge"
+        unique_stems: list[str] = []
+        seen_req: set[str] = set()
+        for raw_s in stems or ():
+            s_val = str(raw_s or "").strip()
+            if s_val and s_val not in seen_req:
+                seen_req.add(s_val)
+                unique_stems.append(s_val)
+        priority_set = {
+            str(x or "").strip() for x in (priority_stems or ()) if str(x or "").strip()
+        }
         with self._slot_cv:
             if self.is_active:
                 if self.stop_requested:
                     return {"ok": False, "message": "Tiến trình batch đang dừng, vui lòng đợi hoàn tất."}
-                if not stems:
+                if self._batch_mode != norm_mode:
+                    if is_judge_mode:
+                        return {
+                            "ok": False,
+                            "message": "Đang chạy đợt AI chính — vui lòng đợi xong hoặc bấm ⏹ Dừng trước khi chấm bù G-Eval hàng loạt.",
+                        }
+                    return {
+                        "ok": False,
+                        "message": "Đang chạy đợt chấm bù G-Eval hàng loạt — vui lòng đợi xong hoặc bấm ⏹ Dừng trước khi chạy batch AI mới.",
+                    }
+                if not unique_stems:
                     return {"ok": False, "message": "Danh sách file rỗng."}
                 files_map = self._files_resolver(self.cfg)
                 added_now: list[str] = []
+                prio_added: list[str] = []
+                normal_added: list[str] = []
+                prio_to_promote: list[str] = []
                 skipped_susp: list[str] = []
-                for s in stems:
+                for s in unique_stems:
                     blocked, _ = self._is_stem_suspicious_blocked(s, files_map)
                     if blocked:
                         skipped_susp.append(s)
@@ -677,29 +787,66 @@ class BatchManager:
                         ):
                             self.skipped_suspicious_stems.append(s)
                         continue
+                    if is_judge_mode and not self._is_stem_eligible_for_judge_backfill(s, files_map):
+                        continue
                     if s in self.skipped_suspicious_stems:
                         self.skipped_suspicious_stems = [x for x in self.skipped_suspicious_stems if x != s]
                     if (
-                        s not in self.running_stems
-                        and s not in self._batch_pending
-                        and s not in self.completed_stems
+                        s in self.running_stems
+                        or s in self.rerun_stems
+                        or self._is_stem_queued_unlocked(s)
                     ):
-                        self._batch_cancelled_by_user.discard(s)
-                        if s in self.cancelled_stems:
-                            self.cancelled_stems = [x for x in self.cancelled_stems if x != s]
-                        if s in self._pending_retry_stems:
-                            self._pending_retry_stems = [x for x in self._pending_retry_stems if x != s]
-                        if s in self.retrying_stems:
-                            self.retrying_stems = [x for x in self.retrying_stems if x != s]
-                        if s in self.errors:
-                            self.errors.pop(s, None)
-                            self.err_count = len(self.errors)
-                        self._batch_pending.append(s)
-                        if s not in self.stems:
-                            self.stems.append(s)
-                        self.total = len(self.stems)
-                        added_now.append(s)
-                if not added_now and skipped_susp:
+                        continue
+                    is_stale_abs = self._is_stem_stale_abstract(s, files_map)
+                    is_prio = (s in priority_set) or is_stale_abs
+                    if s in self._batch_pending:
+                        if is_prio:
+                            prio_to_promote.append(s)
+                        continue
+                    if s in self.completed_stems:
+                        # Cho phép nạp lại file vừa hoàn tất trong cùng batch nếu người dùng vừa sửa phong cách/trích chọn
+                        if not is_stale_abs:
+                            continue
+                        self.completed_stems = [x for x in self.completed_stems if x != s]
+                        self.done_count = len(self.completed_stems)
+                        self._retry_counts.pop(s, None)
+                        self._outage_retry_counts.pop(s, None)
+                    self._batch_cancelled_by_user.discard(s)
+                    if s in self.cancelled_stems:
+                        self.cancelled_stems = [x for x in self.cancelled_stems if x != s]
+                    if s in self._pending_retry_stems:
+                        self._pending_retry_stems = [x for x in self._pending_retry_stems if x != s]
+                    if s in self.retrying_stems:
+                        self.retrying_stems = [x for x in self.retrying_stems if x != s]
+                    if s in self.errors:
+                        self.errors.pop(s, None)
+                        self.err_count = len(self.errors)
+                    if is_prio:
+                        self._retry_counts.pop(s, None)
+                        self._outage_retry_counts.pop(s, None)
+                        prio_added.append(s)
+                    else:
+                        normal_added.append(s)
+                    if s not in self.stems:
+                        self.stems.append(s)
+                    added_now.append(s)
+
+                before_pending = list(self._batch_pending)
+                front_items = prio_added + prio_to_promote
+                if front_items:
+                    promote_set = set(prio_to_promote)
+                    if promote_set:
+                        self._batch_pending = deque(
+                            x for x in self._batch_pending if x not in promote_set
+                        )
+                    for ps in reversed(front_items):
+                        self._batch_pending.appendleft(ps)
+                for ns in normal_added:
+                    self._batch_pending.append(ns)
+                self.total = len(self.stems)
+                order_promoted = bool(not added_now and prio_to_promote and list(self._batch_pending) != before_pending)
+
+                if not added_now and not order_promoted and skipped_susp:
                     return {
                         "ok": False,
                         "all_suspicious_blocked": True,
@@ -712,28 +859,70 @@ class BatchManager:
                     }
                 self._slot_cv.notify_all()
                 if added_now:
+                    if prio_added and len(prio_added) == len(added_now):
+                        msg_merge = (
+                            f"Đã ưu tiên thêm {len(prio_added)} file cần biên soạn lại "
+                            "lên đầu hàng đợi batch đang chạy."
+                        )
+                    elif prio_added:
+                        msg_merge = (
+                            f"Đã thêm {len(added_now)} file vào hàng đợi batch đang chạy "
+                            f"(ưu tiên {len(prio_added)} file cần biên soạn lại lên đầu)."
+                        )
+                    else:
+                        msg_merge = f"Đã thêm {len(added_now)} file vào hàng đợi batch đang chạy."
                     return {
                         "ok": True,
                         "merged_into_active_batch": True,
                         "enqueued": added_now,
+                        "priority_enqueued": prio_added,
                         "skipped_suspicious": skipped_susp,
-                        "message": f"Đã thêm {len(added_now)} file vào hàng đợi batch đang chạy.",
+                        "message": msg_merge,
                     }
-                return {"ok": False, "message": "Tiến trình batch đang chạy dở."}
-            if not stems:
+                if order_promoted:
+                    return {
+                        "ok": True,
+                        "merged_into_active_batch": True,
+                        "enqueued": [],
+                        "priority_promoted": prio_to_promote,
+                        "skipped_suspicious": skipped_susp,
+                        "message": f"Đã đẩy {len(prio_to_promote)} file cần biên soạn lại lên đầu hàng đợi batch.",
+                    }
+                return {
+                    "ok": False,
+                    "already_in_batch": True,
+                    "message": "Các file cần xử lý đều đang chạy hoặc đã có trong hàng đợi batch hiện tại.",
+                }
+            if not unique_stems and not is_judge_mode:
                 return {"ok": False, "message": "Danh sách file rỗng."}
             self.cfg.reload()
             files_map = self._files_resolver(self.cfg)
+            if is_judge_mode and not unique_stems:
+                unique_stems = sorted(files_map.keys(), reverse=True)
             runnable_stems: list[str] = []
+            prio_runnable: list[str] = []
+            normal_runnable: list[str] = []
             skipped_susp: list[str] = []
-            for s in stems:
+            for s in unique_stems:
                 blocked, _ = self._is_stem_suspicious_blocked(s, files_map)
                 if blocked:
                     skipped_susp.append(s)
+                elif is_judge_mode:
+                    if self._is_stem_eligible_for_judge_backfill(s, files_map):
+                        normal_runnable.append(s)
                 else:
-                    runnable_stems.append(s)
+                    if (s in priority_set) or self._is_stem_stale_abstract(s, files_map):
+                        prio_runnable.append(s)
+                    else:
+                        normal_runnable.append(s)
+            runnable_stems = prio_runnable + normal_runnable
 
             if not runnable_stems:
+                if is_judge_mode:
+                    return {
+                        "ok": False,
+                        "message": "Không có bài 'Đã có nháp' nào (đạt kiểm tra cơ học) cần chấm bù G-Eval.",
+                    }
                 return {
                     "ok": False,
                     "all_suspicious_blocked": True,
@@ -748,6 +937,8 @@ class BatchManager:
             provider_now = _cfg_mod.get_llm_provider(self.cfg)
             proxy_wait_at_start: dict | None = None
             proxy_lock_sum: dict | None = None
+            judge_wait_at_start: dict | None = None
+            judge_eligible_ep_n: int | None = None
             if provider_now == "openai_compat" and not use_mock:
                 proxy_lock_sum = get_proxy_lock_summary(self.cfg)
                 if proxy_lock_sum.get("all_locked"):
@@ -762,12 +953,37 @@ class BatchManager:
                             ),
                         }
                     proxy_wait_at_start = proxy_lock_sum.get("earliest_unlock")
+                elif is_judge_mode:
+                    from .client_service import get_live_client_if_any as _get_live_cli
+
+                    live_cli_pre = _get_live_cli(self.cfg)
+                    if live_cli_pre is not None and hasattr(live_cli_pre, "get_eligible_endpoint_count"):
+                        try:
+                            judge_eligible_ep_n = int(live_cli_pre.get_eligible_endpoint_count("judge"))
+                        except Exception:
+                            judge_eligible_ep_n = None
+                    if live_cli_pre is not None and hasattr(live_cli_pre, "get_step_wait_info"):
+                        jw = live_cli_pre.get_step_wait_info("judge")
+                        if jw is not None:
+                            if not jw.get("recoverable"):
+                                return {
+                                    "ok": False,
+                                    "all_proxy_locked": jw.get("kind") == "manual_locked",
+                                    "message": f"Không thể chấm bù G-Eval: {jw.get('reason') or 'tài khoản chuyên chấm không khả dụng.'}",
+                                }
+                            judge_wait_at_start = jw
 
             self.is_active = True
             self.stop_requested = False
             self._batch_use_mock = bool(use_mock)
+            self._batch_mode = norm_mode
             self._proxy_lock_stopped_reason = ""
-            if proxy_wait_at_start is not None:
+            if judge_wait_at_start is not None:
+                self._proxy_lock_pause_until = float(judge_wait_at_start.get("unlock_at_epoch") or 0.0)
+                self._proxy_lock_pause_label = str(judge_wait_at_start.get("label") or "Proxy")
+                self._proxy_lock_pause_until_vi = str(judge_wait_at_start.get("unlock_at_vi") or "")
+                self._proxy_lock_pause_reason = _format_judge_wait_reason_vi(judge_wait_at_start)
+            elif proxy_wait_at_start is not None:
                 self._proxy_lock_pause_until = float(proxy_wait_at_start.get("unlock_at_epoch") or 0.0)
                 self._proxy_lock_pause_label = str(proxy_wait_at_start.get("short_label") or "")
                 self._proxy_lock_pause_until_vi = str(proxy_wait_at_start.get("unlock_at_vi") or "")
@@ -833,6 +1049,9 @@ class BatchManager:
                 else:
                     requested_conc = max(1, min(int(concurrency), full_cap))
                 active_ep_n = int(scaling.get("active_endpoint_count", scaling.get("endpoint_count", 1)))
+                if is_judge_mode and judge_eligible_ep_n is not None and judge_eligible_ep_n > 0:
+                    requested_conc = max(1, min(requested_conc, judge_eligible_ep_n))
+                    active_ep_n = min(active_ep_n, judge_eligible_ep_n)
                 eff_concurrency = max(0, min(requested_conc, active_ep_n, len(runnable_stems)))
             else:
                 requested_conc = clamp_workers(concurrency, self.cfg)
@@ -852,14 +1071,41 @@ class BatchManager:
             if skipped_susp
             else ""
         )
+        stale_note = ""
+        if prio_runnable:
+            if len(prio_runnable) == len(runnable_stems):
+                stale_note = " — chạy lại từ Biên soạn"
+            else:
+                stale_note = f" — ưu tiên {len(prio_runnable)} file biên soạn lại trước"
+        if is_judge_mode:
+            if judge_wait_at_start is not None:
+                rem_vi = format_remaining_vi(float(judge_wait_at_start.get("remaining_s") or 0.0))
+                return {
+                    "ok": True,
+                    "mode": "judge",
+                    "concurrency": eff_concurrency,
+                    "waiting_proxy_unlock": True,
+                    "message": (
+                        f"🎯 Đã đưa {len(runnable_stems)} bài vào hàng đợi chấm bù G-Eval — "
+                        f"đang tạm nghỉ chờ {judge_wait_at_start.get('label')} tự thăm dò lúc "
+                        f"{judge_wait_at_start.get('unlock_at_vi')} (còn {rem_vi})."
+                    ),
+                }
+            return {
+                "ok": True,
+                "mode": "judge",
+                "concurrency": eff_concurrency,
+                "message": f"🎯 Đã bắt đầu chấm bù G-Eval hàng loạt cho {len(runnable_stems)} bài Đã có nháp.",
+            }
         if proxy_wait_at_start is not None:
             rem_vi = format_remaining_vi(float(proxy_wait_at_start.get("remaining_s") or 0.0))
             return {
                 "ok": True,
                 "waiting_proxy_unlock": True,
+                "priority_stems": prio_runnable,
                 "skipped_suspicious": skipped_susp,
                 "message": (
-                    f"Tất cả tài khoản Proxy đang khóa tạm — đã đưa {len(runnable_stems)} file vào chế độ tạm nghỉ, "
+                    f"Tất cả tài khoản Proxy đang khóa tạm — đã đưa {len(runnable_stems)} file vào chế độ tạm nghỉ{stale_note}, "
                     f"sẽ tự động chạy khi {proxy_wait_at_start.get('short_label')} mở lúc "
                     f"{proxy_wait_at_start.get('unlock_at_vi')} (còn {rem_vi}){skip_note}."
                 ),
@@ -870,18 +1116,20 @@ class BatchManager:
             lock_note = f", {locked_ep_n} TK đang khóa tạm" if locked_ep_n > 0 else ""
             return {
                 "ok": True,
+                "priority_stems": prio_runnable,
                 "skipped_suspicious": skipped_susp,
                 "message": (
                     f"Đã khởi động xử lý {len(runnable_stems)} file trên {max(1, eff_concurrency)} luồng "
-                    f"({active_ep_n} TK Proxy mở{lock_note}){skip_note}."
+                    f"({active_ep_n} TK Proxy mở{lock_note}){stale_note}{skip_note}."
                 ),
             }
         return {
             "ok": True,
+            "priority_stems": prio_runnable,
             "skipped_suspicious": skipped_susp,
             "message": (
                 f"Đã khởi động xử lý {len(runnable_stems)} file trên {eff_concurrency} luồng "
-                f"(pool {scaling['key_count']} keys){skip_note}."
+                f"(pool {scaling['key_count']} keys){stale_note}{skip_note}."
             ),
         }
 
@@ -909,6 +1157,41 @@ class BatchManager:
                 self.stems = [s for s in self.stems if s != stem]
                 self.total = len(self.stems)
             return
+
+        if isinstance(res, dict) and self._batch_mode == "judge":
+            requeue_wait = res.get("_judge_requeue_wait")
+            if isinstance(requeue_wait, dict):
+                if (
+                    stem not in self._batch_cancelled_by_user
+                    and stem not in self._batch_pending
+                    and stem not in self.completed_stems
+                ):
+                    self._batch_pending.appendleft(stem)
+                ue = float(requeue_wait.get("unlock_at_epoch") or 0.0)
+                if ue > time.time():
+                    self._proxy_lock_pause_until = ue
+                    self._proxy_lock_pause_label = str(requeue_wait.get("label") or "Proxy")
+                    self._proxy_lock_pause_until_vi = str(requeue_wait.get("unlock_at_vi") or "")
+                    self._proxy_lock_pause_reason = _format_judge_wait_reason_vi(requeue_wait)
+                return
+            hard_stop = res.get("_judge_hard_stop")
+            if isinstance(hard_stop, dict):
+                self._proxy_lock_pause_until = 0.0
+                self._proxy_lock_pause_label = ""
+                self._proxy_lock_pause_until_vi = ""
+                self._proxy_lock_pause_reason = ""
+                self._proxy_lock_stopped_reason = (
+                    f"Đã dừng chấm bù G-Eval: {hard_stop.get('reason') or 'tài khoản chuyên chấm không khả dụng.'}"
+                )
+                self._batch_pending.clear()
+                self._pending_retry_stems.clear()
+                self.retrying_stems.clear()
+                return
+            single_skip = res.get("_judge_single_skip")
+            if single_skip:
+                self.errors[stem] = str(single_skip)
+                self.err_count = len(self.errors)
+                return
 
         err_msg = ""
         st: dict = {}
@@ -1091,6 +1374,11 @@ class BatchManager:
             ((st.get("layout") or {}).get("filename_mismatch"))
             or any("không khớp quy ước" in str(f).lower() for f in (st.get("flags") or []))
         )
+        was_auto_from_abstract = bool(isinstance(res, dict) and res.get("auto_from_abstract"))
+        has_extract_mech_error = any(
+            isinstance(iss, dict) and iss.get("level") == "error" and iss.get("target") == "extract"
+            for iss in (((st.get("checks") or {}).get("issues")) or ())
+        )
         retries_so_far = self._retry_counts.get(stem, 0)
         should_retry_incomplete_state = (
             (
@@ -1098,6 +1386,7 @@ class BatchManager:
                 and st_status == STATUS_PENDING
                 and has_abstract
                 and n_mech_errors > 0
+                and not (was_auto_from_abstract and has_extract_mech_error)
                 and retries_so_far < min(1, max_auto_retries)
             )
             or (
@@ -1156,9 +1445,17 @@ class BatchManager:
     def _run_all(self, stems: list[str], use_mock: bool):
         files_map = self._files_resolver(self.cfg)
         client = self._client_factory(self.cfg, force_mock=use_mock)
+        with self._slot_cv:
+            is_judge_mode = self._batch_mode == "judge"
         if hasattr(client, "reset_endpoint_health"):
-            client.reset_endpoint_health()
-        retry_until_draft = self._is_retry_until_draft_enabled(client)
+            if is_judge_mode:
+                try:
+                    client.reset_endpoint_health(only_kinds={"connection", "session_expired", "auth"})
+                except TypeError:
+                    client.reset_endpoint_health()
+            else:
+                client.reset_endpoint_health()
+        retry_until_draft = False if is_judge_mode else self._is_retry_until_draft_enabled(client)
         with self._slot_cv:
             self._retry_until_draft = retry_until_draft
         raw_retries = self.cfg.get("batch_auto_retries", 3)
@@ -1183,16 +1480,76 @@ class BatchManager:
                         if stem not in self.cancelled_stems:
                             self.cancelled_stems.append(stem)
                     return
-                docx_path = files_map.get(stem) or (self.cfg.input_dir / f"{stem}.docx")
+                docx_path = files_map.get(stem)
+                if docx_path is None:
+                    cand_path = self.cfg.input_dir / f"{stem}.docx"
+                    if cand_path.exists():
+                        docx_path = cand_path
+                    else:
+                        docx_path = self._files_resolver(self.cfg).get(stem) or cand_path
+                prev_judge_snap: tuple[str, list, str | None] | None = None
+                if is_judge_mode:
+                    try:
+                        ws_snap = FileWorkspace(self.cfg.work_dir, docx_path)
+                        st_snap = ws_snap.load_state()
+                        prev_judge_snap = (
+                            str(st_snap.get("status") or STATUS_DRAFT),
+                            list(st_snap.get("flags") or []),
+                            st_snap.get("error_message"),
+                        )
+                    except Exception:
+                        prev_judge_snap = None
                 with bind_cancel_event(cancel_ev):
                     res = process_file(
                         docx_path,
                         self.cfg,
                         client,
                         force=True,
+                        only_step="judge" if is_judge_mode else None,
                         ignore_mismatch=False,
                         skip_suspicious=True,
                     )
+                if (
+                    is_judge_mode
+                    and isinstance(res, dict)
+                    and res.get("error")
+                    and not res.get("cancelled")
+                    and not (cancel_ev.is_set() or self.stop_requested)
+                ):
+                    j_err_txt = str(res.get("error") or "")
+                    step_wait = (
+                        client.get_step_wait_info("judge")
+                        if hasattr(client, "get_step_wait_info")
+                        else None
+                    )
+                    # BUG-128: Trong chấm bù G-Eval hàng loạt, TUYỆT ĐỐI không biến file Đã có nháp thành STATUS_ERROR
+                    if prev_judge_snap is not None:
+                        try:
+                            ws_fix = FileWorkspace(self.cfg.work_dir, docx_path)
+                            st_fix = ws_fix.load_state()
+                            st_fix["status"] = prev_judge_snap[0]
+                            st_fix["error_message"] = prev_judge_snap[2]
+                            st_fix["current_step"] = None
+                            restored_flags = list(prev_judge_snap[1])
+                            if step_wait is None:
+                                skip_flag = f"Bỏ qua bước tự chấm G-Eval ({j_err_txt})."
+                                restored_flags = [
+                                    f for f in restored_flags
+                                    if not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
+                                ]
+                                restored_flags.append(skip_flag)
+                            st_fix["flags"] = restored_flags
+                            ws_fix.save_state(st_fix)
+                            res["state"] = st_fix
+                        except Exception:
+                            pass
+                    if isinstance(step_wait, dict):
+                        if step_wait.get("recoverable"):
+                            res["_judge_requeue_wait"] = step_wait
+                        else:
+                            res["_judge_hard_stop"] = step_wait
+                    else:
+                        res["_judge_single_skip"] = j_err_txt
             except Exception as e:
                 exc_caught = e
             finally:
@@ -1206,6 +1563,17 @@ class BatchManager:
                             max_auto_retries,
                             retry_until_draft=retry_until_draft,
                         )
+                    elif isinstance(res, dict) and res.get("judge_cancelled"):
+                        # BUG-128: Bài đã xong `abstract` (`Đã có nháp`), chỉ dừng khi đang chấm G-Eval
+                        # -> tính vào Hoàn thành (đã gắn cờ bỏ qua G-Eval), không tính vào bị hủy.
+                        if stem in self.retrying_stems:
+                            self.retrying_stems = [s for s in self.retrying_stems if s != stem]
+                        if stem in self.errors:
+                            self.errors.pop(stem, None)
+                            self.err_count = len(self.errors)
+                        if stem not in self.completed_stems:
+                            self.completed_stems.append(stem)
+                            self.done_count += 1
                     elif isinstance(res, dict) and res.get("cancelled"):
                         if stem not in self.cancelled_stems:
                             self.cancelled_stems.append(stem)
@@ -1248,7 +1616,7 @@ class BatchManager:
                                 s for s in self._pending_retry_stems
                                 if s not in self._batch_cancelled_by_user
                             ]
-                    if not self._batch_pending and not in_flight:
+                    if not self._batch_pending and not in_flight and not is_judge_mode:
                         files_map = self._files_resolver(self.cfg)
                         self._sweep_newly_validated_suspicious_unlocked(files_map)
                     if not self._batch_pending and not in_flight and self._pending_retry_stems:
@@ -1340,6 +1708,34 @@ class BatchManager:
                                 break
                             self._slot_cv.wait(timeout=0.1)
                             continue
+                        if is_judge_mode and hasattr(client, "get_step_wait_info"):
+                            step_wait = client.get_step_wait_info("judge", now=now_dispatch)
+                            if step_wait is not None:
+                                if step_wait.get("recoverable"):
+                                    ue = float(step_wait.get("unlock_at_epoch") or 0.0)
+                                    lbl = str(step_wait.get("label") or "Proxy")
+                                    when_vi = str(step_wait.get("unlock_at_vi") or format_unlock_at_vi(ue, now=now_dispatch))
+                                    self._proxy_lock_pause_until = ue
+                                    self._proxy_lock_pause_label = lbl
+                                    self._proxy_lock_pause_until_vi = when_vi
+                                    self._proxy_lock_pause_reason = _format_judge_wait_reason_vi(step_wait)
+                                    rem_w = max(0.05, ue - now_dispatch)
+                                    self._slot_cv.wait(timeout=min(0.5, rem_w))
+                                    continue
+                                self._proxy_lock_pause_until = 0.0
+                                self._proxy_lock_pause_label = ""
+                                self._proxy_lock_pause_until_vi = ""
+                                self._proxy_lock_pause_reason = ""
+                                self._proxy_lock_stopped_reason = (
+                                    f"Đã dừng chấm bù G-Eval: {step_wait.get('reason') or 'tài khoản chuyên chấm không khả dụng.'}"
+                                )
+                                self._batch_pending.clear()
+                                self._pending_retry_stems.clear()
+                                self.retrying_stems.clear()
+                                if not in_flight:
+                                    break
+                                self._slot_cv.wait(timeout=0.1)
+                                continue
                         if self._proxy_lock_pause_until > 0.0:
                             self._proxy_lock_pause_until = 0.0
                             self._proxy_lock_pause_label = ""
@@ -1365,6 +1761,10 @@ class BatchManager:
                         # Sau khi hết tạm nghỉ bão 503, chỉ thả đúng 1 file thăm dò trước khi mở lại đa luồng
                         self._need_outage_probe = True
                     allowed = self._allowed_workers_unlocked()
+                    if is_judge_mode and hasattr(client, "get_eligible_endpoint_count"):
+                        j_ep_n = int(client.get_eligible_endpoint_count("judge") or 0)
+                        if j_ep_n >= 1:
+                            allowed = min(allowed, j_ep_n)
                     exec_cap = self.executor._max_workers if self.executor else allowed
                     while (
                         not self.stop_requested
@@ -1427,6 +1827,7 @@ class BatchManager:
         with self._slot_cv:
             self.is_active = False
             self._batch_use_mock = False
+            self._batch_mode = "pipeline"
             self._batch_requested_concurrency = None
             self._sync_rerun_concurrency_on_idle_unlocked()
             self._batch_pending.clear()
@@ -2029,6 +2430,7 @@ class BatchManager:
             skipped_suspicious_list = list(self.skipped_suspicious_stems)
             errors_dict = dict(self.errors)
             is_active = self.is_active
+            batch_mode = self._batch_mode if is_active else "pipeline"
             total = self.total
             done_count = self.done_count
             err_count = self.err_count
@@ -2063,7 +2465,8 @@ class BatchManager:
                 }
                 for idx, j in enumerate(self._queued_reruns, start=1)
             ]
-            batch_pending_count = len(self._batch_pending)
+            batch_pending_stems = list(self._batch_pending)
+            batch_pending_count = len(batch_pending_stems)
             batch_outage_rem = (
                 max(0, int(round(self._outage_pause_until - now_st)))
                 if (is_active and self._outage_pause_until > now_st)
@@ -2148,12 +2551,17 @@ class BatchManager:
         provider = _cfg_mod.get_llm_provider(self.cfg)
         prov_info = get_provider_summary(self.cfg)
         proxy_endpoints: list[dict] = []
+        proxy_model_outages: list[dict] = []
         running_endpoints: dict[str, str] = {}
         if provider == "openai_compat":
-            from .provider_service import build_proxy_endpoints_snapshot
+            from .provider_service import (
+                build_proxy_endpoints_snapshot,
+                build_proxy_model_outages_snapshot,
+            )
 
             live_cli = get_live_client_if_any(self.cfg)
             proxy_endpoints = build_proxy_endpoints_snapshot(self.cfg, live_client=live_cli)
+            proxy_model_outages = build_proxy_model_outages_snapshot(self.cfg, live_client=live_cli)
             for ep_st in proxy_endpoints:
                 a_stem = str(ep_st.get("active_stem") or "")
                 if a_stem:
@@ -2164,6 +2572,7 @@ class BatchManager:
                         running_endpoints[rs] = "chờ TK rảnh"
         return {
             "active": is_active,
+            "mode": batch_mode,
             "total": total,
             "done_count": done_count,
             "err_count": err_count,
@@ -2183,6 +2592,7 @@ class BatchManager:
             "all_running_steps": all_running_steps,
             "running_endpoints": running_endpoints,
             "proxy_endpoints": proxy_endpoints,
+            "proxy_model_outages": proxy_model_outages,
             "allowed_workers": allowed_workers,
             "active_worker_count": len(all_running),
             "queued_reruns": queued_reruns,
@@ -2191,6 +2601,7 @@ class BatchManager:
             "queued_rerun_positions": queued_positions,
             "queued_rerun_outage_stems": queued_outage_stems,
             "queued_rerun_outage_s": queued_outage_s,
+            "batch_pending_stems": batch_pending_stems,
             "batch_pending_count": batch_pending_count,
             "outage_pause_remaining_s": outage_pause_remaining_s,
             "outage_pause_reason": outage_pause_reason,

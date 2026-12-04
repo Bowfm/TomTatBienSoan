@@ -44,6 +44,7 @@ def api_files():
     running_steps: dict[str, str] = {}
     running_endpoints: dict[str, str] = {}
     proxy_endpoints: list[dict] = []
+    proxy_model_outages: list[dict] = []
     stopping_stems: list[str] = []
     queued_rerun_stems: list[str] = []
     queued_rerun_steps: dict[str, str] = {}
@@ -51,6 +52,9 @@ def api_files():
     queued_rerun_outage_stems: list[str] = []
     queued_rerun_outage_s: dict[str, int] = {}
     queued_reruns: list[dict] = []
+    batch_pending_stems: list[str] = []
+    batch_active: bool = False
+    batch_mode: str = "pipeline"
     outage_pause_remaining_s: int = 0
     outage_pause_reason: str = ""
     proxy_lock_pause_remaining_s: int = 0
@@ -66,6 +70,7 @@ def api_files():
         running_steps = bst.get("all_running_steps", bst.get("running_steps", {}))
         running_endpoints = bst.get("running_endpoints", {})
         proxy_endpoints = bst.get("proxy_endpoints", [])
+        proxy_model_outages = bst.get("proxy_model_outages", [])
         stopping_stems = bst.get("stopping_stems", [])
         queued_rerun_stems = bst.get("queued_rerun_stems", [])
         queued_rerun_steps = bst.get("queued_rerun_steps", {})
@@ -73,6 +78,9 @@ def api_files():
         queued_rerun_outage_stems = bst.get("queued_rerun_outage_stems", [])
         queued_rerun_outage_s = bst.get("queued_rerun_outage_s", {})
         queued_reruns = bst.get("queued_reruns", [])
+        batch_pending_stems = list(bst.get("batch_pending_stems") or [])
+        batch_active = bool(bst.get("active", False))
+        batch_mode = str(bst.get("mode") or "pipeline")
         outage_pause_remaining_s = int(bst.get("outage_pause_remaining_s", 0) or 0)
         outage_pause_reason = str(bst.get("outage_pause_reason") or "")
         proxy_lock_pause_remaining_s = int(bst.get("proxy_lock_pause_remaining_s", 0) or 0)
@@ -119,6 +127,7 @@ def api_files():
         "running_steps": running_steps,
         "running_endpoints": running_endpoints,
         "proxy_endpoints": proxy_endpoints,
+        "proxy_model_outages": proxy_model_outages,
         "stopping_stems": stopping_stems,
         "queued_rerun_stems": queued_rerun_stems,
         "queued_rerun_steps": queued_rerun_steps,
@@ -126,6 +135,9 @@ def api_files():
         "queued_rerun_outage_stems": queued_rerun_outage_stems,
         "queued_rerun_outage_s": queued_rerun_outage_s,
         "queued_reruns": queued_reruns,
+        "batch_pending_stems": batch_pending_stems,
+        "batch_active": batch_active,
+        "batch_mode": batch_mode,
         "outage_pause_remaining_s": outage_pause_remaining_s,
         "outage_pause_reason": outage_pause_reason,
         "proxy_lock_pause_remaining_s": proxy_lock_pause_remaining_s,
@@ -379,6 +391,7 @@ def api_get_logs(stem: str):
     running_steps: dict[str, str] = {}
     running_endpoints: dict[str, str] = {}
     proxy_endpoints: list[dict] = []
+    proxy_model_outages: list[dict] = []
     stopping_stems: list[str] = []
     queued_rerun_stems: list[str] = []
     queued_rerun_steps: dict[str, str] = {}
@@ -394,6 +407,7 @@ def api_get_logs(stem: str):
         running_steps = bst.get("all_running_steps", bst.get("running_steps", {}))
         running_endpoints = bst.get("running_endpoints", {})
         proxy_endpoints = bst.get("proxy_endpoints", [])
+        proxy_model_outages = bst.get("proxy_model_outages", [])
         stopping_stems = bst.get("stopping_stems", [])
         queued_rerun_stems = bst.get("queued_rerun_stems", [])
         queued_rerun_steps = bst.get("queued_rerun_steps", {})
@@ -415,6 +429,7 @@ def api_get_logs(stem: str):
     res["running_steps"] = running_steps
     res["running_endpoints"] = running_endpoints
     res["proxy_endpoints"] = proxy_endpoints
+    res["proxy_model_outages"] = proxy_model_outages
     res["stopping_stems"] = stopping_stems
     res["queued_rerun_stems"] = queued_rerun_stems
     res["queued_rerun_steps"] = queued_rerun_steps

@@ -9,6 +9,7 @@ export {
   approveAndExport,
   autoSaveSilent,
   dismissStalePrompt,
+  flushPendingAutoSave,
   initSelectionsFromState,
   onStyleChange,
   onToggleUnit,

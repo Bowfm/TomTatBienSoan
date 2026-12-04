@@ -119,6 +119,7 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 	defer c.sessionMu.Unlock()
 
 	c.cookies.mu.RLock()
+	currentPSID := c.cookies.Secure1PSID
 	currentPSIDTS := c.cookies.Secure1PSIDTS
 	currentUpdatedAt := c.cookies.UpdatedAt
 	currentSource := c.cookies.Source
@@ -180,6 +181,9 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 			fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
 	}
 	c.healthy = true
+	if psid != currentPSID {
+		c.toolFlag40Rejected = false
+	}
 	c.mu.Unlock()
 	c.clearSessionExpiredState()
 

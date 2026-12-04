@@ -12,7 +12,7 @@ from ..checks import (
     run_checks,
     sync_suspicious_state,
 )
-from ..llm import BaseClient, check_not_cancelled
+from ..llm import BaseClient, LLMCancelledError, LLMError, check_not_cancelled
 from ..memory import format_label_memory, format_style_memory
 from ..models import AbstractStep, ExtractStep, FileState, JudgeStep, LabelStep, UnitsData
 from ..prompts import (
@@ -39,8 +39,10 @@ from ..units import (
     abstract_targets,
     annotated_source_text,
     assemble_extract,
+    ensure_excerpt_terminal_punctuation,
     ensure_extract_headings,
     find_extract_numbered_sequence_gaps,
+    find_extract_ocr_glued_noise,
     inspect_docx,
     normalize_excerpts,
     normalize_selections,
@@ -50,6 +52,7 @@ from ..units import (
     units_listing,
 )
 from .stale import (
+    JUDGE_EXTRACT_FLAG_PREFIX,
     LABEL_REVIEW_FLAG,
     _add_flag,
     _clear_stale,
@@ -159,13 +162,14 @@ def step_label(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
     ws.save_state(st)
 
 def _format_sequence_gap_problems(gaps: list[dict], budget: dict) -> list[str]:
-    """Tạo phản hồi cụ thể gửi lại cho AI khi bản trích chọn bỏ sót mục đánh số mở đầu (1., 2.) hoặc nhảy cóc mục."""
+    """Tạo phản hồi cụ thể gửi lại cho AI khi bản trích chọn bỏ sót mục mở đầu, nhảy cóc hoặc cắt cụt đuôi chuỗi."""
     msgs: list[str] = []
     for g_item in gaps[:3]:
         if not g_item.get("severe"):
             continue
         m_open = g_item.get("missing_opening") or []
         m_mid = g_item.get("missing_internal") or []
+        m_tail = g_item.get("missing_trailing") or []
         detail_parts: list[str] = []
         if m_open:
             detail_parts.append(
@@ -173,14 +177,42 @@ def _format_sequence_gap_problems(gaps: list[dict], budget: dict) -> list[str]:
             )
         if m_mid:
             detail_parts.append(f"nhảy cóc bỏ sót mục {', '.join(m_mid[:5])}")
+        if m_tail:
+            tail_preview = ", ".join(m_tail[:6]) + ("..." if len(m_tail) > 6 else "")
+            detail_parts.append(
+                f"dừng sớm ở {g_item.get('last_selected_label') or g_item['first_selected_label']} "
+                f"và bỏ sót các mục/khoản sau: {tail_preview}"
+            )
         if detail_parts:
             msgs.append(
-                "Bản trích chọn bị đứt thứ tự mục đánh số (" + "; ".join(detail_parts) + "). "
-                "Hãy chọn đầy đủ câu mở đầu/đề mục cốt lõi của các mục từ 1. trở đi (đặc biệt bổ sung các mục bị thiếu), "
-                f"đồng thời bớt các câu giải thích/chi tiết phụ bên trong từng mục để tổng số từ nằm gọn trong "
-                f"{budget['extract_target_low']}-{budget['extract_target_high']} từ (tối đa {budget['extract_max']} từ)."
+                "Bản trích chọn bị thiếu/đứt chuỗi mục đánh số (" + "; ".join(detail_parts) + "). "
+                "Hãy chọn phủ đều các mục/khoản cốt lõi trong chuỗi (bổ sung các mục/khoản bị thiếu); "
+                "nếu chọn trọn câu tất cả các mục/khoản làm vượt trần 50% từ, HÃY DÙNG `excerpts` để trích lọc "
+                "nguyên văn vế ý chính ngắn gọn của TỪNG mục/khoản thay vì chỉ chọn trọn vài mục đầu rồi bỏ hết phần sau, "
+                f"sao cho tổng số từ nằm gọn trong {budget['extract_target_low']}-{budget['extract_target_high']} từ "
+                f"(tối đa {budget['extract_max']} từ)."
             )
     return msgs
+
+
+def _format_ocr_noise_problems(ocr_hits: list[dict], *, multi_doc: bool = False) -> list[str]:
+    """Tạo phản hồi cụ thể gửi lại cho AI khi bản trích chọn còn dính số trang/chú thích/tiêu đề OCR gắn liền từ."""
+    if not ocr_hits:
+        return []
+    items = []
+    for h in ocr_hits[:6]:
+        prefix = f"VB {h['doc']} " if multi_doc else ""
+        items.append(f"{prefix}[{h['id']}]: '{h['token']}'")
+    extra = f" (+{len(ocr_hits) - 6} vị trí khác)" if len(ocr_hits) > 6 else ""
+    return [
+        "Bản trích chọn còn dính nhiễu số trang/số chú thích/tiêu đề đầu trang sách in OCR ("
+        + "; ".join(items)
+        + extra
+        + "). HÃY bỏ đơn vị chỉ chứa số trang đứng lẻ hoặc DÙNG `excerpts` tách `spans` nguyên văn ngay trước và sau phần nhiễu "
+        "(vd. `'87 Trải qua ... địch1.'` -> `[\"Trải qua ... địch\", \".\"]`; `'đã69 họp'` -> `[\"... đã\", \"họp ...\"]`; "
+        "`'Cờ giải phóng2, cơ quan...'` -> `[\"... Cờ giải phóng\", \", cơ quan...\"]`; `'2013.79'` -> `[\"... 2013.\"]`; "
+        "`'công tácKỶ YẾU...'` -> `[\"... công tác\"]` — hệ thống tự ghép dính dấu câu kết/ngắt nên không bị thừa khoảng trắng) mà vẫn giữ trọn ý chính."
+    ]
 
 def step_label_and_extract(
     ws: FileWorkspace,
@@ -275,6 +307,7 @@ def step_label_and_extract(
     raw_sels = out.get("selections") or []
     sel_map, id_errors = normalize_selections(units_data, raw_sels)
     exc_map, _exc_warnings = normalize_excerpts(units_data, raw_sels)
+    exc_map = ensure_excerpt_terminal_punctuation(units_data, sel_map, excerpts=exc_map)
     sel_map, _headings_added = ensure_extract_headings(units_data, sel_map)
     text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
     n_ext = count_words(text)
@@ -339,7 +372,9 @@ def step_label_and_extract(
     # và cho phép max_attempts >= 2 -> chỉ thử lại riêng phần extract kèm lý do cụ thể (không gán nhãn lại)
     seq_gaps = find_extract_numbered_sequence_gaps(units_data, sel_map, max_words=budget["extract_max"])
     gap_problems = _format_sequence_gap_problems(seq_gaps, budget)
-    repair_problems: list[str] = list(id_errors) + list(gap_problems)
+    ocr_noise = find_extract_ocr_glued_noise(units_data, sel_map, excerpts=exc_map)
+    ocr_problems = _format_ocr_noise_problems(ocr_noise, multi_doc=len(units_data["docs"]) > 1)
+    repair_problems: list[str] = list(id_errors) + list(gap_problems) + list(ocr_problems)
     if not text.strip():
         repair_problems.append("Bản trích chọn đang trống; hãy chọn các đơn vị câu quan trọng nhất.")
     elif n_ext < budget["extract_min"]:
@@ -371,6 +406,7 @@ def step_label_and_extract(
             or bool(id_errors)
             or (r2_est < r2_min and n_ext < budget["extract_target_low"])
             or bool(gap_problems)
+            or bool(ocr_problems)
         )
     )
     if need_extract_repair:
@@ -388,17 +424,24 @@ def step_label_and_extract(
             initial_retry_message=repair_msg,
             user_note=clean_note,
         )
-        # Nếu chỉ chạy sửa vì đứt thứ tự mục đánh số mà lượt sửa không khắc phục tốt hơn (hoặc làm hỏng ngưỡng cứng), giữ bản tốt hơn
-        if gap_problems and n_ext >= budget["extract_min"] and n_ext <= budget["extract_max"] and text.strip() and not id_errors:
+        # Nếu chỉ chạy sửa vì đứt thứ tự mục đánh số hoặc dính nhiễu OCR mà lượt sửa không cải thiện (hoặc làm hỏng ngưỡng cứng), giữ bản tốt hơn
+        if (gap_problems or ocr_problems) and n_ext >= budget["extract_min"] and n_ext <= budget["extract_max"] and text.strip() and not id_errors:
             new_ext = st.get("extract") or {}
             new_w = int(new_ext.get("words") or 0)
             new_sel = new_ext.get("selections") or {}
+            new_exc = new_ext.get("excerpts") or {}
             new_gaps = [
                 g for g in find_extract_numbered_sequence_gaps(units_data, new_sel, max_words=budget["extract_max"])
                 if g.get("severe")
             ]
+            old_severe_gaps = len([g for g in seq_gaps if g.get("severe")])
+            new_ocr = find_extract_ocr_glued_noise(units_data, new_sel, excerpts=new_exc)
             new_in_hard = budget["extract_min"] <= new_w <= budget["extract_max"] and bool((new_ext.get("text") or "").strip())
-            if not new_in_hard or len(new_gaps) > len([g for g in seq_gaps if g.get("severe")]):
+            if (
+                not new_in_hard
+                or len(new_gaps) > old_severe_gaps
+                or (not gap_problems and len(new_ocr) >= len(ocr_noise))
+            ):
                 st["extract"] = prev_ext_snapshot
                 ws.save_state(st)
 
@@ -442,6 +485,7 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         raw_sels = res.data.get("selections") or []
         sel_map, id_errors = normalize_selections(units_data, raw_sels)
         exc_map, _exc_warnings = normalize_excerpts(units_data, raw_sels)
+        exc_map = ensure_excerpt_terminal_punctuation(units_data, sel_map, excerpts=exc_map)
         sel_map, _headings_added = ensure_extract_headings(units_data, sel_map)
         text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
         n_ext = count_words(text)
@@ -493,6 +537,8 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         }
         seq_gaps = find_extract_numbered_sequence_gaps(units_data, sel_map, max_words=budget["extract_max"])
         gap_problems = _format_sequence_gap_problems(seq_gaps, budget)
+        ocr_noise = find_extract_ocr_glued_noise(units_data, sel_map, excerpts=exc_map)
+        ocr_problems = _format_ocr_noise_problems(ocr_noise, multi_doc=len(units_data["docs"]) > 1)
         in_hard = (
             g_cfg["compress_min"] <= ratio <= g_cfg["compress_max"]
             and r2_est >= r2_min
@@ -502,6 +548,7 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             abs(ratio - ext_cfg["target"])
             + (0 if in_hard else 10)
             + (2.0 * len(gap_problems))
+            + (1.0 * len(ocr_noise))
             - (r2_est / 1000.0)
         )
         if dist < best_dist:
@@ -509,8 +556,8 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             best_dist = dist
             best_missing_reasoning = bool(getattr(res, "missing_reasoning", False))
 
-        # Chỉ thử lại khi vi phạm ngưỡng CỨNG hoặc đứt thứ tự đề mục đánh số nghiêm trọng (không đốt RPD vì ngưỡng mềm 45%)
-        problems = list(id_errors) + list(gap_problems)
+        # Chỉ thử lại khi vi phạm ngưỡng CỨNG, đứt thứ tự đề mục đánh số nghiêm trọng hoặc còn dính nhiễu OCR gắn liền từ
+        problems = list(id_errors) + list(gap_problems) + list(ocr_problems)
         if r2_est < r2_min:
             problems.append(
                 f"Điểm ROUGE-2 ước lượng hiện chỉ đạt {r2_est:.2f}% (< ngưỡng {r2_min:.2f}%). "
@@ -793,6 +840,41 @@ def step_abstract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
     st.setdefault("abstract", {})["attempts"] = 0
     _generate_abstract_loop(ws, units_data, client, renderer, cfg, st, user_note=user_note)
 
+def _judge_quality_rank(j: dict) -> tuple[int, float, float]:
+    """Khóa so sánh chất lượng kết quả G-Eval (lớn hơn = tốt hơn)."""
+    ext_ok_int = 0 if j.get("extract_ok") is False else 1
+    return (ext_ok_int, float(j.get("average", 0.0)), float(j.get("consistency", 0.0)))
+
+
+JUDGE_STOPPED_FLAG = "Bỏ qua bước tự chấm G-Eval (đã dừng thủ công)."
+JUDGE_REWRITE_STOPPED_FLAG = (
+    "Đã dừng thủ công trong lúc tự sửa lại theo góp ý G-Eval (giữ bản nháp vòng 1)."
+)
+
+
+def _sync_judge_flags(st: FileState, min_avg: float, min_cons: float) -> None:
+    st["flags"] = [
+        f for f in st.get("flags", [])
+        if not str(f).startswith("Điểm G-Eval tự chấm (")
+        and not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
+        and not str(f).startswith("Đã dừng thủ công trong lúc tự sửa lại theo góp ý G-Eval")
+        and not str(f).startswith("Độ nhất quán G-Eval (")
+        and not str(f).startswith("G-Eval phát hiện Bản trích chọn")
+    ]
+    j = st.get("judge") or {}
+    if float(j.get("average", 5.0)) < min_avg:
+        _add_flag(st, f"Điểm G-Eval tự chấm ({j.get('average')}) thấp hơn ngưỡng {min_avg}.")
+    if float(j.get("consistency", 5.0)) < min_cons:
+        _add_flag(
+            st,
+            f"Độ nhất quán G-Eval ({j.get('consistency')}) thấp hơn ngưỡng {min_cons} — cần rà soát nguy cơ lệch nghĩa bản gốc.",
+        )
+    if j.get("extract_ok") is False:
+        ext_msg = nfc(str(j.get("extract_issue") or "")).strip()
+        suffix = f": {ext_msg}" if ext_msg else "."
+        _add_flag(st, f"{JUDGE_EXTRACT_FLAG_PREFIX}{suffix}")
+
+
 def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                renderer: PromptRenderer, cfg: dict, st: FileState,
                allow_rewrite: bool = True,
@@ -831,6 +913,13 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         attempt=1,
         context={"data": units_data},
     )
+    # BUG-128: Phòng thủ chiều sâu — tuyệt đối không lưu điểm G-Eval mất Thinking
+    # (và không kích hoạt rewrite_once_if_below trên kết quả 0-Thinking).
+    if getattr(res, "missing_reasoning", False):
+        raise LLMError(
+            str(getattr(res, "missing_reasoning_warning", "") or "").strip()
+            or f"Kết quả chấm G-Eval từ '{res.model}' bị mất pha suy luận (Thinking) nên không được chấp nhận."
+        )
     d = res.data
     scores = [
         round(max(1.0, min(5.0, float(d.get(k, 1.0)))), 2)
@@ -838,6 +927,9 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
     ]
     avg = round(sum(scores) / 4.0, 2)
     issues = [nfc(x).strip() for x in (d.get("issues") or []) if str(x).strip()]
+    raw_ext_ok = d.get("extract_ok", True)
+    extract_ok = True if raw_ext_ok is None else bool(raw_ext_ok)
+    extract_issue = nfc(str(d.get("extract_issue") or "")).strip() if not extract_ok else ""
     st["judge"] = {
         "relevance": scores[0],
         "coherence": scores[1],
@@ -846,37 +938,104 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         "average": avg,
         "issues": issues,
         "summary": nfc(d.get("summary", "")).strip(),
+        "extract_ok": extract_ok,
+        "extract_issue": extract_issue,
         "rewritten": False,
         "model_used": res.model,
     }
     min_avg = float(j_cfg.get("min_average", 4.25))
-    if allow_rewrite and j_cfg.get("rewrite_once_if_below", True) and avg < min_avg:
-        fb = issues or [f"Điểm G-Eval trung bình {avg} < {min_avg}: {st['judge']['summary']}"]
-        # Giữ bản cũ nếu lần viết lại bị lỗi cơ học nặng hơn
-        old_abs = dict(st["abstract"])
-        old_chk = st["checks"]
-        _generate_abstract_loop(
-            ws, units_data, client, renderer, cfg, st,
-            extra_errors=[f"[G-Eval góp ý] {x}" for x in fb],
-            max_attempts=1,
-        )
-        new_chk = st["checks"]
-        if new_chk["n_errors"] > (old_chk or {}).get("n_errors", 0):
+    min_cons = float(j_cfg.get("min_consistency", 4.25))
+    needs_auto_rewrite = (
+        avg < min_avg
+        or scores[2] < min_cons
+        or (extract_ok is False)
+    )
+    if allow_rewrite and j_cfg.get("rewrite_once_if_below", False) and needs_auto_rewrite:
+        old_ext = copy.deepcopy(st["extract"])
+        old_abs = copy.deepcopy(st["abstract"])
+        old_chk = copy.deepcopy(st.get("checks"))
+        old_judge = copy.deepcopy(st["judge"])
+        old_n_err = int((old_chk or {}).get("n_errors", 0))
+        fb = list(issues) or [f"Điểm G-Eval trung bình {avg} < {min_avg}: {st['judge']['summary']}"]
+        try:
+            if extract_ok is False:
+                ext_repair_cfg = copy.deepcopy(cfg)
+                ext_repair_cfg.setdefault("extract", {})["max_attempts"] = 1
+                ext_hint = extract_issue or (
+                    "Bản trích chọn bỏ sót điều/khoản hoặc ý trọng tâm của văn bản gốc; "
+                    "hãy dùng `excerpts` trích lọc ngắn gọn từng khoản/mục để phủ đều toàn bài trong trần 50% từ."
+                )
+                step_extract(
+                    ws,
+                    units_data,
+                    client,
+                    renderer,
+                    ext_repair_cfg,
+                    st,
+                    initial_retry_message=f"- [G-Eval góp ý Bản trích chọn] {ext_hint}",
+                )
+                # Xác nhận bản trích chọn mới không vi phạm lỗi cơ học nghiêm trọng trước khi biên soạn lại
+                ext_chk = run_checks(
+                    units_data,
+                    style,
+                    (st.get("extract") or {}).get("text", ""),
+                    "ok.",
+                    cfg,
+                    suspicious_decision=st.get("suspicious_decision"),
+                    suspicious_note=st.get("suspicious_note"),
+                    work_dir=ws.dir.parent,
+                    exclude_stem=ws.stem,
+                    extract_selections=(st.get("extract") or {}).get("selections"),
+                    extract_excerpts=(st.get("extract") or {}).get("excerpts"),
+                )
+                if ext_chk.of(level="error", target="extract"):
+                    st["extract"] = old_ext
+                else:
+                    fb.insert(0, f"Bản trích chọn đã được bổ sung đầy đủ hơn ({ext_hint}); hãy biên soạn lại đồng bộ đủ các ý mới.")
+
+            _generate_abstract_loop(
+                ws, units_data, client, renderer, cfg, st,
+                extra_errors=[f"[G-Eval góp ý] {x}" for x in fb],
+                max_attempts=1,
+            )
+            new_chk = st.get("checks") or {}
+            if int(new_chk.get("n_errors", 0)) > old_n_err:
+                st["extract"] = old_ext
+                st["abstract"] = old_abs
+                st["checks"] = old_chk
+                st["judge"] = old_judge
+            else:
+                step_judge(ws, units_data, client, renderer, cfg, st, allow_rewrite=False)
+                if _judge_quality_rank(st["judge"]) < _judge_quality_rank(old_judge):
+                    st["extract"] = old_ext
+                    st["abstract"] = old_abs
+                    st["checks"] = old_chk
+                    st["judge"] = old_judge
+                else:
+                    st["judge"]["rewritten"] = True
+                    _sync_judge_flags(st, min_avg, min_cons)
+                    _clear_stale(st, "judge")
+                    ws.save_state(st)
+                    return
+        except LLMCancelledError:
+            # BUG-128: Dừng giữa lúc tự sửa lại vòng 2 -> hoàn tác sạch về bản nháp vòng 1
+            # + giữ nguyên điểm & góp ý G-Eval vòng 1 + gắn cờ giải thích rõ ràng.
+            st["extract"] = old_ext
             st["abstract"] = old_abs
             st["checks"] = old_chk
-        else:
-            st["judge"]["rewritten"] = True
-            step_judge(ws, units_data, client, renderer, cfg, st, allow_rewrite=False)
-            st["judge"]["rewritten"] = True
-            return
+            st["judge"] = old_judge
+            _sync_judge_flags(st, min_avg, min_cons)
+            _add_flag(st, JUDGE_REWRITE_STOPPED_FLAG)
+            _clear_stale(st, "judge")
+            ws.save_state(st)
+            raise
+        except LLMError:
+            st["extract"] = old_ext
+            st["abstract"] = old_abs
+            st["checks"] = old_chk
+            st["judge"] = old_judge
 
-    st["flags"] = [
-        f for f in st.get("flags", [])
-        if not str(f).startswith("Điểm G-Eval tự chấm (")
-        and not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
-    ]
-    if st["judge"]["average"] < min_avg:
-        _add_flag(st, f"Điểm G-Eval tự chấm ({st['judge']['average']}) thấp hơn ngưỡng {min_avg}.")
+    _sync_judge_flags(st, min_avg, min_cons)
     _clear_stale(st, "judge")
     ws.save_state(st)
 

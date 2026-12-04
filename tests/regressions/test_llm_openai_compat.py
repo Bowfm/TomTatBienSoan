@@ -2060,7 +2060,8 @@ def test_bug_100_four_account_proxy_parallel_scaling_api_and_scripts_contract(tm
         defs = json.loads((ext_dir / "defaults.json").read_text(encoding="utf-8"))
         assert any(e.get("id") == "acc4" and ":4984" in str(e.get("url")) for e in (defs.get("endpoints") or []))
         assert 'value="acc4"' in (ext_dir / "popup.html").read_text(encoding="utf-8")
-        assert 'epId === "acc4"' in (ext_dir / "background.js").read_text(encoding="utf-8")
+        bg_txt = (ext_dir / "background.js").read_text(encoding="utf-8")
+        assert "function badgeForEndpoint" in bg_txt and ("^acc(\\d+)$" in bg_txt or 'epId === "acc4"' in bg_txt)
 
 
 def test_bug_101_proxy_rate_limiter_exempts_admin_cookies_and_extension_avoids_probe_storm():
@@ -3074,4 +3075,3699 @@ def test_bug_110_live_batch_soft_drain_dynamic_scaling_scheduled_pause_and_api_u
     layout_css = (static_root / "styles" / "layout.css").read_text(encoding="utf-8")
     assert ".rpd-pill.rpd-locked" in layout_css
     assert ".proxy-accounts-panel" in layout_css
+
+
+def test_bug_115_eight_slot_proxy_provisioning_scan_extension_copy_and_bat_contract(tmp_path: Path, monkeypatch):
+    """BUG-115:
+    1. `list_proxy_slots` quét đủ 8 slot (`:4981`–`:4988`), chọn đúng `next_free_slot`, phát hiện
+       `online_urls` và TUYỆT ĐỐI không lộ chuỗi cookie thật trong kết quả trả về.
+    2. `add_proxy_account`:
+       - Chuẩn hóa cookie dán kèm `Cookie:` / `GEMINI_COOKIES=`, chặn xuống dòng (`\\n`), chặn thiếu
+         `__Secure-1PSID`/`__Secure-1PSIDTS`, chặn trùng tài khoản (cùng SHA-256 fingerprint).
+       - Chặn `409` khi batch đang chạy AI; trả `503` khi Docker Desktop chưa chạy (không tạo file rác).
+       - Rollback sạch (xóa container lỗi + xóa `proxy5.env` mới tạo / khôi phục file cũ) và ẩn cookie
+         trong log (`[REDACTED_COOKIE]`) nếu container chết sớm hoặc không trả 200 `/openai/v1/models`.
+       - Khi khởi động thành công slot #5: tạo `proxy5.env` + `cookies5/` (giữ `GEMINI_COOKIE_API_KEY`,
+         hỗ trợ `GEMINI_AUTH_USER`), tự thêm `http://127.0.0.1:4985/openai/v1` vào `config.local.yaml`,
+         nâng `max_workers` 4 -> 5 và giữ nguyên trần Free Tier `3` khi đổi về `gemini`.
+    3. HTTP API `GET /api/provider/proxy-accounts/slots` và `POST /api/provider/proxy-accounts/add` hoạt động chuẩn.
+    4. Hợp đồng tĩnh & kiểm chứng thực thi cho `start_proxy.bat`, `khoi_dong_all.bat` (1..8, CRLF),
+       `cookie-sync-extension` (`acc1`..`acc8`, `GET_COOKIE_HEADER`, nút Copy Cookie, `badgeForEndpoint`),
+       và Web UI `provider.js` (`proxy-add-modal`, `btn-proxy-modal-add-account`, `btn-proxy-scan-ports`)."""
+    import shutil
+    import subprocess
+    from tomtat.services.proxy_account_service import (
+        add_proxy_account,
+        list_proxy_slots,
+        normalize_cookie_header,
+        redact_cookie_secrets,
+    )
+    from tomtat.web import create_app
+
+    # Chuẩn bị thư mục workspace giả lập (có config.yaml + config.local.yaml 4 tài khoản như thực tế)
+    (tmp_path / "config.yaml").write_text(
+        (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    pdir = tmp_path / "tools" / "gemini-web-proxy"
+    pdir.mkdir(parents=True)
+    (pdir / "proxy.env.example").write_text(
+        "GEMINI_COOKIES=\n"
+        "GEMINI_REFRESH_INTERVAL=1440\n"
+        "GEMINI_COOKIE_API_KEY=test-sync-key-123\n"
+        "APP_ENV=production\n",
+        encoding="utf-8",
+    )
+    for slot in range(1, 5):
+        env_name = "proxy.env" if slot == 1 else f"proxy{slot}.env"
+        (pdir / env_name).write_text(
+            f"GEMINI_COOKIES=SID=sid_acc{slot}; __Secure-1PSID=psid_secret_acc{slot}; __Secure-1PSIDTS=ts_acc{slot}\n"
+            "GEMINI_COOKIE_API_KEY=test-sync-key-123\n",
+            encoding="utf-8",
+        )
+
+    eps4 = [f"http://127.0.0.1:{p}/openai/v1" for p in (4981, 4982, 4983, 4984)]
+    save_local_config_override(
+        tmp_path,
+        {
+            "llm": {"provider": "openai_compat"},
+            "openai_compat": {
+                "base_url": eps4[0],
+                "base_urls": eps4,
+                "model": "gemini-deeper-analysis",
+                "max_workers": 4,
+            },
+        },
+    )
+    cfg = load_config(root=tmp_path)
+    (tmp_path / "input").mkdir(exist_ok=True)
+    (tmp_path / "output").mkdir(exist_ok=True)
+    (tmp_path / "work").mkdir(exist_ok=True)
+
+    # 1. list_proxy_slots quét đủ 8 slot, không lộ cookie, chọn đúng slot #5
+    def fake_prober_scan(port: int) -> dict:
+        if port in (4981, 4982, 4983, 4984):
+            return {"online": True, "reachable": True, "status_code": 200, "models": ["gemini-deeper-analysis"], "models_count": 1, "latency_ms": 12, "error": ""}
+        return {"online": False, "reachable": False, "status_code": 0, "models": [], "models_count": 0, "latency_ms": None, "error": "refused"}
+
+    def fake_docker_ok(args: list[str], *, timeout_s: float = 30.0):
+        return 0, "27.0.0", ""
+
+    slots_res = list_proxy_slots(
+        cfg,
+        probe_running=True,
+        check_docker=True,
+        docker_runner=fake_docker_ok,
+        port_prober=fake_prober_scan,
+    )
+    assert slots_res["ok"] is True
+    assert len(slots_res["slots"]) == 8
+    assert slots_res["next_free_slot"] == 5
+    assert slots_res["online_urls"] == eps4
+    assert slots_res["docker_running"] is True
+    serialized = json.dumps(slots_res)
+    assert "psid_secret_acc1" not in serialized and "ts_acc1" not in serialized
+
+    # 2a. Xác thực & làm sạch cookie input
+    parsed_ck = normalize_cookie_header('  Cookie: SID=abc; __Secure-1PSID=tok5; __Secure-1PSIDTS=ts5  ')
+    assert parsed_ck["header"] == "SID=abc; __Secure-1PSID=tok5; __Secure-1PSIDTS=ts5"
+    assert parsed_ck["has_sid"] is True and parsed_ck["cookie_count"] == 3
+    parsed_env = normalize_cookie_header('GEMINI_COOKIES="SID=abc; __Secure-1PSID=tok5; __Secure-1PSIDTS=ts5"')
+    assert parsed_env["header"] == "SID=abc; __Secure-1PSID=tok5; __Secure-1PSIDTS=ts5"
+    with pytest.raises(ValueError, match="1 dòng"):
+        normalize_cookie_header("SID=a; __Secure-1PSID=b; __Secure-1PSIDTS=c\nAPP_ENV=evil")
+    with pytest.raises(ValueError, match="__Secure-1PSID"):
+        normalize_cookie_header("SID=only_sid")
+    assert "tok_secret" not in redact_cookie_secrets("err __Secure-1PSID=tok_secret; GEMINI_COOKIES=abc")
+
+    # 2b. Chặn trùng tài khoản với TK #1
+    dup_resp, dup_code = add_proxy_account(
+        cfg,
+        {"cookies": "SID=x; __Secure-1PSID=psid_secret_acc1; __Secure-1PSIDTS=ts_new"},
+        docker_runner=fake_docker_ok,
+        port_prober=fake_prober_scan,
+    )
+    assert dup_code == 400 and "TK #1" in dup_resp["error"]
+    assert not (pdir / "proxy5.env").exists()
+
+    # 2c. Chặn 409 khi batch đang chạy AI
+    class _BusyMgr:
+        def status(self):
+            return {"active": True}
+
+    busy_resp, busy_code = add_proxy_account(
+        cfg,
+        {"cookies": "SID=s5; __Secure-1PSID=psid_secret_acc5; __Secure-1PSIDTS=ts_acc5"},
+        batch_mgr=_BusyMgr(),
+        docker_runner=fake_docker_ok,
+        port_prober=fake_prober_scan,
+    )
+    assert busy_code == 409 and busy_resp["ok"] is False
+
+    # 2d. Docker chưa chạy -> 503 và không tạo file rác proxy5.env
+    def fake_docker_down(args: list[str], *, timeout_s: float = 30.0):
+        return 1, "", "error during connect: pipe docker_engine not found"
+
+    down_resp, down_code = add_proxy_account(
+        cfg,
+        {"cookies": "SID=s5; __Secure-1PSID=psid_secret_acc5; __Secure-1PSIDTS=ts_acc5"},
+        docker_runner=fake_docker_down,
+        port_prober=fake_prober_scan,
+    )
+    assert down_code == 503 and "Docker Desktop" in down_resp["error"]
+    assert not (pdir / "proxy5.env").exists()
+
+    # 2e. Container chết sớm (cookie bị Google từ chối) -> rollback xóa proxy5.env & ẩn cookie trong lỗi
+    docker_cmds_fail: list[list[str]] = []
+
+    def fake_docker_crash(args: list[str], *, timeout_s: float = 30.0):
+        docker_cmds_fail.append(list(args))
+        if args[0] == "info":
+            return 0, "27.0.0", ""
+        if args[0] == "image":
+            return 0, "ok", ""
+        if args[0] == "run":
+            return 0, "cid_bad", ""
+        if args[0] == "inspect":
+            return 0, "false", ""
+        if args[0] == "logs":
+            return 0, "auth failed __Secure-1PSID=psid_bad_5 rejected by Google", ""
+        return 0, "", ""
+
+    crash_resp, crash_code = add_proxy_account(
+        cfg,
+        {"cookies": "SID=s5; __Secure-1PSID=psid_bad_5; __Secure-1PSIDTS=ts_bad_5"},
+        docker_runner=fake_docker_crash,
+        port_prober=lambda _p: {"online": False, "reachable": False, "status_code": 0, "models": [], "models_count": 0, "latency_ms": None, "error": "refused"},
+        sleep_fn=lambda _s: None,
+        max_wait_s=4.0,
+    )
+    assert crash_code == 400 and crash_resp["ok"] is False
+    assert "psid_bad_5" not in crash_resp["error"]
+    assert "[REDACTED_COOKIE]" in crash_resp["error"]
+    assert not (pdir / "proxy5.env").exists(), "Phải rollback xóa proxy5.env khi container lỗi"
+    assert any(c[:2] == ["rm", "-f"] and "gemini-web-to-api-5" in c for c in docker_cmds_fail)
+
+    # 2f. Khởi chạy thành công slot #5 -> tạo proxy5.env + cookies5/, cập nhật config.local.yaml lên 5 luồng
+    docker_cmds_ok: list[list[str]] = []
+    probe_calls_5 = 0
+
+    def fake_docker_run_ok(args: list[str], *, timeout_s: float = 30.0):
+        docker_cmds_ok.append(list(args))
+        if args[0] == "info":
+            return 0, "27.0.0", ""
+        if args[0] == "image":
+            return 0, "ok", ""
+        if args[0] == "run":
+            return 0, "cid_acc5", ""
+        if args[0] == "inspect":
+            return 0, "true", ""
+        return 0, "", ""
+
+    def fake_prober_slot5(port: int) -> dict:
+        nonlocal probe_calls_5
+        if port == 4985:
+            probe_calls_5 += 1
+            if probe_calls_5 >= 2:
+                return {"online": True, "reachable": True, "status_code": 200, "models": ["gemini-deeper-analysis", "gemini-auto"], "models_count": 2, "latency_ms": 18, "error": ""}
+            return {"online": False, "reachable": False, "status_code": 0, "models": [], "models_count": 0, "latency_ms": None, "error": "starting"}
+        return fake_prober_scan(port)
+
+    reset_called: list[bool] = []
+    add_resp, add_code = add_proxy_account(
+        cfg,
+        {
+            "cookies": "Cookie: SID=s5; __Secure-1PSID=psid_secret_acc5; __Secure-1PSIDTS=ts_acc5",
+            "auth_user": "2",
+            "auto_add_to_config": True,
+            "auto_scale_workers": True,
+            "probe": False,
+        },
+        docker_runner=fake_docker_run_ok,
+        port_prober=fake_prober_slot5,
+        reset_client_fn=lambda: reset_called.append(True),
+        sleep_fn=lambda _s: None,
+        max_wait_s=10.0,
+    )
+    assert add_code == 200 and add_resp["ok"] is True
+    assert add_resp["slot"] == 5 and add_resp["port"] == 4985
+    assert add_resp["base_url"] == "http://127.0.0.1:4985/openai/v1"
+    assert add_resp["container_name"] == "gemini-web-to-api-5"
+    assert "psid_secret_acc5" not in json.dumps(add_resp)
+    assert reset_called == [True]
+    assert add_resp["provider_info"]["endpoint_count"] == 5
+    assert add_resp["provider_info"]["max_workers"] == 5
+    assert add_resp["pool_scaling"]["max_workers"] == 5
+    assert add_resp["pool_scaling"]["concurrency_options"] == [1, 2, 3, 4, 5]
+
+    env5_txt = (pdir / "proxy5.env").read_text(encoding="utf-8")
+    assert "GEMINI_COOKIES=SID=s5; __Secure-1PSID=psid_secret_acc5; __Secure-1PSIDTS=ts_acc5" in env5_txt
+    assert "GEMINI_COOKIE_API_KEY=test-sync-key-123" in env5_txt
+    assert "GEMINI_AUTH_USER=2" in env5_txt
+    assert (pdir / "cookies5").is_dir()
+    run_cmd = next(c for c in docker_cmds_ok if c[0] == "run")
+    assert "127.0.0.1:4985:4981" in run_cmd and "gemini-web-to-api-5" in run_cmd
+
+    # Chuyển về AI Studio vẫn kẹp trần 3 luồng Free Tier
+    cfg_gem = copy.deepcopy(cfg)
+    cfg_gem["llm"] = {"provider": "gemini"}
+    assert get_pool_scaling(cfg_gem, api_keys=["AIzaKey_" + str(i) for i in range(10)])["max_workers"] == 3
+
+    # 3. Kiểm tra HTTP API qua Flask test_client()
+    import tomtat.web.routes.system as sys_routes
+
+    app = create_app(cfg, mock=True)
+    tc = app.test_client()
+    monkeypatch.setattr(
+        sys_routes,
+        "list_proxy_slots",
+        lambda c, **kw: list_proxy_slots(c, probe_running=False, check_docker=False),
+    )
+    r_slots = tc.get("/api/provider/proxy-accounts/slots?probe=0&docker=0")
+    assert r_slots.status_code == 200
+    d_slots = r_slots.get_json()
+    assert d_slots["ok"] is True and d_slots["next_free_slot"] == 6 and len(d_slots["slots"]) == 8
+
+    monkeypatch.setattr(
+        sys_routes,
+        "add_proxy_account",
+        lambda c, payload, **kw: add_proxy_account(
+            c,
+            payload,
+            batch_mgr=kw.get("batch_mgr"),
+            docker_runner=fake_docker_run_ok,
+            port_prober=lambda p: {"online": True, "reachable": True, "status_code": 200, "models": ["gemini-pro"], "models_count": 1, "latency_ms": 10, "error": ""},
+            probe_fn=lambda _cfg: {"ok": True, "endpoints": []},
+            reset_client_fn=lambda: None,
+            sleep_fn=lambda _s: None,
+        ),
+    )
+    r_add6 = tc.post(
+        "/api/provider/proxy-accounts/add",
+        json={"cookies": "SID=s6; __Secure-1PSID=psid_secret_acc6; __Secure-1PSIDTS=ts_acc6"},
+    )
+    assert r_add6.status_code == 200
+    d_add6 = r_add6.get_json()
+    assert d_add6["ok"] is True and d_add6["slot"] == 6 and d_add6["pool_scaling"]["max_workers"] == 6
+
+    # 4. Hợp đồng tĩnh + thực thi: start_proxy.bat, khoi_dong_all.bat, cookie-sync-extension, provider.js
+    real_proxy_dir = PROJECT_ROOT / "tools" / "gemini-web-proxy"
+    sb_raw = (real_proxy_dir / "start_proxy.bat").read_bytes()
+    assert sb_raw.count(b"\n") == sb_raw.count(b"\r\n")
+    sb_txt = sb_raw.decode("utf-8")
+    assert "EnableDelayedExpansion" not in sb_txt
+    for n in range(2, 9):
+        port = 4980 + n
+        assert f'"proxy{n}.env"' in sb_txt and f'"cookies{n}"' in sb_txt and f'"{port}"' in sb_txt
+        assert f'"gemini-web-to-api-{n}"' in sb_txt
+
+    ab_raw = (real_proxy_dir / "khoi_dong_all.bat").read_bytes()
+    assert ab_raw.count(b"\n") == ab_raw.count(b"\r\n")
+    ab_txt = ab_raw.decode("utf-8")
+    assert "EnableDelayedExpansion" not in ab_txt
+    for n in range(2, 9):
+        port = 4980 + n
+        assert f'"proxy{n}.env"' in ab_txt and f'"cookies{n}"' in ab_txt and f'"{port}"' in ab_txt
+
+    ext_dir = real_proxy_dir / "cookie-sync-extension"
+    defs = json.loads((ext_dir / "defaults.json").read_text(encoding="utf-8"))
+    ep_map = {e["id"]: e["url"] for e in (defs.get("endpoints") or [])}
+    for n in range(1, 9):
+        assert ep_map.get(f"acc{n}") == f"http://127.0.0.1:{4980 + n}"
+    pop_html = (ext_dir / "popup.html").read_text(encoding="utf-8")
+    pop_js = (ext_dir / "popup.js").read_text(encoding="utf-8")
+    bg_js = (ext_dir / "background.js").read_text(encoding="utf-8")
+    assert 'id="btn-copy-cookie"' in pop_html and 'value="acc8"' in pop_html
+    assert "GET_COOKIE_HEADER" in pop_js and "GET_COOKIE_HEADER" in bg_js
+    assert "copyCookieHeader" in pop_js
+
+    node_exe = shutil.which("node")
+    if node_exe:
+        m_fn = re.search(r"function badgeForEndpoint\([\s\S]*?\n\}", bg_js)
+        assert m_fn is not None
+        js_eval = (
+            m_fn.group(0)
+            + "\nconst out = [1,2,3,4,5,6,7,8].map(n => badgeForEndpoint('acc'+n));"
+            + "\nconsole.log(JSON.stringify(out));"
+        )
+        res_node = subprocess.run([node_exe, "-e", js_eval], capture_output=True, text=True, check=True, timeout=10)
+        assert json.loads(res_node.stdout.strip()) == [str(n) for n in range(1, 9)]
+
+    static_root = PROJECT_ROOT / "src" / "tomtat" / "web" / "static"
+    prov_js = (static_root / "modules" / "provider.js").read_text(encoding="utf-8")
+    assert "btn-proxy-modal-add-account" in prov_js
+    assert "btn-proxy-scan-ports" in prov_js
+    assert "proxy-add-modal" in prov_js
+    assert "/api/provider/proxy-accounts/slots" in prov_js
+    assert "/api/provider/proxy-accounts/add" in prov_js
+
+
+def test_bug_116_extension_copy_cookie_direct_read_sync_clipboard_and_manual_fallback():
+    """BUG-116:
+    1. `manifest.json` PHẢI khai báo quyền `"clipboardWrite"` bên cạnh `"cookies"` và `*://*.google.com/*`.
+    2. `popup.js` PHẢI đọc trực tiếp `chrome.cookies.getAll({ url: "https://gemini.google.com/app" })`
+       (hoạt động ngay cả khi Service Worker `background.js` cũ chưa có `GET_COOKIE_HEADER`),
+       preload cookie lúc mở popup, copy đồng bộ ngay trong tick click trước khi `await`,
+       hiển thị kết quả ở `#copy-feedback` riêng (không bị `render()` ghi đè) và bung ô
+       `#manual-copy-box` khi trình duyệt chặn clipboard.
+    3. Kiểm chứng thực thi thực tế `popup.js` bằng Node.js cho 3 kịch bản:
+       - Copy thành công khi `sendMessage` trả `undefined` (Service Worker bản cũ) và `render()` chạy sau không xóa `#copy-feedback`.
+       - Khi cả `execCommand("copy")` và `navigator.clipboard.writeText` thất bại -> hiện `#manual-copy-box` chứa trọn bộ cookie đã select.
+       - Khi thiếu `SID` -> hiện cảnh báo rõ ở `#copy-feedback` hướng dẫn bấm Tải lại (↻)."""
+    import shutil
+    import subprocess
+
+    ext_dir = PROJECT_ROOT / "tools" / "gemini-web-proxy" / "cookie-sync-extension"
+    manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+    perms = set(manifest.get("permissions") or [])
+    assert {"cookies", "alarms", "storage", "clipboardWrite"}.issubset(perms)
+    hosts = set(manifest.get("host_permissions") or [])
+    assert "*://*.google.com/*" in hosts and "*://gemini.google.com/*" in hosts
+
+    pop_html = (ext_dir / "popup.html").read_text(encoding="utf-8")
+    pop_js = (ext_dir / "popup.js").read_text(encoding="utf-8")
+    assert 'id="copy-feedback"' in pop_html
+    assert 'id="manual-copy-box"' in pop_html
+    assert "chrome.cookies.getAll" in pop_js
+    assert "preloadCookies" in pop_js
+    assert "copyTextSync" in pop_js
+
+    node_exe = shutil.which("node")
+    assert node_exe, "Cần Node.js để kiểm chứng thực thi popup.js của cookie-sync-extension"
+
+    harness_js = r"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[1], "utf8");
+
+async function runScenario({ cookiesList, execCopyOk, clipWriteOk, swFails }) {
+  const listeners = {};
+  const elements = {};
+  const createdNodes = [];
+  let execCopiedText = "";
+  let asyncCopiedText = "";
+  let selectedManual = false;
+
+  function makeEl(id, tag = "div") {
+    const cls = new Set(id === "copy-feedback" || id === "manual-copy-wrap" ? ["hidden"] : []);
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      checked: true,
+      disabled: false,
+      dataset: {},
+      style: {},
+      attributes: {},
+      children: [],
+      classList: {
+        add: (...c) => c.forEach((x) => cls.add(x)),
+        remove: (...c) => c.forEach((x) => cls.delete(x)),
+        contains: (x) => cls.has(x),
+      },
+      set className(v) {
+        cls.clear();
+        String(v || "").split(/\s+/).filter(Boolean).forEach((x) => cls.add(x));
+      },
+      get className() {
+        return Array.from(cls).join(" ");
+      },
+      setAttribute(k, v) { this.attributes[k] = v; },
+      appendChild(child) { this.children.push(child); return child; },
+      remove() {},
+      focus() {
+        if (id === "manual-copy-box") selectedManual = true;
+      },
+      select() {
+        if (tag === "textarea" && id !== "manual-copy-box") {
+          createdNodes._lastSelectedValue = this.value;
+        }
+        if (id === "manual-copy-box") selectedManual = true;
+      },
+      setSelectionRange() {},
+      addEventListener(ev, fn) { listeners[`${id}:${ev}`] = fn; },
+    };
+    return el;
+  }
+
+  for (const id of [
+    "sel-mode", "chk-enabled", "badge-status", "status-msg", "status-meta",
+    "ep-list", "btn-sync", "btn-refresh-sync", "btn-copy-cookie",
+    "copy-feedback", "manual-copy-wrap", "manual-copy-box",
+  ]) {
+    elements[id] = makeEl(id, id === "manual-copy-box" ? "textarea" : "div");
+  }
+
+  const sandbox = {
+    console,
+    URL,
+    TextEncoder,
+    crypto: globalThis.crypto,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    document: {
+      getElementById: (id) => elements[id] || null,
+      createElement: (tag) => {
+        const n = makeEl(`_dyn_${createdNodes.length}`, tag);
+        createdNodes.push(n);
+        return n;
+      },
+      body: {
+        appendChild: (n) => { createdNodes.push(n); return n; },
+      },
+      execCommand: (cmd) => {
+        if (cmd === "copy" && execCopyOk) {
+          execCopiedText = createdNodes._lastSelectedValue || "";
+          return true;
+        }
+        return false;
+      },
+    },
+    navigator: {
+      clipboard: {
+        writeText: async (txt) => {
+          if (!clipWriteOk) throw new Error("NotAllowedError");
+          asyncCopiedText = txt;
+        },
+      },
+    },
+    chrome: {
+      cookies: {
+        getAll: async ({ url }) => {
+          if (url !== "https://gemini.google.com/app") return [];
+          return cookiesList;
+        },
+      },
+      runtime: {
+        sendMessage: async (msg) => {
+          if (swFails) return undefined;
+          if (msg.type === "GET_STATUS") {
+            return {
+              cfg: { mode: "auto", enabled: true, endpoints: [] },
+              lastState: { ok: false, status: "unmatched", message: "STATUS_FROM_SW" },
+              localFingerprint: "fp",
+              hasSessionCookies: true,
+              cookieCount: cookiesList.length,
+              probes: [],
+            };
+          }
+          return undefined;
+        },
+      },
+    },
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox);
+  // Đợi preloadCookies() hoàn tất
+  await new Promise((r) => setTimeout(r, 30));
+  // Bấm nút Copy Cookie
+  await listeners["btn-copy-cookie:click"]();
+  // Gọi render() sau khi copy để xác minh #copy-feedback không bị ghi đè
+  sandbox.render({
+    cfg: { mode: "auto", enabled: true, endpoints: [] },
+    lastState: { ok: false, status: "unmatched", message: "LATE_RENDER_MSG" },
+    localFingerprint: "fp",
+    hasSessionCookies: true,
+    cookieCount: cookiesList.length,
+    probes: [],
+  });
+
+  return {
+    execCopiedText,
+    asyncCopiedText,
+    feedbackText: elements["copy-feedback"].textContent,
+    feedbackClass: elements["copy-feedback"].className,
+    manualHidden: elements["manual-copy-wrap"].classList.contains("hidden"),
+    manualValue: elements["manual-copy-box"].value,
+    selectedManual,
+    btnText: elements["btn-copy-cookie"].textContent,
+    statusMsg: elements["status-msg"].textContent,
+  };
+}
+
+(async () => {
+  const fullCookies = [
+    { name: "SID", value: "sid_123", domain: ".google.com", path: "/" },
+    { name: "__Secure-1PSID", value: "psid_abc", domain: ".google.com", path: "/" },
+    { name: "__Secure-1PSIDTS", value: "psidts_xyz", domain: ".google.com", path: "/" },
+  ];
+  const noSidCookies = [
+    { name: "__Secure-1PSID", value: "psid_abc", domain: ".google.com", path: "/" },
+    { name: "__Secure-1PSIDTS", value: "psidts_xyz", domain: ".google.com", path: "/" },
+  ];
+
+  const s1 = await runScenario({ cookiesList: fullCookies, execCopyOk: true, clipWriteOk: true, swFails: true });
+  const s2 = await runScenario({ cookiesList: fullCookies, execCopyOk: false, clipWriteOk: false, swFails: true });
+  const s3 = await runScenario({ cookiesList: noSidCookies, execCopyOk: true, clipWriteOk: true, swFails: true });
+  console.log(JSON.stringify({ s1, s2, s3 }));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(
+        [node_exe, "-e", harness_js, str(ext_dir / "popup.js")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=15,
+    )
+    out = json.loads(proc.stdout.strip())
+
+    # Kịch bản 1: Service Worker bản cũ (sendMessage=undefined) nhưng Copy vẫn thành công tức thì & render() không đè #copy-feedback
+    s1 = out["s1"]
+    assert "SID=sid_123" in s1["execCopiedText"] and "__Secure-1PSID=psid_abc" in s1["execCopiedText"]
+    assert s1["asyncCopiedText"] == s1["execCopiedText"]
+    assert "Đã copy 3 cookies" in s1["feedbackText"] and "is-ok" in s1["feedbackClass"]
+    assert s1["manualHidden"] is True
+    assert s1["statusMsg"] == "LATE_RENDER_MSG"  # status-msg bị render cập nhật nhưng copy-feedback vẫn còn nguyên!
+
+    # Kịch bản 2: Trình duyệt chặn cả execCommand lẫn navigator.clipboard -> bung ô #manual-copy-box bôi đen sẵn
+    s2 = out["s2"]
+    assert s2["manualHidden"] is False
+    assert "SID=sid_123" in s2["manualValue"] and "__Secure-1PSIDTS=psidts_xyz" in s2["manualValue"]
+    assert s2["selectedManual"] is True
+    assert "Ctrl+C" in s2["feedbackText"]
+
+    # Kịch bản 3: Thiếu SID -> cảnh báo rõ ở #copy-feedback
+    s3 = out["s3"]
+    assert "thiếu SID" in s3["feedbackText"] and "is-warn" in s3["feedbackClass"]
+
+
+def test_bug_117_model_congestion_circuit_breaker_triggers_after_two_errors_and_skips_429_and_refusal(
+    tmp_path: Path,
+):
+    """BUG-117 (Phần 1 — Ngưỡng kích hoạt & phân loại lỗi):
+    - HTTP 429 (1155) và refusal bộ lọc tuyệt đối KHÔNG làm tăng streak / KHÔNG mở mạch ngắt nghẽn.
+    - 1 lỗi 504 đơn lẻ sau đó OK -> KHÔNG mở mạch ngắt, reset streak về 0.
+    - 2 lỗi nghẽn liên tiếp trên toàn pool (504 treo stream / 502 phản hồi rỗng / requests.Timeout)
+      -> mở mạch ngắt cố định 600s cho model chính VÀ chuyển ngay lượt thứ 2 đó sang model dự phòng
+      (`gemini-everyday-help`, `high`) ngay cả khi `fallback_on_transient_errors=False`.
+    - Các lượt kế tiếp trong 600s đi thẳng sang `gemini-everyday-help` (0 lượt gọi `deeper-analysis`).
+    - `model_override` ép cứng 1 model vẫn được tôn trọng tuyệt đối."""
+    eps5 = [f"http://127.0.0.1:{p}/openai/v1" for p in (4981, 4982, 4983, 4984, 4985)]
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=eps5[0],
+        base_urls=eps5,
+        model="gemini-deeper-analysis",
+        fallback_models=["gemini-everyday-help"],
+        use_response_format=False,
+        strict_model=True,
+        require_reasoning=True,
+        fallback_on_transient_errors=False,
+        model_outage_threshold=2,
+        model_outage_cooldown_s=600.0,
+        max_workers=5,
+        max_retries=2,
+        max_deadline_retries=1,
+        backoff_base_s=0.0,
+        backoff_max_s=0.0,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        reasoning_effort={"abstract": "medium"},
+        reasoning_effort_by_model={
+            "gemini-deeper-analysis": {"abstract": "medium"},
+            "gemini-everyday-help": {"abstract": "high"},
+        },
+    )
+    client = OpenAICompatClient(cfg)
+
+    def _ok_resp(model_name: str, text: str = "Tóm tắt chuẩn."):
+        return _FakeResp(
+            200,
+            {
+                "model": model_name,
+                "requested_model": model_name,
+                "choices": [{
+                    "message": {
+                        "content": json.dumps({"abstract": text, "note": "OK"}, ensure_ascii=False),
+                        "reasoning_content": "Đang phân tích ngắn gọn...",
+                    }
+                }],
+            },
+        )
+
+    # 1. HTTP 429 (1155) x2 + refusal x2 -> KHÔNG mở mạch ngắt nghẽn
+    seq_non_congestion = [
+        _FakeResp(429, {"error": {"message": "BardErrorInfo code [13 1155]: Too many requests. Try again later. (1155)"}}),
+        _FakeResp(429, {"error": {"message": "BardErrorInfo code [13 1155]: Too many requests. Try again later. (1155)"}}),
+        _ok_resp("gemini-deeper-analysis", "OK sau 429."),
+        _FakeResp(
+            200,
+            {
+                "model": "gemini-deeper-analysis",
+                "requested_model": "gemini-deeper-analysis",
+                "choices": [{"message": {"content": "Là một mô hình ngôn ngữ, tôi không được thiết kế để trợ giúp về điều đó."}}],
+            },
+        ),
+        _FakeResp(
+            200,
+            {
+                "model": "gemini-deeper-analysis",
+                "requested_model": "gemini-deeper-analysis",
+                "choices": [{"message": {"content": "Tôi không thể trợ giúp về điều đó, vì tôi chỉ là một mô hình ngôn ngữ."}}],
+            },
+        ),
+        _ok_resp("gemini-deeper-analysis", "OK sau refusal."),
+    ]
+    calls_1: list[tuple[str, str | None]] = []
+
+    def fake_non_cong(url, *, headers, payload, timeout_s, cancel_ev):
+        calls_1.append((payload["model"], payload.get("reasoning_effort")))
+        return seq_non_congestion.pop(0)
+
+    client._http_post = fake_non_cong  # type: ignore[method-assign]
+    r1 = client.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    r2 = client.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert r1.model == "gemini-deeper-analysis" and r2.model == "gemini-deeper-analysis"
+    assert all(m == "gemini-deeper-analysis" for m, _ in calls_1)
+    assert client.get_model_outages_status() == []
+
+    # 2. 1 lần 504 đơn lẻ rồi thành công -> KHÔNG mở mạch ngắt, reset streak về 0
+    seq_single = [
+        _FakeResp(504, {"error": {"message": "after 1 attempts: gemini stream stalled: no initial thinking (bytes=224, labels=0)"}}),
+        _ok_resp("gemini-deeper-analysis", "OK lượt 2."),
+    ]
+    calls_2: list[str] = []
+
+    def fake_single(url, *, headers, payload, timeout_s, cancel_ev):
+        calls_2.append(payload["model"])
+        return seq_single.pop(0)
+
+    client._http_post = fake_single  # type: ignore[method-assign]
+    r3 = client.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert r3.model == "gemini-deeper-analysis"
+    assert calls_2 == ["gemini-deeper-analysis", "gemini-deeper-analysis"]
+    assert client.get_model_outages_status() == []
+
+    # 3. 2 lỗi nghẽn liên tiếp (504 + 502 rỗng) -> mở mạch ngắt 600s & chuyển ngay lượt đó sang everyday-help (high)
+    calls_3: list[tuple[str, str | None]] = []
+    deeper_fail_seq = [
+        _FakeResp(504, {"error": {"message": "after 1 attempts: gemini stream stalled: no initial thinking (bytes=224, labels=0)"}}),
+        _FakeResp(502, {"error": {"message": "after 1 attempts: gemini returned empty response text: stream ended before answer arrived (labels=2, bytes=15173)"}}),
+    ]
+
+    def fake_trip(url, *, headers, payload, timeout_s, cancel_ev):
+        calls_3.append((payload["model"], payload.get("reasoning_effort")))
+        if payload["model"] == "gemini-deeper-analysis":
+            if deeper_fail_seq:
+                return deeper_fail_seq.pop(0)
+            return _FakeResp(504, {"error": {"message": "still stalled"}})
+        return _ok_resp(payload["model"], "Fallback everyday-help OK.")
+
+    client._http_post = fake_trip  # type: ignore[method-assign]
+    r_trip = client.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert r_trip.model == "gemini-everyday-help"
+    assert calls_3 == [
+        ("gemini-deeper-analysis", "medium"),
+        ("gemini-deeper-analysis", "medium"),
+        ("gemini-everyday-help", "high"),
+    ]
+    outages = client.get_model_outages_status()
+    assert len(outages) == 1
+    assert outages[0]["model"] == "gemini-deeper-analysis"
+    assert outages[0]["state"] == "cooldown"
+    assert outages[0]["remaining_s"] > 500.0
+    assert outages[0]["fallback_model"] == "gemini-everyday-help"
+
+    # 4. Trong lúc đang hạ nhiệt 600s: lượt tiếp theo chạy thẳng everyday-help (0 lần gọi deeper-analysis)
+    calls_4: list[tuple[str, str | None]] = []
+
+    def fake_during_cd(url, *, headers, payload, timeout_s, cancel_ev):
+        calls_4.append((payload["model"], payload.get("reasoning_effort")))
+        return _ok_resp(payload["model"], "Chạy thẳng dự phòng.")
+
+    client._http_post = fake_during_cd  # type: ignore[method-assign]
+    for _ in range(5):
+        res_cd = client.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+        assert res_cd.model == "gemini-everyday-help"
+    assert len(calls_4) == 5
+    assert all(m == "gemini-everyday-help" and eff == "high" for m, eff in calls_4)
+
+    # 5. model_override ép cứng deeper-analysis vẫn PHẢI gọi deeper-analysis (không tự bỏ qua)
+    calls_5: list[str] = []
+
+    def fake_override(url, *, headers, payload, timeout_s, cancel_ev):
+        calls_5.append(payload["model"])
+        return _FakeResp(504, {"error": {"message": "stalled"}})
+
+    client._http_post = fake_override  # type: ignore[method-assign]
+    with pytest.raises(LLMError):
+        client.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA, model_override="gemini-deeper-analysis")
+    assert calls_5 and all(m == "gemini-deeper-analysis" for m in calls_5)
+
+
+def test_bug_117_half_open_single_probe_concurrency_recovery_reopen_and_cancel_cleanup(
+    tmp_path: Path,
+):
+    """BUG-117 (Phần 2 — Thăm dò đơn lẻ mỗi 10 phút, phục hồi, tái hạ nhiệt & dọn cờ khi hủy):
+    - Khi hết 10 phút hạ nhiệt, chỉ ĐÚNG 1 luồng đi thăm dò `deeper-analysis`; các luồng song song khác
+      vẫn chạy thẳng `everyday-help` không bị chặn hay kéo chết chùm.
+    - Thăm dò gặp lỗi nghẽn (`504`/`requests.Timeout`) -> mở lại đúng chu kỳ hạ nhiệt 600s và chuyển lượt
+      thăm dò đó sang `everyday-help`.
+    - Thăm dò bị hủy (`LLMCancelledError`) -> giải phóng cờ `probe_in_flight` sạch sẽ.
+    - Thăm dò thành công (`200 OK`) -> đóng mạch ngắt ngay lập tức, đưa cả 5 tài khoản quay lại `deeper-analysis`."""
+    import threading
+    import requests as _requests
+    from tomtat.llm.base import LLMCancelledError
+
+    eps5 = [f"http://127.0.0.1:{p}/openai/v1" for p in (4981, 4982, 4983, 4984, 4985)]
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=eps5[0],
+        base_urls=eps5,
+        model="gemini-deeper-analysis",
+        fallback_models=["gemini-everyday-help"],
+        use_response_format=False,
+        strict_model=True,
+        require_reasoning=True,
+        fallback_on_transient_errors=False,
+        model_outage_threshold=2,
+        model_outage_cooldown_s=600.0,
+        max_workers=5,
+        max_retries=2,
+        max_deadline_retries=1,
+        backoff_base_s=0.0,
+        backoff_max_s=0.0,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        reasoning_effort={"abstract": "medium"},
+        reasoning_effort_by_model={
+            "gemini-deeper-analysis": {"abstract": "medium"},
+            "gemini-everyday-help": {"abstract": "high"},
+        },
+    )
+    client = OpenAICompatClient(cfg)
+
+    def _ok_resp(model_name: str, text: str = "OK."):
+        return _FakeResp(
+            200,
+            {
+                "model": model_name,
+                "requested_model": model_name,
+                "choices": [{
+                    "message": {
+                        "content": json.dumps({"abstract": text, "note": "OK"}, ensure_ascii=False),
+                        "reasoning_content": "Thinking OK...",
+                    }
+                }],
+            },
+        )
+
+    # Mở sẵn mạch ngắt bằng 2 lỗi Timeout
+    client._record_model_congestion_failure("gemini-deeper-analysis", "ReadTimeout #1")
+    active_now, _, _ = client._record_model_congestion_failure("gemini-deeper-analysis", "ReadTimeout #2")
+    assert active_now is True
+
+    # Giả lập đã hết 10 phút hạ nhiệt
+    with client._pool_lock:
+        client._model_outage_until["gemini-deeper-analysis"] = time.monotonic() - 1.0
+
+    # 1. Hai luồng song song vào cùng lúc khi tới hạn thăm dò:
+    #    - Luồng A thăm dò `deeper-analysis` (chặn trên gate) -> gặp requests.Timeout -> tái mở hạ nhiệt 600s & chạy fallback
+    #    - Luồng B chạy đồng thời PHẢI đi thẳng sang `everyday-help`
+    probe_entered = threading.Event()
+    release_probe = threading.Event()
+    peer_models: list[str] = []
+    probe_calls: list[str] = []
+    probe_status_during: list[dict] = []
+
+    def fake_concurrent_probe(url, *, headers, payload, timeout_s, cancel_ev):
+        m = payload["model"]
+        if m == "gemini-deeper-analysis":
+            probe_calls.append(m)
+            probe_status_during.extend(client.get_model_outages_status())
+            probe_entered.set()
+            assert release_probe.wait(timeout=5.0)
+            raise _requests.ReadTimeout("probe read timed out")
+        peer_models.append(m)
+        return _ok_resp(m, "Peer fallback OK.")
+
+    client._http_post = fake_concurrent_probe  # type: ignore[method-assign]
+    res_box: dict[str, object] = {}
+
+    def _run_probe_worker():
+        res_box["probe"] = client.generate_json("abstract", "Sys", "Prompt A", ABSTRACT_SCHEMA)
+
+    t_probe = threading.Thread(target=_run_probe_worker)
+    t_probe.start()
+    assert probe_entered.wait(timeout=5.0), "Luồng A phải bắt đầu thăm dò deeper-analysis"
+    assert probe_status_during and probe_status_during[0]["state"] == "probing"
+
+    # Luồng B chạy trong khi luồng A đang thăm dò -> PHẢI chạy everyday-help ngay
+    res_peer = client.generate_json("abstract", "Sys", "Prompt B", ABSTRACT_SCHEMA)
+    assert res_peer.model == "gemini-everyday-help"
+    assert probe_calls == ["gemini-deeper-analysis"]  # chỉ đúng 1 lượt thăm dò!
+
+    # Cho luồng A kết thúc với ReadTimeout -> tái mở hạ nhiệt 600s & trượt ngay sang everyday-help
+    release_probe.set()
+    t_probe.join(timeout=5.0)
+    assert res_box["probe"].model == "gemini-everyday-help"
+    out_after = client.get_model_outages_status()
+    assert len(out_after) == 1 and out_after[0]["state"] == "cooldown" and out_after[0]["remaining_s"] > 500.0
+
+    # 2. Hủy lượt thăm dò bằng LLMCancelledError -> PHẢI giải phóng cờ probe_in_flight
+    with client._pool_lock:
+        client._model_outage_until["gemini-deeper-analysis"] = time.monotonic() - 1.0
+
+    def fake_cancel_probe(url, *, headers, payload, timeout_s, cancel_ev):
+        if payload["model"] == "gemini-deeper-analysis":
+            raise LLMCancelledError("Người dùng bấm dừng")
+        return _ok_resp(payload["model"])
+
+    client._http_post = fake_cancel_probe  # type: ignore[method-assign]
+    with pytest.raises(LLMCancelledError):
+        client.generate_json("abstract", "Sys", "Prompt Cancel", ABSTRACT_SCHEMA)
+    assert client._model_outage_probe_in_flight.get("gemini-deeper-analysis") is False
+
+    # 3. Lượt thăm dò kế tiếp thành công -> đóng mạch ngắt hoàn toàn, khôi phục deeper-analysis cho cả pool
+    recovery_calls: list[str] = []
+
+    def fake_recover(url, *, headers, payload, timeout_s, cancel_ev):
+        recovery_calls.append(payload["model"])
+        return _ok_resp(payload["model"], "Model chính đã hồi phục!")
+
+    client._http_post = fake_recover  # type: ignore[method-assign]
+    r_rec1 = client.generate_json("abstract", "Sys", "Prompt Rec 1", ABSTRACT_SCHEMA)
+    r_rec2 = client.generate_json("abstract", "Sys", "Prompt Rec 2", ABSTRACT_SCHEMA)
+    assert r_rec1.model == "gemini-deeper-analysis"
+    assert r_rec2.model == "gemini-deeper-analysis"
+    assert recovery_calls == ["gemini-deeper-analysis", "gemini-deeper-analysis"]
+    assert client.get_model_outages_status() == []
+
+
+def test_bug_117_api_reset_outage_config_ui_and_proxy_env_130s_contract(tmp_path: Path):
+    """BUG-117 (Phần 3 — Hợp đồng cấu hình, Proxy 130s / MAX_RETRIES=1, API & Web UI):
+    - `config.yaml` giữ `model_outage_threshold: 0`, `model_outage_cooldown_s: 600` (tương thích ngược BUG-106);
+      `config.local.gemini-web.example.yaml` bật `model_outage_threshold: 2`, `model_outage_cooldown_s: 600`.
+    - `tools/gemini-web-proxy/proxy.env.example` và `proxy_account_service._FALLBACK_ENV_TEMPLATE` đặt đồng bộ
+      `GEMINI_INITIAL_THINK_TIMEOUT_SECONDS=130` và `GEMINI_MAX_RETRIES=1`.
+    - `/api/provider/config`, `/api/provider/status`, `/api/batch/status`, `/api/provider/proxy-models/reset-outage`
+      và giao diện Web UI (`index.html`, `provider.js`, `batch.js`, `sidebar.js`, `state.js`, `layout.css`)
+      lưu, hiển thị và gỡ mạch ngắt nghẽn đồng bộ."""
+    import shutil
+    import yaml
+    from tomtat.config import get_openai_compat_config
+    from tomtat.services import proxy_account_service as pas
+    from tomtat.web import create_app
+
+    # 1. Hợp đồng YAML & defaults
+    oc_def = get_openai_compat_config({})
+    assert oc_def["model_outage_threshold"] == 0
+    assert oc_def["model_outage_cooldown_s"] == 600.0
+
+    base_cfg = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    ex_cfg = yaml.safe_load((PROJECT_ROOT / "config.local.gemini-web.example.yaml").read_text(encoding="utf-8"))
+    assert base_cfg["openai_compat"]["model_outage_threshold"] == 0
+    assert base_cfg["openai_compat"]["model_outage_cooldown_s"] == 600
+    assert ex_cfg["openai_compat"]["model_outage_threshold"] == 2
+    assert ex_cfg["openai_compat"]["model_outage_cooldown_s"] == 600
+    assert ex_cfg["openai_compat"]["fallback_on_transient_errors"] is False
+
+    # 2. Hợp đồng Proxy template (130s + MAX_RETRIES=1)
+    ex_env = (PROJECT_ROOT / "tools" / "gemini-web-proxy" / "proxy.env.example").read_text(encoding="utf-8")
+    for body in (ex_env, pas._FALLBACK_ENV_TEMPLATE):
+        assert "GEMINI_INITIAL_THINK_TIMEOUT_SECONDS=130" in body
+        assert "GEMINI_MAX_RETRIES=1" in body
+        assert "GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS=240" in body
+        assert "GEMINI_STREAM_IDLE_TIMEOUT_SECONDS=60" in body
+
+    # 3. Hợp đồng API Flask (lưu config, báo trạng thái outage, reset-outage)
+    ws = tmp_path / "ws_bug117"
+    (ws / "input").mkdir(parents=True)
+    (ws / "output").mkdir(parents=True)
+    (ws / "work").mkdir(parents=True)
+    shutil.copytree(PROJECT_ROOT / "prompts", ws / "prompts")
+    shutil.copy2(PROJECT_ROOT / "config.yaml", ws / "config.yaml")
+    cfg_ws = load_config(root=ws)
+    app = create_app(cfg_ws)
+    app.config["TESTING"] = True
+    tc = app.test_client()
+
+    r_save = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "base_url": "http://127.0.0.1:4981/openai/v1",
+                "base_urls": [
+                    "http://127.0.0.1:4981/openai/v1",
+                    "http://127.0.0.1:4982/openai/v1",
+                ],
+                "model": "gemini-deeper-analysis",
+                "fallback_models": ["gemini-everyday-help"],
+                "fallback_on_transient_errors": False,
+                "model_outage_threshold": 2,
+                "model_outage_cooldown_s": 600,
+            },
+        },
+    )
+    assert r_save.status_code == 200
+    save_data = r_save.get_json()
+    assert save_data["provider_info"]["model_outage_threshold"] == 2
+    assert save_data["provider_info"]["model_outage_cooldown_s"] == 600.0
+
+    # Tạo live client và mở mạch ngắt giả lập -> kiểm tra /api/provider/status, /api/batch/status & /reset-outage
+    from tomtat.services.client_service import make_client, reset_cached_client
+
+    reset_cached_client()
+    cfg_live = app.config["TOMTAT_CFG"]
+    cfg_live.reload()
+    live_cli = make_client(cfg_live)
+    assert isinstance(live_cli, OpenAICompatClient)
+    live_cli._record_model_congestion_failure("gemini-deeper-analysis", "HTTP 504 stalled #1")
+    live_cli._record_model_congestion_failure("gemini-deeper-analysis", "HTTP 504 stalled #2")
+
+    st_prov = tc.get("/api/provider/status").get_json()
+    assert st_prov["openai_compat"]["model_outage_threshold"] == 2
+    assert st_prov["openai_compat"]["model_outage_cooldown_s"] == 600.0
+    assert len(st_prov["model_outages"]) == 1
+    assert st_prov["model_outages"][0]["model"] == "gemini-deeper-analysis"
+    assert st_prov["model_outages"][0]["state"] == "cooldown"
+
+    st_batch = tc.get("/api/batch/status").get_json()
+    assert len(st_batch["proxy_model_outages"]) == 1
+    assert st_batch["proxy_model_outages"][0]["model"] == "gemini-deeper-analysis"
+
+    r_reset = tc.post("/api/provider/proxy-models/reset-outage", json={"model": "gemini-deeper-analysis"})
+    assert r_reset.status_code == 200
+    reset_data = r_reset.get_json()
+    assert reset_data["ok"] is True
+    assert reset_data["cleared"] == ["gemini-deeper-analysis"]
+    assert reset_data["model_outages"] == []
+    assert live_cli.get_model_outages_status() == []
+    reset_cached_client()
+
+    # 4. Hợp đồng Web UI
+    html = (PROJECT_ROOT / "src" / "tomtat" / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    prov_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
+    batch_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "batch.js").read_text(encoding="utf-8")
+    sidebar_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "sidebar.js").read_text(encoding="utf-8")
+    state_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "state.js").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "styles" / "layout.css").read_text(encoding="utf-8")
+
+    assert 'id="proxy-model-outages"' in html
+    assert "PROXY_MODEL_OUTAGES" in state_js
+    assert "renderProxyModelOutages" in prov_js
+    assert "proxy-modal-outage-banner" in prov_js
+    assert "inp-proxy-outage-threshold" in prov_js
+    assert "inp-proxy-outage-cooldown-min" in prov_js
+    assert "/api/provider/proxy-models/reset-outage" in prov_js
+    assert "renderProxyModelOutages" in batch_js and "proxy_model_outages" in batch_js
+    assert "renderProxyModelOutages" in sidebar_js and "proxy_model_outages" in sidebar_js
+    assert ".proxy-outage-pill" in css and ".proxy-modal-outage-banner" in css
+
+
+def test_bug_118_new_vietnamese_refusal_patterns_and_bard_error_1211_circuit_breaker(
+    tmp_path: Path,
+):
+    """BUG-118 (Phần 1 — Mẫu câu từ chối mới & lỗi backend BardErrorInfo [13 1211]):
+    - `_is_canned_refusal` phải nhận diện các mẫu mới gặp ngày 02/12/2026 (`S84666`, `S84830`, `S84679`):
+      "Tôi là một mô hình ngôn ngữ nên điều đó nằm ngoài mục đích mà tôi được tạo ra."
+      và "Tôi là một công nghệ trí tuệ nhân tạo dựa trên văn bản, nên điều đó nằm ngoài khả năng của tôi."
+    - `_is_proxy_backend_generate_error` nhận diện `BardErrorInfo code [13 1211]` / `Couldn't generate content`
+      ở HTTP 500 (không nhận nhầm HTTP 400 hay 429 `1155`).
+    - 2 lỗi HTTP 500 `BardErrorInfo [13 1211]` liên tiếp trên `gemini-deeper-analysis` khi bật
+      `model_outage_threshold=2` phải mở mạch ngắt nghẽn 600s và trượt ngay sang `gemini-everyday-help` (`high`)
+      kể cả khi `fallback_on_transient_errors=False`."""
+    from tomtat.llm.openai_compat import (
+        _is_canned_refusal,
+        _is_proxy_backend_generate_error,
+    )
+
+    assert _is_canned_refusal(
+        "Tôi là một mô hình ngôn ngữ nên điều đó nằm ngoài mục đích mà tôi được tạo ra."
+    )
+    assert _is_canned_refusal(
+        "Tôi là một công nghệ trí tuệ nhân tạo dựa trên văn bản, nên điều đó nằm ngoài khả năng của tôi."
+    )
+    assert not _is_canned_refusal('{"abstract": "Nội dung bình thường.", "note": "OK"}')
+
+    err_1211 = (
+        "after 1 attempts: Google Gemini Web returned an error "
+        "(BardErrorInfo code [13 1211]: Couldn't generate content. Try again. (1211))."
+    )
+    assert _is_proxy_backend_generate_error(500, err_1211) is True
+    assert _is_proxy_backend_generate_error(400, err_1211) is False
+    assert _is_proxy_backend_generate_error(429, "BardErrorInfo code [13 1155]: Too many requests") is False
+
+    eps3 = [f"http://127.0.0.1:{p}/openai/v1" for p in (4981, 4982, 4983)]
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=eps3[0],
+        base_urls=eps3,
+        model="gemini-deeper-analysis",
+        fallback_models=["gemini-everyday-help"],
+        use_response_format=False,
+        strict_model=True,
+        require_reasoning=True,
+        fallback_on_transient_errors=False,
+        model_outage_threshold=2,
+        model_outage_cooldown_s=600.0,
+        max_workers=3,
+        max_retries=2,
+        backoff_base_s=0.0,
+        backoff_max_s=0.0,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        reasoning_effort={"abstract": "medium"},
+        reasoning_effort_by_model={
+            "gemini-deeper-analysis": {"abstract": "medium"},
+            "gemini-everyday-help": {"abstract": "high"},
+        },
+    )
+    client = OpenAICompatClient(cfg)
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        calls.append((payload["model"], payload.get("reasoning_effort")))
+        if payload["model"] == "gemini-deeper-analysis":
+            return _FakeResp(500, {"error": {"message": err_1211}})
+        return _FakeResp(
+            200,
+            {
+                "model": payload["model"],
+                "requested_model": payload["model"],
+                "choices": [{
+                    "message": {
+                        "content": json.dumps({"abstract": "Biên soạn sau 1211.", "note": "OK"}, ensure_ascii=False),
+                        "reasoning_content": "Đang phân tích kỹ...",
+                    }
+                }],
+            },
+        )
+
+    client._http_post = fake_post  # type: ignore[method-assign]
+    res = client.generate_json("abstract", "Sys", "Prompt", ABSTRACT_SCHEMA)
+    assert res.model == "gemini-everyday-help"
+    assert calls == [
+        ("gemini-deeper-analysis", "medium"),
+        ("gemini-deeper-analysis", "medium"),
+        ("gemini-everyday-help", "high"),
+    ]
+    outages = client.get_model_outages_status()
+    assert len(outages) == 1
+    assert outages[0]["model"] == "gemini-deeper-analysis"
+    assert outages[0]["state"] == "cooldown"
+
+
+def test_bug_118_cross_file_zero_think_refusal_storm_opens_outage_and_probe_reopens(
+    tmp_path: Path,
+):
+    """BUG-118 (Phần 2 — Bão từ chối tức thì 0-Thinking chéo nhiều file khác nhau):
+    - 1 file cá biệt (`S84596`) thất bại vì 0-Thinking refusal (kể cả chạy lặp lại cùng file đó) KHÔNG mở mạch ngắt.
+    - Từ chối có Thinking thật (`reasoning_content != ""`) KHÔNG tính vào bão từ chối 0-Thinking.
+    - Khi 2 file khác nhau liên tiếp (`S84596`, `S84624`) cùng cạn vòng thử lại với 0-Thinking refusal trên
+      `gemini-deeper-analysis` -> mở mạch ngắt nghẽn 600s và chuyển ngay file thứ 2 sang `gemini-everyday-help` (`high`).
+    - File thứ 3 (`S84645`) trong thời gian hạ nhiệt đi thẳng sang `gemini-everyday-help` (`high`).
+    - Hết hạ nhiệt, lượt thăm dò đơn lẻ (`is_probe=True`) gặp 0-Thinking refusal -> lập tức tái mở hạ nhiệt
+      600s sau đúng 1 lượt và chuyển bài sang `gemini-everyday-help` (`high`)."""
+    eps3 = [f"http://127.0.0.1:{p}/openai/v1" for p in (4981, 4982, 4983)]
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=eps3[0],
+        base_urls=eps3,
+        model="gemini-deeper-analysis",
+        fallback_models=["gemini-everyday-help"],
+        use_response_format=False,
+        strict_model=True,
+        require_reasoning=True,
+        fallback_on_transient_errors=False,
+        model_outage_threshold=2,
+        model_outage_cooldown_s=600.0,
+        max_workers=3,
+        max_retries=1,
+        backoff_base_s=0.0,
+        backoff_max_s=0.0,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        reasoning_effort={"abstract": "medium"},
+        reasoning_effort_by_model={
+            "gemini-deeper-analysis": {"abstract": "medium"},
+            "gemini-everyday-help": {"abstract": "high"},
+        },
+    )
+    client = OpenAICompatClient(cfg)
+
+    def _refusal_resp(model_name: str, *, with_thinking: bool = False):
+        msg = {
+            "content": "Tôi là một mô hình ngôn ngữ nên điều đó nằm ngoài mục đích mà tôi được tạo ra.",
+        }
+        if with_thinking:
+            msg["reasoning_content"] = "Đã cân nhắc kỹ nhưng nội dung vượt chính sách..."
+        return _FakeResp(
+            200,
+            {
+                "model": model_name,
+                "requested_model": model_name,
+                "choices": [{"message": msg}],
+            },
+        )
+
+    def _ok_resp(model_name: str, text: str = "Tóm tắt chuẩn."):
+        return _FakeResp(
+            200,
+            {
+                "model": model_name,
+                "requested_model": model_name,
+                "choices": [{
+                    "message": {
+                        "content": json.dumps({"abstract": text, "note": "OK"}, ensure_ascii=False),
+                        "reasoning_content": "Đang suy luận đầy đủ...",
+                    }
+                }],
+            },
+        )
+
+    log_a = tmp_path / "work" / "S84596" / "logs"
+    log_b = tmp_path / "work" / "S84624" / "logs"
+    log_c = tmp_path / "work" / "S84645" / "logs"
+    log_t = tmp_path / "work" / "S84666" / "logs"
+
+    # 1. File S84596 bị 0-Thinking refusal lặp lại 2 lần trên CÙNG stem -> chưa đủ 2 file khác nhau -> KHÔNG mở mạch ngắt
+    calls_1: list[str] = []
+
+    def fake_refusal_only(url, *, headers, payload, timeout_s, cancel_ev):
+        calls_1.append(payload["model"])
+        return _refusal_resp(payload["model"], with_thinking=False)
+
+    client._http_post = fake_refusal_only  # type: ignore[method-assign]
+    with pytest.raises(LLMError):
+        client.generate_json("abstract", "Sys", "Prompt A", ABSTRACT_SCHEMA, log_dir=log_a)
+    with pytest.raises(LLMError):
+        client.generate_json("abstract", "Sys", "Prompt A retry", ABSTRACT_SCHEMA, log_dir=log_a)
+    assert client.get_model_outages_status() == []
+    assert all(m == "gemini-deeper-analysis" for m in calls_1)
+
+    # 2. File S84666 bị refusal NHƯNG có Thinking thật -> KHÔNG tính vào bão 0-Thinking -> vẫn KHÔNG mở mạch ngắt
+    def fake_refusal_with_thinking(url, *, headers, payload, timeout_s, cancel_ev):
+        return _refusal_resp(payload["model"], with_thinking=True)
+
+    client._http_post = fake_refusal_with_thinking  # type: ignore[method-assign]
+    with pytest.raises(LLMError):
+        client.generate_json("abstract", "Sys", "Prompt T", ABSTRACT_SCHEMA, log_dir=log_t)
+    assert client.get_model_outages_status() == []
+
+    # 3. File thứ 2 khác stem (S84624) cạn retry với 0-Thinking refusal -> mở mạch ngắt 600s & trượt ngay sang everyday-help (high)
+    calls_3: list[tuple[str, str | None]] = []
+
+    def fake_storm_trip(url, *, headers, payload, timeout_s, cancel_ev):
+        calls_3.append((payload["model"], payload.get("reasoning_effort")))
+        if payload["model"] == "gemini-deeper-analysis":
+            return _refusal_resp(payload["model"], with_thinking=False)
+        return _ok_resp(payload["model"], "Fallback từ bão refusal OK.")
+
+    client._http_post = fake_storm_trip  # type: ignore[method-assign]
+    res_b = client.generate_json("abstract", "Sys", "Prompt B", ABSTRACT_SCHEMA, log_dir=log_b)
+    assert res_b.model == "gemini-everyday-help"
+    assert calls_3 == [
+        ("gemini-deeper-analysis", "medium"),
+        ("gemini-deeper-analysis", "medium"),
+        ("gemini-everyday-help", "high"),
+    ]
+    outages = client.get_model_outages_status()
+    assert len(outages) == 1
+    assert outages[0]["model"] == "gemini-deeper-analysis"
+    assert outages[0]["state"] == "cooldown"
+
+    # 4. File thứ 3 (S84645) trong lúc hạ nhiệt -> đi thẳng everyday-help (0 lần gọi deeper-analysis)
+    calls_4: list[tuple[str, str | None]] = []
+
+    def fake_during_cd(url, *, headers, payload, timeout_s, cancel_ev):
+        calls_4.append((payload["model"], payload.get("reasoning_effort")))
+        return _ok_resp(payload["model"], "Đi thẳng everyday-help.")
+
+    client._http_post = fake_during_cd  # type: ignore[method-assign]
+    res_c = client.generate_json("abstract", "Sys", "Prompt C", ABSTRACT_SCHEMA, log_dir=log_c)
+    assert res_c.model == "gemini-everyday-help"
+    assert calls_4 == [("gemini-everyday-help", "high")]
+
+    # 5. Giả lập hết hạ nhiệt -> lượt thăm dò (is_probe=True) gặp 0-Thinking refusal ở ngay lần 1 -> tái mở hạ nhiệt & chuyển everyday-help
+    with client._pool_lock:
+        client._model_outage_until["gemini-deeper-analysis"] = time.monotonic() - 1.0
+    calls_5: list[tuple[str, str | None]] = []
+
+    def fake_probe_refusal(url, *, headers, payload, timeout_s, cancel_ev):
+        calls_5.append((payload["model"], payload.get("reasoning_effort")))
+        if payload["model"] == "gemini-deeper-analysis":
+            return _refusal_resp(payload["model"], with_thinking=False)
+        return _ok_resp(payload["model"], "Fallback sau probe refusal.")
+
+    client._http_post = fake_probe_refusal  # type: ignore[method-assign]
+    res_probe = client.generate_json("abstract", "Sys", "Prompt Probe", ABSTRACT_SCHEMA, log_dir=log_c)
+    assert res_probe.model == "gemini-everyday-help"
+    assert calls_5 == [
+        ("gemini-deeper-analysis", "medium"),
+        ("gemini-everyday-help", "high"),
+    ]
+    outages_after = client.get_model_outages_status()
+    assert len(outages_after) == 1 and outages_after[0]["state"] == "cooldown"
+    assert outages_after[0]["remaining_s"] > 500.0
+
+
+def test_bug_119_hard_exclusion_prevents_poisoned_endpoint_woodchipper_even_when_healthy_busy(
+    tmp_path: Path,
+):
+    """BUG-119 (Phần 1 — Loại cứng tài khoản lỗi khi thử lại & nhận diện canned error reply tiếng Anh):
+    - `_is_proxy_backend_generate_error` nhận diện HTTP 500 `gemini replied with a canned error message` /
+      `I seem to be encountering an error` (không nhận nhầm HTTP 400 / 429); `_is_canned_refusal` cũng
+      nhận diện mẫu câu lỗi cố định tiếng Anh nếu trả về ở HTTP 200.
+    - Tái hiện chính xác kịch bản "máy xay file" (TK #4 trả từ chối 0-Thinking trong 1ms trong khi TK #1/#2
+      khỏe đang bận xử lý bài mất 150ms): nhờ loại cứng `cur_ep_url` vào `excluded_by_model[cur_model]`
+      khi thử lại, bài rơi vào TK #4 TUYỆT ĐỐI không quay lại TK #4 lần 2 mà chờ TK #1/#2 rảnh và
+      thành công 100% (0 file lỗi)."""
+    from tomtat.llm.openai_compat import (
+        _is_canned_refusal,
+        _is_proxy_backend_generate_error,
+    )
+
+    assert _is_proxy_backend_generate_error(
+        500,
+        "after 1 attempts: gemini replied with a canned error message: I seem to be encountering an error.",
+    ) is True
+    assert _is_proxy_backend_generate_error(400, "gemini replied with a canned error message") is False
+    assert _is_proxy_backend_generate_error(429, "I seem to be encountering an error") is False
+    assert _is_canned_refusal("I seem to be encountering an error. Can I try something else for you?") is True
+
+    ep1 = "http://127.0.0.1:4981/openai/v1"
+    ep2 = "http://127.0.0.1:4982/openai/v1"
+    ep4 = "http://127.0.0.1:4984/openai/v1"
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=ep1,
+        base_urls=[ep1, ep2, ep4],
+        model="gemini-everyday-help",
+        fallback_models=[],
+        use_response_format=False,
+        strict_model=True,
+        require_reasoning=True,
+        fallback_on_transient_errors=False,
+        model_outage_threshold=2,
+        model_outage_cooldown_s=600.0,
+        max_workers=3,
+        max_retries=2,
+        backoff_base_s=0.01,
+        backoff_max_s=0.05,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        reasoning_effort={"abstract": "high"},
+    )
+    client = OpenAICompatClient(cfg)
+
+    calls_lock = threading.Lock()
+    calls_by_stem: dict[str, list[str]] = {}
+    healthy_busy_barrier = threading.Barrier(2, timeout=3.0)
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_key = url.rsplit("/chat/completions", 1)[0]
+        prompt_txt = payload["messages"][-1]["content"]
+        stem_tag = prompt_txt.split("|", 1)[0]
+        with calls_lock:
+            calls_by_stem.setdefault(stem_tag, []).append(ep_key)
+        if ep_key == ep4:
+            # TK #4 lỗi ngay sau 1ms: xen kẽ HTTP 200 0-Thinking refusal và HTTP 500 canned error
+            if stem_tag == "M5046":
+                return _FakeResp(
+                    500,
+                    {
+                        "error": {
+                            "message": "after 1 attempts: gemini replied with a canned error message: I seem to be encountering an error."
+                        }
+                    },
+                )
+            return _FakeResp(
+                200,
+                {
+                    "model": "gemini-everyday-help",
+                    "requested_model": "gemini-everyday-help",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "Tôi chỉ là một mô hình ngôn ngữ nên tôi không thể giúp bạn việc đó.",
+                                "reasoning_content": "",
+                            }
+                        }
+                    ],
+                },
+            )
+        # TK #1 & TK #2 đang bận xử lý lâu hơn nhiều so với TK #4
+        try:
+            healthy_busy_barrier.wait(timeout=0.3)
+        except threading.BrokenBarrierError:
+            pass
+        time.sleep(0.12)
+        return _FakeResp(
+            200,
+            {
+                "model": "gemini-everyday-help",
+                "requested_model": "gemini-everyday-help",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps({"abstract": f"OK {stem_tag} on {ep_key}", "note": "OK"}),
+                            "reasoning_content": "Đang phân tích văn bản...",
+                        }
+                    }
+                ],
+            },
+        )
+
+    client._http_post = fake_post  # type: ignore[method-assign]
+    results: dict[str, object] = {}
+    errors: list[tuple[str, Exception]] = []
+
+    def _run(stem_tag: str):
+        try:
+            log_d = tmp_path / "work" / stem_tag / "logs"
+            results[stem_tag] = client.generate_json(
+                "abstract", "Sys", f"{stem_tag}|Prompt", ABSTRACT_SCHEMA, log_dir=log_d
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append((stem_tag, exc))
+
+    threads = [threading.Thread(target=_run, args=(s,)) for s in ("M5051", "M5047", "M5046")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=8.0)
+
+    assert not errors, f"Không được để file nào lỗi do TK#4: {errors}"
+    assert set(results.keys()) == {"M5051", "M5047", "M5046"}
+    # Mọi bài lỡ rơi vào TK #4 chỉ chạm TK #4 tối đa ĐÚNG 1 LẦN rồi chuyển chắc chắn sang TK #1 hoặc TK #2!
+    for s, eps_used in calls_by_stem.items():
+        assert eps_used.count(ep4) <= 1, f"{s} bị quay lại TK #4 nhiều lần: {eps_used}"
+        assert eps_used[-1] in (ep1, ep2)
+
+
+def test_bug_119_per_endpoint_refusal_cooldown_isolation_escalation_probe_failover_and_recovery(
+    tmp_path: Path,
+):
+    """BUG-119 (Phần 2 — Tự tạm nghỉ leo thang 10p -> 20p -> 30p theo từng tài khoản, thăm dò không làm hỏng bài & hồi phục):
+    - TK #4 gặp 0-Thinking refusal trên 2 file khác nhau (`M5051`, `M5047`) -> chỉ TK #4 tự vào trạng thái
+      `refusal_cooldown_state='cooldown'` 600s (10 phút), KHÔNG mở mạch ngắt toàn pool; cả 2 file đều
+      failover sang TK #1/#2 thành công (0 lỗi).
+    - Trong thời gian tạm nghỉ, các file tiếp theo (kể cả khi nhiều worker chạy đồng thời vượt số TK khỏe)
+      TUYỆT ĐỐI không đẩy vào TK #4.
+    - Hết hạ nhiệt: thả đúng 1 lượt thăm dò (`endpoint_refusal_probe=True`); nếu TK #4 vẫn lỗi (ngay cả khi
+      `max_retries=0`), bài của người dùng tự failover sạch sang TK khỏe (0 file lỗi) và TK #4 leo thang
+      hạ nhiệt `600s -> 1200s -> 1800s` (trần 30 phút).
+    - Khi TK #4 phục hồi ở lượt thăm dò kế tiếp -> xóa sạch cooldown và trở lại pool ngay lập tức.
+    - Guard chống bỏ đói: không bao giờ tự tạm nghỉ nếu chỉ còn 1 tài khoản duy nhất mở."""
+    ep1 = "http://127.0.0.1:4981/openai/v1"
+    ep2 = "http://127.0.0.1:4982/openai/v1"
+    ep4 = "http://127.0.0.1:4984/openai/v1"
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=ep1,
+        base_urls=[ep1, ep2, ep4],
+        model="gemini-everyday-help",
+        fallback_models=[],
+        use_response_format=False,
+        strict_model=True,
+        require_reasoning=True,
+        fallback_on_transient_errors=False,
+        model_outage_threshold=2,
+        model_outage_cooldown_s=600.0,
+        max_workers=3,
+        max_retries=1,
+        backoff_base_s=0.0,
+        backoff_max_s=0.0,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        reasoning_effort={"abstract": "high"},
+    )
+    client = OpenAICompatClient(cfg)
+    ep4_healthy = False
+    ep4_calls = 0
+    seen_eps: list[str] = []
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        nonlocal ep4_calls
+        ep_key = url.rsplit("/chat/completions", 1)[0]
+        seen_eps.append(ep_key)
+        if ep_key == ep4:
+            ep4_calls += 1
+            if not ep4_healthy:
+                return _FakeResp(
+                    200,
+                    {
+                        "model": "gemini-everyday-help",
+                        "requested_model": "gemini-everyday-help",
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "Tôi không được lập trình để hỗ trợ yêu cầu này.",
+                                    "reasoning_content": "",
+                                }
+                            }
+                        ],
+                    },
+                )
+        return _FakeResp(
+            200,
+            {
+                "model": "gemini-everyday-help",
+                "requested_model": "gemini-everyday-help",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps({"abstract": f"OK from {ep_key}", "note": "OK"}),
+                            "reasoning_content": "Đang suy luận đầy đủ...",
+                        }
+                    }
+                ],
+            },
+        )
+
+    client._http_post = fake_post  # type: ignore[method-assign]
+
+    # Ép RR đi tới ep4 cho 2 file khác nhau M5051 và M5047
+    client._rr_cursor = 2
+    r1 = client.generate_json("abstract", "Sys", "P1", ABSTRACT_SCHEMA, log_dir=tmp_path / "work" / "M5051" / "logs")
+    assert r1.data["abstract"].startswith("OK from")
+    snap_after_1 = client.get_endpoints_status()
+    assert snap_after_1[2]["refusal_cooldown_state"] == ""  # mới 1 file -> chưa vào cooldown
+
+    client._rr_cursor = 2
+    r2 = client.generate_json("abstract", "Sys", "P2", ABSTRACT_SCHEMA, log_dir=tmp_path / "work" / "M5047" / "logs")
+    assert r2.data["abstract"].startswith("OK from")
+    snap_after_2 = client.get_endpoints_status()
+    assert snap_after_2[2]["refusal_cooldown_state"] == "cooldown"
+    assert 550.0 < snap_after_2[2]["refusal_cooldown_remaining_s"] <= 600.5
+    assert snap_after_2[2]["refusal_cooldown_models"] == ["gemini-everyday-help"]
+    assert snap_after_2[2]["refusal_cooldown_until_epoch"] > time.time()
+    assert snap_after_2[0]["refusal_cooldown_state"] == ""
+    assert snap_after_2[1]["refusal_cooldown_state"] == ""
+    assert client.get_model_outages_status() == []  # KHÔNG mở outage toàn pool!
+
+    # Trong thời gian hạ nhiệt: chạy tiếp 6 lượt (kể cả ép rr_cursor=2) -> 0 lượt nào chạm TK #4!
+    ep4_calls_before = ep4_calls
+    for idx in range(6):
+        client._rr_cursor = 2
+        rx = client.generate_json(
+            "abstract", "Sys", f"P_{idx}", ABSTRACT_SCHEMA, log_dir=tmp_path / "work" / f"M50{idx}" / "logs"
+        )
+        assert ep4 not in rx.data["abstract"]
+    assert ep4_calls == ep4_calls_before
+
+    # Giảm max_retries=0 để chứng minh lượt thăm dò thất bại VẪN tự failover sạch không làm hỏng bài của user!
+    client.cfg["openai_compat"]["max_retries"] = 0
+
+    # Hết 10p -> thăm dò #1 thất bại -> leo thang 20p (1200s) & failover thành công!
+    with client._pool_lock:
+        client._endpoints[2].refusal_cooldown_until_by_model["gemini-everyday-help"] = time.monotonic() - 1.0
+    client._rr_cursor = 2
+    r_p1 = client.generate_json("abstract", "Sys", "Probe1", ABSTRACT_SCHEMA, log_dir=tmp_path / "work" / "M5091" / "logs")
+    assert ep4 not in r_p1.data["abstract"]
+    assert ep4_calls == ep4_calls_before + 1
+    snap_p1 = client.get_endpoints_status()[2]
+    assert snap_p1["refusal_cooldown_state"] == "cooldown"
+    assert 1150.0 < snap_p1["refusal_cooldown_remaining_s"] <= 1200.5
+
+    # Hết 20p -> thăm dò #2 thất bại -> leo thang trần 30p (1800s) & failover thành công!
+    with client._pool_lock:
+        client._endpoints[2].refusal_cooldown_until_by_model["gemini-everyday-help"] = time.monotonic() - 1.0
+    client._rr_cursor = 2
+    r_p2 = client.generate_json("abstract", "Sys", "Probe2", ABSTRACT_SCHEMA, log_dir=tmp_path / "work" / "M5092" / "logs")
+    assert ep4 not in r_p2.data["abstract"]
+    snap_p2 = client.get_endpoints_status()[2]
+    assert 1750.0 < snap_p2["refusal_cooldown_remaining_s"] <= 1800.5
+
+    # Hết 30p -> thăm dò #3 vẫn thất bại -> giữ nguyên trần 1800s!
+    with client._pool_lock:
+        client._endpoints[2].refusal_cooldown_until_by_model["gemini-everyday-help"] = time.monotonic() - 1.0
+    client._rr_cursor = 2
+    r_p3 = client.generate_json("abstract", "Sys", "Probe3", ABSTRACT_SCHEMA, log_dir=tmp_path / "work" / "M5093" / "logs")
+    assert ep4 not in r_p3.data["abstract"]
+    snap_p3 = client.get_endpoints_status()[2]
+    assert 1750.0 < snap_p3["refusal_cooldown_remaining_s"] <= 1800.5
+
+    # TK #4 hồi phục -> lượt thăm dò thành công -> xóa sạch cooldown và trở lại pool ngay!
+    ep4_healthy = True
+    with client._pool_lock:
+        client._endpoints[2].refusal_cooldown_until_by_model["gemini-everyday-help"] = time.monotonic() - 1.0
+    client._rr_cursor = 2
+    r_rec = client.generate_json("abstract", "Sys", "Recover", ABSTRACT_SCHEMA, log_dir=tmp_path / "work" / "M5094" / "logs")
+    assert ep4 in r_rec.data["abstract"]
+    snap_rec = client.get_endpoints_status()[2]
+    assert snap_rec["refusal_cooldown_state"] == ""
+    assert snap_rec["refusal_cooldown_remaining_s"] == 0.0
+    assert snap_rec["refusal_cooldown_models"] == []
+
+    # Guard chống tự bỏ đói khi chỉ có 1 tài khoản mở
+    cfg_single = _make_proxy_cfg(
+        tmp_path, base_url=ep4, base_urls=[ep4], model="gemini-everyday-help", max_retries=0
+    )
+    c_single = OpenAICompatClient(cfg_single)
+    cd_act, _, _ = c_single._record_endpoint_zero_think_refusal(
+        c_single._endpoints[0], "gemini-everyday-help", "refusal", stem="A"
+    )
+    cd_act2, _, _ = c_single._record_endpoint_zero_think_refusal(
+        c_single._endpoints[0], "gemini-everyday-help", "refusal", stem="B"
+    )
+    assert cd_act is False and cd_act2 is False
+
+
+def test_bug_119_api_reset_endpoint_refusal_cooldown_ui_and_go_proxy_deadlock_contract(
+    tmp_path: Path,
+):
+    """BUG-119 (Phần 3 — Hợp đồng API gỡ tạm nghỉ từng TK, Web UI & bản vá deadlock AB-BA của Go Proxy):
+    - `GET /api/provider/status` & `GET /api/batch/status` phơi bày đủ trường `refusal_cooldown_*`.
+    - `POST /api/provider/proxy-models/reset-outage` hỗ trợ `{base_url}` để gỡ tạm nghỉ từ chối cho đúng
+      tài khoản đó (giữ nguyên tương thích ngược `{model}` và `{all: true}` của BUG-117).
+    - Web UI (`provider.js`, `modals/logs.js`) hiển thị badge tạm nghỉ từ chối + nút `🔄 Thử lại ngay`.
+    - Go Proxy (`gemini_service.go`, `gemini_session_expiry_test.go`) bảo toàn khóa chống AB-BA deadlock
+      giữa `verifySessionAfterMissingReasoning` và `UpdateCookies` (`sessionCheckInFlight`, `sessionGeneration`)."""
+    import shutil
+    from tomtat.services.client_service import make_client, reset_cached_client
+    from tomtat.web import create_app
+
+    ws = tmp_path / "ws_bug119"
+    (ws / "input").mkdir(parents=True)
+    (ws / "output").mkdir(parents=True)
+    (ws / "work").mkdir(parents=True)
+    shutil.copytree(PROJECT_ROOT / "prompts", ws / "prompts")
+    shutil.copy2(PROJECT_ROOT / "config.yaml", ws / "config.yaml")
+    cfg_ws = load_config(root=ws)
+    app = create_app(cfg_ws)
+    app.config["TESTING"] = True
+    tc = app.test_client()
+
+    ep1 = "http://127.0.0.1:4981/openai/v1"
+    ep4 = "http://127.0.0.1:4984/openai/v1"
+    r_save = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "base_url": ep1,
+                "base_urls": [ep1, ep4],
+                "model": "gemini-everyday-help",
+                "model_outage_threshold": 2,
+                "model_outage_cooldown_s": 600,
+            },
+        },
+    )
+    assert r_save.status_code == 200
+
+    reset_cached_client()
+    cfg_live = app.config["TOMTAT_CFG"]
+    cfg_live.reload()
+    live_cli = make_client(cfg_live)
+    assert isinstance(live_cli, OpenAICompatClient)
+    live_cli._record_endpoint_zero_think_refusal(
+        live_cli._endpoints[1], "gemini-everyday-help", "Từ chối 0-Thinking #1", stem="M5051"
+    )
+    act, _, _ = live_cli._record_endpoint_zero_think_refusal(
+        live_cli._endpoints[1], "gemini-everyday-help", "Từ chối 0-Thinking #2", stem="M5047"
+    )
+    assert act is True
+
+    st_prov = tc.get("/api/provider/status").get_json()
+    ep4_st = st_prov["live_endpoints"][1]
+    assert ep4_st["refusal_cooldown_state"] == "cooldown"
+    assert ep4_st["refusal_cooldown_remaining_s"] > 500.0
+    assert ep4_st["refusal_cooldown_models"] == ["gemini-everyday-help"]
+
+    st_batch = tc.get("/api/batch/status").get_json()
+    assert st_batch["proxy_endpoints"][1]["refusal_cooldown_state"] == "cooldown"
+
+    r_reset = tc.post("/api/provider/proxy-models/reset-outage", json={"base_url": ep4})
+    assert r_reset.status_code == 200
+    rd = r_reset.get_json()
+    assert rd["ok"] is True
+    assert rd["cleared_endpoints"] == [ep4]
+    assert rd["live_endpoints"][1]["refusal_cooldown_state"] == ""
+    assert rd["live_endpoints"][1]["refusal_cooldown_remaining_s"] == 0.0
+    reset_cached_client()
+
+    # Hợp đồng Web UI
+    prov_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
+    logs_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "modals" / "logs.js").read_text(encoding="utf-8")
+    assert "refusal_cooldown_state" in prov_js
+    assert "refusal_cooldown_until_epoch" in prov_js
+    assert "data-modal-reset-refusal" in prov_js
+    assert "_handleResetEndpointRefusalCooldown" in prov_js
+    assert "endpoint_refusal_failover" in logs_js
+
+    # Hợp đồng bản vá deadlock AB-BA trong Go Proxy cục bộ
+    go_srv = PROJECT_ROOT / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_service.go"
+    go_test = PROJECT_ROOT / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers" / "gemini_session_expiry_test.go"
+    if go_srv.exists():
+        gtxt = go_srv.read_text(encoding="utf-8")
+        assert "sessionCheckInFlight" in gtxt
+        assert "sessionGeneration" in gtxt
+        assert "Lock ordering" in gtxt
+    if go_test.exists():
+        ttxt = go_test.read_text(encoding="utf-8")
+        assert "TestVerifySessionAfterMissingReasoningAndUpdateCookiesNoDeadlock" in ttxt
+
+
+def test_bug_121_go_proxy_neon_anti_hang_tool_flag_candidate37_reasoning_1061_fallback_and_cleanup_contract():
+    """BUG-121: Sửa triệt để lỗi treo `gemini-deeper-analysis` (4 Neon, ModelNumber=3) & 4 Carbon (8)
+    trong Go Proxy `tools/gemini-web-proxy/src`:
+    1. Gửi `inner[49]=40` (`geminiAntiHangToolMode`) cho ModelNumber 3 và 8 khi đã đăng nhập (có cookie),
+       không đụng các model khác (Hydrogen/Auto) hay tool Video/Music/Canvas.
+    2. Tự phát hiện `BardErrorInfo 1061` (Google Workspace for Education / `.edu`) qua
+       `IsToolFlagUnsupportedError`, đặt `toolFlag40Rejected=true`, thử lại ngay không gửi `inner[49]=40`
+       kể cả khi `GEMINI_MAX_RETRIES=1`, và reset cờ khi `UpdateCookies`.
+    3. Trích `ReasoningText` từ `candidates[0][37][0]` (`extractThoughtText` + `normalizeThoughtText`) khi
+       `payload[2]["7"][5][0]` vắng mặt (không lặp rich-text mirror ở `[37][1]`), đồng thời coi stream kết
+       thúc chỉ có `lastThoughtText` mà không có answer là `errEmptyGenerateResponse` (HTTP 502).
+    4. Xóa hội thoại tạm bằng RPC `GzXR5e` (`deleteConversation`) khi `defaultTemporary && usedAntiHangToolFlag
+       && metadata == nil && strings.HasPrefix(ConversationID, "c_")` để không làm rác lịch sử chat."""
+    providers_dir = (
+        PROJECT_ROOT / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules" / "providers"
+    )
+    srv_txt = (providers_dir / "gemini_service.go").read_text(encoding="utf-8")
+    stream_txt = (providers_dir / "gemini_stream.go").read_text(encoding="utf-8")
+    cookies_txt = (providers_dir / "gemini_cookies.go").read_text(encoding="utf-8")
+    gen_test_txt = (providers_dir / "gemini_generation_test.go").read_text(encoding="utf-8")
+    reason_test_txt = (providers_dir / "gemini_reasoning_test.go").read_text(encoding="utf-8")
+
+    # 1. Anti-hang tool flag 40 cho ModelNumber 3 (4 Neon) và 8 (4 Carbon)
+    assert "geminiAntiHangToolMode = 40" in srv_txt
+    assert "func antiHangToolFlagForModel(modelNumber int)" in srv_txt
+    assert "case 3, 8:" in srv_txt
+    assert "inner[49] = toolFlag" in srv_txt
+
+    # 2. Tự động phục hồi BardErrorInfo 1061 cho tài khoản .edu / Workspace & reset khi đổi cookie
+    assert "toolFlag40Rejected" in srv_txt
+    assert "IsToolFlagUnsupportedError" in srv_txt
+    assert "be.hasCode(1061)" in srv_txt
+    assert "c.toolFlag40Rejected = false" in cookies_txt
+
+    # 3. Trích Thinking từ candidates[0][37][0] không lặp rich-text [37][1] & nhận diện empty stream
+    assert "normalizeThoughtText" in stream_txt
+    assert "collectStrings(outer[0], 1)" in stream_txt
+    assert "normalizeThoughtText(lastThoughtText)" in srv_txt
+    assert "lastThoughtText != \"\"" in srv_txt
+
+    # 4. Dọn hội thoại tạm bằng GzXR5e khi inner[49]=40 vô hiệu hóa inner[45]=1
+    assert 'geminiDeleteConversationRPC = "GzXR5e"' in srv_txt
+    assert "func (c *Client) deleteConversation(" in srv_txt
+    assert 'strings.HasPrefix(result.ConversationID, "c_")' in srv_txt
+
+    # 5. Đủ 4 unit test Go tương ứng
+    assert "TestGenerateContentSetsAntiHangToolFlag40OnlyForNeonAndCarbonSignedIn" in gen_test_txt
+    assert "TestGenerateContentDisablesToolFlag40AndRetriesOn1061WorkspaceError" in gen_test_txt
+    assert "TestGenerateContentDeletesTemporaryConversationWhenToolFlag40Used" in gen_test_txt
+    assert "TestParseResponseExtractsCandidate37ThoughtWhenStatusLabelsAbsent" in reason_test_txt
+
+
+def test_bug_123_extract_helper_prefers_idle_edu_uses_pro_when_busy_and_keeps_abstract_100_percent_on_pro(
+    tmp_path: Path,
+):
+    """BUG-123: Phân vai tài khoản Proxy (`endpoint_policies`):
+    - `extract_helper` (TK Edu): bỏ qua `gemini-deeper-analysis` (0 lượt gọi lỗi 1061/504),
+      ưu tiên gánh `label_extract`/`judge` bằng `gemini-everyday-help` mức `high` khi đang rảnh;
+      khi Edu đang bận, TK Pro lập tức chạy `label_extract` (0s chờ);
+      `abstract` TUYỆT ĐỐI giữ 100% trên TK Pro (`gemini-deeper-analysis`, `medium`) ngay cả khi Edu rảnh.
+    - `model_override="gemini-deeper-analysis"` bỏ qua TK Edu và chạy trên TK Pro.
+    - `fallback_all`: giữ Pro ưu tiên khi rảnh, và khi mọi Pro bận thì Edu phụ chạy cả `abstract` bằng `everyday-help` (`high`)."""
+    import threading
+    from tomtat.config import Config
+    from tomtat.llm.openai_compat import OpenAICompatClient
+
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    pro2 = "http://127.0.0.1:4982/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+
+    def _make_cfg(edu_policy: dict) -> Config:
+        c = Config(
+            {
+                "paths": {"input": "input", "output": "output", "work": "work", "prompts": "prompts"},
+                "llm": {"provider": "openai_compat"},
+                "openai_compat": {
+                    "base_url": pro1,
+                    "base_urls": [pro1, pro2, edu5],
+                    "model": "gemini-deeper-analysis",
+                    "fallback_models": ["gemini-everyday-help"],
+                    "strict_model": True,
+                    "require_reasoning": True,
+                    "fallback_on_transient_errors": False,
+                    "min_interval_s": 0.0,
+                    "jitter_s": [0.0, 0.0],
+                    "backoff_base_s": 0.01,
+                    "backoff_max_s": 0.02,
+                    "max_retries": 1,
+                    "max_workers": 3,
+                    "reasoning_effort_by_model": {
+                        "gemini-deeper-analysis": "medium",
+                        "gemini-everyday-help": "high",
+                    },
+                    "endpoint_policies": {edu5: edu_policy},
+                },
+            }
+        )
+        c.root = tmp_path
+        (tmp_path / "work").mkdir(exist_ok=True)
+        return c
+
+    cli = OpenAICompatClient(_make_cfg({"role": "extract_helper", "label": "TK Edu"}))
+    calls: list[tuple[str, str, str]] = []
+    call_lock = threading.Lock()
+    edu_busy_entered = threading.Event()
+    edu_busy_release = threading.Event()
+    hold_edu_once = {"flag": False}
+    fail_edu_once = {"flag": False}
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        m = str(payload.get("model") or "")
+        eff = str(payload.get("reasoning_effort") or "")
+        with call_lock:
+            calls.append((ep_u, m, eff))
+            should_hold = ep_u == edu5 and hold_edu_once["flag"]
+            if should_hold:
+                hold_edu_once["flag"] = False
+            should_fail = ep_u == edu5 and fail_edu_once["flag"]
+            if should_fail:
+                fail_edu_once["flag"] = False
+        if should_hold:
+            edu_busy_entered.set()
+            edu_busy_release.wait(timeout=3.0)
+        if should_fail:
+            return _FakeResp(502, {"error": {"message": "empty upstream"}})
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{
+                    "message": {
+                        "content": '{"abstract": "OK", "note": "ok"}',
+                        "reasoning_content": "Real thinking trace",
+                    }
+                }],
+            },
+        )
+
+    cli._http_post = fake_post  # type: ignore[method-assign]
+
+    # 1. Cả 3 rảnh -> label_extract ưu tiên giao TK Edu (gemini-everyday-help, high)
+    r1 = cli.generate_json("label_extract", "Sys", "Doc1", ABSTRACT_SCHEMA)
+    assert r1.model == "gemini-everyday-help"
+    assert calls[-1] == (edu5, "gemini-everyday-help", "high")
+
+    # 2. Khi TK Edu đang bận (in_flight=1), label_extract song song lập tức chạy trên Pro (0s chờ)
+    hold_edu_once["flag"] = True
+    t_res: dict[str, str] = {}
+
+    def _run_bg_le():
+        res = cli.generate_json("label_extract", "Sys", "Doc2-edu", ABSTRACT_SCHEMA)
+        t_res["model"] = res.model
+
+    th = threading.Thread(target=_run_bg_le)
+    th.start()
+    assert edu_busy_entered.wait(timeout=2.0)
+    r_pro_le = cli.generate_json("label_extract", "Sys", "Doc3-pro", ABSTRACT_SCHEMA)
+    assert r_pro_le.model == "gemini-deeper-analysis"
+    assert calls[-1][0] in (pro1, pro2)
+    assert calls[-1][1:] == ("gemini-deeper-analysis", "medium")
+    edu_busy_release.set()
+    th.join(timeout=3.0)
+    assert t_res["model"] == "gemini-everyday-help"
+
+    # 3. Bước abstract: dù TK Edu rảnh, 100% phải chạy trên TK Pro (gemini-deeper-analysis)
+    calls_before_abs = len(calls)
+    for idx in range(4):
+        ra = cli.generate_json("abstract", "Sys", f"Abs{idx}", ABSTRACT_SCHEMA)
+        assert ra.model == "gemini-deeper-analysis"
+    abs_calls = calls[calls_before_abs:]
+    assert all(ep in (pro1, pro2) and m == "gemini-deeper-analysis" for ep, m, _ in abs_calls)
+    assert not any(ep == edu5 for ep, _, _ in abs_calls)
+
+    # 4. Khi TK Edu lỗi tạm trên label_extract, lượt retry tự chuyển sang TK Pro
+    fail_edu_once["flag"] = True
+    calls_before_retry = len(calls)
+    rr = cli.generate_json("label_extract", "Sys", "Doc-retry", ABSTRACT_SCHEMA)
+    assert rr.model == "gemini-deeper-analysis"
+    retry_pair = calls[calls_before_retry:]
+    assert retry_pair[0][0] == edu5
+    assert retry_pair[1][0] in (pro1, pro2)
+
+    # 5. model_override khóa cứng gemini-deeper-analysis -> bỏ qua Edu
+    ro = cli.generate_json(
+        "label_extract", "Sys", "Doc-override", ABSTRACT_SCHEMA, model_override="gemini-deeper-analysis"
+    )
+    assert ro.model == "gemini-deeper-analysis"
+    assert calls[-1][0] in (pro1, pro2)
+
+    # Tuyệt đối không có bất kỳ lượt gemini-deeper-analysis nào gửi tới Edu
+    assert not any(ep == edu5 and m == "gemini-deeper-analysis" for ep, m, _ in calls)
+
+    # 6. Chế độ fallback_all: khi cả 2 Pro đang bận (in_flight=1), Edu phụ chạy cả abstract bằng everyday-help (high)
+    cli_fb = OpenAICompatClient(_make_cfg({"role": "fallback_all"}))
+    fb_calls: list[tuple[str, str, str]] = []
+    pro_entered = threading.Barrier(3, timeout=3.0)
+    pro_release = threading.Event()
+
+    def fake_post_fb(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        m = str(payload.get("model") or "")
+        eff = str(payload.get("reasoning_effort") or "")
+        with call_lock:
+            fb_calls.append((ep_u, m, eff))
+        if ep_u in (pro1, pro2):
+            pro_entered.wait()
+            pro_release.wait(timeout=3.0)
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{"message": {"content": '{"abstract": "OK", "note": "ok"}', "reasoning_content": "Think"}}],
+            },
+        )
+
+    cli_fb._http_post = fake_post_fb  # type: ignore[method-assign]
+    t1 = threading.Thread(target=lambda: cli_fb.generate_json("abstract", "Sys", "A1", ABSTRACT_SCHEMA))
+    t2 = threading.Thread(target=lambda: cli_fb.generate_json("abstract", "Sys", "A2", ABSTRACT_SCHEMA))
+    t1.start()
+    t2.start()
+    pro_entered.wait()
+    r_fb_abs = cli_fb.generate_json("abstract", "Sys", "A3-edu", ABSTRACT_SCHEMA)
+    pro_release.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+    assert r_fb_abs.model == "gemini-everyday-help"
+    assert (edu5, "gemini-everyday-help", "high") in fb_calls
+
+
+def test_bug_123_no_eligible_endpoint_fails_fast_and_tool40_rejected_never_poisons_pool_outage(
+    tmp_path: Path,
+):
+    """BUG-123:
+    1. Khi khóa hết TK Pro và chỉ còn 1 TK Edu (`extract_helper`, `unlocked_count == 1`):
+       - `label_extract` vẫn chạy sạch trên `gemini-everyday-help` (policy `disabled_models` giữ hiệu lực cả khi chỉ còn 1 TK mở).
+       - `abstract` báo lỗi `LLMError` ngay lập tức (không treo deadlock, không vi phạm âm thầm `allowed_steps`).
+    2. Khi 1 TK Edu CHƯA gán vai trò gửi header `X-Gemini-Tool40-Rejected: 1` và gặp HTTP 504 / từ chối 0-Thinking:
+       - Ghi nhận `ep.tool40_rejected = True` trong `get_endpoints_status()`.
+       - TUYỆT ĐỐI không kích hoạt mạch ngắt nghẽn toàn pool (`model_outage`) làm ảnh hưởng TK Pro khỏe.
+       - Tự loại cứng TK đó khỏi lượt gọi và chuyển sang TK Pro thành công trên `gemini-deeper-analysis`."""
+    from tomtat.config import Config
+    from tomtat.llm.base import LLMError
+    from tomtat.llm.openai_compat import OpenAICompatClient
+
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+    (tmp_path / "work").mkdir(exist_ok=True)
+
+    # Part A: Khóa Pro, chỉ còn Edu (extract_helper)
+    cfg_a = Config(
+        {
+            "paths": {"input": "input", "output": "output", "work": "work", "prompts": "prompts"},
+            "llm": {"provider": "openai_compat"},
+            "openai_compat": {
+                "base_url": pro1,
+                "base_urls": [pro1, edu5],
+                "model": "gemini-deeper-analysis",
+                "fallback_models": ["gemini-everyday-help"],
+                "min_interval_s": 0.0,
+                "jitter_s": [0.0, 0.0],
+                "backoff_base_s": 0.0,
+                "backoff_max_s": 0.0,
+                "max_retries": 0,
+                "endpoint_policies": {edu5: {"role": "extract_helper"}},
+            },
+        }
+    )
+    cfg_a.root = tmp_path
+    cli_a = OpenAICompatClient(cfg_a)
+    cli_a.lock_account(pro1, note="Pro chạm limit")
+    seen_a: list[tuple[str, str]] = []
+
+    def fake_post_a(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        m = str(payload.get("model") or "")
+        seen_a.append((ep_u, m))
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{"message": {"content": '{"abstract": "OK", "note": "ok"}', "reasoning_content": "T"}}],
+            },
+        )
+
+    cli_a._http_post = fake_post_a  # type: ignore[method-assign]
+    r_le = cli_a.generate_json("label_extract", "Sys", "Doc", ABSTRACT_SCHEMA)
+    assert r_le.model == "gemini-everyday-help"
+    assert seen_a == [(edu5, "gemini-everyday-help")]
+    assert cli_a.has_any_healthy_endpoint(model="gemini-deeper-analysis") is False
+    assert cli_a.has_any_healthy_endpoint(model="gemini-everyday-help", step="abstract") is False
+    assert cli_a.has_any_healthy_endpoint(model="gemini-everyday-help", step="label_extract") is True
+
+    with pytest.raises(LLMError) as exc_info:
+        cli_a.generate_json("abstract", "Sys", "Doc", ABSTRACT_SCHEMA)
+    err_msg = str(exc_info.value)
+    assert "abstract" in err_msg
+    assert "khóa tạm" in err_msg
+    assert len(seen_a) == 1, "Không được gọi Edu cho bước abstract"
+
+    # Part B: Cô lập lỗi X-Gemini-Tool40-Rejected: 1 không làm mở model_outage toàn pool
+    work_b = tmp_path / "work_b"
+    work_b.mkdir(exist_ok=True)
+    cfg_b = Config(
+        {
+            "paths": {"input": "input", "output": "output", "work": "work_b", "prompts": "prompts"},
+            "llm": {"provider": "openai_compat"},
+            "openai_compat": {
+                "base_url": edu5,
+                "base_urls": [edu5, pro1],  # Đặt Edu đứng đầu để chắc chắn bị gọi trước
+                "model": "gemini-deeper-analysis",
+                "fallback_models": ["gemini-everyday-help"],
+                "fallback_on_transient_errors": False,
+                "model_outage_threshold": 2,
+                "model_outage_cooldown_s": 600.0,
+                "min_interval_s": 0.0,
+                "jitter_s": [0.0, 0.0],
+                "backoff_base_s": 0.0,
+                "backoff_max_s": 0.0,
+                "max_retries": 1,
+            },
+        }
+    )
+    cfg_b.root = tmp_path
+    cli_b = OpenAICompatClient(cfg_b)
+    edu_hits = {"n": 0}
+
+    def fake_post_b(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        m = str(payload.get("model") or "")
+        if ep_u == edu5:
+            edu_hits["n"] += 1
+            if edu_hits["n"] <= 2:
+                return _FakeResp(
+                    504,
+                    {"error": {"message": "gemini stream stalled waiting for thinking"}},
+                    headers={"X-Gemini-Tool40-Rejected": "1"},
+                )
+            return _FakeResp(
+                200,
+                {
+                    "model": m,
+                    "requested_model": m,
+                    "choices": [{"message": {"content": "Tôi là một mô hình ngôn ngữ nên điều đó nằm ngoài mục đích mà tôi được tạo ra.", "reasoning_content": ""}}],
+                },
+                headers={"X-Gemini-Tool40-Rejected": "1"},
+            )
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{"message": {"content": '{"abstract": "OK Pro", "note": "ok"}', "reasoning_content": "Deep think"}}],
+            },
+        )
+
+    cli_b._http_post = fake_post_b  # type: ignore[method-assign]
+    for i in range(3):
+        cli_b._rr_cursor = 0  # Ép mỗi lần bắt đầu từ Edu để kiểm chứng 3 lỗi liên tiếp (504, 504, 0-Thinking refusal)
+        res = cli_b.generate_json("abstract", "Sys", f"File-{i}", ABSTRACT_SCHEMA)
+        assert res.model == "gemini-deeper-analysis"
+        assert res.data["abstract"] == "OK Pro"
+
+    assert cli_b.get_model_outages_status() == [], "Lỗi từ TK .edu (tool40_rejected) không được mở model_outage toàn pool"
+    ep_status = cli_b.get_endpoints_status()
+    assert ep_status[0]["tool40_rejected"] is True
+    assert ep_status[1]["tool40_rejected"] is False
+
+
+def test_bug_123_policy_api_hot_sync_yaml_reset_ui_and_go_cookie_rotation_contract(
+    tmp_path: Path, monkeypatch
+):
+    """BUG-123: Hợp đồng API nóng `POST /api/provider/proxy-accounts/policy` (hoạt động cả khi batch đang chạy),
+    xóa sạch khóa YAML khi đặt lại `full`, bảo toàn `endpoint_policies` khi lưu config chung,
+    Web UI (`provider.js`, `layout.css`) và bản vá xoay cookie Go Proxy (`gemini_cookies.go`, `openai_controller.go`)."""
+    import yaml
+    from tomtat.config import load_config
+    from tomtat.llm.openai_compat import OpenAICompatClient
+    from tomtat.services.client_service import make_client, reset_cached_client
+    from tomtat.web import create_app
+
+    (tmp_path / "config.yaml").write_text(
+        (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    for d in ("input", "output", "work"):
+        (tmp_path / d).mkdir(exist_ok=True)
+
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+
+    app = create_app(load_config(root=tmp_path))
+    app.config["TESTING"] = True
+    tc = app.test_client()
+
+    r_save = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "base_url": pro1,
+                "base_urls": [pro1, edu5],
+                "model": "gemini-deeper-analysis",
+                "fallback_models": ["gemini-everyday-help"],
+                "max_workers": 2,
+            },
+        },
+    )
+    assert r_save.status_code == 200
+
+    reset_cached_client()
+    cfg_live = app.config["TOMTAT_CFG"]
+    cfg_live.reload()
+    live_cli = make_client(cfg_live)
+    assert isinstance(live_cli, OpenAICompatClient)
+
+    # Giả lập batch đang chạy -> /api/provider/config trả 409 nhưng /policy VẪN đổi nóng 200!
+    monkeypatch.setattr("tomtat.services.provider_service._is_batch_busy", lambda _m: True)
+    r_busy = tc.post("/api/provider/config", json={"provider": "openai_compat", "model": "gemini-auto"})
+    assert r_busy.status_code == 409
+
+    r_pol = tc.post(
+        "/api/provider/proxy-accounts/policy",
+        json={"base_url": edu5, "role": "extract_helper", "label": "TK Edu"},
+    )
+    assert r_pol.status_code == 200
+    pd = r_pol.get_json()
+    assert pd["ok"] is True
+    assert pd["policy"]["role"] == "extract_helper"
+    assert pd["policy"]["disabled_models"] == ["gemini-deeper-analysis"]
+    assert "abstract" not in pd["policy"]["allowed_steps"]
+    assert pd["policy"]["prefer_for_allowed_steps"] is True
+    assert live_cli._endpoints[1].policy_role == "extract_helper"
+    assert live_cli._endpoints[1].policy_label == "TK Edu"
+
+    # Hiện đầy đủ trong /api/provider/status và /api/batch/status
+    st_p = tc.get("/api/provider/status").get_json()
+    assert st_p["live_endpoints"][1]["policy_role"] == "extract_helper"
+    assert st_p["live_endpoints"][1]["policy_short_badge"] == "🎓 TK Edu"
+    assert st_p["provider_info"]["helper_endpoint_count"] == 1
+    assert len(st_p["policy_presets"]) == 4
+    assert [p["role"] for p in st_p["policy_presets"]] == ["full", "extract_helper", "judge_only", "fallback_all"]
+
+    st_b = tc.get("/api/batch/status").get_json()
+    assert st_b["proxy_endpoints"][1]["policy_role"] == "extract_helper"
+
+    # Lưu config chung (không gửi endpoint_policies) PHẢI giữ nguyên policy đã cấu hình
+    monkeypatch.setattr("tomtat.services.provider_service._is_batch_busy", lambda _m: False)
+    r_save2 = tc.post(
+        "/api/provider/config",
+        json={"provider": "openai_compat", "openai_compat": {"min_interval_s": 10.0}},
+    )
+    assert r_save2.status_code == 200
+    raw_yaml = yaml.safe_load((tmp_path / "config.local.yaml").read_text(encoding="utf-8"))
+    assert edu5 in (raw_yaml.get("openai_compat") or {}).get("endpoint_policies", {})
+
+    # Đặt vai trò không hợp lệ / URL lạ -> 400
+    assert tc.post("/api/provider/proxy-accounts/policy", json={"base_url": edu5, "role": "invalid"}).status_code == 400
+    assert tc.post("/api/provider/proxy-accounts/policy", json={"base_url": "http://127.0.0.1:4999/openai/v1", "role": "extract_helper"}).status_code == 400
+
+    # Đặt lại về "full" PHẢI xóa sạch khóa cũ khỏi config.local.yaml (không bị _deep_merge giữ zombie)
+    r_reset = tc.post("/api/provider/proxy-accounts/policy", json={"base_url": edu5, "role": "full"})
+    assert r_reset.status_code == 200
+    assert r_reset.get_json()["endpoint_policies"] == {}
+    raw_yaml_after = yaml.safe_load((tmp_path / "config.local.yaml").read_text(encoding="utf-8"))
+    assert "endpoint_policies" not in (raw_yaml_after.get("openai_compat") or {})
+    reset_cached_client()
+
+    # Hợp đồng Web UI
+    prov_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
+    layout_css = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "styles" / "layout.css").read_text(encoding="utf-8")
+    assert "/api/provider/proxy-accounts/policy" in prov_js
+    assert "sel-proxy-lock-role" in prov_js
+    assert "btn-proxy-policy-save" in prov_js
+    assert "data-modal-role-url" in prov_js
+    assert "proxy-lock-edu-hint" in prov_js
+    assert ".proxy-role-badge" in layout_css
+    assert ".proxy-policy-section" in layout_css
+
+    # Hợp đồng Go Proxy (giữ toolFlag40Rejected khi xoay 1PSIDTS cùng tài khoản + phát header X-Gemini-Tool40-Rejected)
+    go_root = PROJECT_ROOT / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules"
+    cookies_txt = (go_root / "providers" / "gemini_cookies.go").read_text(encoding="utf-8")
+    cookies_test_txt = (go_root / "providers" / "gemini_cookies_test.go").read_text(encoding="utf-8")
+    srv_txt = (go_root / "providers" / "gemini_service.go").read_text(encoding="utf-8")
+    ctrl_txt = (go_root / "openai" / "openai_controller.go").read_text(encoding="utf-8")
+    assert "currentPSID := c.cookies.Secure1PSID" in cookies_txt
+    assert "if psid != currentPSID" in cookies_txt
+    assert "func (c *Client) ToolFlag40Rejected() bool" in srv_txt
+    assert '"X-Gemini-Tool40-Rejected"' in ctrl_txt
+    assert "TestUpdateCookiesPreservesToolFlag40RejectedOnSamePSIDAndResetsOnAccountChange" in cookies_test_txt
+
+
+def test_bug_124_downgrade_two_strike_saves_transient_fluke_and_recovers_on_success(tmp_path: Path):
+    """BUG-124 (1/3): Hạ cấp thoáng qua 1 lượt đơn lẻ (vd TK#2 lúc 13:39:51 dù còn 49% quota):
+    - Lần 1/2: vẫn từ chối kết quả hạ cấp (`strict_model=true`), chuyển bài sang TK Pro khỏe trên model chính,
+      đặt hạ nhiệt ngắn 30s trên TK vừa hạ cấp nhưng CHƯA cách ly (`disabled=False`).
+    - Lượt gọi kế tiếp thành công trên TK đó -> xóa sạch streak về 0 (lần hạ cấp thoáng qua sau vẫn chỉ là 1/2)."""
+    ep1 = "http://127.0.0.1:4981/openai/v1"
+    ep2 = "http://127.0.0.1:4982/openai/v1"
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=ep1,
+        base_urls=[ep1, ep2],
+        model="gemini-deeper-analysis",
+        fallback_models=["gemini-everyday-help"],
+        strict_model=True,
+        require_reasoning=True,
+        fallback_on_transient_errors=False,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        backoff_base_s=0.0,
+        backoff_max_s=10.0,
+        max_retries=0,
+        max_workers=2,
+    )
+    cli = OpenAICompatClient(cfg)
+    ep1_mode = {"downgrade": True}
+    calls: list[tuple[str, str]] = []
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        m = str(payload.get("model") or "")
+        calls.append((ep_u, m))
+        if ep_u == ep1 and m == "gemini-deeper-analysis" and ep1_mode["downgrade"]:
+            return _FakeResp(
+                200,
+                {
+                    "model": "gemini-everyday-help",
+                    "requested_model": m,
+                    "choices": [{"message": {"content": '{"abstract": "Hạ cấp", "note": "x"}', "reasoning_content": "T"}}],
+                },
+            )
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{"message": {"content": '{"abstract": "OK 4 Neon", "note": "ok"}', "reasoning_content": "Deep"}}],
+            },
+        )
+
+    cli._http_post = fake_post  # type: ignore[method-assign]
+    log_dir = tmp_path / "work" / "M6863_T" / "logs"
+
+    # File 1: EP1 hạ cấp lần 1/2 -> bài chuyển sạch sang EP2 (gemini-deeper-analysis), EP1 KHÔNG bị cách ly
+    cli._rr_cursor = 0
+    r1 = cli.generate_json("abstract", "Sys", "M6863", ABSTRACT_SCHEMA, log_dir=log_dir, attempt=1)
+    assert r1.model == "gemini-deeper-analysis"
+    assert calls == [(ep1, "gemini-deeper-analysis"), (ep2, "gemini-deeper-analysis")]
+    st1 = cli.get_endpoints_status()
+    assert st1[0]["disabled"] is False
+    assert st1[0]["downgrade_cooldown_state"] == ""
+    assert cli._endpoints[0].downgrade_streak_by_model.get("gemini-deeper-analysis") == 1
+    assert cli._endpoints[0].next_dispatch_ts > time.monotonic() + 20.0
+    logs = sorted(log_dir.glob("*.json"))
+    assert json.loads(logs[0].read_text(encoding="utf-8"))["action"] == "endpoint_downgrade_retry"
+
+    # Hết 30s hạ nhiệt ngắn -> EP1 gọi lại thành công trên gemini-deeper-analysis -> xóa sạch streak về 0
+    cli._endpoints[0].next_dispatch_ts = 0.0
+    ep1_mode["downgrade"] = False
+    cli._rr_cursor = 0
+    r2 = cli.generate_json("abstract", "Sys", "M6864", ABSTRACT_SCHEMA)
+    assert r2.model == "gemini-deeper-analysis"
+    assert calls[-1] == (ep1, "gemini-deeper-analysis")
+    assert cli._endpoints[0].downgrade_streak_by_model.get("gemini-deeper-analysis", 0) == 0
+
+    # Nếu EP1 sau đó lại gặp 1 lần hạ cấp thoáng qua khác -> vẫn chỉ là strike 1/2 (không cách ly oan)
+    ep1_mode["downgrade"] = True
+    cli._rr_cursor = 0
+    r3 = cli.generate_json("abstract", "Sys", "M6865", ABSTRACT_SCHEMA)
+    assert r3.model == "gemini-deeper-analysis"
+    assert cli.get_endpoints_status()[0]["disabled"] is False
+    assert cli._endpoints[0].downgrade_streak_by_model.get("gemini-deeper-analysis") == 1
+
+
+def test_bug_124_downgrade_two_strikes_cooldown_escalation_half_open_probe_recovery_and_breather(
+    tmp_path: Path,
+):
+    """BUG-124 (2/3):
+    1. 2 lần hạ cấp liên tiếp trên cùng tài khoản -> vào tạm nghỉ hạ cấp có hẹn giờ (`downgrade_cooldown_state='cooldown'`),
+       trong lúc hạ nhiệt vẫn chạy dự phòng song song (`gemini-everyday-help` mức `high`) khi TK Pro khác bận (BUG-104).
+    2. Hết thời gian hạ nhiệt -> tự thả đúng 1 lượt thăm dò hồi phục về `gemini-deeper-analysis`:
+       - Vẫn hạ cấp -> leo thang 2× thời gian nghỉ và failover bài sạch sang TK Pro khỏe (không làm lỗi bài).
+       - Hết đợt nghỉ tiếp theo thăm dò thành công -> tự gỡ sạch cách ly `downgrade` về chạy `4 Neon`.
+    3. Khoảng thở sau khi hoàn tất lượt gọi thật (`_release_endpoint` với `min_interval_s > 0`)."""
+    ep1 = "http://127.0.0.1:4981/openai/v1"
+    ep2 = "http://127.0.0.1:4982/openai/v1"
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=ep1,
+        base_urls=[ep1, ep2],
+        model="gemini-deeper-analysis",
+        fallback_models=["gemini-everyday-help"],
+        strict_model=True,
+        require_reasoning=True,
+        fallback_on_transient_errors=False,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        backoff_base_s=0.0,
+        backoff_max_s=0.0,
+        max_retries=0,
+        max_workers=2,
+        reasoning_effort_by_model={
+            "gemini-deeper-analysis": "medium",
+            "gemini-everyday-help": "high",
+        },
+    )
+    cli = OpenAICompatClient(cfg)
+    cli._downgrade_base_cooldown_s = 0.08  # 80ms cơ sở -> 160ms leo thang
+    ep1_downgrades = {"active": True}
+    calls: list[tuple[str, str, str | None]] = []
+    ep2_hold = threading.Event()
+    ep2_entered = threading.Event()
+    hold_ep2_once = {"flag": False}
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        m = str(payload.get("model") or "")
+        eff = payload.get("reasoning_effort")
+        calls.append((ep_u, m, eff))
+        if ep_u == ep2 and hold_ep2_once["flag"]:
+            hold_ep2_once["flag"] = False
+            ep2_entered.set()
+            ep2_hold.wait(timeout=3.0)
+        if ep_u == ep1 and m == "gemini-deeper-analysis" and ep1_downgrades["active"]:
+            return _FakeResp(
+                200,
+                {
+                    "model": "gemini-everyday-help",
+                    "requested_model": m,
+                    "choices": [{"message": {"content": '{"abstract": "Hạ cấp", "note": "x"}', "reasoning_content": "T"}}],
+                },
+            )
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{"message": {"content": '{"abstract": "OK", "note": "ok"}', "reasoning_content": "Think"}}],
+            },
+        )
+
+    cli._http_post = fake_post  # type: ignore[method-assign]
+
+    # Strike 1 trên EP1 -> chưa cách ly, failover sang EP2
+    cli._rr_cursor = 0
+    assert cli.generate_json("abstract", "Sys", "F1", ABSTRACT_SCHEMA).model == "gemini-deeper-analysis"
+    assert cli.get_endpoints_status()[0]["disabled"] is False
+
+    # Strike 2 liên tiếp trên EP1 -> vào tạm nghỉ hạ cấp (cooldown ~0.08s), failover sang EP2
+    cli._rr_cursor = 0
+    assert cli.generate_json("abstract", "Sys", "F2", ABSTRACT_SCHEMA).model == "gemini-deeper-analysis"
+    st_cd = cli.get_endpoints_status()[0]
+    assert st_cd["disabled"] is True
+    assert st_cd["disabled_kind"] == "downgrade"
+    assert st_cd["fully_disabled"] is False
+    assert st_cd["downgrade_cooldown_state"] == "cooldown"
+    assert st_cd["downgrade_cooldown_models"] == ["gemini-deeper-analysis"]
+
+    # Trong lúc EP1 đang hạ nhiệt & EP2 đang bận -> EP1 vẫn phụ chạy song song bằng everyday-help (high)
+    hold_ep2_once["flag"] = True
+    t_bg = threading.Thread(target=lambda: cli.generate_json("abstract", "Sys", "F3-pro", ABSTRACT_SCHEMA))
+    t_bg.start()
+    assert ep2_entered.wait(timeout=2.0)
+    r_fb_par = cli.generate_json("abstract", "Sys", "F4-fb", ABSTRACT_SCHEMA)
+    ep2_hold.set()
+    t_bg.join(timeout=3.0)
+    assert r_fb_par.model == "gemini-everyday-help"
+    assert (ep1, "gemini-everyday-help", "high") in calls
+
+    # Chờ hết 80ms -> tự thăm dò hồi phục trên EP1; vẫn hạ cấp -> leo thang lên 160ms & failover sạch sang EP2
+    time.sleep(0.11)
+    assert cli.get_endpoints_status()[0]["downgrade_cooldown_state"] == "ready_to_probe"
+    cli._rr_cursor = 0
+    calls_before_probe1 = len(calls)
+    r_p1 = cli.generate_json("abstract", "Sys", "F5-probe1", ABSTRACT_SCHEMA)
+    assert r_p1.model == "gemini-deeper-analysis"
+    assert calls[calls_before_probe1:] == [
+        (ep1, "gemini-deeper-analysis", "medium"),
+        (ep2, "gemini-deeper-analysis", "medium"),
+    ]
+    assert cli._endpoints[0].downgrade_cooldown_count_by_model.get("gemini-deeper-analysis") == 2
+    assert cli.get_endpoints_status()[0]["downgrade_cooldown_state"] == "cooldown"
+
+    # Chờ hết 160ms leo thang -> EP1 đã hồi quota, thăm dò thành công -> tự gỡ sạch cách ly downgrade!
+    time.sleep(0.20)
+    ep1_downgrades["active"] = False
+    cli._rr_cursor = 0
+    calls_before_probe2 = len(calls)
+    r_p2 = cli.generate_json("abstract", "Sys", "F6-recover", ABSTRACT_SCHEMA)
+    assert r_p2.model == "gemini-deeper-analysis"
+    assert calls[calls_before_probe2:] == [(ep1, "gemini-deeper-analysis", "medium")]
+    st_rec = cli.get_endpoints_status()[0]
+    assert st_rec["disabled"] is False
+    assert st_rec["disabled_kind"] == ""
+    assert st_rec["disabled_models"] == []
+    assert st_rec["downgrade_cooldown_state"] == ""
+
+    # Kiểm tra khoảng thở sau khi hoàn tất lượt gọi thật (`min_interval_s > 0`)
+    cli.min_interval_s = 0.15
+    ep_test = cli._endpoints[0]
+    ep_test.in_flight = 1
+    ep_test.next_dispatch_ts = 0.0
+    t_rel = time.monotonic()
+    cli._release_endpoint(ep_test, completed_request=True)
+    assert ep_test.next_dispatch_ts >= t_rel + 0.04
+    # Hủy trước khi gọi thật (`completed_request=False`) không cộng thêm breather
+    ep_test.in_flight = 1
+    ep_test.next_dispatch_ts = 0.0
+    cli._release_endpoint(ep_test, completed_request=False)
+    assert ep_test.next_dispatch_ts == 0.0
+
+
+def test_bug_124_api_reset_downgrade_quarantine_and_ui_contract(tmp_path: Path, monkeypatch):
+    """BUG-124 (3/3):
+    - `/api/provider/status` & `/api/batch/status` trả đủ 5 trường `downgrade_cooldown_*`.
+    - `GET /api/provider/status?check_proxy=1` VẪN giữ bất biến BUG-091 (không tự gỡ `downgrade`).
+    - `POST /api/provider/proxy-models/reset-outage {base_url}` gỡ ngay cách ly `downgrade` của riêng TK đó.
+    - Hợp đồng Web UI `provider.js` và `modals/logs.js`."""
+    from tomtat.config import load_config
+    from tomtat.services.client_service import make_client, reset_cached_client
+    from tomtat.web import create_app
+
+    (tmp_path / "config.yaml").write_text(
+        (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    for d in ("input", "output", "work"):
+        (tmp_path / d).mkdir(exist_ok=True)
+
+    ep1 = "http://127.0.0.1:4981/openai/v1"
+    ep2 = "http://127.0.0.1:4982/openai/v1"
+
+    app = create_app(load_config(root=tmp_path))
+    app.config["TESTING"] = True
+    tc = app.test_client()
+
+    r_save = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "base_url": ep1,
+                "base_urls": [ep1, ep2],
+                "model": "gemini-deeper-analysis",
+                "fallback_models": ["gemini-everyday-help"],
+                "strict_model": True,
+                "max_workers": 2,
+            },
+        },
+    )
+    assert r_save.status_code == 200
+
+    reset_cached_client()
+    cfg_live = app.config["TOMTAT_CFG"]
+    cfg_live.reload()
+    live_cli = make_client(cfg_live)
+    assert isinstance(live_cli, OpenAICompatClient)
+
+    act, _, cd_s = live_cli._record_endpoint_downgrade(
+        live_cli._endpoints[1],
+        "gemini-deeper-analysis",
+        "Hạ cấp sang gemini-everyday-help",
+        force_cooldown=True,
+    )
+    assert act is True and cd_s >= 800.0
+
+    # /api/provider/status và /api/batch/status phản ánh đủ downgrade_cooldown_*
+    st_p = tc.get("/api/provider/status").get_json()
+    ep2_st = st_p["live_endpoints"][1]
+    assert ep2_st["disabled"] is True
+    assert ep2_st["disabled_kind"] == "downgrade"
+    assert ep2_st["downgrade_cooldown_state"] == "cooldown"
+    assert ep2_st["downgrade_cooldown_remaining_s"] > 800.0
+    assert ep2_st["downgrade_cooldown_models"] == ["gemini-deeper-analysis"]
+
+    st_b = tc.get("/api/batch/status").get_json()
+    assert st_b["proxy_endpoints"][1]["downgrade_cooldown_state"] == "cooldown"
+
+    # GET ?check_proxy=1 vẫn KHÔNG tự gỡ downgrade (bảo toàn BUG-091)
+    monkeypatch.setattr(
+        "tomtat.web.routes.system.probe_openai_compat",
+        lambda _c, timeout_s=5.0: {
+            "ok": True,
+            "all_ok": True,
+            "reachable": True,
+            "base_url": ep1,
+            "base_urls": [ep1, ep2],
+            "configured_model": "gemini-deeper-analysis",
+            "model_matched": True,
+            "remote_models": ["gemini-deeper-analysis", "gemini-everyday-help"],
+            "latency_ms": 12,
+            "error": "",
+            "healthy_endpoints": 2,
+            "total_endpoints": 2,
+            "endpoints": [
+                {"base_url": ep1, "ok": True, "remote_models": ["gemini-deeper-analysis"], "latency_ms": 10, "error": ""},
+                {"base_url": ep2, "ok": True, "remote_models": ["gemini-deeper-analysis"], "latency_ms": 12, "error": ""},
+            ],
+        },
+    )
+    st_probe = tc.get("/api/provider/status?check_proxy=1").get_json()
+    assert st_probe["live_endpoints"][1]["disabled_kind"] == "downgrade"
+
+    # Bấm nút Thử lại model chính (POST /api/provider/proxy-models/reset-outage {base_url}) -> gỡ sạch ngay!
+    r_reset = tc.post("/api/provider/proxy-models/reset-outage", json={"base_url": ep2})
+    assert r_reset.status_code == 200
+    rd = r_reset.get_json()
+    assert rd["ok"] is True
+    assert rd["cleared_endpoints"] == [ep2]
+    assert rd["live_endpoints"][1]["disabled"] is False
+    assert rd["live_endpoints"][1]["disabled_kind"] == ""
+    assert rd["live_endpoints"][1]["downgrade_cooldown_state"] == ""
+    reset_cached_client()
+
+    # Hợp đồng Frontend UI
+    prov_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
+    logs_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "modals" / "logs.js").read_text(encoding="utf-8")
+    assert "_formatDowngradeCooldownRemSec" in prov_js
+    assert "_hasEndpointDowngradeCooldown" in prov_js
+    assert "btn-proxy-lock-reset-cooldown" in prov_js
+    assert "data-modal-reset-downgrade" in prov_js
+    assert "endpoint_downgrade_retry" in logs_js
+    assert "endpoint_downgrade_cooldown" in logs_js
+    assert "endpoint_downgrade_probe_failover" in logs_js
+
+
+def test_bug_125_judge_only_exclusive_routing_waits_for_edu_and_never_spills_to_pro(
+    tmp_path: Path,
+):
+    """BUG-125: Vai trò `judge_only` (`exclusive_for_allowed_steps=True`) cho tài khoản Edu:
+    1. `label_extract` / `abstract` chạy 100% trên cụm Pro (`gemini-deeper-analysis`), tuyệt đối không đụng Edu.
+    2. `judge` chạy độc quyền trên Edu bằng `gemini-everyday-help` mức `high`.
+    3. Khi Edu đang bận chấm bài #1 trong khi cả 2 Pro đều rảnh, bài #2 vào `judge` PHẢI chờ Edu xong
+       rồi chấm trên Edu (tuyệt đối không tràn sang đốt quota Pro), trong khi `abstract` vẫn chạy song song trên Pro.
+    4. Khi Edu bị khóa tạm hoặc cách ly (`session_expired`), `judge` fail-fast với thông báo rõ ràng
+       (0 request tới Pro) để batch tự bỏ qua G-Eval an toàn, còn `abstract` vẫn chạy bình thường trên Pro.
+    5. Khi gỡ Edu khỏi `base_urls`, bước `judge` tự hoạt động lại bình thường trên Pro (không bị khóa zombie)."""
+    import threading
+    from tomtat.config import Config
+    from tomtat.llm.base import LLMError
+    from tomtat.llm.openai_compat import OpenAICompatClient
+    from tomtat.prompts import JUDGE_SCHEMA
+
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    pro2 = "http://127.0.0.1:4982/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+
+    (tmp_path / "work").mkdir(exist_ok=True)
+    cfg = Config(
+        {
+            "paths": {"input": "input", "output": "output", "work": "work", "prompts": "prompts"},
+            "llm": {"provider": "openai_compat"},
+            "openai_compat": {
+                "base_url": pro1,
+                "base_urls": [pro1, pro2, edu5],
+                "model": "gemini-deeper-analysis",
+                "fallback_models": ["gemini-everyday-help"],
+                "model_by_step": {
+                    "judge": "gemini-everyday-help",
+                    "distill_rules": "gemini-deeper-analysis",
+                },
+                "strict_model": True,
+                "require_reasoning": True,
+                "fallback_on_transient_errors": False,
+                "min_interval_s": 0.0,
+                "jitter_s": [0.0, 0.0],
+                "backoff_base_s": 0.01,
+                "backoff_max_s": 0.02,
+                "max_retries": 0,
+                "max_workers": 3,
+                "reasoning_effort": {
+                    "label_extract": "medium",
+                    "abstract": "medium",
+                    "judge": "high",
+                },
+                "reasoning_effort_by_model": {
+                    "gemini-deeper-analysis": {"label_extract": "medium", "abstract": "medium"},
+                    "gemini-everyday-help": {"judge": "high"},
+                },
+                "endpoint_policies": {
+                    edu5: {"role": "judge_only", "label": "TK Edu"},
+                },
+            },
+        }
+    )
+    cfg.root = tmp_path
+    cli = OpenAICompatClient(cfg)
+
+    calls: list[tuple[str, str, str, str]] = []
+    call_lock = threading.Lock()
+    edu_hold_entered = threading.Event()
+    edu_hold_release = threading.Event()
+    hold_edu_once = {"flag": False}
+    expire_edu_once = {"flag": False}
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        m = str(payload.get("model") or "")
+        eff = str(payload.get("reasoning_effort") or "")
+        prompt_txt = str((payload.get("messages") or [{}])[-1].get("content") or "")
+        is_judge = "JUDGE:" in prompt_txt
+        with call_lock:
+            calls.append((ep_u, "judge" if is_judge else "main", m, eff))
+            do_hold = ep_u == edu5 and hold_edu_once["flag"]
+            if do_hold:
+                hold_edu_once["flag"] = False
+            do_expire = ep_u == edu5 and expire_edu_once["flag"]
+            if do_expire:
+                expire_edu_once["flag"] = False
+        if do_hold:
+            edu_hold_entered.set()
+            edu_hold_release.wait(timeout=3.0)
+        if do_expire:
+            return _FakeResp(503, {"error": {"message": "GEMINI_COOKIES is invalid or expired"}})
+        if is_judge:
+            content = (
+                '{"issues": [], "summary": "Tốt", '
+                '"relevance": 4.5, "coherence": 4.5, "consistency": 5.0, "fluency": 4.5}'
+            )
+        else:
+            content = '{"abstract": "OK", "note": "ok"}'
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{"message": {"content": content, "reasoning_content": "Deep thinking trace"}}],
+            },
+        )
+
+    cli._http_post = fake_post  # type: ignore[method-assign]
+
+    # 1. label_extract & abstract chạy 100% trên Pro, tuyệt đối không gọi Edu
+    for step_name in ("label_extract", "abstract", "label_extract", "abstract"):
+        r_main = cli.generate_json(step_name, "Sys", f"MAIN:{step_name}", ABSTRACT_SCHEMA)
+        assert r_main.model == "gemini-deeper-analysis"
+    assert all(ep in (pro1, pro2) for ep, _, _, _ in calls)
+    assert not any(ep == edu5 for ep, _, _, _ in calls)
+
+    # 2. judge chạy trên Edu với gemini-everyday-help + high
+    r_j1 = cli.generate_json("judge", "Sys", "JUDGE:1", JUDGE_SCHEMA)
+    assert r_j1.model == "gemini-everyday-help"
+    assert calls[-1] == (edu5, "judge", "gemini-everyday-help", "high")
+
+    # 3. Edu đang bận Judge #2, cả 2 Pro rảnh -> Judge #3 PHẢI chờ Edu (không tràn sang Pro),
+    #    đồng thời abstract vẫn chạy song song trên Pro ngay lập tức!
+    hold_edu_once["flag"] = True
+    j2_box: dict[str, object] = {}
+    j3_box: dict[str, object] = {}
+
+    def _run_j2():
+        j2_box["res"] = cli.generate_json("judge", "Sys", "JUDGE:2", JUDGE_SCHEMA)
+
+    def _run_j3():
+        j3_box["res"] = cli.generate_json("judge", "Sys", "JUDGE:3", JUDGE_SCHEMA)
+
+    t_j2 = threading.Thread(target=_run_j2)
+    t_j2.start()
+    assert edu_hold_entered.wait(timeout=2.0)
+
+    t_j3 = threading.Thread(target=_run_j3)
+    t_j3.start()
+    # Trong lúc t_j3 đang chờ Edu, abstract chạy ngay trên Pro
+    r_abs_par = cli.generate_json("abstract", "Sys", "MAIN:parallel", ABSTRACT_SCHEMA)
+    assert r_abs_par.model == "gemini-deeper-analysis"
+    assert t_j3.is_alive(), "Judge #3 phải đang chờ Edu rảnh thay vì chạy tràn sang Pro"
+
+    edu_hold_release.set()
+    t_j2.join(timeout=3.0)
+    t_j3.join(timeout=3.0)
+    assert j2_box["res"].model == "gemini-everyday-help"
+    assert j3_box["res"].model == "gemini-everyday-help"
+    judge_calls = [c for c in calls if c[1] == "judge"]
+    assert len(judge_calls) == 3
+    assert all(ep == edu5 and m == "gemini-everyday-help" and eff == "high" for ep, _, m, eff in judge_calls)
+
+    # 4. Khóa tạm Edu -> judge fail-fast ngay (0 request sang Pro), abstract vẫn OK trên Pro
+    cli.lock_account(edu5, note="Edu nghỉ tạm")
+    calls_before_lock = len(calls)
+    with pytest.raises(LLMError) as lock_exc:
+        cli.generate_json("judge", "Sys", "JUDGE:locked", JUDGE_SCHEMA)
+    assert "độc quyền" in str(lock_exc.value)
+    assert "khóa tạm" in str(lock_exc.value)
+    assert len(calls) == calls_before_lock, "Không được gọi Pro khi tài khoản độc quyền G-Eval đang khóa tạm"
+    assert cli.generate_json("abstract", "Sys", "MAIN:after_lock", ABSTRACT_SCHEMA).model == "gemini-deeper-analysis"
+
+    # 5. Mở khóa Edu rồi gặp session_expired -> cách ly Edu, lượt judge kế tiếp fail-fast (0 request sang Pro)
+    cli.unlock_account(edu5)
+    expire_edu_once["flag"] = True
+    with pytest.raises(LLMError):
+        cli.generate_json("judge", "Sys", "JUDGE:expire1", JUDGE_SCHEMA)
+    calls_after_expire = len(calls)
+    with pytest.raises(LLMError) as exp_exc2:
+        cli.generate_json("judge", "Sys", "JUDGE:expire2", JUDGE_SCHEMA)
+    assert "độc quyền" in str(exp_exc2.value)
+    assert len(calls) == calls_after_expire, "Sau khi Edu bị cách ly, judge vẫn không được tràn sang Pro"
+    assert cli.generate_json("abstract", "Sys", "MAIN:after_expire", ABSTRACT_SCHEMA).model == "gemini-deeper-analysis"
+
+    # 6. Khi gỡ Edu khỏi base_urls (dù endpoint_policies còn khóa cũ) -> judge chạy lại trên Pro bình thường
+    cfg["openai_compat"]["base_urls"] = [pro1, pro2]
+    cli.sync_config(cfg)
+    r_j_pro = cli.generate_json("judge", "Sys", "JUDGE:pro_after_remove", JUDGE_SCHEMA)
+    assert r_j_pro.model == "gemini-everyday-help"
+    assert calls[-1][0] in (pro1, pro2)
+
+
+def test_bug_125_judge_only_api_add_account_slot_preselect_and_ui_contract(
+    tmp_path: Path, monkeypatch
+):
+    """BUG-125: Hợp đồng API `judge_only`, `list_proxy_slots` trả `policy_role`/`policy_label` sẵn có,
+    `add_proxy_account` hỗ trợ gắn vai trò ngay lúc tạo slot, và Web UI (`provider.js`, `layout.css`)."""
+    import yaml
+    from tomtat.config import load_config
+    from tomtat.services.client_service import reset_cached_client
+    from tomtat.services.proxy_account_service import add_proxy_account, list_proxy_slots
+    from tomtat.web import create_app
+
+    (tmp_path / "config.yaml").write_text(
+        (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    for d in ("input", "output", "work"):
+        (tmp_path / d).mkdir(exist_ok=True)
+    proxy_dir = tmp_path / "tools" / "gemini-web-proxy"
+    proxy_dir.mkdir(parents=True, exist_ok=True)
+    (proxy_dir / "proxy.env.example").write_text(
+        (PROJECT_ROOT / "tools" / "gemini-web-proxy" / "proxy.env.example").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+
+    # Ghi trước config.local.yaml với model_by_step.judge=gemini-everyday-help và policy pre-set cho :4985
+    (tmp_path / "config.local.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "llm": {"provider": "openai_compat"},
+                "judge": {"enabled": True, "only_if_checks_ok": True, "rewrite_once_if_below": False},
+                "openai_compat": {
+                    "base_url": pro1,
+                    "base_urls": [pro1],
+                    "model": "gemini-deeper-analysis",
+                    "fallback_models": [],
+                    "model_by_step": {"judge": "gemini-everyday-help"},
+                    "max_workers": 1,
+                    "endpoint_policies": {
+                        edu5: {"role": "judge_only", "label": "TK Edu"},
+                    },
+                },
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(root=tmp_path)
+    slots_res = list_proxy_slots(cfg, probe_running=False, check_docker=False)
+    slot5 = next(s for s in slots_res["slots"] if s["slot"] == 5)
+    assert slot5["policy_role"] == "judge_only"
+    assert slot5["policy_label"] == "TK Edu"
+
+    # Thêm TK #5 kèm role="judge_only" qua add_proxy_account (giả lập Docker & probe OK)
+    def fake_docker(args, *, timeout_s=30.0):
+        if args and args[0] == "info":
+            return 0, "27.0.0", ""
+        if args and args[0] == "image":
+            return 0, "ok", ""
+        return 0, "cid", ""
+
+    def fake_port_probe(port, *, timeout_s=1.5):
+        return {
+            "online": True,
+            "reachable": True,
+            "status_code": 200,
+            "models": ["gemini-everyday-help", "gemini-auto"],
+            "models_count": 2,
+            "latency_ms": 15,
+            "error": "",
+        }
+
+    body, code = add_proxy_account(
+        cfg,
+        {
+            "slot": 5,
+            "cookies": "__Secure-1PSID=edu_psid_test_123456; __Secure-1PSIDTS=edu_ts_test_123456; SID=edu_sid_123456",
+            "role": "judge_only",
+            "label": "TK Edu",
+            "auto_add_to_config": True,
+            "auto_scale_workers": True,
+            "probe": False,
+        },
+        docker_runner=fake_docker,
+        port_prober=fake_port_probe,
+        sleep_fn=lambda _s: None,
+    )
+    assert code == 200
+    assert body["ok"] is True
+    ep5 = next(e for e in body["live_endpoints"] if e["base_url"] == edu5)
+    assert ep5["policy_role"] == "judge_only"
+    assert ep5["policy_exclusive_for_allowed_steps"] is True
+    assert ep5["policy_allowed_steps"] == ["judge"]
+    assert ep5["policy_short_badge"] == "🎯 TK Edu"
+
+    # Kiểm tra API /policy với role=judge_only không báo cảnh báo thiếu fallback_models khi đã có model_by_step.judge
+    app = create_app(load_config(root=tmp_path))
+    app.config["TESTING"] = True
+    tc = app.test_client()
+    r_pol = tc.post(
+        "/api/provider/proxy-accounts/policy",
+        json={"base_url": edu5, "role": "judge_only", "label": "TK Edu"},
+    )
+    assert r_pol.status_code == 200
+    pd = r_pol.get_json()
+    assert pd["policy"]["role"] == "judge_only"
+    assert pd["policy"]["exclusive_for_allowed_steps"] is True
+    assert pd["warnings"] == []
+    reset_cached_client()
+
+    # Hợp đồng Frontend UI
+    prov_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
+    layout_css = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "styles" / "layout.css").read_text(encoding="utf-8")
+    assert 'value="judge_only"' in prov_js
+    assert "sel-proxy-add-role" in prov_js
+    assert "inp-proxy-add-label" in prov_js
+    assert ".proxy-role-badge.is-role-judge_only" in layout_css
+
+
+def test_bug_128_judge_always_rejects_missing_reasoning_at_medium_high_and_allows_low(
+    tmp_path: Path, monkeypatch
+):
+    """BUG-128 (1/2): Bước chấm G-Eval (`judge`) LUÔN từ chối phản hồi 0-Thinking khi
+    `reasoning_effort` ở mức `medium`/`high` kể cả khi `require_reasoning=False` toàn cục,
+    vẫn cho phép `low`/`minimal`, và `step_judge` có lớp phòng thủ chiều sâu không lưu điểm
+    hay kích hoạt `rewrite_once_if_below` nếu nhận `LLMResult(missing_reasoning=True)`."""
+    from tomtat.llm.base import LLMResult
+    from tomtat.pipeline import process_file
+    from tomtat.pipeline.steps import step_judge
+    from tomtat.prompts import JUDGE_SCHEMA, PromptRenderer
+    from tomtat.state import FileWorkspace
+    from ._helpers import _setup_version_test_env
+
+    ep1 = "http://127.0.0.1:4985/openai/v1"
+    judge_ok_json = json.dumps(
+        {
+            "extract_ok": True,
+            "extract_issue": "",
+            "issues": [],
+            "summary": "Tốt",
+            "relevance": 5,
+            "coherence": 5,
+            "consistency": 5,
+            "fluency": 5,
+        },
+        ensure_ascii=False,
+    )
+
+    def _run_case(step: str, effort: str, *, with_reasoning: bool):
+        cfg = _make_proxy_cfg(
+            tmp_path,
+            base_url=ep1,
+            base_urls=[ep1],
+            model="gemini-everyday-help",
+            fallback_models=[],
+            strict_model=False,
+            require_reasoning=False,  # Tắt toàn cục — judge medium/high VẪN phải chặn!
+            min_interval_s=0.0,
+            jitter_s=[0.0, 0.0],
+            backoff_base_s=0.0,
+            backoff_max_s=0.0,
+            max_retries=0,
+            max_workers=1,
+        )
+        cfg["openai_compat"]["reasoning_effort"] = {step: effort}
+        cli = OpenAICompatClient(cfg)
+
+        def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+            body_text = judge_ok_json if step == "judge" else '{"abstract": "OK", "note": "ok"}'
+            msg: dict = {"content": body_text}
+            if with_reasoning:
+                msg["reasoning_content"] = "Phân tích kỹ lưỡng từng tiêu chí."
+            return _FakeResp(
+                200,
+                {
+                    "model": "gemini-everyday-help",
+                    "requested_model": "gemini-everyday-help",
+                    "choices": [{"message": msg}],
+                },
+            )
+
+        cli._http_post = fake_post  # type: ignore[method-assign]
+        schema = JUDGE_SCHEMA if step == "judge" else ABSTRACT_SCHEMA
+        return cli.generate_json(step, "Sys", "User", schema)
+
+    # judge @ high / medium với 0-Thinking -> BẮT BUỘC từ chối kể cả khi require_reasoning=False
+    with pytest.raises(LLMError):
+        _run_case("judge", "high", with_reasoning=False)
+    with pytest.raises(LLMError):
+        _run_case("judge", "medium", with_reasoning=False)
+
+    # judge @ high có reasoning_content -> hợp lệ
+    r_ok = _run_case("judge", "high", with_reasoning=True)
+    assert r_ok.missing_reasoning is False
+    assert r_ok.data["consistency"] == 5
+
+    # judge @ low với 0-Thinking -> vẫn cho phép (tương thích config.yaml mặc định / gemini-auto)
+    r_low = _run_case("judge", "low", with_reasoning=False)
+    assert r_low.data["coherence"] == 5
+
+    # Bước khác (abstract @ high) khi require_reasoning=False -> giữ hành vi cũ (cho qua, đánh dấu missing_reasoning)
+    r_abs = _run_case("abstract", "high", with_reasoning=False)
+    assert r_abs.missing_reasoning is True
+    assert r_abs.data["abstract"] == "OK"
+
+    # Phòng thủ chiều sâu trong step_judge: dù client trả LLMResult(missing_reasoning=True)
+    # cũng KHÔNG được lưu st["judge"] và KHÔNG được chạy rewrite_once_if_below
+    cfg_doc, inp = _setup_version_test_env(tmp_path / "doc_case", monkeypatch)
+    cfg_doc["judge"]["enabled"] = False
+    from tomtat.llm import MockClient
+
+    process_file(inp, cfg_doc, MockClient(cfg_doc), force=True, restart=True)
+    cfg_doc["judge"]["enabled"] = True
+    cfg_doc["judge"]["rewrite_once_if_below"] = True
+    ws = FileWorkspace(cfg_doc.work_dir, inp)
+    units_data = ws.load_units()
+    st = ws.load_state()
+    st["judge"] = None
+    ws.save_state(st)
+
+    called_steps: list[str] = []
+
+    class _ZeroThinkingJudgeClient(MockClient):
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            called_steps.append(step)
+            if step == "judge":
+                return LLMResult(
+                    data={
+                        "extract_ok": False,
+                        "extract_issue": "fake",
+                        "issues": ["fake"],
+                        "summary": "0-thinking score",
+                        "relevance": 2,
+                        "coherence": 2,
+                        "consistency": 2,
+                        "fluency": 2,
+                    },
+                    text=judge_ok_json,
+                    model="gemini-everyday-help",
+                    missing_reasoning=True,
+                )
+            return super().generate_json(step, system, prompt, schema, **kwargs)
+
+    renderer = PromptRenderer(cfg_doc.prompts_dir)
+    with pytest.raises(LLMError, match="Thinking"):
+        step_judge(ws, units_data, _ZeroThinkingJudgeClient(cfg_doc), renderer, cfg_doc, st)
+
+    assert called_steps == ["judge"], "Không được kích hoạt rewrite khi judge mất Thinking"
+    assert ws.load_state().get("judge") is None, "Không được lưu điểm G-Eval 0-Thinking vào state"
+
+
+def test_bug_128_missing_reasoning_fixed_10min_cooldown_single_probe_and_reset_api(
+    tmp_path: Path, monkeypatch
+):
+    """BUG-128 (2/2):
+    - Chu kỳ tạm nghỉ mặc định `_EP_MISSING_REASONING_COOLDOWN_S == 600.0` (cố định 10 phút, KHÔNG leo thang).
+    - Sau khi TK Edu (`judge_only`) mất Thinking -> vào tạm nghỉ `disabled_kind='missing_reasoning'`,
+      `get_step_wait_info('judge')` trả `recoverable=True, kind='missing_reasoning'`, KHÔNG tràn sang Pro.
+    - Hết chu kỳ -> thả ĐÚNG 1 lượt thăm dò đơn lẻ (không retry storm 2–3 lần bên trong);
+      nếu vẫn 0-Thinking -> ghi log `endpoint_missing_reasoning_probe_failover` và đặt lại ĐÚNG chu kỳ cố định.
+    - Thăm dò thành công -> tự gỡ sạch cách ly `missing_reasoning`.
+    - `GET /api/provider/status?check_proxy=1` VẪN giữ `missing_reasoning` (`BUG-091`);
+      `POST /api/provider/proxy-models/reset-outage {base_url}` gỡ ngay lập tức.
+    - Lỗi cứng `session_expired` -> `get_step_wait_info('judge')` trả `recoverable=False`."""
+    from tomtat.config import load_config
+    from tomtat.llm.openai_compat.pool import _EP_MISSING_REASONING_COOLDOWN_S
+    from tomtat.prompts import JUDGE_SCHEMA
+    from tomtat.services.client_service import make_client, reset_cached_client
+    from tomtat.web import create_app
+
+    assert _EP_MISSING_REASONING_COOLDOWN_S == 600.0
+
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+    cfg = _make_proxy_cfg(
+        tmp_path,
+        base_url=pro1,
+        base_urls=[pro1, edu5],
+        model="gemini-deeper-analysis",
+        fallback_models=[],
+        strict_model=True,
+        require_reasoning=False,
+        min_interval_s=0.0,
+        jitter_s=[0.0, 0.0],
+        backoff_base_s=0.0,
+        backoff_max_s=0.0,
+        max_retries=2,  # Bình thường retry 3 lượt, nhưng probe CHỈ được gọi 1 lượt!
+        max_workers=2,
+    )
+    cfg["openai_compat"]["model_by_step"] = {"judge": "gemini-everyday-help"}
+    cfg["openai_compat"]["reasoning_effort"] = {"judge": "high"}
+    cfg["openai_compat"]["endpoint_policies"] = {
+        edu5: {"role": "judge_only", "label": "TK Edu"},
+    }
+    cli = OpenAICompatClient(cfg)
+    cli._missing_reasoning_base_cooldown_s = 0.09  # Cố định 90ms cho test nhanh
+
+    edu_state = {"with_reasoning": False}
+    calls: list[tuple[str, str]] = []
+    judge_json = json.dumps(
+        {
+            "extract_ok": True,
+            "extract_issue": "",
+            "issues": [],
+            "summary": "OK",
+            "relevance": 5,
+            "coherence": 5,
+            "consistency": 5,
+            "fluency": 5,
+        }
+    )
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        m = str(payload.get("model") or "")
+        calls.append((ep_u, m))
+        msg: dict = {"content": judge_json}
+        if edu_state["with_reasoning"]:
+            msg["reasoning_content"] = "Deep G-Eval reasoning restored."
+        return _FakeResp(
+            200,
+            {"model": m, "requested_model": m, "choices": [{"message": msg}]},
+        )
+
+    cli._http_post = fake_post  # type: ignore[method-assign]
+    assert cli.get_eligible_endpoint_count("judge") == 1
+    assert cli.get_step_wait_info("judge") is None
+
+    # 1. Lần đầu mất Thinking -> retry ban đầu trên Edu rồi vào cooldown cố định, KHÔNG tràn sang Pro
+    log_dir1 = tmp_path / "logs1"
+    with pytest.raises(LLMError):
+        cli.generate_json("judge", "Sys", "Doc1", JUDGE_SCHEMA, log_dir=log_dir1)
+    assert all(u == edu5 for u, _ in calls), f"judge không được tràn sang Pro: {calls}"
+    assert len(calls) >= 2
+
+    st_cd1 = cli.get_endpoints_status()[1]
+    assert st_cd1["disabled"] is True
+    assert st_cd1["disabled_kind"] == "missing_reasoning"
+    assert st_cd1["missing_reasoning_cooldown_state"] == "cooldown"
+    assert st_cd1["missing_reasoning_cooldown_models"] == ["gemini-everyday-help"]
+    assert st_cd1["missing_reasoning_cooldown_remaining_s"] > 0.0
+
+    wi1 = cli.get_step_wait_info("judge")
+    assert wi1 is not None and wi1["recoverable"] is True and wi1["kind"] == "missing_reasoning"
+
+    # 2. Chờ hết 90ms -> ready_to_probe; probe #1 vẫn 0-Thinking -> CHỈ gọi ĐÚNG 1 lượt (không retry storm)
+    #    và chu kỳ nghỉ vẫn CỐ ĐỊNH 90ms (không leo thang 180ms)
+    time.sleep(0.12)
+    assert cli.get_endpoints_status()[1]["missing_reasoning_cooldown_state"] == "ready_to_probe"
+    assert cli.get_step_wait_info("judge") is None
+
+    calls_before_probe1 = len(calls)
+    log_dir_p1 = tmp_path / "logs_p1"
+    t_before_p1 = time.monotonic()
+    with pytest.raises(LLMError):
+        cli.generate_json("judge", "Sys", "Doc2-probe1", JUDGE_SCHEMA, log_dir=log_dir_p1)
+    assert len(calls) - calls_before_probe1 == 1, "Thăm dò hồi phục chỉ được gửi đúng 1 request đơn lẻ"
+    assert calls[-1] == (edu5, "gemini-everyday-help")
+    until_p1 = cli._endpoints[1].missing_reasoning_cooldown_until_by_model["gemini-everyday-help"]
+    assert (until_p1 - t_before_p1) < 0.16, "Cooldown missing_reasoning phải cố định, không leo thang 2x"
+    assert cli._endpoints[1].missing_reasoning_cooldown_count_by_model["gemini-everyday-help"] == 2
+    p1_logs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(log_dir_p1.glob("*.json"))]
+    assert any(lg.get("action") == "endpoint_missing_reasoning_probe_failover" for lg in p1_logs)
+
+    # 3. Chờ hết 90ms nữa (nếu leo thang 180ms thì chưa ready!) -> đã ready_to_probe & probe #2 thành công -> gỡ sạch cách ly
+    time.sleep(0.12)
+    assert cli.get_endpoints_status()[1]["missing_reasoning_cooldown_state"] == "ready_to_probe"
+    edu_state["with_reasoning"] = True
+    calls_before_probe2 = len(calls)
+    r_rec = cli.generate_json("judge", "Sys", "Doc3-recover", JUDGE_SCHEMA)
+    assert len(calls) - calls_before_probe2 == 1
+    assert r_rec.data["consistency"] == 5
+    st_rec = cli.get_endpoints_status()[1]
+    assert st_rec["disabled"] is False
+    assert st_rec["disabled_kind"] == ""
+    assert st_rec["missing_reasoning_cooldown_state"] == ""
+    assert cli.get_step_wait_info("judge") is None
+
+    # 4. API reset-outage & bất biến BUG-091 (?check_proxy=1 không tự gỡ missing_reasoning)
+    web_root = tmp_path / "web_case"
+    web_root.mkdir(exist_ok=True)
+    (web_root / "config.yaml").write_text(
+        (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    for d in ("input", "output", "work"):
+        (web_root / d).mkdir(exist_ok=True)
+    app = create_app(load_config(root=web_root))
+    app.config["TESTING"] = True
+    tc = app.test_client()
+    r_cfg = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "base_url": pro1,
+                "base_urls": [pro1, edu5],
+                "model": "gemini-deeper-analysis",
+                "fallback_models": [],
+                "model_by_step": {"judge": "gemini-everyday-help"},
+                "endpoint_policies": {edu5: {"role": "judge_only", "label": "TK Edu"}},
+                "max_workers": 2,
+            },
+        },
+    )
+    assert r_cfg.status_code == 200
+    reset_cached_client()
+    cfg_live = app.config["TOMTAT_CFG"]
+    cfg_live.reload()
+    live_cli = make_client(cfg_live)
+    assert isinstance(live_cli, OpenAICompatClient)
+
+    active, cd_s = live_cli._record_endpoint_missing_reasoning(
+        live_cli._endpoints[1], "gemini-everyday-help", "Trả 0-Thinking"
+    )
+    assert active is True and cd_s == 600.0
+
+    monkeypatch.setattr(
+        "tomtat.web.routes.system.probe_openai_compat",
+        lambda _c, timeout_s=5.0: {
+            "ok": True,
+            "all_ok": True,
+            "reachable": True,
+            "base_url": pro1,
+            "base_urls": [pro1, edu5],
+            "configured_model": "gemini-deeper-analysis",
+            "model_matched": True,
+            "remote_models": ["gemini-deeper-analysis", "gemini-everyday-help"],
+            "latency_ms": 12,
+            "endpoints": [
+                {"base_url": pro1, "ok": True, "reachable": True, "remote_models": ["gemini-deeper-analysis"]},
+                {"base_url": edu5, "ok": True, "reachable": True, "remote_models": ["gemini-everyday-help"]},
+            ],
+        },
+    )
+    st_probe = tc.get("/api/provider/status?check_proxy=1").get_json()
+    ep_edu_probe = st_probe["live_endpoints"][1]
+    assert ep_edu_probe["disabled"] is True
+    assert ep_edu_probe["disabled_kind"] == "missing_reasoning"
+    assert ep_edu_probe["missing_reasoning_cooldown_state"] == "cooldown"
+
+    # Bấm "Thử lại ngay" (POST /api/provider/proxy-models/reset-outage {base_url}) -> gỡ sạch
+    r_rst = tc.post("/api/provider/proxy-models/reset-outage", json={"base_url": edu5})
+    assert r_rst.status_code == 200
+    ep_edu_after = r_rst.get_json()["live_endpoints"][1]
+    assert ep_edu_after["disabled"] is False
+    assert ep_edu_after["disabled_kind"] == ""
+    assert ep_edu_after["missing_reasoning_cooldown_state"] == ""
+
+    # Lỗi cứng session_expired -> get_step_wait_info trả recoverable=False
+    live_cli._endpoints[1].disabled_reason = "Hết hạn cookie"
+    live_cli._endpoints[1].disabled_kind = "session_expired"
+    wi_hard = live_cli.get_step_wait_info("judge")
+    assert wi_hard is not None and wi_hard["recoverable"] is False and wi_hard["kind"] == "session_expired"
+    reset_cached_client()
+
+
+def test_bug_130_chrome_profile_discovery_and_one_click_dbsc_sync_orchestration(tmp_path):
+    """BUG-130:
+    1. `discover_chrome_sync_profiles` phát hiện đúng các Chrome profile đang bật `cookie-sync-extension`
+       (kể cả khi Chrome lược bỏ trường `state` trong `Secure Preferences`), bỏ qua extension bị tắt
+       (`state=0` / `disable_reasons`), sắp xếp tự nhiên và hỗ trợ `explicit_profiles`.
+    2. `trigger_chrome_dbsc_sync`:
+       - Mở từng profile với URL `?ttbs_autosync=1&minimize=1`, chờ tất cả slot từ `models_ok=False` -> `True`.
+       - Bỏ qua nhanh (`skipped_fresh=True`) không mở Chrome khi `--if-stale` và cookie còn mới.
+       - Tương thích Firefox (`skipped_no_extension=True` vẫn `ok=True` nếu container đã lên model).
+       - Không mở Chrome thừa khi mọi container đều offline `/health`."""
+    from tomtat.services.proxy_chrome_sync import (
+        discover_chrome_sync_profiles,
+        get_configured_proxy_slots,
+        trigger_chrome_dbsc_sync,
+    )
+
+    proxy_dir = tmp_path / "tools" / "gemini-web-proxy"
+    ext_dir = proxy_dir / "cookie-sync-extension"
+    ext_dir.mkdir(parents=True)
+    (ext_dir / "defaults.json").write_text(
+        json.dumps({"apiKey": "test-cookie-api-key", "endpoints": []}),
+        encoding="utf-8",
+    )
+    (proxy_dir / "proxy.env").write_text("GEMINI_COOKIES=__Secure-1PSID=aaa; __Secure-1PSIDTS=bbb\n", encoding="utf-8")
+    (proxy_dir / "cookies").mkdir()
+    (proxy_dir / "cookies2").mkdir()
+    (proxy_dir / "cookies2" / "pushed-session.json").write_text("{}", encoding="utf-8")
+    (proxy_dir / "proxy3.env").write_text("GEMINI_COOKIES=\n", encoding="utf-8")
+
+    slots = get_configured_proxy_slots(proxy_dir)
+    assert [(s["slot"], s["port"]) for s in slots] == [(1, 4981), (2, 4982)]
+
+    # Dựng Chrome User Data giả lập
+    ud = tmp_path / "ChromeUserData"
+    ud.mkdir()
+    (ud / "Local State").write_text(
+        json.dumps(
+            {
+                "profile": {
+                    "info_cache": {
+                        "Default": {"name": "Main"},
+                        "Profile 2": {"name": "AccTwo"},
+                        "Profile 10": {"name": "AccDisabled"},
+                        "Profile 11": {"name": "AccEdu"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    for prof_dir, ext_settings in [
+        ("Default", {}),
+        (
+            "Profile 2",
+            {"ext_id_1": {"path": str(ext_dir.resolve()), "location": 4}},  # state lược bỏ (enabled)
+        ),
+        (
+            "Profile 10",
+            {"ext_id_1": {"path": str(ext_dir.resolve()), "state": 0, "disable_reasons": [1]}},
+        ),
+        (
+            "Profile 11",
+            {"ext_id_1": {"path": str(ext_dir.resolve()), "state": 1, "disable_reasons": []}},
+        ),
+    ]:
+        pdir = ud / prof_dir
+        pdir.mkdir()
+        (pdir / "Secure Preferences").write_text(
+            json.dumps({"extensions": {"settings": ext_settings}}),
+            encoding="utf-8",
+        )
+
+    found = discover_chrome_sync_profiles(user_data_dir=ud, extension_dir=ext_dir)
+    assert [p["profile_dir"] for p in found] == ["Profile 2", "Profile 11"]
+    assert [p["display_name"] for p in found] == ["AccTwo", "AccEdu"]
+
+    explicit = discover_chrome_sync_profiles(
+        user_data_dir=ud,
+        extension_dir=ext_dir,
+        explicit_profiles=["Profile 11", "Profile 2", "profile 11"],
+    )
+    assert [p["profile_dir"] for p in explicit] == ["Profile 11", "Profile 2"]
+
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_chrome.write_text("stub", encoding="utf-8")
+
+    # 1. Khởi động nguội: container đã lên /health nhưng chưa có model -> mở Chrome & chờ lên model
+    launched: list[tuple[str, str]] = []
+    probe_state = {
+        4981: {"health_ok": True, "models_ok": False, "models": [], "model_count": 0, "updated_at": "", "cache_age_seconds": 9999},
+        4982: {"health_ok": True, "models_ok": False, "models": [], "model_count": 0, "updated_at": "", "cache_age_seconds": 9999},
+    }
+
+    def fake_launch(_exe, prof_dir, url):
+        launched.append((prof_dir, url))
+        if len(launched) >= 2:
+            probe_state[4981].update({"models_ok": True, "models": ["gemini-deeper-analysis"], "model_count": 1, "updated_at": "2026-12-05T00:10:00Z", "cache_age_seconds": 1})
+            probe_state[4982].update({"models_ok": True, "models": ["gemini-everyday-help"], "model_count": 1, "updated_at": "2026-12-05T00:10:01Z", "cache_age_seconds": 1})
+
+    res_cold = trigger_chrome_dbsc_sync(
+        proxy_dir,
+        minimize=True,
+        wait_timeout_s=10.0,
+        chrome_exe=fake_chrome,
+        user_data_dir=ud,
+        launch_fn=fake_launch,
+        probe_fn=lambda port, _key: dict(probe_state[port], port=port),
+        sleep_fn=lambda _s: None,
+        stagger_s=0.0,
+    )
+    assert res_cold["ok"] is True
+    assert res_cold["ready_count"] == 2 and res_cold["total_count"] == 2
+    assert [x[0] for x in launched] == ["Profile 2", "Profile 11"]
+    assert all("http://127.0.0.1:4981/health?ttbs_autosync=1&minimize=1" in x[1] for x in launched)
+
+    # 2. --if-stale khi cookie còn mới -> bỏ qua nhanh không mở Chrome
+    launched.clear()
+    res_fresh = trigger_chrome_dbsc_sync(
+        proxy_dir,
+        if_stale_seconds=2700.0,
+        chrome_exe=fake_chrome,
+        user_data_dir=ud,
+        launch_fn=fake_launch,
+        probe_fn=lambda port, _key: dict(probe_state[port], port=port),
+        sleep_fn=lambda _s: None,
+    )
+    assert res_fresh["ok"] is True and res_fresh["skipped_fresh"] is True
+    assert launched == []
+
+    # 3. Người dùng Firefox (không có profile Chrome nào cài extension) nhưng container đã lên model -> ok=True
+    empty_ud = tmp_path / "EmptyChrome"
+    empty_ud.mkdir()
+    res_ff = trigger_chrome_dbsc_sync(
+        proxy_dir,
+        chrome_exe=fake_chrome,
+        user_data_dir=empty_ud,
+        launch_fn=fake_launch,
+        probe_fn=lambda port, _key: dict(probe_state[port], port=port),
+        sleep_fn=lambda _s: None,
+    )
+    assert res_ff["ok"] is True and res_ff["skipped_no_extension"] is True
+    assert launched == []
+
+    # 4. Tất cả container offline -> báo lỗi sạch, không mở Chrome
+    res_off = trigger_chrome_dbsc_sync(
+        proxy_dir,
+        chrome_exe=fake_chrome,
+        user_data_dir=ud,
+        launch_fn=fake_launch,
+        probe_fn=lambda port, _key: {"port": port, "health_ok": False, "models_ok": False, "models": [], "model_count": 0},
+        sleep_fn=lambda _s: None,
+    )
+    assert res_off["ok"] is False and launched == []
+
+
+def test_bug_130_extension_autosync_contract_web_api_recovery_and_bat_scripts(tmp_path, monkeypatch):
+    """BUG-130:
+    1. `cookie-sync-extension` v1.2.0 (`manifest.json`, `autosync.js`, `background.js`):
+       - Khai báo `content_scripts` cho `/health*`, giữ nguyên quyền `BUG-102`/`BUG-116`.
+       - Kiểm chứng thực thi Node.js: bỏ qua `/health` thường; gửi `AUTO_SYNC_TRIGGER` khi có `?ttbs_autosync=1`;
+         `finishAutoSyncTab` đóng tab khi `tabs.length > 1`, thu nhỏ cửa sổ khi `tabs.length === 1 && minimize`,
+         giữ nguyên khi lỗi (`ok=False`).
+    2. API `POST /api/provider/proxy-accounts/sync-chrome` gỡ cách ly `session_expired` trên TK hồi phục
+       nhưng giữ nguyên TK đang `manual_locked=True` (`BUG-110`).
+    3. Hợp đồng tĩnh Web UI (`index.html`, `app.js`, `provider.js`) và batch scripts (`start_proxy.bat`,
+       `khoi_dong_all.bat`: CRLF, không `EnableDelayedExpansion`, gọi `proxy_chrome_sync`, kiểm tra `/health` + `"data":[`)."""
+    import shutil
+    import subprocess
+    from tomtat.config import load_config
+    from tomtat.llm.openai_compat import OpenAICompatClient
+    from tomtat.services.client_service import make_client, reset_cached_client
+    from tomtat.web import create_app
+
+    ext_dir = PROJECT_ROOT / "tools" / "gemini-web-proxy" / "cookie-sync-extension"
+    manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest.get("version") == "1.2.0"
+    assert {"cookies", "alarms", "storage", "clipboardWrite"}.issubset(set(manifest.get("permissions") or []))
+    cscripts = manifest.get("content_scripts") or []
+    assert any(
+        "autosync.js" in (cs.get("js") or [])
+        and "http://127.0.0.1/health*" in (cs.get("matches") or [])
+        for cs in cscripts
+    )
+
+    autosync_path = ext_dir / "autosync.js"
+    bg_path = ext_dir / "background.js"
+    assert autosync_path.is_file()
+    bg_txt = bg_path.read_text(encoding="utf-8")
+    assert "AUTO_SYNC_TRIGGER" in bg_txt and "finishAutoSyncTab" in bg_txt
+
+    node_exe = shutil.which("node")
+    assert node_exe, "Cần Node.js để kiểm chứng thực thi autosync.js và finishAutoSyncTab"
+
+    # Kiểm chứng thực thi autosync.js (URL thường vs URL kích hoạt ?ttbs_autosync=1)
+    autosync_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[1], "utf8");
+
+async function runAutoSync(search, resp) {
+  const sent = [];
+  function makeEl(tag) {
+    return {
+      tagName: tag, id: "", type: "", textContent: "", innerHTML: "", disabled: false,
+      style: {}, children: [],
+      appendChild(c) { this.children.push(c); return c; },
+      addEventListener() {},
+    };
+  }
+  const body = makeEl("body");
+  const doc = { title: "init", body, createElement: (t) => makeEl(t) };
+  const win = { location: { search } };
+  const ctx = {
+    window: win,
+    document: doc,
+    URLSearchParams,
+    chrome: {
+      runtime: {
+        sendMessage: async (msg) => { sent.push(msg); return resp; },
+      },
+    },
+  };
+  vm.runInNewContext(code, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+  return { sent, title: doc.title, childCount: body.children.length };
+}
+
+(async () => {
+  const rPlain = await runAutoSync("", { ok: true, state: { ok: true } });
+  const rTrig = await runAutoSync("?ttbs_autosync=1&minimize=1", {
+    ok: true,
+    action: "minimized",
+    state: { ok: true, targetLabel: "TK #1 (:4981)", message: "Đã cập nhật cookie." },
+  });
+  const rErr = await runAutoSync("?ttbs_autosync=1&minimize=1", {
+    ok: false,
+    action: "kept_open",
+    state: { ok: false, message: "Chưa đăng nhập." },
+  });
+  console.log(JSON.stringify({ rPlain, rTrig, rErr }));
+})();
+"""
+    res_as = subprocess.run(
+        [node_exe, "-e", autosync_harness, str(autosync_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=15,
+    )
+    as_out = json.loads(res_as.stdout.strip())
+    assert as_out["rPlain"]["sent"] == [] and as_out["rPlain"]["childCount"] == 0
+    assert as_out["rTrig"]["sent"] == [{"type": "AUTO_SYNC_TRIGGER", "minimize": True}]
+    assert "TK #1 (:4981)" in as_out["rTrig"]["title"]
+    assert "Lỗi" in as_out["rErr"]["title"]
+
+    # Kiểm chứng thực thi finishAutoSyncTab trong background.js
+    m_fn = re.search(r"async function finishAutoSyncTab\([\s\S]*?\n\}", bg_txt)
+    assert m_fn is not None
+    finish_harness = (
+        m_fn.group(0)
+        + r"""
+async function testFinish(tabCount, ok, minimize) {
+  const removedTabs = [];
+  const updatedWins = [];
+  global.setTimeout = (fn) => { fn(); return 0; };
+  global.chrome = {
+    tabs: {
+      query: async () => Array.from({ length: tabCount }, (_, i) => ({ id: i + 1 })),
+      remove: async (id) => { removedTabs.push(id); },
+    },
+    windows: {
+      update: async (wid, opts) => { updatedWins.push({ wid, opts }); },
+    },
+  };
+  const action = await finishAutoSyncTab({ tab: { id: 99, windowId: 7 } }, { ok, minimize });
+  return { action, removedTabs, updatedWins };
+}
+(async () => {
+  const multi = await testFinish(3, true, true);
+  const singleMin = await testFinish(1, true, true);
+  const singleNoMin = await testFinish(1, true, false);
+  const failed = await testFinish(1, false, true);
+  console.log(JSON.stringify({ multi, singleMin, singleNoMin, failed }));
+})();
+"""
+    )
+    res_fin = subprocess.run(
+        [node_exe, "-e", finish_harness],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=15,
+    )
+    fin_out = json.loads(res_fin.stdout.strip())
+    assert fin_out["multi"]["action"] == "closed_tab" and fin_out["multi"]["removedTabs"] == [99]
+    assert fin_out["singleMin"]["action"] == "minimized" and fin_out["singleMin"]["removedTabs"] == []
+    assert fin_out["singleMin"]["updatedWins"] == [{"wid": 7, "opts": {"state": "minimized"}}]
+    assert fin_out["singleNoMin"]["action"] == "kept_open" and fin_out["singleNoMin"]["updatedWins"] == []
+    assert fin_out["failed"]["action"] == "kept_open" and fin_out["failed"]["updatedWins"] == []
+
+    # 2. Kiểm chứng API POST /api/provider/proxy-accounts/sync-chrome + gỡ session_expired + giữ manual_locked
+    (tmp_path / "input").mkdir()
+    (tmp_path / "work").mkdir()
+    (tmp_path / "output").mkdir()
+    u1 = "http://127.0.0.1:4981/openai/v1"
+    u2 = "http://127.0.0.1:4982/openai/v1"
+    (tmp_path / "config.yaml").write_text(
+        (PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    app = create_app(load_config(root=tmp_path))
+    app.config["TESTING"] = True
+    tc = app.test_client()
+    r_cfg = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "base_url": u1,
+                "base_urls": [u1, u2],
+                "model": "gemini-deeper-analysis",
+                "max_workers": 2,
+            },
+        },
+    )
+    assert r_cfg.status_code == 200
+    reset_cached_client()
+    cfg_live = app.config["TOMTAT_CFG"]
+    cfg_live.reload()
+    live_cli = make_client(cfg_live)
+    assert isinstance(live_cli, OpenAICompatClient)
+
+    live_cli._endpoints[0].disabled_kind = "session_expired"
+    live_cli._endpoints[0].disabled_reason = "Cookie hết hạn"
+    r_lock = tc.post(
+        "/api/provider/proxy-accounts/lock",
+        json={"base_url": u2, "reason": "Khóa tay để test"},
+    )
+    assert r_lock.status_code == 200
+
+    monkeypatch.setattr(
+        "tomtat.web.routes.system.trigger_chrome_dbsc_sync",
+        lambda *_a, **_kw: {
+            "ok": True,
+            "ready_count": 2,
+            "total_count": 2,
+            "profiles_triggered": [{"profile_dir": "Profile 2", "display_name": "Acc1"}],
+            "slots": [
+                {"slot": 1, "port": 4981, "base_url": u1, "health_ok": True, "models_ok": True, "model_count": 2},
+                {"slot": 2, "port": 4982, "base_url": u2, "health_ok": True, "models_ok": True, "model_count": 2},
+            ],
+            "message": "Đã đồng bộ 2/2 tài khoản.",
+        },
+    )
+    monkeypatch.setattr(
+        "tomtat.web.routes.system.probe_openai_compat",
+        lambda _c, timeout_s=5.0: {
+            "ok": True,
+            "all_ok": True,
+            "reachable": True,
+            "base_url": u1,
+            "base_urls": [u1, u2],
+            "configured_model": "gemini-deeper-analysis",
+            "model_matched": True,
+            "remote_models": ["gemini-deeper-analysis"],
+            "latency_ms": 10,
+            "endpoints": [
+                {"base_url": u1, "ok": True, "reachable": True, "remote_models": ["gemini-deeper-analysis"]},
+                {"base_url": u2, "ok": True, "reachable": True, "remote_models": ["gemini-deeper-analysis"]},
+            ],
+        },
+    )
+
+    resp = tc.post("/api/provider/proxy-accounts/sync-chrome", json={"minimize": True})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["ok"] is True
+    assert "provider_status" in body
+    eps_after = body["provider_status"]["live_endpoints"]
+    assert eps_after[0]["disabled"] is False and eps_after[0]["disabled_kind"] == ""
+    assert eps_after[1]["manual_locked"] is True
+    reset_cached_client()
+
+    # 3. Hợp đồng tĩnh Web UI và batch scripts
+    html_txt = (PROJECT_ROOT / "src" / "tomtat" / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    app_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    prov_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
+    assert 'id="btn-proxy-sync-chrome"' in html_txt
+    assert "syncProxyChromeDbsc" in app_js and "btn-proxy-sync-chrome" in app_js
+    assert "btn-proxy-modal-sync-chrome" in prov_js and "/api/provider/proxy-accounts/sync-chrome" in prov_js
+
+    real_proxy_dir = PROJECT_ROOT / "tools" / "gemini-web-proxy"
+    sb_raw = (real_proxy_dir / "start_proxy.bat").read_bytes()
+    ab_raw = (real_proxy_dir / "khoi_dong_all.bat").read_bytes()
+    assert sb_raw.count(b"\n") == sb_raw.count(b"\r\n")
+    assert ab_raw.count(b"\n") == ab_raw.count(b"\r\n")
+    sb_txt = sb_raw.decode("utf-8")
+    ab_txt = ab_raw.decode("utf-8")
+    assert "tomtat.services.proxy_chrome_sync" in sb_txt and "--skip-chrome-sync" in sb_txt
+    assert "tomtat.services.proxy_chrome_sync" in ab_txt and "--if-stale" in ab_txt
+    assert "/health" in sb_txt and "/health" in ab_txt and '\\"data\\":[' in ab_txt
+
+
+def test_bug_134_save_provider_config_syncs_primary_model_reasoning_effort_by_model_and_ui_reads_effective_effort(
+    tmp_path: Path,
+):
+    """BUG-134: Lưu `reasoning_effort` từ Web UI (không gửi `reasoning_effort_by_model`) PHẢI đồng bộ
+    cả bản ghi `reasoning_effort_by_model` của model chính (kể cả dạng dict lẫn shorthand string),
+    tránh bị mức cũ trong `reasoning_effort_by_model` âm thầm đè lại trong khi vẫn bảo toàn nguyên vẹn
+    các bước chưa chỉnh (vd `distill_rules`) và mức riêng của model dự phòng (`BUG-094`).
+    Đồng thời nếu caller gửi tường minh `reasoning_effort_by_model` thì tôn trọng nguyên vẹn,
+    và Web UI (`provider.js`) phải đọc mức Thinking thực tế của model chính khi mở hộp thoại."""
+    import shutil
+    import yaml
+    from tomtat.config import load_config
+    from tomtat.services.client_service import reset_cached_client
+    from tomtat.web import create_app
+
+    ws = tmp_path / "ws_bug134"
+    (ws / "input").mkdir(parents=True)
+    (ws / "output").mkdir(parents=True)
+    (ws / "work").mkdir(parents=True)
+    shutil.copytree(PROJECT_ROOT / "prompts", ws / "prompts")
+    shutil.copy2(PROJECT_ROOT / "config.yaml", ws / "config.yaml")
+
+    local_init = {
+        "llm": {"provider": "openai_compat"},
+        "openai_compat": {
+            "base_url": "http://127.0.0.1:4981/openai/v1",
+            "base_urls": ["http://127.0.0.1:4981/openai/v1"],
+            "model": "gemini-deeper-analysis",
+            "fallback_models": ["gemini-everyday-help"],
+            "model_by_step": {
+                "judge": "gemini-everyday-help",
+                "distill_rules": "gemini-deeper-analysis",
+            },
+            "reasoning_effort": {
+                "label": "low",
+                "label_extract": "medium",
+                "extract": "medium",
+                "abstract": "medium",
+                "judge": "high",
+                "distill_rules": "medium",
+            },
+            "reasoning_effort_by_model": {
+                "gemini-deeper-analysis": {
+                    "label_extract": "medium",
+                    "extract": "medium",
+                    "abstract": "medium",
+                    "distill_rules": "medium",
+                },
+                "gemini-everyday-help": {
+                    "label_extract": "high",
+                    "extract": "high",
+                    "abstract": "high",
+                    "judge": "high",
+                    "distill_rules": "high",
+                },
+            },
+        },
+    }
+    (ws / "config.local.yaml").write_text(
+        yaml.safe_dump(local_init, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    cfg_ws = load_config(root=ws)
+    app = create_app(cfg_ws)
+    app.config["TESTING"] = True
+    tc = app.test_client()
+
+    # 1. Mô phỏng Web UI chỉnh 2 bước chính lên "high" (chỉ gửi `reasoning_effort`, không gửi `reasoning_effort_by_model`)
+    r_up = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "model": "gemini-deeper-analysis",
+                "reasoning_effort": {
+                    "label_extract": "high",
+                    "extract": "high",
+                    "abstract": "high",
+                },
+            },
+        },
+    )
+    assert r_up.status_code == 200
+    cfg_after_up = load_config(root=ws)
+    cli_up = OpenAICompatClient(cfg_after_up)
+    assert cli_up._reasoning_effort_for_step("label_extract", "gemini-deeper-analysis") == "high"
+    assert cli_up._reasoning_effort_for_step("extract", "gemini-deeper-analysis") == "high"
+    assert cli_up._reasoning_effort_for_step("abstract", "gemini-deeper-analysis") == "high"
+    assert cli_up._reasoning_effort_for_step("distill_rules", "gemini-deeper-analysis") == "medium"
+    assert cli_up._reasoning_effort_for_step("label_extract", "gemini-everyday-help") == "high"
+    assert cli_up._reasoning_effort_for_step("abstract", "gemini-everyday-help") == "high"
+
+    # 2. Hạ ngược lại về "medium" trên Web UI -> model chính về medium, model dự phòng vẫn giữ high (BUG-094)
+    r_down = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "model": "gemini-deeper-analysis",
+                "reasoning_effort": {
+                    "label_extract": "medium",
+                    "extract": "medium",
+                    "abstract": "medium",
+                },
+            },
+        },
+    )
+    assert r_down.status_code == 200
+    cli_down = OpenAICompatClient(load_config(root=ws))
+    assert cli_down._reasoning_effort_for_step("label_extract", "gemini-deeper-analysis") == "medium"
+    assert cli_down._reasoning_effort_for_step("abstract", "gemini-deeper-analysis") == "medium"
+    assert cli_down._reasoning_effort_for_step("label_extract", "gemini-everyday-help") == "high"
+    assert cli_down._reasoning_effort_for_step("abstract", "gemini-everyday-help") == "high"
+
+    # 3. Trường hợp `reasoning_effort_by_model` ban đầu viết dạng shorthand string ("medium")
+    r_str = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "reasoning_effort_by_model": {
+                    "gemini-deeper-analysis": "medium",
+                },
+            },
+        },
+    )
+    assert r_str.status_code == 200
+    r_str_up = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "reasoning_effort": {
+                    "label_extract": "high",
+                    "extract": "high",
+                    "abstract": "high",
+                },
+            },
+        },
+    )
+    assert r_str_up.status_code == 200
+    cli_str = OpenAICompatClient(load_config(root=ws))
+    assert cli_str._reasoning_effort_for_step("label_extract", "gemini-deeper-analysis") == "high"
+    assert cli_str._reasoning_effort_for_step("abstract", "gemini-deeper-analysis") == "high"
+    assert cli_str._reasoning_effort_for_step("distill_rules", "gemini-deeper-analysis") == "medium"
+
+    # 4. Nếu caller truyền tường minh `reasoning_effort_by_model` -> tôn trọng đúng giá trị truyền vào
+    r_explicit = tc.post(
+        "/api/provider/config",
+        json={
+            "provider": "openai_compat",
+            "openai_compat": {
+                "reasoning_effort": {
+                    "label_extract": "high",
+                    "extract": "high",
+                    "abstract": "high",
+                },
+                "reasoning_effort_by_model": {
+                    "gemini-deeper-analysis": {
+                        "label_extract": "low",
+                        "extract": "low",
+                        "abstract": "medium",
+                    },
+                },
+            },
+        },
+    )
+    assert r_explicit.status_code == 200
+    cli_exp = OpenAICompatClient(load_config(root=ws))
+    assert cli_exp._reasoning_effort_for_step("label_extract", "gemini-deeper-analysis") == "low"
+    assert cli_exp._reasoning_effort_for_step("abstract", "gemini-deeper-analysis") == "medium"
+    reset_cached_client()
+
+    # 5. Hợp đồng Web UI: hiển thị mức Thinking thực tế của model chính (xét `reasoning_effort_by_model` trước)
+    prov_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
+    assert "function _resolveEffectiveProxyEffort(" in prov_js
+    assert '_resolveEffectiveProxyEffort(oc, "label_extract", oc.model)' in prov_js
+    assert '_resolveEffectiveProxyEffort(oc, "abstract", oc.model)' in prov_js
+
+
+
+
+
+
+
+
+
+
 

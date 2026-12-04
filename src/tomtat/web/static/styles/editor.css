@@ -416,6 +416,21 @@
   align-items: center;
   white-space: nowrap;
 }
+.badge-stale-abstract {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 5px;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+#cnt-stale-wrap {
+  color: #92400e;
+}
 .st-suspicious-pending {
   background: #fff1f2;
   color: #be123c;

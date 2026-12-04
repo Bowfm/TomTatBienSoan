@@ -265,6 +265,7 @@ export async function rerunStep(step, targetStem = null) {
   }
   if (isCurrentFile) {
     clearTimeout(editorCtx.checkTimer);
+    editorCtx.checkTimer = null;
     ++editorCtx.autoSaveSeq;
   }
   const labelVi = STEP_NAMES_VI[step] || step;

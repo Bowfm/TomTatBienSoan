@@ -97,6 +97,8 @@ def get_provider_summary(cfg: dict) -> dict:
             "require_reasoning": bool(oc.get("require_reasoning", False)),
             "retry_until_draft": bool(oc.get("retry_until_draft", False)),
             "fallback_on_transient_errors": bool(oc.get("fallback_on_transient_errors", True)),
+            "model_outage_threshold": int(oc.get("model_outage_threshold", 0)),
+            "model_outage_cooldown_s": float(oc.get("model_outage_cooldown_s", 600.0)),
             "min_interval_s": float(oc["min_interval_s"]),
             "max_workers": int(oc["max_workers"]),
             "timeout_s": float(oc["timeout_s"]),
@@ -105,6 +107,13 @@ def get_provider_summary(cfg: dict) -> dict:
             "send_system_as_user": bool(oc["send_system_as_user"]),
             "reasoning_effort": dict(oc.get("reasoning_effort") or {}),
             "reasoning_effort_by_model": dict(oc.get("reasoning_effort_by_model") or {}),
+            "endpoint_policies": dict(oc.get("endpoint_policies") or {}),
+            "helper_endpoint_count": sum(
+                1
+                for u in urls
+                if isinstance((oc.get("endpoint_policies") or {}).get(u), dict)
+                and str((oc.get("endpoint_policies") or {})[u].get("role") or "full") != "full"
+            ),
         }
     g = (cfg.get("gemini") or {}) if isinstance(cfg, dict) else {}
     return {

@@ -38,6 +38,48 @@ FORBIDDEN_TRANSITIONS_RE = re.compile(
 )
 
 
+def _is_standalone_heading_block(block: str) -> bool:
+    """True nếu khối chỉ gồm 1 dòng tiêu đề độc lập (không phải bullet/đoạn thân bài)."""
+    return bool(block and "\n" not in block and is_heading_like(block) and not BULLET_RE.match(block))
+
+
+def _heal_multi_doc_heading_blocks(blocks: list[str], n_docs: int) -> list[str]:
+    """Khi AI chèn dòng trống ngay sau tiêu đề của từng văn bản (vd Tiêu đề 1\\n\\nThân 1\\n\\nTiêu đề 2\\n\\nThân 2),
+    tự ghép cặp (Tiêu đề, Thân) bằng xuống dòng đơn `\\n` mà vẫn giữ nguyên 1 tiêu đề chung duy nhất ở đầu bài."""
+    if n_docs <= 1 or len(blocks) <= n_docs:
+        return blocks
+    heading_positions = [
+        i for i in range(len(blocks) - 1)
+        if _is_standalone_heading_block(blocks[i]) and not _is_standalone_heading_block(blocks[i + 1])
+    ]
+    if not heading_positions:
+        return blocks
+    # Giữ nguyên cấu trúc 1 tiêu đề chung duy nhất ở đầu + đúng N khối văn bản (len == n_docs + 1)
+    if len(blocks) == n_docs + 1 and heading_positions == [0]:
+        return blocks
+    merged: list[str] = []
+    i = 0
+    while i < len(blocks):
+        if (
+            i < len(blocks) - 1
+            and _is_standalone_heading_block(blocks[i])
+            and not _is_standalone_heading_block(blocks[i + 1])
+        ):
+            merged.append(f"{blocks[i]}\n{blocks[i + 1]}")
+            i += 2
+        else:
+            merged.append(blocks[i])
+            i += 1
+    return merged if len(merged) >= n_docs else blocks
+
+
+def _strip_leading_transition(text: str) -> str:
+    cleaned = FORBIDDEN_TRANSITIONS_RE.sub("", text).strip()
+    if cleaned:
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned
+
+
 def clean_multi_doc_abstract(
     abstract: str,
     n_docs: int = 1,
@@ -45,23 +87,49 @@ def clean_multi_doc_abstract(
 ) -> str:
     """Chuẩn hóa bản biên soạn đa văn bản:
     1. Chuyển chuỗi `\\n` viết thô (nếu LLM double-escape) thành xuống dòng thực sự.
-    2. Giữa các đoạn tóm tắt của từng văn bản để trống 1 dòng (\\n\\n).
-    3. Loại bỏ câu nối/từ dẫn dắt giữa các đoạn và viết hoa trực tiếp nội dung văn bản.
+    2. Nếu bản nháp đã dùng dòng trống (`\\n\\n`) để phân tách giữa các văn bản, BẢO TOÀN xuống dòng đơn (`\\n`)
+       bên trong từng văn bản (tránh phá vỡ 2 văn bản thành 4 khối rời hoặc tách rời tiêu đề/bullet khỏi thân đoạn),
+       đồng thời tự ghép cặp `Tiêu đề\\n\\nThân bài` của từng văn bản nếu bị dư khối.
+    3. Nếu chưa có dòng trống phân cách (`\\n\\n`), nâng cấp xuống dòng thành `\\n\\n` giữa các đoạn.
+    4. Loại bỏ câu nối/từ dẫn dắt giữa các văn bản và viết hoa trực tiếp nội dung văn bản.
     """
     normalized = unescape_escaped_newlines(abstract, preserve_source=preserve_source)
     if not normalized:
         return ""
+    if n_docs > 1:
+        has_blank_sep = bool(re.search(r"\n[ \t]*\n", normalized))
+        if has_blank_sep:
+            raw_blocks = [b.strip() for b in re.split(r"\n(?:[ \t]*\n)+", normalized) if b.strip()]
+            cleaned_blocks: list[str] = []
+            for blk in raw_blocks:
+                lines = [ln.strip() for ln in blk.split("\n") if ln.strip()]
+                if not lines:
+                    continue
+                first = _strip_leading_transition(lines[0])
+                if first:
+                    lines[0] = first
+                else:
+                    lines = lines[1:]
+                    if lines:
+                        lines[0] = _strip_leading_transition(lines[0]) or lines[0]
+                if lines:
+                    cleaned_blocks.append("\n".join(lines))
+            if not cleaned_blocks:
+                return ""
+            cleaned_blocks = _heal_multi_doc_heading_blocks(cleaned_blocks, n_docs)
+            return "\n\n".join(cleaned_blocks)
+        paras = [p.strip() for p in re.split(r"\n+", normalized) if p.strip()]
+        if not paras:
+            return ""
+        cleaned_paras: list[str] = []
+        for p in paras:
+            cleaned = _strip_leading_transition(p)
+            if cleaned:
+                cleaned_paras.append(cleaned)
+        return "\n\n".join(cleaned_paras)
     paras = [p.strip() for p in re.split(r"\n+", normalized) if p.strip()]
     if not paras:
         return ""
-    if n_docs > 1:
-        cleaned_paras: list[str] = []
-        for p in paras:
-            cleaned = FORBIDDEN_TRANSITIONS_RE.sub("", p).strip()
-            if cleaned:
-                cleaned = cleaned[0].upper() + cleaned[1:]
-            cleaned_paras.append(cleaned)
-        return "\n\n".join(cleaned_paras)
     return "\n".join(paras)
 
 
@@ -199,10 +267,12 @@ def check_abstract(data: dict, style: str, extract: str, abstract: str, cfg: dic
     if style != "sinh hoạt hằng ngày" and len(data["docs"]) > 1 and not heads:
         res.add(INFO, "multi_heading", "Đa văn bản: nên có tiêu đề để văn bản mạch lạc.")
 
-    # Đa văn bản: giữa các đoạn tóm tắt của từng văn bản phải để trống 1 dòng, không dùng từ nối dẫn dắt
-    if len(data.get("docs", [])) > 1:
+    # Đa văn bản: giữa các đoạn tóm tắt của từng văn bản phải để trống 1 dòng, đúng số khối = số văn bản gốc, không dùng từ nối dẫn dắt
+    n_docs = len(data.get("docs", []))
+    if n_docs > 1:
         non_empty_paras = [ln.strip() for ln in abstract.split("\n") if ln.strip()]
-        if len(non_empty_paras) > 1 and "\n\n" not in abstract:
+        has_blank_sep = bool(re.search(r"\n[ \t]*\n", abstract))
+        if len(non_empty_paras) > 1 and not has_blank_sep:
             res.add(
                 WARNING,
                 "multi_doc_no_blank_line",
@@ -210,7 +280,42 @@ def check_abstract(data: dict, style: str, extract: str, abstract: str, cfg: dic
                 "để các bài độc lập nhau.",
                 "abstract",
             )
-        for idx, p in enumerate(non_empty_paras):
+        blocks = [b.strip() for b in re.split(r"\n(?:[ \t]*\n)+", abstract.strip()) if b.strip()]
+        shared_top_heading = (
+            len(blocks) == n_docs + 1
+            and _is_standalone_heading_block(blocks[0])
+            and not _is_standalone_heading_block(blocks[1])
+        )
+        if has_blank_sep and len(blocks) != n_docs and not shared_top_heading:
+            if len(blocks) > n_docs:
+                res.add(
+                    WARNING,
+                    "multi_doc_block_mismatch",
+                    f"Đa văn bản gồm {n_docs} văn bản gốc nhưng bản biên soạn đang bị tách thành {len(blocks)} khối rời "
+                    f"bằng dòng trống; hãy gom lại thành đúng {n_docs} khối tương ứng {n_docs} văn bản gốc "
+                    "(bên trong cùng một văn bản chỉ dùng xuống dòng đơn, không chèn dòng trống).",
+                    "abstract",
+                )
+            else:
+                res.add(
+                    WARNING,
+                    "multi_doc_block_mismatch",
+                    f"Đa văn bản gồm {n_docs} văn bản gốc nhưng bản biên soạn chỉ có {len(blocks)} khối phân cách "
+                    f"bằng dòng trống; cần tách đủ {n_docs} khối độc lập tương ứng {n_docs} văn bản gốc.",
+                    "abstract",
+                )
+        elif not has_blank_sep and len(non_empty_paras) == 1:
+            res.add(
+                WARNING,
+                "multi_doc_block_mismatch",
+                f"Đa văn bản gồm {n_docs} văn bản gốc nhưng bản biên soạn đang viết dồn thành 1 đoạn duy nhất; "
+                f"cần tách thành {n_docs} khối độc lập cách nhau 1 dòng trống.",
+                "abstract",
+            )
+        transition_targets = (
+            [b.split("\n", 1)[0].strip() for b in blocks] if has_blank_sep else non_empty_paras
+        )
+        for idx, p in enumerate(transition_targets):
             m = FORBIDDEN_TRANSITIONS_RE.match(p)
             if m:
                 lead = m.group(0).strip()

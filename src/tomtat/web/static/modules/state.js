@@ -36,8 +36,11 @@ export const store = {
   RUNNING_STEPS: {}, // {stem: "inspect" | "label" | "extract" | "abstract" | "judge"}
   RUNNING_ENDPOINTS: {}, // {stem: "TK#1 :4981" | "TK#2 :4982" | "chờ TK rảnh"}
   PROXY_ENDPOINTS: [], // trạng thái trực tiếp từng tài khoản Proxy (in_flight, active_stem, disabled...)
+  PROXY_MODEL_OUTAGES: [], // trạng thái mạch ngắt nghẽn model Proxy (model, state, remaining_s, until_epoch...)
   BATCH_ACTIVE: false,
+  BATCH_MODE: "pipeline", // "pipeline" | "judge"
   BATCH_STOPPED: false,
+  BATCH_PENDING_STEMS: new Set(), // các stem đang nằm trong hàng đợi _batch_pending của batch đang chạy
   BATCH_PROGRESS_TEXT: "",
   CUSTOM_EDITED: false,
   SORT_ORDER: "desc", // Mặc định: file ở cuối sẽ lên đầu, file đầu sẽ về cuối

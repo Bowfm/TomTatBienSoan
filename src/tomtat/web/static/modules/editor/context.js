@@ -2,6 +2,7 @@
 export const editorCtx = {
   checkTimer: null,
   autoSaveSeq: 0,
+  autoSavePromise: null,
   assembleSeq: 0,
   previewVersionHandler: null,
   ensureTrackingHandler: null,

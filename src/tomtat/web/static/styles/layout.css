@@ -168,6 +168,67 @@ kbd {
   font-family: Consolas, monospace;
   font-size: 11.5px;
 }
+.proxy-model-outages {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.proxy-outage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  padding: 2px 8px;
+}
+.proxy-outage-reset-btn {
+  appearance: none;
+  border: 1px solid rgba(253, 230, 138, 0.55);
+  background: rgba(15, 23, 42, 0.35);
+  color: #fef3c7;
+  border-radius: 4px;
+  font-size: 11px;
+  padding: 1px 6px;
+  cursor: pointer;
+  line-height: 1.35;
+}
+.proxy-outage-reset-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.6);
+  border-color: #fde68a;
+}
+.proxy-outage-reset-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.proxy-modal-outage-banner {
+  margin: 0 0 10px;
+  padding: 9px 12px;
+  border-radius: 6px;
+  background: #fffbeb;
+  border: 1px solid #f59e0b;
+  color: #92400e;
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.proxy-modal-outage-banner.is-probing {
+  background: #eff6ff;
+  border-color: #60a5fa;
+  color: #1e40af;
+}
+.proxy-modal-outage-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 260px;
+}
+.proxy-modal-outage-reason {
+  font-size: 11.5px;
+  opacity: 0.9;
+}
 button.proxy-acc-clickable {
   appearance: none;
   line-height: 1.3;
@@ -198,8 +259,54 @@ button.proxy-acc-clickable:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 8px;
+}
+.proxy-accounts-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.btn-proxy-add {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.btn-proxy-add:hover:not(:disabled) {
+  background: #dbeafe;
+}
+.proxy-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.proxy-add-guide {
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #0c4a6e;
+  line-height: 1.5;
+}
+.proxy-add-guide ol {
+  margin: 4px 0 0 18px;
+  padding: 0;
+}
+.proxy-add-warn {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 5px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #92400e;
+  font-size: 12px;
 }
 .proxy-accounts-list {
   display: flex;
@@ -250,8 +357,98 @@ button.proxy-acc-clickable:focus-visible {
 .proxy-account-row-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   flex-shrink: 0;
+}
+.proxy-role-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #7dd3fc;
+  vertical-align: middle;
+}
+.proxy-role-badge.is-role-judge_only {
+  background: #ede9fe;
+  color: #5b21b6;
+  border-color: #c4b5fd;
+}
+.proxy-role-badge.is-role-fallback_all {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fcd34d;
+}
+.proxy-role-badge.is-role-edu-warn {
+  background: #fff7ed;
+  color: #c2410c;
+  border-color: #fdba74;
+}
+.proxy-acc-role-select {
+  padding: 3px 6px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  font-size: 11.5px;
+  background: #ffffff;
+  color: #1e293b;
+  cursor: pointer;
+}
+.proxy-policy-section {
+  margin-top: 10px;
+  padding: 9px 10px;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.proxy-policy-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0c4a6e;
+}
+.proxy-policy-select {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid #7dd3fc;
+  border-radius: 5px;
+  font-size: 12.5px;
+  background: #ffffff;
+  color: #0f172a;
+}
+.proxy-policy-label-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.proxy-policy-label-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  font-size: 12px;
+  background: #ffffff;
+}
+.proxy-policy-desc {
+  font-size: 11.5px;
+  color: #334155;
+  line-height: 1.4;
+}
+.proxy-policy-edu-hint {
+  margin-top: 8px;
+  padding: 7px 10px;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+  border-radius: 6px;
+  color: #9a3412;
+  font-size: 12px;
+  line-height: 1.45;
 }
 .btn-proxy-unlock {
   background: #ecfdf5;
@@ -795,6 +992,8 @@ button.proxy-acc-clickable:focus-visible {
   border: 1px solid #fde68a;
   border-radius: 5px;
   font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 .stale-action-box {
   margin-top: 6px;

@@ -30,6 +30,7 @@ _DEFAULT_OPENAI_COMPAT: dict = {
         "distill_rules": "low",
     },
     "reasoning_effort_by_model": {},
+    "endpoint_policies": {},
     "timeout_s": 630.0,
     "min_interval_s": 12.0,
     "jitter_s": [0.5, 2.0],
@@ -38,6 +39,8 @@ _DEFAULT_OPENAI_COMPAT: dict = {
     "deadline_breaker_threshold": 0,
     "retry_until_draft": False,
     "fallback_on_transient_errors": True,
+    "model_outage_threshold": 0,
+    "model_outage_cooldown_s": 600.0,
     "backoff_base_s": 3.0,
     "backoff_max_s": 15.0,
     "max_workers": 1,
@@ -160,6 +163,12 @@ def get_openai_compat_config(cfg: dict | None) -> dict:
         out["model_by_step"] = {}
     if not isinstance(out.get("fallback_models_by_step"), dict):
         out["fallback_models_by_step"] = {}
+    from .llm.openai_compat.policies import normalize_endpoint_policies_map
+
+    out["endpoint_policies"] = normalize_endpoint_policies_map(
+        out.get("endpoint_policies"),
+        primary_model=out["model"],
+    )
 
     try:
         raw_to = out.get("timeout_s", 630.0)
@@ -186,6 +195,14 @@ def get_openai_compat_config(cfg: dict | None) -> dict:
         out["deadline_breaker_threshold"] = max(0, int(out.get("deadline_breaker_threshold", 0)))
     except (TypeError, ValueError):
         out["deadline_breaker_threshold"] = 0
+    try:
+        out["model_outage_threshold"] = max(0, int(out.get("model_outage_threshold", 0)))
+    except (TypeError, ValueError):
+        out["model_outage_threshold"] = 0
+    try:
+        out["model_outage_cooldown_s"] = max(0.0, float(out.get("model_outage_cooldown_s", 600.0)))
+    except (TypeError, ValueError):
+        out["model_outage_cooldown_s"] = 600.0
     try:
         out["backoff_base_s"] = max(0.0, float(out.get("backoff_base_s", 3.0)))
     except (TypeError, ValueError):
@@ -238,6 +255,17 @@ def save_local_config_override(root: str | os.PathLike, patch: dict) -> Path:
             existing = {}
 
     merged = _deep_merge(existing, patch)
+    # BUG-123: Khi patch ghi tường minh openai_compat.endpoint_policies, thay nguyên map
+    # để thao tác đưa tài khoản về vai trò mặc định ("full") xóa sạch khóa cũ khỏi YAML.
+    oc_patch_sec = patch.get("openai_compat") if isinstance(patch, dict) else None
+    if isinstance(oc_patch_sec, dict) and "endpoint_policies" in oc_patch_sec:
+        oc_merged_sec = merged.get("openai_compat")
+        if isinstance(oc_merged_sec, dict):
+            new_pols = oc_patch_sec.get("endpoint_policies")
+            if isinstance(new_pols, dict) and new_pols:
+                oc_merged_sec["endpoint_policies"] = dict(new_pols)
+            else:
+                oc_merged_sec.pop("endpoint_policies", None)
     body = yaml.safe_dump(
         merged,
         allow_unicode=True,

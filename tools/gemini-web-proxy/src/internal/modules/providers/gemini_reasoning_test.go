@@ -217,3 +217,48 @@ func TestExtractReasoningLabelIgnoresFramesWithoutALabel(t *testing.T) {
 		t.Fatalf("label after round trip = %q, want %q", got, "Label")
 	}
 }
+
+func TestParseResponseExtractsCandidate37ThoughtWhenStatusLabelsAbsent(t *testing.T) {
+	// Reproduces 4 Neon with inner[49]=40: Google omits payload[2]["7"][5][0]
+	// status labels and streams accumulated thought text in candidates[0][37][0]
+	// alongside a rich-text mirror in candidates[0][37][1].
+	thoughtCand := make([]interface{}, 38)
+	thoughtCand[0] = "rc_neon"
+	thoughtCand[1] = []interface{}{""}
+	thoughtCand[37] = []interface{}{
+		[]interface{}{"Soạn thảo bản tóm tắt\n\n\nRút gọn đúng giới hạn từ\n\n"},
+		[]interface{}{
+			[]interface{}{
+				[]interface{}{"Soạn thảo bản tóm tắt\n\n\nRút gọn đúng giới hạn từ\n\n"},
+				"",
+			},
+		},
+	}
+	thoughtFrame := []interface{}{
+		nil,
+		[]interface{}{"c_neon_1", "r_neon_1"},
+		nil,
+		nil,
+		[]interface{}{thoughtCand},
+	}
+	stream := wireStream(t, thoughtFrame, answerFrame(`{"abstract":"OK"}`))
+
+	resp, err := (&Client{log: zap.NewNop()}).parseResponse(stream)
+	if err != nil {
+		t.Fatalf("parseResponse returned error: %v", err)
+	}
+	wantReasoning := "Soạn thảo bản tóm tắt\nRút gọn đúng giới hạn từ"
+	if resp.ReasoningText != wantReasoning {
+		t.Fatalf("ReasoningText = %q, want %q (must read candidate[37][0] without duplicating [37][1])", resp.ReasoningText, wantReasoning)
+	}
+	if resp.Text != `{"abstract":"OK"}` {
+		t.Fatalf("Text = %q, want JSON answer", resp.Text)
+	}
+
+	// If the stream ends after candidate[37] thought frames with no answer text,
+	// parseResponse MUST still report errEmptyGenerateResponse (HTTP 502).
+	emptyStream := wireStream(t, thoughtFrame)
+	if _, errEmpty := (&Client{log: zap.NewNop()}).parseResponse(emptyStream); !IsEmptyResponseError(errEmpty) {
+		t.Fatalf("thought-only empty stream err = %v, want IsEmptyResponseError", errEmpty)
+	}
+}

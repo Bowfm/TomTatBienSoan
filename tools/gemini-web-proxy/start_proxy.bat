@@ -3,23 +3,23 @@ chcp 65001 >nul
 setlocal
 
 set "NO_PAUSE=0"
+set "SKIP_CHROME_SYNC=0"
 if /i "%~1"=="--no-pause" set "NO_PAUSE=1"
+if /i "%~2"=="--no-pause" set "NO_PAUSE=1"
+if /i "%~1"=="--skip-chrome-sync" set "SKIP_CHROME_SYNC=1"
+if /i "%~2"=="--skip-chrome-sync" set "SKIP_CHROME_SYNC=1"
 
 set "DIR=%~dp0"
+for %%I in ("%DIR%..\..") do set "ROOT_DIR=%%~fI"
+set "PY_EXE=%ROOT_DIR%\.venv\Scripts\python.exe"
 set "ENV_FILE=%DIR%proxy.env"
 set "COOKIES_DIR=%DIR%cookies"
-set "ENV_FILE_2=%DIR%proxy2.env"
-set "COOKIES_DIR_2=%DIR%cookies2"
-set "ENV_FILE_3=%DIR%proxy3.env"
-set "COOKIES_DIR_3=%DIR%cookies3"
-set "ENV_FILE_4=%DIR%proxy4.env"
-set "COOKIES_DIR_4=%DIR%cookies4"
 set "IMAGE_NAME=gemini-web-to-api:10m"
 set "SRC_DIR=%DIR%src"
 set "CONTAINER_NAME=gemini-web-to-api"
-set "CONTAINER_NAME_2=gemini-web-to-api-2"
-set "CONTAINER_NAME_3=gemini-web-to-api-3"
-set "CONTAINER_NAME_4=gemini-web-to-api-4"
+
+set "USE_CHROME_SYNC=0"
+if "%SKIP_CHROME_SYNC%"=="0" if exist "%PY_EXE%" set "USE_CHROME_SYNC=1"
 
 if not exist "%COOKIES_DIR%" mkdir "%COOKIES_DIR%"
 
@@ -89,53 +89,45 @@ goto :fail
 
 :image_ok
 set "ANY_FAILED=0"
+set "STARTED_COUNT=0"
 set "READY_COUNT=0"
 
 call :env_has_cookie_or_session "%ENV_FILE%" "%COOKIES_DIR%"
 if errorlevel 1 goto :missing_acc1_cookie
 call :start_one_container "%CONTAINER_NAME%" "4981" "%ENV_FILE%" "%COOKIES_DIR%" "Tai khoan #1"
 if errorlevel 1 set "ANY_FAILED=1"
-goto :check_acc2
+goto :start_extra_slots
 
 :missing_acc1_cookie
 echo [CHUA CO COOKIE] File proxy.env dang de trong GEMINI_COOKIES=.
 echo   Hay mo tools\gemini-web-proxy\proxy.env, dan gia tri Cookie tu gemini.google.com
 echo   vao sau dau "=" o dong GEMINI_COOKIES= roi chay lai start_proxy.bat!
-echo   (Muon chay song song 2-4 tai khoan: copy proxy.env.example thanh proxy2.env..proxy4.env)
+echo   (Muon chay song song 2-8 tai khoan: dung nut "Them tai khoan moi" trong Cau hinh Proxy,
+echo    hoac copy proxy.env.example thanh proxy2.env..proxy8.env)
 set "ANY_FAILED=1"
 
-:check_acc2
-if not exist "%ENV_FILE_2%" goto :check_acc3
-call :env_has_cookie_or_session "%ENV_FILE_2%" "%COOKIES_DIR_2%"
-if errorlevel 1 (
-    echo [Tai khoan #2] Chua dien GEMINI_COOKIES trong proxy2.env - bo qua.
-    goto :check_acc3
-)
-echo.
-call :start_one_container "%CONTAINER_NAME_2%" "4982" "%ENV_FILE_2%" "%COOKIES_DIR_2%" "Tai khoan #2"
-if errorlevel 1 set "ANY_FAILED=1"
+:start_extra_slots
+call :try_start_slot "2" "4982" "proxy2.env" "cookies2" "gemini-web-to-api-2"
+call :try_start_slot "3" "4983" "proxy3.env" "cookies3" "gemini-web-to-api-3"
+call :try_start_slot "4" "4984" "proxy4.env" "cookies4" "gemini-web-to-api-4"
+call :try_start_slot "5" "4985" "proxy5.env" "cookies5" "gemini-web-to-api-5"
+call :try_start_slot "6" "4986" "proxy6.env" "cookies6" "gemini-web-to-api-6"
+call :try_start_slot "7" "4987" "proxy7.env" "cookies7" "gemini-web-to-api-7"
+call :try_start_slot "8" "4988" "proxy8.env" "cookies8" "gemini-web-to-api-8"
 
-:check_acc3
-if not exist "%ENV_FILE_3%" goto :check_acc4
-call :env_has_cookie_or_session "%ENV_FILE_3%" "%COOKIES_DIR_3%"
-if errorlevel 1 (
-    echo [Tai khoan #3] Chua dien GEMINI_COOKIES trong proxy3.env - bo qua.
-    goto :check_acc4
-)
-echo.
-call :start_one_container "%CONTAINER_NAME_3%" "4983" "%ENV_FILE_3%" "%COOKIES_DIR_3%" "Tai khoan #3"
-if errorlevel 1 set "ANY_FAILED=1"
+if "%USE_CHROME_SYNC%"=="0" goto :finish_all
+if "%STARTED_COUNT%"=="0" goto :finish_all
 
-:check_acc4
-if not exist "%ENV_FILE_4%" goto :finish_all
-call :env_has_cookie_or_session "%ENV_FILE_4%" "%COOKIES_DIR_4%"
-if errorlevel 1 (
-    echo [Tai khoan #4] Chua dien GEMINI_COOKIES trong proxy4.env - bo qua.
-    goto :finish_all
-)
 echo.
-call :start_one_container "%CONTAINER_NAME_4%" "4984" "%ENV_FILE_4%" "%COOKIES_DIR_4%" "Tai khoan #4"
-if errorlevel 1 set "ANY_FAILED=1"
+echo === Tu dong dong bo Cookie Chrome DBSC cho cac tai khoan Proxy ===
+set "PYTHONPATH=%ROOT_DIR%\src"
+"%PY_EXE%" -m tomtat.services.proxy_chrome_sync --proxy-dir "%DIR%" --wait 40
+if errorlevel 1 goto :chrome_sync_partial
+set "READY_COUNT=%STARTED_COUNT%"
+goto :finish_all
+
+:chrome_sync_partial
+set "ANY_FAILED=1"
 
 :finish_all
 echo.
@@ -145,7 +137,7 @@ echo.
 if "%ANY_FAILED%"=="0" goto :all_ok
 if "%READY_COUNT%"=="0" goto :fail
 echo [CANH BAO] %READY_COUNT% tai khoan Proxy da san sang, nhung co tai khoan bi loi o tren.
-echo            Hay kiem tra lai cookie cua tai khoan loi neu muon chay song song.
+echo            Hay kiem tra lai cookie hoac bam Tai lai (↻) tien ich trong chrome://extensions.
 if "%NO_PAUSE%"=="0" pause
 exit /b 1
 
@@ -159,6 +151,28 @@ if "%NO_PAUSE%"=="0" pause
 exit /b 1
 
 rem ----------------------------------------------------------------------------
+rem Subroutine: kiem tra va khoi chay 1 slot phu (2..8) neu da tao file proxyN.env
+rem   %1 = SLOT_NUM, %2 = HOST_PORT, %3 = ENV_NAME, %4 = COOKIES_NAME, %5 = CONTAINER_NAME
+rem ----------------------------------------------------------------------------
+:try_start_slot
+set "S_NUM=%~1"
+set "S_PORT=%~2"
+set "S_ENV_NAME=%~3"
+set "S_ENV=%DIR%%~3"
+set "S_CDIR=%DIR%%~4"
+set "S_CNAME=%~5"
+if not exist "%S_ENV%" exit /b 0
+call :env_has_cookie_or_session "%S_ENV%" "%S_CDIR%"
+if not errorlevel 1 goto :slot_has_cookie
+echo [Tai khoan #%S_NUM%] Chua dien GEMINI_COOKIES trong %S_ENV_NAME% - bo qua.
+exit /b 0
+:slot_has_cookie
+echo.
+call :start_one_container "%S_CNAME%" "%S_PORT%" "%S_ENV%" "%S_CDIR%" "Tai khoan #%S_NUM%"
+if errorlevel 1 set "ANY_FAILED=1"
+exit /b 0
+
+rem ----------------------------------------------------------------------------
 rem Subroutine: khoi chay 1 container gemini-web-to-api doc lap
 rem   %1 = CONTAINER_NAME, %2 = HOST_PORT, %3 = ENV_FILE, %4 = COOKIES_DIR, %5 = LABEL
 rem ----------------------------------------------------------------------------
@@ -168,6 +182,7 @@ set "C_PORT=%~2"
 set "C_ENV=%~3"
 set "C_COOKIES=%~4"
 set "C_LABEL=%~5"
+set "C_HEALTH_URL=http://127.0.0.1:%C_PORT%/health"
 set "C_URL=http://127.0.0.1:%C_PORT%/openai/v1/models"
 
 if not exist "%C_COOKIES%" mkdir "%C_COOKIES%"
@@ -185,6 +200,8 @@ docker run -d ^
   --restart unless-stopped ^
   "%IMAGE_NAME%"
 if errorlevel 1 goto :sub_run_failed
+
+if "%USE_CHROME_SYNC%"=="1" goto :sub_wait_health
 
 echo [%C_LABEL%] Dang cho proxy phan hoi tai 127.0.0.1:%C_PORT% ...
 set "PROXY_WAIT=0"
@@ -204,12 +221,49 @@ echo   [%C_LABEL%] Dang cho proxy nap danh sach model (%PROXY_WAIT%s / %MAX_WAIT
 if %PROXY_WAIT% GEQ %MAX_WAIT_PROXY% goto :sub_timeout
 goto :sub_wait_loop
 
+:sub_wait_health
+echo [%C_LABEL%] Dang cho cong 127.0.0.1:%C_PORT% mo (/health)...
+set "HEALTH_WAIT=0"
+set "MAX_WAIT_HEALTH=20"
+
+:sub_health_loop
+ping -n 2 127.0.0.1 >nul
+set /a HEALTH_WAIT+=1
+set "H_CODE=000"
+for /f "delims=" %%h in ('curl.exe -s --max-time 2 -o NUL -w "%%{http_code}" "%C_HEALTH_URL%" 2^>nul') do set "H_CODE=%%h"
+if "%H_CODE%"=="200" goto :sub_health_ready
+set "IS_RUNNING="
+for /f "delims=" %%r in ('docker inspect -f "{{.State.Running}}" "%C_NAME%" 2^>nul') do set "IS_RUNNING=%%r"
+if /i "%IS_RUNNING%"=="false" goto :sub_crashed
+if %HEALTH_WAIT% GEQ %MAX_WAIT_HEALTH% goto :sub_health_timeout
+goto :sub_health_loop
+
+:sub_health_ready
+set /a STARTED_COUNT+=1
+set "MODELS_OUT="
+for /f "delims=" %%m in ('curl.exe -s --max-time 2 "%C_URL%" 2^>nul') do set "MODELS_OUT=%%m"
+echo "%MODELS_OUT%" | findstr /C:"\"data\":[" >nul 2>&1
+if not errorlevel 1 goto :sub_health_with_models
+echo [OK] [%C_LABEL%] Container da bat tai :%C_PORT% (se tu dong dong bo Chrome DBSC ngay sau day)
+exit /b 0
+
+:sub_health_with_models
+set /a READY_COUNT+=1
+echo [OK] [%C_LABEL%] Container da bat & co san model tai :%C_PORT%
+exit /b 0
+
 :sub_run_failed
 echo [LOI] [%C_LABEL%] Khong khoi chay duoc container %C_NAME%.
 exit /b 1
 
 :sub_crashed
 echo [LOI] [%C_LABEL%] Container %C_NAME% da dung dot ngot khi khoi dong.
+echo === Log gan nhat cua %C_NAME% ===
+docker logs --tail 20 "%C_NAME%"
+exit /b 1
+
+:sub_health_timeout
+echo [LOI] [%C_LABEL%] Container %C_NAME% khong phan hoi /health sau %MAX_WAIT_HEALTH% giay.
 echo === Log gan nhat cua %C_NAME% ===
 docker logs --tail 20 "%C_NAME%"
 exit /b 1
@@ -221,6 +275,7 @@ docker logs --tail 20 "%C_NAME%"
 exit /b 1
 
 :sub_ready
+set /a STARTED_COUNT+=1
 set /a READY_COUNT+=1
 echo [OK] [%C_LABEL%] San sang tai http://127.0.0.1:%C_PORT%
 echo === Danh sach model (%C_LABEL% - :%C_PORT%) ===

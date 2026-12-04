@@ -21,16 +21,24 @@ _HEADING_MAX_WORDS = 25
 _INLINE_ARABIC_RE = re.compile(r"^(\d{1,2})(?!\.\d)([\.\)\:])(?:\s+\S|(?=[A-ZÀ-ỸĐ])|$)")
 _INLINE_ROMAN_RE = re.compile(r"^([IVXLCDM]{1,5})([\.\)\:])(?:\s+\S|$)")
 _INLINE_KEYWORD_RE = re.compile(
-    r"^(chương|phần|mục|điều|khoản|bước|bài|tiết|phụ\s+lục)\s+(\d{1,2}|[IVXLCDM]{1,5})\b(?:\s*[\.\:\)\-–—]|$)",
+    r"^(?:[-–—+•·]\s*)?(chương|phần|mục|điều|khoản|bước|bài|tiết|phụ\s+lục)\s+(\d{1,2}|[IVXLCDM]{1,5})\b(?:\s*[\.\:\)\-–—]|\s+\S|$)",
     re.IGNORECASE,
 )
+_KEYWORD_LEVEL_MAP = {
+    "chương": 1,
+    "phần": 1,
+    "mục": 1,
+    "điều": 1,
+    "bài": 1,
+    "phụ lục": 1,
+    "khoản": 2,
+    "tiết": 2,
+    "bước": 2,
+}
 _SUB_BULLET_RE = re.compile(r"^\s*[-–—•·+▪▫●○◆◇■□►▸*]\s*\S")
 _DECO_STARTER_CHARS = frozenset("*#▪▫●○◆◇■□►▸»«✓✔➤➜➢")
 _ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
 
-
-def _strip_leading_decorative(text: str) -> str:
-    """Bỏ các emoji/ký hiệu trang trí mở đầu (vd '🌼', '📌 ', '✅ '), giữ nguyên gạch đầu dòng '-'."""
 
 def _strip_leading_decorative(text: str) -> str:
     """Bỏ các emoji/ký hiệu trang trí mở đầu (vd '🌼', '📌 ', '✅ '), giữ nguyên gạch đầu dòng '-'."""
@@ -104,15 +112,16 @@ def _parse_numbered_item_marker(text: str, words: int) -> dict | None:
         if "." not in raw_num:
             num = int(raw_num) if raw_num.isdigit() else _roman_to_int(raw_num)
             if num is not None and 1 <= num <= 50:
-                rest = t[mk.end():].strip()
+                after_num = t[mk.end(2):].strip()
+                after_punct = after_num.lstrip(".:)-–—").strip()
                 return {
                     "family": "keyword",
                     "group_key": ("keyword", kw),
-                    "level": 1,
+                    "level": _KEYWORD_LEVEL_MAP.get(kw, 1),
                     "num": num,
                     "delim": kw,
                     "label": f"{mk.group(1).strip()} {raw_num}",
-                    "bare": not rest,
+                    "bare": not after_punct,
                 }
 
     m_rm = _INLINE_ROMAN_RE.match(t)
@@ -247,6 +256,10 @@ def detect_doc_numbered_sequences(units: list[dict]) -> list[list[dict]]:
         mk = parsed[idx]
         if mk is None:
             continue
+        # Đề mục nội tuyến cấp cao hơn (vd `- Điều 14. ...` cấp 1) đóng mọi chuỗi cấp thấp hơn (vd `+ Khoản 1..6` cấp 2)
+        for gkey in list(open_groups.keys()):
+            if gkey != mk["group_key"] and open_groups[gkey] and open_groups[gkey][-1]["level"] > mk["level"]:
+                candidate_groups.append(open_groups.pop(gkey))
         gkey = mk["group_key"]
         cur = open_groups.get(gkey)
         if cur and 1 <= (mk["num"] - cur[-1]["num"]) <= 2:
@@ -462,7 +475,11 @@ def find_extract_numbered_sequence_gaps(
                 it for it in seq
                 if first_sel < int(it["num"]) < last_sel and int(it["uid"]) not in doc_matched
             ]
-            if not missing_opening and not missing_internal:
+            missing_trailing = [
+                it for it in seq
+                if int(it["num"]) > last_sel and int(it["uid"]) not in doc_matched
+            ]
+            if not missing_opening and not missing_internal and not missing_trailing:
                 continue
 
             total_lead_words = sum(int(it.get("lead_words") or it.get("words") or 0) for it in seq)
@@ -478,13 +495,31 @@ def find_extract_numbered_sequence_gaps(
                 and len(sel_nums) >= 2
                 and (fits_budget or (len(sel_nums) >= 3 and len(missing_internal) <= len(sel_nums)))
             )
-            if not opening_broken and not internal_broken:
+            is_legal_clause_seq = bool(
+                seq[0].get("family") == "keyword"
+                and seq[0].get("delim") in ("khoản", "điều", "mục", "phần", "chương")
+            )
+            trailing_broken = bool(
+                not has_query
+                and missing_trailing
+                and (
+                    (len(seq) >= 3 and len(missing_trailing) >= 2 and len(sel_nums) <= len(seq) // 2)
+                    or (is_legal_clause_seq and len(seq) == 2 and len(sel_nums) == 1)
+                )
+            )
+            if not opening_broken and not internal_broken and not trailing_broken:
                 continue
 
             opening_words = sum(
                 int(it.get("lead_words") or it.get("words") or 0) for it in missing_opening
             )
             opening_fits = (max_words is None) or (opening_words <= max_words)
+            severe_trailing = bool(
+                trailing_broken
+                and is_legal_clause_seq
+                and len(missing_trailing) >= 2
+                and len(sel_nums) <= len(seq) // 2
+            )
             severe = bool(
                 not has_query
                 and (
@@ -494,6 +529,7 @@ def find_extract_numbered_sequence_gaps(
                         and internal_broken
                         and (len(sel_nums) >= 3 or len(sel_nums) * 2 >= len(seq))
                     )
+                    or severe_trailing
                 )
             )
             gaps.append({
@@ -501,12 +537,16 @@ def find_extract_numbered_sequence_gaps(
                 "first_src": first_src,
                 "first_selected": first_sel,
                 "first_selected_label": sel_items[0]["label"],
+                "last_selected": last_sel,
+                "last_selected_label": sel_items[-1]["label"],
                 "src_nums": src_nums,
                 "selected_nums": sel_nums,
                 "missing_opening": [it["label"] for it in missing_opening] if opening_broken else [],
                 "missing_opening_uids": [int(it["uid"]) for it in missing_opening] if opening_broken else [],
                 "missing_internal": [it["label"] for it in missing_internal] if internal_broken else [],
                 "missing_internal_uids": [int(it["uid"]) for it in missing_internal] if internal_broken else [],
+                "missing_trailing": [it["label"] for it in missing_trailing] if trailing_broken else [],
+                "missing_trailing_uids": [int(it["uid"]) for it in missing_trailing] if trailing_broken else [],
                 "total_lead_words": total_lead_words,
                 "fits_budget": fits_budget,
                 "severe": severe,

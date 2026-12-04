@@ -6,7 +6,17 @@ from collections import defaultdict
 import heapq
 import re
 
-from ..textutil import _no_split_after_dot, count_words, lines_of, norm, split_sentences
+from ..textutil import (
+    _no_split_after_dot,
+    count_words,
+    find_ocr_glued_noise,
+    index_subtokens,
+    is_word_boundary_at,
+    is_word_boundary_match,
+    lines_of,
+    norm,
+    split_sentences,
+)
 from ..units import (
     assemble_extract,
     detect_doc_section_headings,
@@ -20,6 +30,7 @@ from .scoring import estimate_rouge2
 _SENT_END_RE = re.compile(r'[.!?…]+["”’\')\]]*$')
 _INLINE_SENT_END_RE = re.compile(r'[.!?…]+["”’\')\]]*(?=\s|$)')
 _EDGE_PUNCT = '.,;:!?…"\'“”‘’()[]{}<>«»-–—/\\|'
+_ATTACH_PUNCT_HEAD = frozenset(".,;:!?)]}”’")
 _MIN_GLUED_PARTIAL_WORDS = 3
 _MAX_PARTIAL_STEPBACK = 4
 _SHORT_MARKER_RE = re.compile(
@@ -48,32 +59,18 @@ def _clean_index_token(tok: str) -> str:
 
 
 def _index_subtokens(text: str) -> list[str]:
-    """Tách mọi chuỗi ký tự `isalnum()` liên tiếp để đồng bộ 100% với `_is_word_boundary_match`.
+    """Tách mọi subtoken `isalnum()` liên tiếp đồng bộ 100% với `_is_word_boundary_match`.
 
-    Bảo đảm lập chỉ mục đầy đủ cả khi từ nằm sát dấu câu không khoảng trắng trong câu gốc
-    (vd. `Ford…chỉ`, `11.Càng`, `béo.Protein`, `CHND-Trung`, `(C.HNDTH)`, `a/b`, `▪️Trong`).
+    Bảo đảm lập chỉ mục đầy đủ cả khi từ nằm sát dấu câu không khoảng trắng (`BUG-112`:
+    `Ford…chỉ`, `11.Càng`, `béo.Protein`, `CHND-Trung`, `(C.HNDTH)`, `a/b`, `▪️Trong`)
+    lẫn ranh giới dính nhiễu OCR/sách in (`BUG-129`: `đã69`, `đạo71`, `địch1.`, `tácKỶ YẾU`, `239KỶ`).
     """
-    tokens: list[str] = []
-    n = len(text)
-    i = 0
-    while i < n:
-        while i < n and not text[i].isalnum():
-            i += 1
-        start = i
-        while i < n and text[i].isalnum():
-            i += 1
-        if i > start:
-            tokens.append(text[start:i])
-    return tokens
+    return index_subtokens(text)
 
 
 def _is_word_boundary_match(text: str, idx: int, end: int) -> bool:
     """Kiểm tra đoạn `[idx:end]` trong `text` không cắt cụt giữa một từ (cả hai đầu)."""
-    if idx < 0 or end <= idx or end > len(text):
-        return False
-    left_ok = (idx == 0) or (not text[idx - 1].isalnum()) or (not text[idx].isalnum())
-    right_ok = (end == len(text)) or (not text[end].isalnum()) or (not text[end - 1].isalnum())
-    return left_ok and right_ok
+    return is_word_boundary_match(text, idx, end)
 
 
 def _find_word_boundary_in_source(source: str, sub: str, start: int = 0) -> int:
@@ -373,14 +370,45 @@ class _UnitMatcherIndex:
                                 break
                         sf_c = st_u + 1
 
-            # 3b-ii. Đoạn ngắn 1–2 từ nối sau một đoạn trích 1 phần trước đó trong CÙNG đơn vị (a < min_src_pos < b)
-            if enforce_order and min_src_pos > 0 and short_cands:
+            # 3b-ii. Đoạn ngắn 1–2 từ hoặc dấu câu đóng/ngắt (vd. ".", ",", ").") nối sau một đoạn trích 1 phần
+            #        trước đó trong CÙNG đơn vị (a < min_src_pos < b, vd. tách số chú thích 'địch1.' -> 'địch.')
+            if enforce_order and min_src_pos > 0:
                 pos_idx = bisect_right(self.entry_starts, min_src_pos) - 1
                 if 0 <= pos_idx < len(self.entries):
                     a, b, _, _, u_text, _ = self.entries[pos_idx]
                     if a < min_src_pos < b:
                         rem_start = min_src_pos - a
                         u_len = len(u_text)
+                        if offset < n and (s[offset] in _ATTACH_PUNCT_HEAD or s[offset] == '"'):
+                            p_end = s.find(" ", offset)
+                            p_end = n if p_end < 0 else p_end
+                            p_tok = s[offset:p_end]
+                            if 1 <= len(p_tok) <= 4 and not any(ch.isalnum() for ch in p_tok):
+                                sf_p = rem_start
+                                while sf_p <= u_len - len(p_tok):
+                                    st_u = u_text.find(p_tok, sf_p)
+                                    if st_u < 0:
+                                        break
+                                    en_u = st_u + len(p_tok)
+                                    skipped = u_text[rem_start:st_u].strip()
+                                    if _is_word_boundary_match(u_text, st_u, en_u) and (
+                                        (skipped.isdecimal() and 1 <= len(skipped) <= 4)
+                                        or en_u == u_len
+                                        or not u_text[en_u:].strip(" _")
+                                    ):
+                                        st_lbl = "lead_cut" if en_u == u_len else "partial"
+                                        nxt_o = n if p_end == n else p_end + 1
+                                        _record(nxt_o, p_tok, st_lbl, a + st_u, a + en_u)
+                                        break
+                                    sf_p = st_u + 1
+                                # Hỗ trợ chuỗi 2 dấu câu tách bởi số chú thích trong gốc (vd. '”4.' -> '”.')
+                                if len(p_tok) >= 2:
+                                    ch0 = p_tok[0]
+                                    st0 = u_text.find(ch0, rem_start)
+                                    if st0 >= rem_start and st0 - rem_start <= 4:
+                                        skipped0 = u_text[rem_start:st0].strip()
+                                        if (not skipped0 or skipped0.isdecimal()) and _is_word_boundary_match(u_text, st0, st0 + 1):
+                                            _record(offset + 1, ch0, "partial", a + st0, a + st0 + 1)
                         for cand_end_off, cand_text in short_cands:
                             cand_w = count_words(cand_text)
                             sf_c = rem_start
@@ -455,11 +483,7 @@ class _UnitMatcherIndex:
                                 idx_src = a + start_in_u
                                 if enforce_order and idx_src < min_src_pos:
                                     continue
-                                if not (
-                                    start_in_u == 0
-                                    or not u_text[start_in_u - 1].isalnum()
-                                    or not anchor[0].isalnum()
-                                ):
+                                if not is_word_boundary_at(u_text, start_in_u):
                                     continue
                                 max_possible = min(n - offset, u_len - start_in_u)
                                 lcp = anchor_len
@@ -475,17 +499,18 @@ class _UnitMatcherIndex:
                                     if cur_end <= max_end:
                                         k_len = cur_end - offset
                                         u_end = start_in_u + k_len
-                                        if (
-                                            u_end == u_len
-                                            or not u_text[u_end].isalnum()
-                                            or not s[cur_end - 1].isalnum()
-                                        ):
+                                        if is_word_boundary_at(u_text, u_end):
                                             valid_lens.append(k_len)
                                     if cur_end >= max_end:
                                         break
                                     nxt_sp = s.find(" ", cur_end + 1, max_end)
                                     if nxt_sp < 0:
-                                        if max_end == n or s[max_end] == " ":
+                                        if (
+                                            max_end == n
+                                            or s[max_end] == " "
+                                            or s[max_end] in _ATTACH_PUNCT_HEAD
+                                            or (s[max_end] == '"' and (max_end + 1 == n or not s[max_end + 1].isalnum()))
+                                        ):
                                             cur_end = max_end
                                         else:
                                             break
@@ -516,7 +541,17 @@ class _UnitMatcherIndex:
                                         status = "lead_cut"
                                     else:
                                         status = "partial"
-                                    next_off = n if cand_end_off == n else cand_end_off + 1
+                                    if cand_end_off == n:
+                                        next_off = n
+                                    elif s[cand_end_off] == " ":
+                                        next_off = cand_end_off + 1
+                                    elif s[cand_end_off] in _ATTACH_PUNCT_HEAD or (
+                                        s[cand_end_off] == '"'
+                                        and (cand_end_off + 1 == n or not s[cand_end_off + 1].isalnum())
+                                    ):
+                                        next_off = cand_end_off
+                                    else:
+                                        continue
                                     _record(next_off, piece, status, idx_src, end_src)
 
         out.extend(best_exact.values())
@@ -1011,6 +1046,7 @@ def check_extract(
             doc_prefix = f"VB{g_item['doc']}: " if len(data["docs"]) > 1 else ""
             m_open = g_item.get("missing_opening") or []
             m_mid = g_item.get("missing_internal") or []
+            m_tail = g_item.get("missing_trailing") or []
             parts_msg: list[str] = []
             if m_open:
                 parts_msg.append(
@@ -1019,6 +1055,12 @@ def check_extract(
                 )
             if m_mid:
                 parts_msg.append(f"nhảy cóc bỏ sót mục {', '.join(m_mid[:5])}")
+            if m_tail:
+                tail_preview = ", ".join(m_tail[:6]) + ("..." if len(m_tail) > 6 else "")
+                parts_msg.append(
+                    f"dừng sớm ở {g_item.get('last_selected_label') or g_item['first_selected_label']} "
+                    f"(bỏ sót các mục sau: {tail_preview})"
+                )
             if parts_msg:
                 desc = doc_prefix + " và ".join(parts_msg)
                 if desc not in gap_counts:
@@ -1034,9 +1076,9 @@ def check_extract(
             res.add(
                 WARNING,
                 "numbered_sequence_gap",
-                "Bản trích chọn bị đứt/nhảy thứ tự mục đánh số: "
+                "Bản trích chọn bị đứt/thiếu thứ tự mục đánh số: "
                 + "; ".join(gap_descs)
-                + " (nên giữ câu mở đầu cốt lõi của đủ các mục từ 1. trở đi và cắt câu giải thích phụ).",
+                + " (nên giữ đủ câu mở đầu hoặc trích lọc 1 phần `excerpts` ý cốt lõi của từng mục/khoản trong chuỗi).",
                 "extract",
             )
     if len(data["docs"]) > 1:
@@ -1047,6 +1089,70 @@ def check_extract(
                 WARNING,
                 "doc_unrepresented",
                 f"Đa văn bản: văn bản {missing} không có câu nào trong bản trích chọn.",
+                "extract",
+            )
+
+    ocr_noise_hits = find_ocr_glued_noise(extract, max_items=6)
+    if ocr_noise_hits:
+        preview = ", ".join(f"“{tok}”" for tok in ocr_noise_hits[:5])
+        extra = " (+khác)" if len(ocr_noise_hits) > 5 else ""
+        res.add(
+            WARNING,
+            "ocr_glued_noise",
+            f"Bản trích chọn nghi còn dính nhiễu số trang/chú thích/tiêu đề OCR: {preview}{extra}. "
+            "Nên dùng Chọn 1 phần (`excerpts`) tách đoạn nguyên văn bỏ phần nhiễu ở đầu/giữa/cuối câu để làm sạch.",
+            "extract",
+        )
+
+    # Cảnh báo nhẹ khi câu trích 1 phần cắt bỏ vế phụ nhưng bỏ quên dấu kết câu ngay trước câu viết Hoa kế tiếp trên cùng dòng
+    if matched_excerpts and not not_verbatim:
+        from ..units.core import _is_excerpt_heading_like, _TRAILING_FOOTNOTE_BAR_RE, join_excerpt_spans
+
+        missing_period_samples: list[str] = []
+        for d in data.get("docs") or ():
+            dn = int(d["n"])
+            doc_exc = matched_excerpts.get(dn) or {}
+            if not doc_exc:
+                continue
+            doc_matched_ids = sorted(uid for mdn, uid in matched if mdn == dn)
+            units_by_id = {int(u["id"]): u for u in (d.get("units") or ())}
+            for idx_u, uid in enumerate(doc_matched_ids):
+                if uid not in doc_exc or idx_u + 1 >= len(doc_matched_ids):
+                    continue
+                cur_u = units_by_id.get(uid)
+                nxt_u = units_by_id.get(doc_matched_ids[idx_u + 1])
+                if not cur_u or not nxt_u or cur_u.get("para") != nxt_u.get("para"):
+                    continue
+                u_norm = norm(cur_u.get("text"))
+                orig_clean = _TRAILING_FOOTNOTE_BAR_RE.sub("", u_norm).strip()
+                if not orig_clean or orig_clean[-1] not in ".!?":
+                    continue
+                joined = join_excerpt_spans(doc_exc[uid])
+                if not joined or joined[-1] in ".!?…:;":
+                    continue
+                if len(joined) >= 2 and joined[-1] in '”’"' and joined[-2] in ".!?…":
+                    continue
+                pos_last = u_norm.find(norm(doc_exc[uid][-1]))
+                rest = u_norm[pos_last + len(norm(doc_exc[uid][-1])):] if pos_last >= 0 else ""
+                if _is_excerpt_heading_like(joined, rest):
+                    continue
+                nxt_spans = doc_exc.get(int(nxt_u["id"]))
+                nxt_txt = join_excerpt_spans(nxt_spans) if nxt_spans else norm(nxt_u.get("text"))
+                if nxt_txt and nxt_txt[0].isupper():
+                    tail_words = " ".join(joined.split()[-5:])
+                    head_words = " ".join(nxt_txt.split()[:4])
+                    missing_period_samples.append(f"“…{tail_words} {head_words}…”")
+                    if len(missing_period_samples) >= 3:
+                        break
+            if len(missing_period_samples) >= 3:
+                break
+        if missing_period_samples:
+            res.add(
+                WARNING,
+                "missing_excerpt_period",
+                "Bản trích chọn có câu trích 1 phần thiếu dấu kết câu trước câu kế tiếp: "
+                + ", ".join(missing_period_samples)
+                + ". Nên chọn thêm dấu chấm cuối câu trong `Chọn 1 phần` (hệ thống tự ghép sát không thừa dấu cách).",
                 "extract",
             )
 

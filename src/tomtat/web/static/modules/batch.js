@@ -2,13 +2,17 @@
 import {
   STEP_NAMES_VI,
   applyRerunOutcome,
+  flushPendingAutoSave,
   registerEnsureTrackingHandler,
   selectFile,
   syncRerunButtonsState,
 } from "./editor.js";
 import {
   isApprovedStatus,
+  isRowNeedsJudge,
+  isRowStaleAbstract,
   isRowSuspiciousBlocked,
+  isRowUnprocessed,
   loadFileList,
   pendingFiles,
   renderFileList,
@@ -17,7 +21,7 @@ import {
   syncPoolScalingUI,
   syncRunningProgressBar,
 } from "./sidebar.js";
-import { renderProxyLiveAccounts } from "./provider.js";
+import { renderProxyLiveAccounts, renderProxyModelOutages } from "./provider.js";
 import { formatPauseVi, isStemBusy, store } from "./state.js";
 import { $, api, showToast } from "./utils.js";
 
@@ -31,6 +35,7 @@ let LAST_RUNNING_KEY = "";
 let LAST_QUEUED_KEY = "";
 let LAST_OUTAGE_TICK_KEY = "";
 let WAS_BATCH_ACTIVE = false;
+let LAST_ACTIVE_BATCH_MODE = "pipeline";
 
 export async function uploadFiles(fileList, overwrite = false) {
   const filesArr = Array.from(fileList || []);
@@ -133,26 +138,46 @@ export function setBatchProgress(text) {
   syncRunningProgressBar(text || "");
 }
 
-export async function runBatchOnServer(stems, useMock) {
+export async function runBatchOnServer(stems, useMock, opts = {}) {
   if (!stems || !stems.length) return;
   const selEl = $("sel-concurrency");
   const rawVal = selEl ? selEl.value : "auto";
   const concurrencyVal = rawVal === "auto" ? "auto" : Number(rawVal) || "auto";
+  const body = {
+    stems,
+    concurrency: concurrencyVal,
+    mock: useMock,
+  };
+  if (Array.isArray(opts.priorityStems) && opts.priorityStems.length > 0) {
+    body.priority_stems = opts.priorityStems;
+  }
 
   try {
     const res = await api("/api/batch/start", {
       method: "POST",
-      body: JSON.stringify({
-        stems,
-        concurrency: concurrencyVal,
-        mock: useMock,
-      }),
+      body: JSON.stringify(body),
     });
     if (!res.ok) {
-      showToast(res.message || "Không thể khởi động batch", true);
+      showToast(res.message || "Không thể khởi động batch", res.already_in_batch ? false : true);
       return;
     }
     WAS_BATCH_ACTIVE = true;
+    if (res.merged_into_active_batch) {
+      if (Array.isArray(res.enqueued) && res.enqueued.length > 0) {
+        if (!(store.BATCH_PENDING_STEMS instanceof Set)) {
+          store.BATCH_PENDING_STEMS = new Set();
+        }
+        for (const s of res.enqueued) {
+          store.BATCH_PENDING_STEMS.add(s);
+        }
+      }
+      showToast(res.message);
+      syncRunningProgressBar();
+      if (!BATCH_EVENTS && !BATCH_POLL_TIMER) {
+        startBatchPolling();
+      }
+      return;
+    }
     showToast(res.message);
     startBatchPolling();
   } catch (err) {
@@ -294,8 +319,19 @@ export async function handleBatchStatus(st) {
     store.PROXY_ENDPOINTS = st.proxy_endpoints;
     renderProxyLiveAccounts(store.PROXY_ENDPOINTS);
   }
+  if (Array.isArray(st.proxy_model_outages)) {
+    store.PROXY_MODEL_OUTAGES = st.proxy_model_outages;
+    renderProxyModelOutages(store.PROXY_MODEL_OUTAGES);
+  }
   store.BATCH_ACTIVE = Boolean(st.active);
+  store.BATCH_MODE = st.active ? String(st.mode || "pipeline") : "pipeline";
+  if (st.active) {
+    LAST_ACTIVE_BATCH_MODE = store.BATCH_MODE;
+  }
   store.BATCH_STOPPED = Boolean(st.active && st.stopped);
+  store.BATCH_PENDING_STEMS = st.active
+    ? new Set(Array.isArray(st.batch_pending_stems) ? st.batch_pending_stems : [])
+    : new Set();
 
   // Thông báo khi một file đang chạy gặp bão 503 tự lùi vào hàng chờ, hoặc khi hết hạ nhiệt bắt đầu thăm dò lại
   for (const [rStem, pend] of store.PENDING_RERUN_JOBS.entries()) {
@@ -398,11 +434,18 @@ export async function handleBatchStatus(st) {
         : pendingRetryCnt > 0
           ? ` · Sẽ tự chạy bù ${pendingRetryCnt} file lỗi${retryModeTag}`
           : "";
+    const isJudgeMode = String(st.mode || "pipeline") === "judge";
     if (proxyLockPauseS > 0 && activeAll.length === 0) {
-      const whenTxt = proxyLockUntil ? ` lúc ${proxyLockUntil}` : "";
-      setBatchProgress(
-        `⏸🔒 Tất cả tài khoản Proxy đang khóa tạm — chờ ${proxyLockLbl} tự mở${whenTxt} (còn ${formatPauseVi(proxyLockPauseS)} · ${st.done_count + st.err_count}/${st.total} xong)...${queuedSuffix}`
-      );
+      if (isJudgeMode && st.proxy_lock_pause_reason) {
+        setBatchProgress(
+          `⏸🎯 ${st.proxy_lock_pause_reason} (còn ${formatPauseVi(proxyLockPauseS)} · ${st.done_count + st.err_count}/${st.total} xong)...${queuedSuffix}`
+        );
+      } else {
+        const whenTxt = proxyLockUntil ? ` lúc ${proxyLockUntil}` : "";
+        setBatchProgress(
+          `⏸🔒 Tất cả tài khoản Proxy đang khóa tạm — chờ ${proxyLockLbl} tự mở${whenTxt} (còn ${formatPauseVi(proxyLockPauseS)} · ${st.done_count + st.err_count}/${st.total} xong)...${queuedSuffix}`
+        );
+      }
     } else if (outagePauseS > 0 && activeAll.length === 0) {
       setBatchProgress(
         `⏸ Tạm nghỉ bão 503 Google (còn ${formatPauseVi(outagePauseS)}) để bảo toàn RPD (${st.done_count + st.err_count}/${st.total} xong) — sẽ tự thăm dò lại khi hết hạ nhiệt...${queuedSuffix}`
@@ -411,6 +454,10 @@ export async function handleBatchStatus(st) {
       const waitCnt = Math.max(pendingRetryCnt, retryingCnt);
       setBatchProgress(
         `🔁 Nghỉ ${formatPauseVi(retryPauseS)} trước vòng tự chạy lại #${Math.max(1, retryRound)} (${st.done_count}/${st.total} đã có nháp · còn ${waitCnt} file lỗi chờ chạy lại${retryModeTag})...${queuedSuffix}`
+      );
+    } else if (isJudgeMode) {
+      setBatchProgress(
+        `🎯 Chấm bù G-Eval (${st.done_count + st.err_count}/${st.total} xong) — Đang chấm: ${activeList || "..."}${queuedSuffix}`
       );
     } else {
       const proxyPauseSuffix = proxyLockPauseS > 0
@@ -531,21 +578,30 @@ export async function handleBatchStatus(st) {
     applyRerunOutcome(item.stem, item.pend.step, item.pend.labelVi, item.res);
   }
   if (batchJustFinished) {
+    const finishedJudgeMode = LAST_ACTIVE_BATCH_MODE === "judge";
+    LAST_ACTIVE_BATCH_MODE = "pipeline";
     const skippedSusp = Array.isArray(st.skipped_suspicious) ? st.skipped_suspicious : [];
     const suspNote = skippedSusp.length
       ? ` (bỏ qua ${skippedSusp.length} file nghi hủy chờ bạn xem & quyết định)`
       : "";
     if (st.stopped) {
-      showToast(`⏹ Đã dừng theo yêu cầu (đã xong ${st.done_count}/${st.total} file)${suspNote}.`, "warn");
+      showToast(
+        finishedJudgeMode
+          ? `⏹ Đã dừng chấm bù G-Eval (đã chấm ${st.done_count}/${st.total} bài).`
+          : `⏹ Đã dừng theo yêu cầu (đã xong ${st.done_count}/${st.total} file)${suspNote}.`,
+        "warn"
+      );
     } else if (st.proxy_lock_stopped_reason) {
       showToast(
-        `🔒 ${st.proxy_lock_stopped_reason} (đã xong ${st.done_count}/${st.total} file)${suspNote}`,
+        `⚠️ ${st.proxy_lock_stopped_reason} (đã xong ${st.done_count}/${st.total} file)${suspNote}`,
         "warn"
       );
     } else if (st.total > 0) {
       showToast(
-        `Hoàn tất chạy AI: thành công ${st.done_count}/${st.total} file` +
-        (st.err_count ? ` (${st.err_count} file lỗi)` : "") +
+        (finishedJudgeMode
+          ? `🎯 Hoàn tất chấm bù G-Eval: đã chấm ${st.done_count}/${st.total} bài`
+          : `Hoàn tất chạy AI: thành công ${st.done_count}/${st.total} file`) +
+        (st.err_count ? ` (${st.err_count} file bỏ qua/lỗi)` : "") +
         `${suspNote}${!st.err_count && !skippedSusp.length ? "!" : "."}`
       );
     } else if (skippedSusp.length > 0) {
@@ -632,20 +688,24 @@ export function startBatchPolling() {
 
 export async function runPendingFiles() {
   const useMock = $("chk-mock") ? $("chk-mock").checked : false;
+  await flushPendingAutoSave();
   await loadFileList(true);
   // Quét toàn bộ file chưa duyệt (không bị giới hạn bởi bộ lọc #filter-status hiện tại trên sidebar)
   const allUnapproved = sortFiles((store.FILES || []).filter((r) => !isApprovedStatus(r.status)));
-  const unprocessed = allUnapproved.filter(
-    (r) =>
-      r.status === "chua_xu_ly" ||
-      r.status === "loi" ||
-      r.status === "dang_lam_do" ||
-      r.status === "can_xu_ly_tay"
-  );
-  const suspBlocked = unprocessed.filter((r) => isRowSuspiciousBlocked(r));
-  const candidates = unprocessed
+  // Ưu tiên chạy các file 'Cần biên soạn lại' (sửa phong cách chức năng hoặc Bản trích chọn) trước,
+  // sau đó mới tới các file chưa xử lý / lỗi theo đúng thứ tự cột trái.
+  const staleRows = allUnapproved.filter((r) => isRowStaleAbstract(r));
+  const staleFileSet = new Set(staleRows.map((r) => r.file));
+  const unprocessed = allUnapproved.filter((r) => !staleFileSet.has(r.file) && isRowUnprocessed(r));
+  const actionable = [...staleRows, ...unprocessed];
+  const suspBlocked = actionable.filter((r) => isRowSuspiciousBlocked(r));
+  const priorityCandidates = staleRows
     .filter((r) => !isRowSuspiciousBlocked(r))
     .map((r) => r.file.replace(/\.docx$/i, ""));
+  const normalCandidates = unprocessed
+    .filter((r) => !isRowSuspiciousBlocked(r))
+    .map((r) => r.file.replace(/\.docx$/i, ""));
+  const candidates = [...priorityCandidates, ...normalCandidates];
 
   if (!candidates.length) {
     if (suspBlocked.length > 0) {
@@ -658,18 +718,63 @@ export async function runPendingFiles() {
     }
     return;
   }
-  const todo = candidates.filter((s) => !isStemBusy(s));
+  const activePendingSet =
+    store.BATCH_ACTIVE && store.BATCH_PENDING_STEMS instanceof Set
+      ? store.BATCH_PENDING_STEMS
+      : new Set();
+  const prioritySet = new Set(priorityCandidates);
+  const todo = candidates.filter((s) => {
+    if (isStemBusy(s)) return false;
+    if (store.BATCH_ACTIVE && activePendingSet.has(s) && !prioritySet.has(s)) return false;
+    return true;
+  });
   if (!todo.length) {
-    showToast("Các file chưa xử lý đều đang được AI xử lý!");
+    showToast("Các file chưa xử lý và cần biên soạn lại đều đang chạy hoặc đã có trong hàng đợi AI!");
     return;
   }
+  const priorityTodo = priorityCandidates.filter((s) => todo.includes(s));
   const suspBlockedStems = suspBlocked.map((r) => r.file.replace(/\.docx$/i, ""));
   const batchTargets = [...todo, ...suspBlockedStems.filter((s) => !todo.includes(s))];
-  await runBatchOnServer(batchTargets, useMock);
+  await runBatchOnServer(batchTargets, useMock, { priorityStems: priorityTodo });
   if (suspBlocked.length > 0) {
     showToast(
       `⚠️ Đã giữ lại ${suspBlocked.length} file nghi hủy chưa chạy AI tự động — khi bạn xem và bấm Hợp lệ, file sẽ tự chạy luôn!`,
       "warn"
     );
+  }
+}
+
+export async function runPendingJudgeFiles() {
+  const useMock = $("chk-mock") ? $("chk-mock").checked : false;
+  await flushPendingAutoSave();
+  await loadFileList(true);
+  const allEligible = sortFiles((store.FILES || []).filter((r) => isRowNeedsJudge(r)));
+  const activePendingSet =
+    store.BATCH_ACTIVE && store.BATCH_MODE === "judge" && store.BATCH_PENDING_STEMS instanceof Set
+      ? store.BATCH_PENDING_STEMS
+      : new Set();
+  const stems = allEligible
+    .map((r) => String(r.file || "").replace(/\.docx$/i, ""))
+    .filter((s) => s && !isStemBusy(s) && !activePendingSet.has(s));
+  if (!stems.length) {
+    showToast("Tất cả các bài 'Đã có nháp' hợp lệ đều đã có điểm G-Eval (hoặc đang nằm trong hàng đợi chấm)!");
+    return;
+  }
+  try {
+    const res = await api("/api/batch/judge-start", {
+      method: "POST",
+      body: JSON.stringify({ stems, mock: useMock }),
+    });
+    if (!res.ok) {
+      showToast(res.message || "Không thể khởi động chấm bù G-Eval.", res.already_in_batch ? false : true);
+      return;
+    }
+    WAS_BATCH_ACTIVE = true;
+    LAST_ACTIVE_BATCH_MODE = "judge";
+    store.BATCH_MODE = "judge";
+    showToast(res.message || `🎯 Đã bắt đầu chấm bù G-Eval cho ${stems.length} bài.`);
+    startBatchPolling();
+  } catch (err) {
+    showToast(err.message, true);
   }
 }

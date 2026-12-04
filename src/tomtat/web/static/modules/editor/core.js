@@ -44,6 +44,7 @@ import { formatVerTag, renderVersions, syncVersionControls } from "./versions.js
 export async function selectFile(stem, opts = {}) {
   if (!stem) return;
   clearTimeout(editorCtx.checkTimer);
+  editorCtx.checkTimer = null;
   ++editorCtx.autoSaveSeq;
   ++editorCtx.assembleSeq;
   const reqSeq = ++editorCtx.selectFileReqSeq;
@@ -213,6 +214,25 @@ function bindStalePromptActions(container) {
 }
 
 
+const JUDGE_EXTRACT_FLAG_COLON_PREFIX = "G-Eval phát hiện Bản trích chọn chưa đạt: ";
+
+export function resolveDisplayFlag(flag, st = store.CURRENT_STATE) {
+  const raw = String(flag ?? "");
+  const j = st && st.judge;
+  if (!j || j.extract_ok !== false || !j.extract_issue) return raw;
+  const fullMsg = String(j.extract_issue).normalize("NFC").trim();
+  if (!fullMsg) return raw;
+  const normFlag = raw.normalize("NFC");
+  if (normFlag.startsWith(JUDGE_EXTRACT_FLAG_COLON_PREFIX)) {
+    const part = normFlag.slice(JUDGE_EXTRACT_FLAG_COLON_PREFIX.length);
+    if (part && fullMsg.length > part.length && fullMsg.startsWith(part)) {
+      return `${JUDGE_EXTRACT_FLAG_COLON_PREFIX}${fullMsg}`;
+    }
+  }
+  return raw;
+}
+
+
 export function renderFlagsAndStale() {
   const st = store.CURRENT_STATE;
   if (!st) return;
@@ -237,7 +257,7 @@ export function renderFlagsAndStale() {
     staleReasonStr.startsWith("Nhãn phong cách") || staleReasonStr.startsWith("Đã gán nhãn phong cách");
   const promptHtml = staleSteps.length ? buildStalePromptHtml(staleSteps, st.stale_reason, isRunning) : "";
 
-  const normalFlags = [...(st.flags || [])];
+  const normalFlags = (st.flags || []).map((x) => resolveDisplayFlag(x, st));
   const fbox = $("flags-box");
   if (fbox) {
     if (normalFlags.length || staleSteps.length) {
@@ -283,6 +303,7 @@ export async function dismissStalePrompt() {
 
 export async function onStyleChange() {
   clearTimeout(editorCtx.checkTimer);
+  editorCtx.checkTimer = null;
   syncVersionControls();
   await runLiveCheck();
   await autoSaveSilent({ refreshFlags: true, refreshLabel: true });
@@ -551,73 +572,151 @@ export async function onToggleUnit(docN, unitId, isChecked) {
 }
 
 
+function syncCurrentRowInSidebar(stem, st) {
+  if (!stem || !st || !Array.isArray(store.FILES)) return false;
+  const row = store.FILES.find((r) => r && String(r.file || "").replace(/\.docx$/i, "") === stem);
+  if (!row) return false;
+  const nextLabel = (st.label && st.label.value) || "";
+  const nextStale = Array.isArray(st.stale_steps) ? [...st.stale_steps] : [];
+  const nextReason = st.stale_reason || "";
+  const nextErrors = Number((st.checks && st.checks.n_errors) || 0);
+  const nextWarnings = Number((st.checks && st.checks.n_warnings) || 0);
+  const changed =
+    row.status !== st.status ||
+    row.status_vi !== st.status_vi ||
+    (row.label || "") !== nextLabel ||
+    Number(row.n_errors || 0) !== nextErrors ||
+    Number(row.n_warnings || 0) !== nextWarnings ||
+    JSON.stringify(row.stale_steps || []) !== JSON.stringify(nextStale) ||
+    (row.stale_reason || "") !== nextReason;
+  row.updated_at = st.updated_at || row.updated_at;
+  row.status = st.status;
+  row.status_vi = st.status_vi;
+  row.label = nextLabel;
+  row.n_errors = nextErrors;
+  row.n_warnings = nextWarnings;
+  row.extract_words = Number((st.extract && st.extract.words) || 0);
+  row.abstract_words = Number((st.abstract && st.abstract.words) || 0);
+  row.stale_steps = nextStale;
+  row.stale_reason = nextReason;
+  if (st.current_version !== undefined) {
+    row.current_version = Number(st.current_version || 0);
+  }
+  return changed;
+}
+
+export async function flushPendingAutoSave() {
+  if (editorCtx.checkTimer) {
+    clearTimeout(editorCtx.checkTimer);
+    editorCtx.checkTimer = null;
+    if (store.CURRENT_STEM && !isStemBusy(store.CURRENT_STEM)) {
+      await autoSaveSilent({ refreshFlags: true });
+      return;
+    }
+  }
+  if (editorCtx.autoSavePromise) {
+    try {
+      await editorCtx.autoSavePromise;
+    } catch (_) {
+      // Bỏ qua lỗi lưu ngầm đã xử lý trong autoSaveSilent
+    }
+  }
+  const st = store.CURRENT_STATE;
+  if (store.CURRENT_STEM && st && st.stem === store.CURRENT_STEM && !isStemBusy(store.CURRENT_STEM)) {
+    const styleEl = $("sel-style");
+    const extEl = $("txt-extract");
+    const absEl = $("txt-abstract");
+    const domDiffers = Boolean(
+      (styleEl && styleEl.value !== ((st.label && st.label.value) || "")) ||
+        (extEl && extEl.value !== ((st.extract && st.extract.text) || "")) ||
+        (absEl && absEl.value !== ((st.abstract && st.abstract.text) || ""))
+    );
+    if (domDiffers) {
+      await autoSaveSilent({ refreshFlags: true, refreshLabel: true });
+    }
+  }
+}
+
 export async function autoSaveSilent(opts = {}) {
   if (!store.CURRENT_STEM) return;
   if (isStemBusy(store.CURRENT_STEM)) return;
+  const stemAtCall = store.CURRENT_STEM;
   const seq = ++editorCtx.autoSaveSeq;
-  try {
-    const body = {
-      style: $("sel-style").value,
-      extract: $("txt-extract").value,
-      abstract: $("txt-abstract").value,
-      selections: selectionsPayload(),
-      excerpts: excerptsPayload(),
-      custom_edited: store.CUSTOM_EDITED,
-      auto_save: true,
-      create_version: false,
-    };
-    if (opts.dismissStale) body.dismiss_stale = true;
-    const data = await api(`/api/file/${encodeURIComponent(store.CURRENT_STEM)}/save`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    if (seq !== editorCtx.autoSaveSeq) return;
-    if (
-      data &&
-      data.state &&
-      store.CURRENT_STATE &&
-      store.CURRENT_STATE.stem === store.CURRENT_STEM &&
-      !isStemBusy(store.CURRENT_STEM)
-    ) {
-      const prevStale = JSON.stringify(store.CURRENT_STATE.stale_steps || []);
-      const prevReason = store.CURRENT_STATE.stale_reason || null;
-      const prevFlags = JSON.stringify(store.CURRENT_STATE.flags || []);
-      const prevLabelSig = JSON.stringify(store.CURRENT_STATE.label || {});
-      store.CURRENT_STATE.updated_at = data.state.updated_at;
-      store.CURRENT_STATE.status = data.state.status;
-      store.CURRENT_STATE.status_vi = data.state.status_vi;
-      store.CURRENT_STATE.checks = data.state.checks;
-      store.CURRENT_STATE.flags = data.state.flags || [];
-      store.CURRENT_STATE.stale_steps = data.state.stale_steps || [];
-      store.CURRENT_STATE.stale_reason = data.state.stale_reason || null;
-      const curSelectVal = $("sel-style") ? $("sel-style").value : "";
-      const respLabelVal = (data.state.label || {}).value || "";
-      if (curSelectVal === respLabelVal) {
-        store.CURRENT_STATE.label = data.state.label;
-      }
-      if (Array.isArray(data.versions)) {
-        store.CURRENT_VERSIONS = data.versions;
-      }
-      syncVersionControls();
-      const nextStale = JSON.stringify(store.CURRENT_STATE.stale_steps || []);
-      const nextFlags = JSON.stringify(store.CURRENT_STATE.flags || []);
-      const nextLabelSig = JSON.stringify(store.CURRENT_STATE.label || {});
-      if (opts.refreshLabel || prevLabelSig !== nextLabelSig) {
-        renderLabelSection(store.CURRENT_STATE, { skipSelectValue: true });
-        renderSummaryMeta(store.CURRENT_STATE, store.CURRENT_UNITS);
-      }
+  const runPromise = (async () => {
+    try {
+      const body = {
+        style: $("sel-style").value,
+        extract: $("txt-extract").value,
+        abstract: $("txt-abstract").value,
+        selections: selectionsPayload(),
+        excerpts: excerptsPayload(),
+        custom_edited: store.CUSTOM_EDITED,
+        auto_save: true,
+        create_version: false,
+      };
+      if (opts.dismissStale) body.dismiss_stale = true;
+      const data = await api(`/api/file/${encodeURIComponent(stemAtCall)}/save`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      if (seq !== editorCtx.autoSaveSeq) return;
       if (
-        opts.refreshFlags ||
-        prevStale !== nextStale ||
-        prevReason !== store.CURRENT_STATE.stale_reason ||
-        prevFlags !== nextFlags
+        data &&
+        data.state &&
+        store.CURRENT_STATE &&
+        store.CURRENT_STATE.stem === stemAtCall &&
+        store.CURRENT_STEM === stemAtCall &&
+        !isStemBusy(stemAtCall)
       ) {
-        renderFlagsAndStale();
+        const prevStale = JSON.stringify(store.CURRENT_STATE.stale_steps || []);
+        const prevReason = store.CURRENT_STATE.stale_reason || null;
+        const prevFlags = JSON.stringify(store.CURRENT_STATE.flags || []);
+        const prevLabelSig = JSON.stringify(store.CURRENT_STATE.label || {});
+        store.CURRENT_STATE.updated_at = data.state.updated_at;
+        store.CURRENT_STATE.status = data.state.status;
+        store.CURRENT_STATE.status_vi = data.state.status_vi;
+        store.CURRENT_STATE.checks = data.state.checks;
+        store.CURRENT_STATE.flags = data.state.flags || [];
+        store.CURRENT_STATE.stale_steps = data.state.stale_steps || [];
+        store.CURRENT_STATE.stale_reason = data.state.stale_reason || null;
+        const curSelectVal = $("sel-style") ? $("sel-style").value : "";
+        const respLabelVal = (data.state.label || {}).value || "";
+        if (curSelectVal === respLabelVal) {
+          store.CURRENT_STATE.label = data.state.label;
+        }
+        if (Array.isArray(data.versions)) {
+          store.CURRENT_VERSIONS = data.versions;
+        }
+        syncVersionControls();
+        const nextStale = JSON.stringify(store.CURRENT_STATE.stale_steps || []);
+        const nextFlags = JSON.stringify(store.CURRENT_STATE.flags || []);
+        const nextLabelSig = JSON.stringify(store.CURRENT_STATE.label || {});
+        if (opts.refreshLabel || prevLabelSig !== nextLabelSig) {
+          renderLabelSection(store.CURRENT_STATE, { skipSelectValue: true });
+          renderSummaryMeta(store.CURRENT_STATE, store.CURRENT_UNITS);
+        }
+        if (
+          opts.refreshFlags ||
+          prevStale !== nextStale ||
+          prevReason !== store.CURRENT_STATE.stale_reason ||
+          prevFlags !== nextFlags
+        ) {
+          renderFlagsAndStale();
+        }
+        if (syncCurrentRowInSidebar(stemAtCall, data.state)) {
+          renderFileList();
+        }
+      }
+    } catch (_) {
+      // Lưu ngầm không làm phiền người dùng
+    } finally {
+      if (editorCtx.autoSavePromise === runPromise) {
+        editorCtx.autoSavePromise = null;
       }
     }
-  } catch (_) {
-    // Lưu ngầm không làm phiền người dùng
-  }
+  })();
+  editorCtx.autoSavePromise = runPromise;
+  await runPromise;
 }
 
 export async function saveDraft() {
@@ -627,6 +726,7 @@ export async function saveDraft() {
     return;
   }
   clearTimeout(editorCtx.checkTimer);
+  editorCtx.checkTimer = null;
   ++editorCtx.autoSaveSeq;
   const noteInput = $("version-note");
   const noteVal = noteInput ? noteInput.value.trim() : "";
@@ -663,6 +763,7 @@ export async function approveAndExport(confirmWarnings = false) {
     return;
   }
   clearTimeout(editorCtx.checkTimer);
+  editorCtx.checkTimer = null;
   ++editorCtx.autoSaveSeq;
   const approvedStem = store.CURRENT_STEM;
   const prevPendingStems = pendingFiles().map((r) => r.file.replace(/\.docx$/i, ""));

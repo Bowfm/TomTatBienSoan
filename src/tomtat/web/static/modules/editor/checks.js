@@ -24,6 +24,7 @@ export function selectionsPayload() {
 export async function assembleFromSelections(opts = {}) {
   if (!store.CURRENT_STEM) return;
   clearTimeout(editorCtx.checkTimer);
+  editorCtx.checkTimer = null;
   const seq = ++editorCtx.assembleSeq;
   const fullUnits = Array.isArray(opts.fullUnits) ? opts.fullUnits : [];
   const overrideUnits = Array.isArray(opts.overrideUnits) ? opts.overrideUnits : [];
@@ -70,6 +71,7 @@ export async function assembleFromSelections(opts = {}) {
 export function scheduleCheck() {
   clearTimeout(editorCtx.checkTimer);
   editorCtx.checkTimer = setTimeout(async () => {
+    editorCtx.checkTimer = null;
     await runLiveCheck();
     await autoSaveSilent();
   }, 300);
@@ -308,6 +310,10 @@ export function renderJudge(j) {
     return;
   }
   card.classList.remove("hidden");
+  const extractIssueHtml =
+    j.extract_ok === false && j.extract_issue
+      ? `<div class="issue-item issue-warning small-mt"><strong>[Bản trích chọn]</strong> ${escapeHtml(j.extract_issue)}</div>`
+      : "";
   const issuesHtml = (j.issues || []).length
     ? `<ul>${j.issues.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`
     : `<div class="muted">Không phát hiện vấn đề nội dung.</div>`;
@@ -317,6 +323,7 @@ export function renderJudge(j) {
       ${j.rewritten ? '<span class="badge">Đã tự viết lại 1 lần</span>' : ""}
     </div>
     <div class="small-mt">${escapeHtml(j.summary || "")}</div>
+    ${extractIssueHtml}
     ${issuesHtml}
   `;
 }

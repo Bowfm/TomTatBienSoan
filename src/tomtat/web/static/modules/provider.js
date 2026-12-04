@@ -11,6 +11,53 @@ export function registerProxyLockChangedHandler(fn) {
   _onProxyLockChanged = fn;
 }
 
+function _stripModelPrefix(name) {
+  let s = String(name || "").trim().toLowerCase();
+  if (s.startsWith("models/")) s = s.slice("models/".length).trim();
+  return s;
+}
+
+function _resolveEffectiveProxyEffort(oc, step, modelName) {
+  const valid = new Set(["low", "medium", "high"]);
+  const rem = oc?.reasoning_effort_by_model;
+  const mKey = _stripModelPrefix(modelName || oc?.model || "");
+  if (rem && typeof rem === "object" && mKey) {
+    let override = null;
+    for (const [mk, mv] of Object.entries(rem)) {
+      if (_stripModelPrefix(mk) === mKey) {
+        override = mv;
+        break;
+      }
+    }
+    if (typeof override === "string") {
+      const norm = override.trim().toLowerCase();
+      if (valid.has(norm)) return norm;
+    } else if (override && typeof override === "object") {
+      let rawM = override[step];
+      if (rawM == null && step === "label_extract") {
+        rawM = override.extract ?? override.label;
+      }
+      if (rawM == null) {
+        rawM = override.default ?? override["*"];
+      }
+      if (typeof rawM === "string") {
+        const norm = rawM.trim().toLowerCase();
+        if (valid.has(norm)) return norm;
+      }
+    }
+  }
+  const reMap = oc?.reasoning_effort || {};
+  let raw = reMap[step];
+  if (raw == null && step === "label_extract") {
+    raw = reMap.extract ?? reMap.label;
+  }
+  if (typeof raw === "string") {
+    const norm = raw.trim().toLowerCase();
+    if (valid.has(norm)) return norm;
+  }
+  return "medium";
+}
+
 function _hostOfUrl(url) {
   try {
     return new URL(String(url || "")).host || String(url || "");
@@ -124,8 +171,10 @@ async function _syncAfterLockExpiry() {
     const data = await api("/api/provider/status");
     if (data.provider_info) store.PROVIDER_INFO = data.provider_info;
     if (Array.isArray(data.live_endpoints)) store.PROXY_ENDPOINTS = data.live_endpoints;
+    if (Array.isArray(data.model_outages)) store.PROXY_MODEL_OUTAGES = data.model_outages;
     syncProviderBarUI(store.LLM_PROVIDER, store.PROVIDER_INFO, store.PROXY_PROBE);
     _renderProxyModalAccountsList();
+    _renderProxyModalOutages();
     if (typeof _onProxyLockChanged === "function") {
       _onProxyLockChanged({
         pool_scaling: data.pool_scaling,
@@ -149,30 +198,133 @@ async function _syncAfterLockExpiry() {
   }
 }
 
+function _formatRefusalCooldownRemSec(ep) {
+  const ue = Number(ep?.refusal_cooldown_until_epoch || 0);
+  if (ue > 0) {
+    return Math.max(0, ue - Date.now() / 1000);
+  }
+  return Math.max(0, Number(ep?.refusal_cooldown_remaining_s || 0));
+}
+
+function _formatDowngradeCooldownRemSec(ep) {
+  const ue = Number(ep?.downgrade_cooldown_until_epoch || 0);
+  if (ue > 0) {
+    return Math.max(0, ue - Date.now() / 1000);
+  }
+  return Math.max(0, Number(ep?.downgrade_cooldown_remaining_s || 0));
+}
+
+function _hasEndpointDowngradeCooldown(ep) {
+  if (!ep || ep.manual_locked) return false;
+  return Boolean(
+    ep.disabled_kind === "downgrade" ||
+    ep.downgrade_cooldown_state === "cooldown" ||
+    ep.downgrade_cooldown_state === "probing" ||
+    ep.downgrade_cooldown_state === "ready_to_probe" ||
+    ep.downgrade_cooldown_state === "static" ||
+    _formatDowngradeCooldownRemSec(ep) > 0
+  );
+}
+
+function _formatMissingReasoningCooldownRemSec(ep) {
+  const ue = Number(ep?.missing_reasoning_cooldown_until_epoch || 0);
+  if (ue > 0) {
+    return Math.max(0, ue - Date.now() / 1000);
+  }
+  return Math.max(0, Number(ep?.missing_reasoning_cooldown_remaining_s || 0));
+}
+
+function _hasEndpointMissingReasoningCooldown(ep) {
+  if (!ep || ep.manual_locked) return false;
+  return Boolean(
+    ep.disabled_kind === "missing_reasoning" ||
+    ep.missing_reasoning_cooldown_state === "cooldown" ||
+    ep.missing_reasoning_cooldown_state === "probing" ||
+    ep.missing_reasoning_cooldown_state === "ready_to_probe" ||
+    ep.missing_reasoning_cooldown_state === "static" ||
+    _formatMissingReasoningCooldownRemSec(ep) > 0
+  );
+}
+
 function _syncProxyLockCountdownTimer() {
   const list = Array.isArray(store.PROXY_ENDPOINTS) ? store.PROXY_ENDPOINTS : [];
+  const outages = Array.isArray(store.PROXY_MODEL_OUTAGES) ? store.PROXY_MODEL_OUTAGES : [];
   const hasTimedLock =
     store.LLM_PROVIDER === "openai_compat" &&
     list.some((ep) => ep && ep.manual_locked && Number(ep.unlock_at_epoch || 0) > 0);
-  if (!hasTimedLock) {
+  const hasTimedRefusal =
+    store.LLM_PROVIDER === "openai_compat" &&
+    list.some(
+      (ep) =>
+        ep &&
+        !ep.manual_locked &&
+        ep.refusal_cooldown_state === "cooldown" &&
+        Number(ep.refusal_cooldown_until_epoch || 0) > 0
+    );
+  const hasTimedDowngrade =
+    store.LLM_PROVIDER === "openai_compat" &&
+    list.some(
+      (ep) =>
+        ep &&
+        !ep.manual_locked &&
+        ep.downgrade_cooldown_state === "cooldown" &&
+        Number(ep.downgrade_cooldown_until_epoch || 0) > 0
+    );
+  const hasTimedMissingReasoning =
+    store.LLM_PROVIDER === "openai_compat" &&
+    list.some(
+      (ep) =>
+        ep &&
+        !ep.manual_locked &&
+        ep.missing_reasoning_cooldown_state === "cooldown" &&
+        Number(ep.missing_reasoning_cooldown_until_epoch || 0) > 0
+    );
+  const hasTimedOutage =
+    store.LLM_PROVIDER === "openai_compat" &&
+    outages.some((mo) => mo && mo.state === "cooldown" && Number(mo.until_epoch || 0) > 0);
+  if (!hasTimedLock && !hasTimedRefusal && !hasTimedDowngrade && !hasTimedMissingReasoning && !hasTimedOutage) {
     _stopCountdownTimer();
     return;
   }
   if (_countdownTimer) return;
   _countdownTimer = setInterval(() => {
     const curList = Array.isArray(store.PROXY_ENDPOINTS) ? store.PROXY_ENDPOINTS : [];
+    const curOutages = Array.isArray(store.PROXY_MODEL_OUTAGES) ? store.PROXY_MODEL_OUTAGES : [];
     const nowSec = Date.now() / 1000;
     let anyTimed = false;
     let anyExpired = false;
     for (const ep of curList) {
-      if (!ep || !ep.manual_locked) continue;
-      const ue = Number(ep.unlock_at_epoch || 0);
-      if (ue > 0) {
-        anyTimed = true;
-        if (ue <= nowSec) anyExpired = true;
+      if (!ep) continue;
+      if (ep.manual_locked) {
+        const ue = Number(ep.unlock_at_epoch || 0);
+        if (ue > 0) {
+          anyTimed = true;
+          if (ue <= nowSec) anyExpired = true;
+        }
+      } else {
+        if (ep.refusal_cooldown_state === "cooldown" && Number(ep.refusal_cooldown_until_epoch || 0) > 0) {
+          anyTimed = true;
+        }
+        if (ep.downgrade_cooldown_state === "cooldown" && Number(ep.downgrade_cooldown_until_epoch || 0) > 0) {
+          anyTimed = true;
+        }
+        if (
+          ep.missing_reasoning_cooldown_state === "cooldown" &&
+          Number(ep.missing_reasoning_cooldown_until_epoch || 0) > 0
+        ) {
+          anyTimed = true;
+        }
       }
     }
-    if (!anyTimed || store.LLM_PROVIDER !== "openai_compat") {
+    let anyOutageTimed = false;
+    for (const mo of curOutages) {
+      if (!mo || mo.state !== "cooldown") continue;
+      const ue = Number(mo.until_epoch || 0);
+      if (ue > 0) {
+        anyOutageTimed = true;
+      }
+    }
+    if ((!anyTimed && !anyOutageTimed) || store.LLM_PROVIDER !== "openai_compat") {
       _stopCountdownTimer();
       return;
     }
@@ -180,9 +332,156 @@ function _syncProxyLockCountdownTimer() {
       _syncAfterLockExpiry();
       return;
     }
-    renderProxyLiveAccounts(curList, { skipTimerSync: true });
-    _renderProxyModalAccountsList();
+    if (anyTimed) {
+      renderProxyLiveAccounts(curList, { skipTimerSync: true });
+      _renderProxyModalAccountsList();
+    }
+    if (anyOutageTimed) {
+      renderProxyModelOutages(curOutages, { skipTimerSync: true });
+    }
   }, 5000);
+}
+
+async function _handleResetEndpointRefusalCooldown(baseUrl, tag = "", triggerBtn = null) {
+  if (!baseUrl) return;
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+  }
+  try {
+    const res = await api("/api/provider/proxy-models/reset-outage", {
+      method: "POST",
+      body: JSON.stringify({ base_url: baseUrl }),
+    });
+    if (Array.isArray(res.model_outages)) store.PROXY_MODEL_OUTAGES = res.model_outages;
+    if (res.provider_info) store.PROVIDER_INFO = res.provider_info;
+    if (Array.isArray(res.live_endpoints)) store.PROXY_ENDPOINTS = res.live_endpoints;
+    renderProxyLiveAccounts(store.PROXY_ENDPOINTS);
+    renderProxyModelOutages(store.PROXY_MODEL_OUTAGES);
+    _renderProxyModalAccountsList();
+    const lbl = tag || _hostOfUrl(baseUrl);
+    showToast(`🔄 Đã gỡ tạm nghỉ cho ${lbl} — sẵn sàng thử lại model chính ngay.`);
+  } catch (err) {
+    showToast(`Lỗi gỡ tạm nghỉ tài khoản: ${err.message}`, "error");
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+    }
+  }
+}
+
+async function _handleResetProxyModelOutage(modelName = "", triggerBtn = null) {
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+  }
+  try {
+    const body = modelName ? { model: modelName } : { all: true };
+    const res = await api("/api/provider/proxy-models/reset-outage", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (Array.isArray(res.model_outages)) {
+      store.PROXY_MODEL_OUTAGES = res.model_outages;
+    } else {
+      store.PROXY_MODEL_OUTAGES = [];
+    }
+    if (res.provider_info) store.PROVIDER_INFO = res.provider_info;
+    if (Array.isArray(res.live_endpoints)) store.PROXY_ENDPOINTS = res.live_endpoints;
+    renderProxyModelOutages(store.PROXY_MODEL_OUTAGES);
+    renderProxyLiveAccounts(store.PROXY_ENDPOINTS);
+    const lbl = modelName || "model chính";
+    showToast(`🔄 Đã gỡ tạm hạ nhiệt nghẽn cho ${lbl} — lượt gọi tiếp theo sẽ thử lại ngay.`);
+  } catch (err) {
+    showToast(`Lỗi mở lại model chính: ${err.message}`, "error");
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+    }
+  }
+}
+
+function _formatOutageRemainingSec(mo) {
+  const ue = Number(mo?.until_epoch || 0);
+  if (ue > 0) {
+    return Math.max(0, ue - Date.now() / 1000);
+  }
+  return Math.max(0, Number(mo?.remaining_s || 0));
+}
+
+function _renderProxyModalOutages() {
+  const box = $("proxy-modal-outage-banner");
+  if (!box) return;
+  const list = Array.isArray(store.PROXY_MODEL_OUTAGES) ? store.PROXY_MODEL_OUTAGES : [];
+  if (!list.length || store.LLM_PROVIDER !== "openai_compat") {
+    box.innerHTML = "";
+    box.classList.add("hidden");
+    box.classList.remove("is-probing");
+    return;
+  }
+  const mo = list[0];
+  const isProbing = mo.state === "probing";
+  const remS = _formatOutageRemainingSec(mo);
+  const fbTxt = mo.fallback_model || "model dự phòng";
+  box.classList.remove("hidden");
+  box.classList.toggle("is-probing", isProbing);
+  const titleHtml = isProbing
+    ? `<strong>🔎 Đang thăm dò hồi phục <code>${escapeHtml(mo.model)}</code></strong> — các tài khoản còn lại vẫn chạy <code>${escapeHtml(fbTxt)}</code>.`
+    : remS > 0
+      ? `<strong>⚡ <code>${escapeHtml(mo.model)}</code> đang tạm hạ nhiệt nghẽn (còn ${escapeHtml(formatPauseVi(remS))})</strong> — cả pool đang chạy dự phòng <code>${escapeHtml(fbTxt)}</code>.`
+      : `<strong>🔎 <code>${escapeHtml(mo.model)}</code> sắp thả 1 lượt thăm dò lại</strong> (đang chạy dự phòng <code>${escapeHtml(fbTxt)}</code>).`;
+  const reasonHtml = mo.reason
+    ? `<div class="proxy-modal-outage-reason">Lỗi kích hoạt (${mo.streak || mo.threshold || 2} lượt liên tiếp): ${escapeHtml(String(mo.reason).slice(0, 180))}</div>`
+    : "";
+  box.innerHTML = `
+    <div class="proxy-modal-outage-info">
+      <div>${titleHtml}</div>
+      ${reasonHtml}
+    </div>
+    <button id="btn-proxy-modal-reset-outage" type="button" class="btn btn-sm" data-reset-outage-model="${escapeHtml(mo.model || "")}">🔄 Thử lại model chính ngay</button>
+  `;
+  const resetBtn = $("btn-proxy-modal-reset-outage");
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => _handleResetProxyModelOutage(mo.model || "", resetBtn));
+  }
+}
+
+export function renderProxyModelOutages(outages = null, opts = {}) {
+  const box = $("proxy-model-outages");
+  const list = Array.isArray(outages) ? outages : (store.PROXY_MODEL_OUTAGES || []);
+  if (box) {
+    if (!list.length || store.LLM_PROVIDER !== "openai_compat") {
+      box.innerHTML = "";
+      box.classList.add("hidden");
+    } else {
+      box.classList.remove("hidden");
+      if (box.dataset.proxyOutageBound !== "1") {
+        box.dataset.proxyOutageBound = "1";
+        box.addEventListener("click", (e) => {
+          const btn = e.target.closest("[data-reset-outage-model]");
+          if (btn) {
+            _handleResetProxyModelOutage(btn.dataset.resetOutageModel || "", btn);
+          }
+        });
+      }
+      box.innerHTML = list
+        .map((mo) => {
+          const m = mo.model || "";
+          const fb = mo.fallback_model || "dự phòng";
+          const isProbing = mo.state === "probing";
+          const remS = _formatOutageRemainingSec(mo);
+          const pillCls = isProbing ? "rpd-pill rpd-active proxy-outage-pill" : "rpd-pill rpd-warn proxy-outage-pill";
+          const text = isProbing
+            ? `🔎 Đang thăm dò ${m} (các TK khác chạy ${fb})`
+            : remS > 0
+              ? `⚡ ${m} hạ nhiệt nghẽn (${formatPauseVi(remS)}) → ${fb}`
+              : `🔎 ${m} sắp thăm dò lại → ${fb}`;
+          const tip = `${m}: ${mo.reason || "Đang tạm hạ nhiệt do lỗi nghẽn liên tiếp"} · Bấm 'Thử lại ngay' để mở lại mạch ngắt ngay lập tức`;
+          return `<span class="${pillCls}" title="${escapeHtml(tip)}"><span>${escapeHtml(text)}</span><button type="button" class="proxy-outage-reset-btn" data-reset-outage-model="${escapeHtml(m)}" title="Bỏ qua thời gian hạ nhiệt và thử lại ${escapeHtml(m)} ngay">🔄 Thử lại ngay</button></span>`;
+        })
+        .join("");
+    }
+  }
+  _renderProxyModalOutages();
+  if (!opts.skipTimerSync) {
+    _syncProxyLockCountdownTimer();
+  }
 }
 
 function _applyProxyLockMutationResponse(res) {
@@ -192,6 +491,9 @@ function _applyProxyLockMutationResponse(res) {
   }
   if (Array.isArray(res.live_endpoints)) {
     store.PROXY_ENDPOINTS = res.live_endpoints;
+  }
+  if (Array.isArray(res.model_outages)) {
+    store.PROXY_MODEL_OUTAGES = res.model_outages;
   }
   if (res.allowed_workers != null) {
     store.ALLOWED_WORKERS = Number(res.allowed_workers);
@@ -251,6 +553,58 @@ function _applyProxyLockMutationResponse(res) {
   }
 }
 
+function _policyBadgeOf(ep) {
+  const badge = String(ep?.policy_short_badge || "").trim();
+  if (badge) return badge;
+  const role = String(ep?.policy_role || "full").trim().toLowerCase();
+  if (role === "extract_helper") return "🎓 Trích chọn";
+  if (role === "judge_only") return "🎯 Chấm G-Eval";
+  if (role === "fallback_all") return "⚡ Dự phòng";
+  if (role === "custom") return "⚙️ Tùy chỉnh";
+  return "";
+}
+
+function _policyTipSuffix(ep) {
+  const role = String(ep?.policy_role || "full").trim().toLowerCase();
+  const parts = [];
+  if (role && role !== "full") {
+    parts.push(`Vai trò: ${ep?.policy_summary_vi || _policyBadgeOf(ep)}`);
+  } else if (ep?.policy_label) {
+    parts.push(`Nhãn: ${ep.policy_label}`);
+  }
+  if (ep?.tool40_rejected && role === "full") {
+    parts.push("Phát hiện lỗi 1061 (TK .edu/Workspace) — khuyên đổi vai trò sang Phụ Trích chọn");
+  }
+  return parts.length ? ` · ${parts.join(" · ")}` : "";
+}
+
+async function _handleSaveProxyAccountPolicy(baseUrl, role, label = "", tag = "") {
+  if (!baseUrl) return null;
+  const res = await api("/api/provider/proxy-accounts/policy", {
+    method: "POST",
+    body: JSON.stringify({
+      base_url: baseUrl,
+      role: String(role || "full").trim().toLowerCase(),
+      label: String(label || "").trim(),
+    }),
+  });
+  _applyProxyLockMutationResponse(res);
+  const lbl = tag || _hostOfUrl(baseUrl);
+  const roleNameVi =
+    role === "extract_helper"
+      ? "🎓 Phụ Trích chọn (100% Biên soạn giữ cho TK Pro)"
+      : role === "judge_only"
+        ? "🎯 Chuyên Chấm G-Eval (độc quyền bước judge, 0 quota TK Pro)"
+        : role === "fallback_all"
+          ? "⚡ Dự phòng toàn phần (chạy mọi bước bằng model dự phòng)"
+          : "Đầy đủ (mọi bước & model chính)";
+  showToast(`✓ Đã cập nhật vai trò ${lbl}: ${roleNameVi}.`);
+  if (res.warning) {
+    showToast(res.warning, "warn");
+  }
+  return res;
+}
+
 export function renderProxyLiveAccounts(endpoints = null, opts = {}) {
   const box = $("proxy-live-accounts");
   if (!box) return;
@@ -275,43 +629,121 @@ export function renderProxyLiveAccounts(endpoints = null, opts = {}) {
     .map((ep, i) => {
       const urlAttr = escapeHtml(ep.base_url || "");
       const tag = ep.short_label || `TK#${i + 1} :${_hostOfUrl(ep.base_url)}`;
+      const roleBadge = _policyBadgeOf(ep);
+      const roleInline = roleBadge ? ` · ${roleBadge}` : "";
+      const roleTip = _policyTipSuffix(ep);
       if (ep.manual_locked) {
         const suffix = _formatLockPillSuffix(ep);
         const noteTip = ep.lock_note ? ` · Ghi chú: ${ep.lock_note}` : "";
         if (ep.active_stem) {
-          const tip = `${tag} (${ep.base_url || ""}) — Đang hoàn tất nốt ${ep.active_stem}.docx rồi khóa tạm (${suffix}${noteTip}) · Bấm để sửa giờ hẹn hoặc mở khóa ngay`;
-          return `<button type="button" class="rpd-pill rpd-locked-draining proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⏳🔒 ${escapeHtml(tag)} → ${escapeHtml(ep.active_stem)}.docx (sắp khóa)</button>`;
+          const tip = `${tag} (${ep.base_url || ""})${roleTip} — Đang hoàn tất nốt ${ep.active_stem}.docx rồi khóa tạm (${suffix}${noteTip}) · Bấm để quản lý vai trò / khóa tạm`;
+          return `<button type="button" class="rpd-pill rpd-locked-draining proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⏳🔒 ${escapeHtml(tag)}${escapeHtml(roleInline)} → ${escapeHtml(ep.active_stem)}.docx (sắp khóa)</button>`;
         }
-        const tip = `${tag} (${ep.base_url || ""}) — ${ep.disabled_reason || `Đang khóa tạm (${suffix})`}${noteTip} · Bấm để sửa giờ hẹn hoặc mở khóa ngay`;
-        return `<button type="button" class="rpd-pill rpd-locked proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">🔒 ${escapeHtml(tag)} (${escapeHtml(suffix)})</button>`;
+        const tip = `${tag} (${ep.base_url || ""})${roleTip} — ${ep.disabled_reason || `Đang khóa tạm (${suffix})`}${noteTip} · Bấm để quản lý vai trò / mở khóa`;
+        return `<button type="button" class="rpd-pill rpd-locked proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">🔒 ${escapeHtml(tag)}${escapeHtml(roleInline)} (${escapeHtml(suffix)})</button>`;
       }
       if (ep.active_stem) {
         const stp = ep.active_step ? ` · ${ep.active_step}` : "";
         const mod = ep.active_model ? ` · ${ep.active_model}` : "";
-        const tip = `${tag} (${ep.base_url || ""}) — Đang xử lý ${ep.active_stem}.docx${stp}${mod} · Bấm để khóa tạm sau lượt này`;
-        return `<button type="button" class="rpd-pill rpd-active proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⚡ ${escapeHtml(tag)} → ${escapeHtml(ep.active_stem)}.docx</button>`;
+        const tip = `${tag} (${ep.base_url || ""})${roleTip} — Đang xử lý ${ep.active_stem}.docx${stp}${mod} · Bấm để quản lý vai trò / khóa tạm`;
+        return `<button type="button" class="rpd-pill rpd-active proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⚡ ${escapeHtml(tag)}${escapeHtml(roleInline)} → ${escapeHtml(ep.active_stem)}.docx</button>`;
+      }
+      if (ep.downgrade_cooldown_state === "probing") {
+        const dgMods = Array.isArray(ep.downgrade_cooldown_models) && ep.downgrade_cooldown_models.length
+          ? ` (${ep.downgrade_cooldown_models.join(", ")})`
+          : "";
+        const tip = `${tag} (${ep.base_url || ""})${roleTip} — Đang thăm dò hồi phục model chính sau hạ cấp${dgMods} · Bấm để quản lý tài khoản`;
+        return `<button type="button" class="rpd-pill rpd-active proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">🔎 ${escapeHtml(tag)}${escapeHtml(roleInline)} (thăm dò model chính)</button>`;
+      }
+      if (ep.missing_reasoning_cooldown_state === "probing") {
+        const mrMods = Array.isArray(ep.missing_reasoning_cooldown_models) && ep.missing_reasoning_cooldown_models.length
+          ? ` (${ep.missing_reasoning_cooldown_models.join(", ")})`
+          : "";
+        const tip = `${tag} (${ep.base_url || ""})${roleTip} — Đang thăm dò hồi phục Thinking (1 lượt đơn)${mrMods} · Bấm để quản lý tài khoản`;
+        return `<button type="button" class="rpd-pill rpd-active proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">🔎 ${escapeHtml(tag)}${escapeHtml(roleInline)} (thăm dò Thinking)</button>`;
       }
       if (ep.disabled && ep.fully_disabled === false) {
         const why = _disabledKindVi(ep.disabled_kind);
         const disMods = Array.isArray(ep.disabled_models) && ep.disabled_models.length
           ? ` (${ep.disabled_models.join(", ")})`
           : "";
-        const tip = `${tag} (${ep.base_url || ""}) — Đã chuyển sang model dự phòng vì ${why}${disMods}: ${ep.disabled_reason || ""} · Bấm để khóa tạm tài khoản này`;
-        return `<button type="button" class="rpd-pill rpd-warn proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⚠️ ${escapeHtml(tag)} (dự phòng)</button>`;
+        const dgRemS = ep.disabled_kind === "downgrade" ? _formatDowngradeCooldownRemSec(ep) : 0;
+        const mrRemS = ep.disabled_kind === "missing_reasoning" ? _formatMissingReasoningCooldownRemSec(ep) : 0;
+        let cdSuffix = "";
+        if (ep.disabled_kind === "downgrade") {
+          cdSuffix = dgRemS > 0
+            ? ` · thử lại ${formatPauseVi(dgRemS)}`
+            : ep.downgrade_cooldown_state === "ready_to_probe"
+              ? " · sắp thử lại"
+              : "";
+        } else if (ep.disabled_kind === "missing_reasoning") {
+          cdSuffix = mrRemS > 0
+            ? ` · thử lại ${formatPauseVi(mrRemS)}`
+            : ep.missing_reasoning_cooldown_state === "ready_to_probe"
+              ? " · sắp thử lại"
+              : "";
+        }
+        const tip = `${tag} (${ep.base_url || ""})${roleTip} — Đã chuyển sang model dự phòng vì ${why}${disMods}${cdSuffix}: ${ep.disabled_reason || ""} · Bấm để thử lại ngay hoặc khóa tạm`;
+        return `<button type="button" class="rpd-pill rpd-warn proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⚠️ ${escapeHtml(tag)}${escapeHtml(roleInline)} (dự phòng${escapeHtml(cdSuffix)})</button>`;
       }
       if (ep.disabled) {
         const why = _disabledKindVi(ep.disabled_kind);
-        const tip = `${tag} (${ep.base_url || ""}) — Đang bị cách ly: ${ep.disabled_reason || why} · Bấm để khóa tạm / hẹn giờ mở khóa`;
-        return `<button type="button" class="rpd-pill rpd-exhausted proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⛔ ${escapeHtml(tag)}: ${escapeHtml(why)}</button>`;
+        if (ep.disabled_kind === "missing_reasoning") {
+          const mrRemS = _formatMissingReasoningCooldownRemSec(ep);
+          const mrTimed =
+            mrRemS > 0 ||
+            ep.missing_reasoning_cooldown_state === "cooldown" ||
+            ep.missing_reasoning_cooldown_state === "ready_to_probe";
+          if (mrTimed) {
+            const durTxt = mrRemS > 0 ? `thử lại ${formatPauseVi(mrRemS)}` : "sắp thử lại";
+            const mrMods = Array.isArray(ep.missing_reasoning_cooldown_models) && ep.missing_reasoning_cooldown_models.length
+              ? ` (${ep.missing_reasoning_cooldown_models.join(", ")})`
+              : "";
+            const tip = `${tag} (${ep.base_url || ""})${roleTip} — Tạm nghỉ do thiếu Thinking${mrMods} (${durTxt}, chu kỳ 10 phút): ${ep.missing_reasoning_cooldown_reason || ep.disabled_reason || why} · Bấm để thử lại ngay hoặc khóa tạm`;
+            return `<button type="button" class="rpd-pill rpd-warn proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⏳ ${escapeHtml(tag)}${escapeHtml(roleInline)}: ${escapeHtml(why)} · ${escapeHtml(durTxt)}</button>`;
+          }
+        }
+        const tip = `${tag} (${ep.base_url || ""})${roleTip} — Đang bị cách ly: ${ep.disabled_reason || why} · Bấm để quản lý vai trò / khóa tạm`;
+        return `<button type="button" class="rpd-pill rpd-exhausted proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⛔ ${escapeHtml(tag)}${escapeHtml(roleInline)}: ${escapeHtml(why)}</button>`;
+      }
+      const mrSingleRemS = _formatMissingReasoningCooldownRemSec(ep);
+      if (
+        ep.missing_reasoning_cooldown_state === "cooldown" ||
+        ep.missing_reasoning_cooldown_state === "ready_to_probe" ||
+        mrSingleRemS > 0
+      ) {
+        const mrMods = Array.isArray(ep.missing_reasoning_cooldown_models) && ep.missing_reasoning_cooldown_models.length
+          ? ` (${ep.missing_reasoning_cooldown_models.join(", ")})`
+          : "";
+        const durTxt = mrSingleRemS > 0 ? `thử lại ${formatPauseVi(mrSingleRemS)}` : "sắp thử lại";
+        const tip = `${tag} (${ep.base_url || ""})${roleTip} — Tạm nghỉ do thiếu Thinking${mrMods} (${durTxt}, chu kỳ 10 phút): ${ep.missing_reasoning_cooldown_reason || ""} · Bấm để thử lại ngay hoặc khóa tạm`;
+        return `<button type="button" class="rpd-pill rpd-warn proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⏳ ${escapeHtml(tag)}${escapeHtml(roleInline)}: Thiếu Thinking · ${escapeHtml(durTxt)}</button>`;
+      }
+      if (ep.refusal_cooldown_state === "probing") {
+        const refMods = Array.isArray(ep.refusal_cooldown_models) && ep.refusal_cooldown_models.length
+          ? ` (${ep.refusal_cooldown_models.join(", ")})`
+          : "";
+        const tip = `${tag} (${ep.base_url || ""})${roleTip} — Đang thăm dò phục hồi sau lỗi từ chối 0-Thinking${refMods}: ${ep.refusal_cooldown_reason || ""} · Bấm để quản lý tài khoản`;
+        return `<button type="button" class="rpd-pill rpd-active proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">🔎 ${escapeHtml(tag)}${escapeHtml(roleInline)} (đang thăm dò)</button>`;
+      }
+      const refRemS = _formatRefusalCooldownRemSec(ep);
+      if (ep.refusal_cooldown_state === "cooldown" || ep.refusal_cooldown_state === "ready_to_probe" || refRemS > 0) {
+        const refMods = Array.isArray(ep.refusal_cooldown_models) && ep.refusal_cooldown_models.length
+          ? ` (${ep.refusal_cooldown_models.join(", ")})`
+          : "";
+        const durTxt = refRemS > 0 ? formatPauseVi(refRemS) : "sắp thăm dò";
+        const tip = `${tag} (${ep.base_url || ""})${roleTip} — Đang tạm nghỉ do từ chối 0-Thinking liên tiếp${refMods} (${durTxt}): ${ep.refusal_cooldown_reason || ""} · Các tài khoản khỏe khác vẫn chạy bình thường · Mở 'Cấu hình Proxy' để thử lại ngay`;
+        return `<button type="button" class="rpd-pill rpd-warn proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⚠️ ${escapeHtml(tag)}${escapeHtml(roleInline)} (tạm nghỉ từ chối ${escapeHtml(durTxt)})</button>`;
       }
       const cdRem = Number(ep.cooldown_remaining_s || 0);
       if (cdRem > 0) {
         const sec = Math.ceil(cdRem);
-        const tip = `${tag} (${ep.base_url || ""}) — Đang hạ nhiệt giới hạn tốc độ Google Web (còn ${sec}s) · Bấm để khóa tạm`;
-        return `<button type="button" class="rpd-pill rpd-warn proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⏳ ${escapeHtml(tag)} (hạ nhiệt ${sec}s)</button>`;
+        const tip = `${tag} (${ep.base_url || ""})${roleTip} — Đang hạ nhiệt giới hạn tốc độ Google Web (còn ${sec}s) · Bấm để quản lý vai trò / khóa tạm`;
+        return `<button type="button" class="rpd-pill rpd-warn proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">⏳ ${escapeHtml(tag)}${escapeHtml(roleInline)} (hạ nhiệt ${sec}s)</button>`;
       }
-      const tip = `${tag} (${ep.base_url || ""}) — Sẵn sàng (đang rảnh) · Bấm để khóa tạm / hẹn giờ mở khóa`;
-      return `<button type="button" class="rpd-pill rpd-ok proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">✓ ${escapeHtml(tag)} (rảnh)</button>`;
+      const eduWarnPrefix = ep.tool40_rejected && (!ep.policy_role || ep.policy_role === "full") ? "🎓 " : "✓ ";
+      const tip = `${tag} (${ep.base_url || ""})${roleTip} — Sẵn sàng (đang rảnh) · Bấm để đổi vai trò hoặc khóa tạm`;
+      return `<button type="button" class="rpd-pill rpd-ok proxy-acc-pill proxy-acc-clickable" data-proxy-url="${urlAttr}" title="${escapeHtml(tip)}">${eduWarnPrefix}${escapeHtml(tag)}${escapeHtml(roleInline)} (rảnh)</button>`;
     })
     .join("");
   if (!opts.skipTimerSync) {
@@ -367,8 +799,10 @@ export function syncProviderBarUI(provider, provInfo = null, probe = null) {
       retryBadge.classList.toggle("hidden", !info.retry_until_draft);
     }
     _renderProxyHealthPill(probe || store.PROXY_PROBE);
+    renderProxyModelOutages(store.PROXY_MODEL_OUTAGES);
     renderProxyLiveAccounts(store.PROXY_ENDPOINTS);
   } else {
+    renderProxyModelOutages([]);
     _stopCountdownTimer();
   }
 }
@@ -468,6 +902,9 @@ export async function probeProxyStatus(silent = false) {
     if (Array.isArray(data.live_endpoints)) {
       store.PROXY_ENDPOINTS = data.live_endpoints;
     }
+    if (Array.isArray(data.model_outages)) {
+      store.PROXY_MODEL_OUTAGES = data.model_outages;
+    }
     syncProviderBarUI(store.LLM_PROVIDER, store.PROVIDER_INFO, store.PROXY_PROBE);
     _renderProxyModalAccountsList();
     if (!silent && data.probe) {
@@ -501,6 +938,53 @@ export async function probeProxyStatus(silent = false) {
   }
 }
 
+export async function syncProxyChromeDbsc(btnEl = null, onAfterSync = null) {
+  const btn = btnEl || $("btn-proxy-sync-chrome");
+  const origText = btn ? btn.textContent : "🌐 Đồng bộ Chrome";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "⏳ Đang đồng bộ DBSC...";
+  }
+  try {
+    const res = await api("/api/provider/proxy-accounts/sync-chrome", {
+      method: "POST",
+      body: JSON.stringify({ minimize: true }),
+    });
+    const st = res?.provider_status || null;
+    if (st) {
+      store.PROXY_PROBE = st.probe || null;
+      if (st.provider_info) {
+        store.PROVIDER_INFO = st.provider_info;
+      }
+      if (Array.isArray(st.live_endpoints)) {
+        store.PROXY_ENDPOINTS = st.live_endpoints;
+      }
+      if (Array.isArray(st.model_outages)) {
+        store.PROXY_MODEL_OUTAGES = st.model_outages;
+      }
+      syncProviderBarUI(store.LLM_PROVIDER, store.PROVIDER_INFO, store.PROXY_PROBE);
+      _renderProxyModalAccountsList();
+    }
+    if (typeof onAfterSync === "function") {
+      await onAfterSync(res);
+    }
+    if (res?.ok) {
+      showToast(`✓ ${res.message || "Đã đồng bộ Chrome DBSC thành công."}`);
+    } else {
+      showToast(`⚠️ ${res?.message || "Chưa đồng bộ xong toàn bộ tài khoản Proxy."}`, "warn");
+    }
+    return res;
+  } catch (err) {
+    showToast(`Lỗi đồng bộ Chrome DBSC: ${err.message}`, "error");
+    return null;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+}
+
 export async function switchLLMProvider(targetProvider, onAfterSwitch = null) {
   const norm = targetProvider === "openai_compat" ? "openai_compat" : "gemini";
   if (norm === store.LLM_PROVIDER) {
@@ -527,6 +1011,7 @@ export async function switchLLMProvider(targetProvider, onAfterSwitch = null) {
     if (Array.isArray(res.live_endpoints)) {
       store.PROXY_ENDPOINTS = res.live_endpoints;
     }
+    store.PROXY_MODEL_OUTAGES = Array.isArray(res.model_outages) ? res.model_outages : [];
     syncProviderBarUI(store.LLM_PROVIDER, store.PROVIDER_INFO, store.PROXY_PROBE);
 
     if (typeof onAfterSwitch === "function") {
@@ -587,6 +1072,23 @@ function _ensureProxyLockModalDom() {
       </div>
       <div class="modal-body">
         <div id="proxy-lock-account-info" class="proxy-lock-account-info"></div>
+        <div id="proxy-lock-edu-hint" class="proxy-policy-edu-hint hidden"></div>
+        <div id="proxy-lock-policy-box" class="proxy-policy-section">
+          <div class="proxy-policy-head">⚙️ Vai trò phân phối (tối ưu TK Edu / Pro — đổi trực tiếp khi đang chạy)</div>
+          <div class="proxy-policy-controls">
+            <select id="sel-proxy-lock-role" class="proxy-policy-select">
+              <option value="full">Đầy đủ (mặc định — mọi bước &amp; model chính)</option>
+              <option value="extract_helper">🎓 Phụ Trích chọn (khuyên cho TK Edu — giữ 100% Biên soạn cho TK Pro)</option>
+              <option value="judge_only">🎯 Chuyên Chấm G-Eval (độc quyền TK Edu — 0 quota TK Pro)</option>
+              <option value="fallback_all">⚡ Dự phòng toàn phần (bỏ model chính — phụ mọi bước bằng dự phòng)</option>
+            </select>
+          </div>
+          <div class="proxy-policy-label-row">
+            <input id="inp-proxy-lock-policy-label" type="text" maxlength="40" placeholder="Nhãn ngắn tùy chọn (vd: TK Edu)">
+            <button id="btn-proxy-policy-save" type="button" class="btn btn-sm">💾 Lưu vai trò</button>
+          </div>
+          <div id="proxy-lock-policy-desc" class="proxy-policy-desc"></div>
+        </div>
         <div id="proxy-lock-in-flight-note" class="proxy-lock-notice hidden"></div>
         <div class="proxy-lock-mode-group" role="radiogroup" aria-label="Chế độ khóa tạm tài khoản">
           <label class="proxy-lock-mode-opt">
@@ -625,6 +1127,7 @@ function _ensureProxyLockModalDom() {
         </label>
         <div class="proxy-modal-footer">
           <button id="btn-proxy-lock-unlock-now" type="button" class="btn btn-proxy-unlock hidden">🔓 Mở khóa ngay</button>
+          <button id="btn-proxy-lock-reset-cooldown" type="button" class="btn hidden">🔄 Thử lại model chính</button>
           <div style="display:flex;gap:8px;margin-left:auto">
             <button id="btn-proxy-lock-cancel" type="button" class="btn">Hủy</button>
             <button id="btn-proxy-lock-submit" type="button" class="btn btn-primary">🔒 Khóa tài khoản</button>
@@ -674,13 +1177,107 @@ export function openProxyLockModal(baseUrl) {
       statusLine = `🔒 Đang khóa tạm${since}${when}`;
     } else if (ep.active_stem) {
       statusLine = `⚡ Đang xử lý ${ep.active_stem}.docx${ep.active_step ? ` (${ep.active_step})` : ""}`;
+    } else if (ep.downgrade_cooldown_state === "probing") {
+      statusLine = `🔎 Đang thăm dò hồi phục model chính sau hạ cấp${ep.downgrade_cooldown_reason ? ` — ${ep.downgrade_cooldown_reason}` : ""}`;
+    } else if (ep.disabled_kind === "downgrade") {
+      const dgRemS = _formatDowngradeCooldownRemSec(ep);
+      const durTxt = dgRemS > 0 ? ` · tự thăm dò sau ${formatPauseVi(dgRemS)}` : (ep.downgrade_cooldown_state === "ready_to_probe" ? " · sắp thăm dò lại" : "");
+      statusLine = `⚠️ Hạ cấp model (${ep.fully_disabled === false ? "đang chạy dự phòng" : "tạm cách ly"}${durTxt})${ep.disabled_reason ? ` — ${ep.disabled_reason}` : ""}`;
+    } else if (ep.missing_reasoning_cooldown_state === "probing") {
+      statusLine = `🔎 Đang thăm dò hồi phục Thinking (1 lượt đơn)${ep.missing_reasoning_cooldown_reason ? ` — ${ep.missing_reasoning_cooldown_reason}` : ""}`;
+    } else if (_hasEndpointMissingReasoningCooldown(ep)) {
+      const mrRemS = _formatMissingReasoningCooldownRemSec(ep);
+      const durTxt = mrRemS > 0
+        ? ` · tự thăm dò sau ${formatPauseVi(mrRemS)} (mỗi 10p)`
+        : (ep.missing_reasoning_cooldown_state === "ready_to_probe" ? " · sắp thăm dò lại (mỗi 10p)" : "");
+      const mrMode = ep.disabled && ep.fully_disabled === false ? "đang chạy dự phòng" : "tạm nghỉ";
+      const mrReason = ep.missing_reasoning_cooldown_reason || ep.disabled_reason || "";
+      statusLine = `⏳ Thiếu Thinking (${mrMode}${durTxt})${mrReason ? ` — ${mrReason}` : ""}`;
     } else if (ep.disabled) {
       statusLine = `⛔ ${_disabledKindVi(ep.disabled_kind)}${ep.disabled_reason ? ` — ${ep.disabled_reason}` : ""}`;
+    } else if (ep.refusal_cooldown_state === "probing") {
+      statusLine = `🔎 Đang thăm dò phục hồi sau lỗi từ chối 0-Thinking${ep.refusal_cooldown_reason ? ` — ${ep.refusal_cooldown_reason}` : ""}`;
+    } else if (ep.refusal_cooldown_state === "cooldown" || ep.refusal_cooldown_state === "ready_to_probe" || _formatRefusalCooldownRemSec(ep) > 0) {
+      const remS = _formatRefusalCooldownRemSec(ep);
+      const durTxt = remS > 0 ? `còn ${formatPauseVi(remS)}` : "sắp thăm dò lại";
+      statusLine = `⚠️ Đang tạm nghỉ do từ chối 0-Thinking (${durTxt})${ep.refusal_cooldown_reason ? ` — ${ep.refusal_cooldown_reason}` : ""}`;
     }
     infoBox.innerHTML = `
       <div><strong>${escapeHtml(tag)}</strong> <code style="font-size:11.5px;color:#475569">${escapeHtml(normUrl)}</code></div>
       <div class="proxy-lock-status-line">${escapeHtml(statusLine)}</div>
     `;
+  }
+
+  const eduHint = $("proxy-lock-edu-hint");
+  const curRole = String(ep.policy_role || "full").trim().toLowerCase();
+  if (eduHint) {
+    if (ep.tool40_rejected && curRole === "full") {
+      eduHint.innerHTML =
+        "🎓 <strong>Phát hiện lỗi 1061 (thường gặp ở TK .edu / Workspace):</strong> tài khoản này không chạy được <code>gemini-deeper-analysis</code> qua HTTP Proxy. Khuyên chọn vai trò <strong>Phụ Trích chọn</strong> bên dưới để chạy song song không lỗi, tiết kiệm ~22% quota Pro và giữ 100% Biên soạn trên 4 Neon.";
+      eduHint.classList.remove("hidden");
+    } else {
+      eduHint.classList.add("hidden");
+      eduHint.innerHTML = "";
+    }
+  }
+
+  const selRole = $("sel-proxy-lock-role");
+  const inpPolLabel = $("inp-proxy-lock-policy-label");
+  const btnPolSave = $("btn-proxy-policy-save");
+  const polDesc = $("proxy-lock-policy-desc");
+  const updateRoleDesc = () => {
+    if (!polDesc || !selRole) return;
+    const rv = selRole.value;
+    const pm = store.PROVIDER_INFO?.primary_model || "model chính";
+    const fbs = store.PROVIDER_INFO?.fallback_models || [];
+    const fb = fbs[0] || "model dự phòng";
+    if (rv === "extract_helper") {
+      polDesc.textContent = `Bỏ qua ${pm}, ưu tiên gánh Gán nhãn + Trích chọn & Chấm điểm bằng ${fb} khi rảnh. Giữ 100% Biên soạn trên các TK Pro.`;
+    } else if (rv === "judge_only") {
+      polDesc.textContent = `CHỈ chấm G-Eval (judge) và giữ độc quyền bước này (không tràn sang TK Pro kể cả khi đang bận/khóa tạm); tuyệt đối không chạy Trích chọn hay Biên soạn.`;
+    } else if (rv === "fallback_all") {
+      polDesc.textContent = `Bỏ qua ${pm}, phụ chạy mọi bước (cả Trích chọn & Biên soạn) bằng ${fb} khi các TK Pro đang bận (tốc độ tối đa).`;
+    } else if (rv === "custom") {
+      polDesc.textContent = ep.policy_summary_vi || "Đang dùng cấu hình tùy chỉnh trong config.local.yaml.";
+    } else {
+      polDesc.textContent = `Chạy mọi bước & dùng ${pm} bình thường (mặc định cho TK Pro).`;
+    }
+  };
+  if (selRole) {
+    const oldCustom = selRole.querySelector('option[value="custom"]');
+    if (oldCustom) oldCustom.remove();
+    if (curRole === "custom") {
+      const opt = document.createElement("option");
+      opt.value = "custom";
+      opt.textContent = "⚙️ Tùy chỉnh (config.local.yaml)";
+      selRole.appendChild(opt);
+    }
+    selRole.value = ["full", "extract_helper", "judge_only", "fallback_all", "custom"].includes(curRole) ? curRole : "full";
+    selRole.onchange = updateRoleDesc;
+  }
+  if (inpPolLabel) {
+    inpPolLabel.value = String(ep.policy_label || "");
+  }
+  updateRoleDesc();
+  if (btnPolSave) {
+    btnPolSave.onclick = async () => {
+      const chosenRole = selRole ? selRole.value : "full";
+      if (chosenRole === "custom") {
+        showToast("Vai trò Tùy chỉnh được giữ nguyên từ config.local.yaml. Chọn 1 preset để đổi nhanh.", "warn");
+        return;
+      }
+      btnPolSave.disabled = true;
+      try {
+        await _handleSaveProxyAccountPolicy(normUrl, chosenRole, inpPolLabel?.value || "", tag);
+        if (eduHint && chosenRole !== "full") {
+          eduHint.classList.add("hidden");
+        }
+      } catch (err) {
+        showToast(`Lỗi lưu vai trò tài khoản: ${err.message}`, "error");
+      } finally {
+        btnPolSave.disabled = false;
+      }
+    };
   }
 
   const inFlightBox = $("proxy-lock-in-flight-note");
@@ -702,6 +1299,7 @@ export function openProxyLockModal(baseUrl) {
   const previewEl = $("proxy-lock-schedule-preview");
   const inpNote = $("inp-proxy-lock-note");
   const btnUnlockNow = $("btn-proxy-lock-unlock-now");
+  const btnResetCooldown = $("btn-proxy-lock-reset-cooldown");
   const btnSubmit = $("btn-proxy-lock-submit");
 
   const hasExistingSched = isLocked && Number(ep.unlock_at_epoch || 0) > Date.now() / 1000;
@@ -719,6 +1317,26 @@ export function openProxyLockModal(baseUrl) {
   }
   if (btnUnlockNow) {
     btnUnlockNow.classList.toggle("hidden", !isLocked);
+  }
+  const hasMrCooldownInModal = _hasEndpointMissingReasoningCooldown(ep);
+  const hasDgCooldownInModal = _hasEndpointDowngradeCooldown(ep);
+  const canResetEndpointCooldown = Boolean(
+    !isLocked &&
+    (hasDgCooldownInModal ||
+      hasMrCooldownInModal ||
+      ep.refusal_cooldown_state === "cooldown" ||
+      ep.refusal_cooldown_state === "probing" ||
+      ep.refusal_cooldown_state === "ready_to_probe" ||
+      _formatRefusalCooldownRemSec(ep) > 0)
+  );
+  if (btnResetCooldown) {
+    btnResetCooldown.classList.toggle("hidden", !canResetEndpointCooldown);
+    btnResetCooldown.textContent = hasDgCooldownInModal ? "🔄 Thử lại model chính" : "🔄 Thử lại ngay";
+    btnResetCooldown.disabled = false;
+    btnResetCooldown.onclick = async () => {
+      await _handleResetEndpointRefusalCooldown(normUrl, tag, btnResetCooldown);
+      modal.classList.add("hidden");
+    };
   }
   if (btnSubmit) {
     btnSubmit.textContent = isLocked ? "💾 Lưu cài đặt khóa" : "🔒 Khóa tài khoản";
@@ -850,12 +1468,15 @@ function _renderProxyModalAccountsList() {
   if (!wrap || !listEl) return;
 
   const eps = Array.isArray(store.PROXY_ENDPOINTS) ? store.PROXY_ENDPOINTS : [];
+  wrap.classList.remove("hidden");
   if (!eps.length) {
-    wrap.classList.add("hidden");
-    listEl.innerHTML = "";
+    if (titleEl) {
+      titleEl.textContent = "🔒 Tài khoản Proxy (chưa có tài khoản nào trong cấu hình)";
+    }
+    if (unlockAllBtn) unlockAllBtn.classList.add("hidden");
+    listEl.innerHTML = `<div class="hint" style="margin:0;font-size:12px">Bấm <strong>➕ Thêm tài khoản mới</strong> để tạo file <code>proxyN.env</code>, khởi chạy Docker và tự động thêm luồng song song (tối đa 8 tài khoản).</div>`;
     return;
   }
-  wrap.classList.remove("hidden");
   const lockedCount = eps.filter((e) => e && e.manual_locked).length;
   const openCount = eps.length - lockedCount;
   if (titleEl) {
@@ -885,6 +1506,15 @@ function _renderProxyModalAccountsList() {
       const tag = ep.short_label || `TK#${idx + 1}`;
       const uAttr = escapeHtml(ep.base_url || "");
       let statusHtml = `<span class="proxy-acc-row-st is-open">✓ Sẵn sàng</span>`;
+      const hasRefusalCooldown = Boolean(
+        !ep.manual_locked &&
+        (ep.refusal_cooldown_state === "cooldown" ||
+          ep.refusal_cooldown_state === "probing" ||
+          ep.refusal_cooldown_state === "ready_to_probe" ||
+          _formatRefusalCooldownRemSec(ep) > 0)
+      );
+      const hasDowngradeCooldown = _hasEndpointDowngradeCooldown(ep);
+      const hasMissingReasoningCooldown = _hasEndpointMissingReasoningCooldown(ep);
       if (ep.manual_locked) {
         const suffix = _formatLockPillSuffix(ep);
         const noteHtml = ep.lock_note ? `<small class="proxy-acc-row-note">${escapeHtml(ep.lock_note)}</small>` : "";
@@ -892,16 +1522,76 @@ function _renderProxyModalAccountsList() {
         statusHtml = `<span class="proxy-acc-row-st is-locked">🔒 Đang khóa (${escapeHtml(suffix)}${escapeHtml(drainTxt)})</span>${noteHtml}`;
       } else if (ep.active_stem) {
         statusHtml = `<span class="proxy-acc-row-st is-busy">⚡ Đang chạy ${escapeHtml(ep.active_stem)}.docx</span>`;
+      } else if (hasDowngradeCooldown) {
+        const dgRemS = _formatDowngradeCooldownRemSec(ep);
+        const dgLabel =
+          ep.downgrade_cooldown_state === "probing"
+            ? "🔎 Đang thăm dò hồi phục model chính"
+            : dgRemS > 0
+              ? `⚠️ Hạ cấp model — dự phòng (tự thử lại sau ${formatPauseVi(dgRemS)})`
+              : ep.downgrade_cooldown_state === "ready_to_probe"
+                ? "🔎 Sắp thăm dò lại model chính sau hạ cấp"
+                : "⚠️ Hạ cấp model (đang chạy dự phòng)";
+        statusHtml = `<span class="proxy-acc-row-st is-locked">${escapeHtml(dgLabel)}</span>`;
+      } else if (hasMissingReasoningCooldown) {
+        const mrRemS = _formatMissingReasoningCooldownRemSec(ep);
+        const mrLabel =
+          ep.missing_reasoning_cooldown_state === "probing"
+            ? "🔎 Đang thăm dò hồi phục Thinking"
+            : mrRemS > 0
+              ? `⏳ Thiếu Thinking — tạm nghỉ (tự thử lại sau ${formatPauseVi(mrRemS)})`
+              : ep.missing_reasoning_cooldown_state === "ready_to_probe"
+                ? "🔎 Sắp thăm dò lại sau lỗi thiếu Thinking"
+                : "⚠️ Thiếu Thinking (tạm cách ly)";
+        const mrReason = ep.missing_reasoning_cooldown_reason || ep.disabled_reason || "";
+        const mrReasonHtml = mrReason
+          ? `<small class="proxy-acc-row-note">${escapeHtml(String(mrReason).slice(0, 140))}</small>`
+          : "";
+        statusHtml = `<span class="proxy-acc-row-st is-locked">${escapeHtml(mrLabel)}</span>${mrReasonHtml}`;
       } else if (ep.disabled) {
         statusHtml = `<span class="proxy-acc-row-st is-err">⛔ ${escapeHtml(_disabledKindVi(ep.disabled_kind))}</span>`;
+      } else if (hasRefusalCooldown) {
+        const remS = _formatRefusalCooldownRemSec(ep);
+        const refLabel =
+          ep.refusal_cooldown_state === "probing"
+            ? "🔎 Đang thăm dò phục hồi từ chối"
+            : remS > 0
+              ? `⚠️ Tạm nghỉ từ chối (còn ${formatPauseVi(remS)})`
+              : "🔎 Sắp thăm dò lại sau lỗi từ chối";
+        const reasonHtml = ep.refusal_cooldown_reason
+          ? `<small class="proxy-acc-row-note">${escapeHtml(String(ep.refusal_cooldown_reason).slice(0, 140))}</small>`
+          : "";
+        statusHtml = `<span class="proxy-acc-row-st is-locked">${escapeHtml(refLabel)}</span>${reasonHtml}`;
       }
+      const rowRole = String(ep.policy_role || "full").trim().toLowerCase();
+      const rowBadge = _policyBadgeOf(ep);
+      const roleBadgeHtml = rowBadge
+        ? ` <span class="proxy-role-badge is-role-${escapeHtml(rowRole)}" title="${escapeHtml(ep.policy_summary_vi || rowBadge)}">${escapeHtml(rowBadge)}</span>`
+        : (ep.tool40_rejected
+          ? ` <span class="proxy-role-badge is-role-edu-warn" title="Phát hiện lỗi 1061 (TK .edu/Workspace) — khuyên đổi vai trò sang Phụ Trích chọn">🎓 Lỗi 1061</span>`
+          : "");
+      const roleSelectHtml = `<select class="proxy-acc-role-select" data-modal-role-url="${uAttr}" data-modal-role-tag="${escapeHtml(tag)}" data-modal-role-label="${escapeHtml(ep.policy_label || "")}" title="Chọn vai trò phân phối cho ${escapeHtml(tag)} (áp dụng ngay, không cần dừng batch)">
+        <option value="full"${rowRole === "full" ? " selected" : ""}>Đầy đủ</option>
+        <option value="extract_helper"${rowRole === "extract_helper" ? " selected" : ""}>🎓 Phụ Trích chọn</option>
+        <option value="judge_only"${rowRole === "judge_only" ? " selected" : ""}>🎯 Chấm G-Eval</option>
+        <option value="fallback_all"${rowRole === "fallback_all" ? " selected" : ""}>⚡ Dự phòng</option>
+        ${rowRole === "custom" ? '<option value="custom" selected>⚙️ Tùy chỉnh</option>' : ""}
+      </select>`;
+      const resetCooldownBtn = hasDowngradeCooldown
+        ? `<button type="button" class="btn btn-sm" data-modal-reset-downgrade="${uAttr}" data-modal-reset-tag="${escapeHtml(tag)}">🔄 Thử lại model chính</button>`
+        : hasMissingReasoningCooldown
+          ? `<button type="button" class="btn btn-sm" data-modal-reset-missing-reasoning="${uAttr}" data-modal-reset-tag="${escapeHtml(tag)}">🔄 Thử lại ngay</button>`
+          : (hasRefusalCooldown
+            ? `<button type="button" class="btn btn-sm" data-modal-reset-refusal="${uAttr}" data-modal-reset-tag="${escapeHtml(tag)}">🔄 Thử lại ngay</button>`
+            : "");
       const actionsHtml = ep.manual_locked
-        ? `<button type="button" class="btn btn-sm" data-modal-edit-lock="${uAttr}">⏰ Sửa hẹn giờ</button>
+        ? `${roleSelectHtml}
+           <button type="button" class="btn btn-sm" data-modal-edit-lock="${uAttr}">⏰ Sửa hẹn giờ</button>
            <button type="button" class="btn btn-sm btn-proxy-unlock" data-modal-quick-unlock="${uAttr}">🔓 Mở khóa</button>`
-        : `<button type="button" class="btn btn-sm" data-modal-edit-lock="${uAttr}">🔒 Khóa tạm</button>`;
+        : `${roleSelectHtml}${resetCooldownBtn}<button type="button" class="btn btn-sm" data-modal-edit-lock="${uAttr}">🔒 Khóa tạm</button>`;
       return `<div class="proxy-account-row${ep.manual_locked ? " is-locked-row" : ""}">
         <div class="proxy-account-row-main">
-          <strong>${escapeHtml(tag)}</strong>
+          <strong>${escapeHtml(tag)}</strong>${roleBadgeHtml}
           <code class="proxy-account-row-url">${escapeHtml(ep.base_url || "")}</code>
           <div class="proxy-account-row-meta">${statusHtml}</div>
         </div>
@@ -910,8 +1600,39 @@ function _renderProxyModalAccountsList() {
     })
     .join("");
 
+  listEl.querySelectorAll("[data-modal-role-url]").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      const targetUrl = sel.dataset.modalRoleUrl;
+      const targetTag = sel.dataset.modalRoleTag || "";
+      const keepLabel = sel.dataset.modalRoleLabel || "";
+      const newRole = sel.value;
+      if (newRole === "custom") return;
+      sel.disabled = true;
+      try {
+        await _handleSaveProxyAccountPolicy(targetUrl, newRole, newRole === "full" ? "" : keepLabel, targetTag);
+      } catch (err) {
+        showToast(`Lỗi đổi vai trò tài khoản: ${err.message}`, "error");
+        _renderProxyModalAccountsList();
+      }
+    });
+  });
   listEl.querySelectorAll("[data-modal-edit-lock]").forEach((btn) => {
     btn.addEventListener("click", () => openProxyLockModal(btn.dataset.modalEditLock));
+  });
+  listEl.querySelectorAll("[data-modal-reset-refusal]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      _handleResetEndpointRefusalCooldown(btn.dataset.modalResetRefusal, btn.dataset.modalResetTag || "", btn)
+    );
+  });
+  listEl.querySelectorAll("[data-modal-reset-downgrade]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      _handleResetEndpointRefusalCooldown(btn.dataset.modalResetDowngrade, btn.dataset.modalResetTag || "", btn)
+    );
+  });
+  listEl.querySelectorAll("[data-modal-reset-missing-reasoning]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      _handleResetEndpointRefusalCooldown(btn.dataset.modalResetMissingReasoning, btn.dataset.modalResetTag || "", btn)
+    );
   });
   listEl.querySelectorAll("[data-modal-quick-unlock]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -948,10 +1669,15 @@ function _ensureProxyModalDom() {
       </div>
       <div class="modal-body" id="proxy-modal-body">
         <div id="proxy-modal-banner" class="rpd-probe-banner">Đang kiểm tra kết nối tới Proxy...</div>
-        <div id="proxy-modal-accounts-wrap" class="proxy-accounts-panel hidden">
+        <div id="proxy-modal-outage-banner" class="proxy-modal-outage-banner hidden"></div>
+        <div id="proxy-modal-accounts-wrap" class="proxy-accounts-panel">
           <div class="proxy-accounts-panel-head">
             <span id="proxy-modal-accounts-title" class="proxy-models-label" style="margin:0">🔒 Trạng thái tài khoản Proxy</span>
-            <button id="btn-proxy-modal-unlock-all" type="button" class="btn btn-sm btn-proxy-unlock hidden">🔓 Mở khóa tất cả</button>
+            <div class="proxy-accounts-panel-actions">
+              <button id="btn-proxy-modal-sync-chrome" type="button" class="btn btn-sm" title="Tự động mở/đánh thức các Chrome profile cài tiện ích để làm mới DBSC, đẩy cookie tươi và tự thu nhỏ cửa sổ xuống taskbar">🌐 Đồng bộ Chrome (DBSC)</button>
+              <button id="btn-proxy-modal-add-account" type="button" class="btn btn-sm btn-proxy-add" title="Tạo proxyN.env, khởi chạy Docker container mới (:4981–:4988) và tự thêm vào cấu hình">➕ Thêm tài khoản mới</button>
+              <button id="btn-proxy-modal-unlock-all" type="button" class="btn btn-sm btn-proxy-unlock hidden">🔓 Mở khóa tất cả</button>
+            </div>
           </div>
           <div id="proxy-modal-accounts-list" class="proxy-accounts-list"></div>
         </div>
@@ -961,8 +1687,11 @@ function _ensureProxyModalDom() {
         </div>
         <div class="proxy-form-grid">
           <label class="proxy-field proxy-field-full">
-            <span>Danh sách URL Proxy — mỗi dòng 1 tài khoản (<code>base_urls</code>)</span>
-            <textarea id="inp-proxy-base-url" rows="4" placeholder="http://127.0.0.1:4981/openai/v1&#10;http://127.0.0.1:4982/openai/v1&#10;http://127.0.0.1:4983/openai/v1&#10;http://127.0.0.1:4984/openai/v1" spellcheck="false"></textarea>
+            <span class="proxy-field-head">
+              <span>Danh sách URL Proxy — mỗi dòng 1 tài khoản (<code>base_urls</code>)</span>
+              <button id="btn-proxy-scan-ports" type="button" class="btn btn-sm" title="Quét nhanh các container Proxy đang online trên cổng :4981–:4988 và điền bổ sung vào danh sách">🔍 Quét cổng đang chạy</button>
+            </span>
+            <textarea id="inp-proxy-base-url" rows="5" placeholder="http://127.0.0.1:4981/openai/v1&#10;http://127.0.0.1:4982/openai/v1&#10;http://127.0.0.1:4983/openai/v1&#10;http://127.0.0.1:4984/openai/v1&#10;http://127.0.0.1:4985/openai/v1" spellcheck="false"></textarea>
           </label>
           <label class="proxy-field">
             <span>Model chính (<code>model</code>)</span>
@@ -1003,6 +1732,14 @@ function _ensureProxyModalDom() {
               <option value="medium" selected>medium (cân bằng)</option>
               <option value="high">high (kỹ nhất, chậm hơn)</option>
             </select>
+          </label>
+          <label class="proxy-field">
+            <span>Ngưỡng nghẽn mở mạch ngắt (<code>0</code> = tắt; khuyên <code>2</code>)</span>
+            <input id="inp-proxy-outage-threshold" type="number" min="0" max="20" step="1" value="0" title="Số lỗi nghẽn liên tiếp (HTTP 504 treo stream / 502 rỗng / timeout) trên toàn pool để tạm chuyển cả pool sang model dự phòng">
+          </label>
+          <label class="proxy-field">
+            <span>Hạ nhiệt nghẽn model chính (phút; thăm dò 1 lượt mỗi chu kỳ)</span>
+            <input id="inp-proxy-outage-cooldown-min" type="number" min="1" max="120" step="1" value="10" title="Thời gian tạm đóng băng model chính đang nghẽn trước khi thả đúng 1 lượt thăm dò hồi phục (mặc định 10 phút)">
           </label>
         </div>
         <div class="proxy-checks">
@@ -1124,6 +1861,292 @@ function _renderProxyModalProbe(probe) {
   }
 }
 
+function _ensureProxyAddModalDom() {
+  let modal = $("proxy-add-modal");
+  if (modal) return modal;
+
+  modal = document.createElement("div");
+  modal.id = "proxy-add-modal";
+  modal.className = "modal hidden";
+  modal.style.zIndex = "66";
+  modal.innerHTML = `
+    <div class="modal-backdrop" id="proxy-add-close-bg"></div>
+    <div class="modal-box" style="width:min(540px,94vw)">
+      <div class="modal-header">
+        <h3>➕ Thêm tài khoản Gemini Web Proxy</h3>
+        <button id="btn-close-proxy-add-modal" type="button" class="btn btn-sm">Đóng</button>
+      </div>
+      <div class="modal-body">
+        <div class="proxy-add-guide">
+          <strong>Cách lấy Cookie nhanh (3 bước, ~30 giây):</strong>
+          <ol>
+            <li>Mở <strong>1 Chrome Profile riêng</strong> và đăng nhập <code>https://gemini.google.com</code>.</li>
+            <li>Bấm nút <strong>📋 Copy Cookie</strong> trên tiện ích <em>Gemini Cookie Sync</em> (hoặc copy dòng <code>Cookie:</code> trong F12 → Network).</li>
+            <li>Dán chuỗi Cookie vào ô bên dưới rồi bấm <strong>🚀 Tạo &amp; Khởi động Proxy</strong>.</li>
+          </ol>
+        </div>
+        <div id="proxy-add-status-banner" class="rpd-probe-banner">⏳ Đang kiểm tra Docker và danh sách slot (:4981–:4988)...</div>
+        <div class="proxy-form-grid">
+          <label class="proxy-field proxy-field-full">
+            <span>Chọn vị trí tài khoản (<code>proxyN.env</code> &amp; cổng Docker)</span>
+            <select id="sel-proxy-add-slot"></select>
+          </label>
+          <div id="proxy-add-overwrite-warn" class="proxy-add-warn proxy-field-full hidden"></div>
+          <label class="proxy-field proxy-field-full">
+            <span class="proxy-field-head">
+              <span>Chuỗi Cookie Gemini Web (<code>GEMINI_COOKIES</code>)</span>
+              <button id="btn-proxy-add-paste" type="button" class="btn btn-sm" title="Dán nhanh từ Clipboard">📋 Dán từ Clipboard</button>
+            </span>
+            <textarea id="inp-proxy-add-cookies" rows="4" placeholder="Dán trọn bộ Cookie (chứa __Secure-1PSID, __Secure-1PSIDTS, SID...)..." spellcheck="false"></textarea>
+          </label>
+          <label class="proxy-field">
+            <span>Vai trò phân phối</span>
+            <select id="sel-proxy-add-role">
+              <option value="full">Đầy đủ (mặc định — TK Pro)</option>
+              <option value="judge_only">🎯 Chuyên Chấm G-Eval (độc quyền TK Edu)</option>
+              <option value="extract_helper">🎓 Phụ Trích chọn (TK Edu)</option>
+              <option value="fallback_all">⚡ Dự phòng toàn phần</option>
+            </select>
+          </label>
+          <label class="proxy-field">
+            <span>Nhãn hiển thị (tùy chọn)</span>
+            <input id="inp-proxy-add-label" type="text" maxlength="40" placeholder="vd: TK Edu" spellcheck="false">
+          </label>
+          <label class="proxy-field">
+            <span><code>GEMINI_AUTH_USER</code> (tùy chọn)</span>
+            <input id="inp-proxy-add-auth-user" type="text" maxlength="4" placeholder="Để trống (hoặc 1, 2 nếu /u/2/)" spellcheck="false">
+          </label>
+          <label class="proxy-field" style="justify-content:flex-end">
+            <span class="chk-inline" style="margin-top:16px">
+              <input id="chk-proxy-add-autoscale" type="checkbox" checked>
+              <span>Tự thêm vào cấu hình &amp; tăng số luồng (<code>max_workers</code>)</span>
+            </span>
+          </label>
+        </div>
+        <div class="proxy-modal-footer">
+          <button id="btn-proxy-add-cancel" type="button" class="btn">Hủy</button>
+          <div style="display:flex;gap:8px;margin-left:auto">
+            <button id="btn-proxy-add-submit" type="button" class="btn btn-primary">🚀 Tạo &amp; Khởi động Proxy</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(modal);
+
+  const close = () => {
+    modal.classList.add("hidden");
+    if ($("inp-proxy-add-cookies")) $("inp-proxy-add-cookies").value = "";
+  };
+  $("btn-close-proxy-add-modal").addEventListener("click", close);
+  $("proxy-add-close-bg").addEventListener("click", close);
+  $("btn-proxy-add-cancel").addEventListener("click", close);
+  return modal;
+}
+
+export async function openProxyAddAccountModal(onAdded = null) {
+  const modal = _ensureProxyAddModalDom();
+  modal.classList.remove("hidden");
+
+  const banner = $("proxy-add-status-banner");
+  const selSlot = $("sel-proxy-add-slot");
+  const warnBox = $("proxy-add-overwrite-warn");
+  const inpCookies = $("inp-proxy-add-cookies");
+  const inpAuthUser = $("inp-proxy-add-auth-user");
+  const selAddRole = $("sel-proxy-add-role");
+  const inpAddLabel = $("inp-proxy-add-label");
+  const chkAutoScale = $("chk-proxy-add-autoscale");
+  const btnPaste = $("btn-proxy-add-paste");
+  const btnSubmit = $("btn-proxy-add-submit");
+
+  if (inpCookies) inpCookies.value = "";
+  if (inpAuthUser) inpAuthUser.value = "";
+  if (selAddRole) selAddRole.value = "full";
+  if (inpAddLabel) inpAddLabel.value = "";
+  if (chkAutoScale) chkAutoScale.checked = true;
+  if (warnBox) {
+    warnBox.classList.add("hidden");
+    warnBox.textContent = "";
+  }
+  if (banner) {
+    banner.className = "rpd-probe-banner";
+    banner.textContent = "⏳ Đang kiểm tra Docker và quét các slot :4981–:4988...";
+  }
+  if (btnSubmit) {
+    btnSubmit.disabled = true;
+    btnSubmit.textContent = "🚀 Tạo & Khởi động Proxy";
+  }
+
+  let slotsData = [];
+  const syncSelectedSlotUI = () => {
+    if (!selSlot) return;
+    const chosenNum = Number(selSlot.value || 0);
+    const slotObj = slotsData.find((s) => Number(s.slot) === chosenNum);
+    const isExisting = Boolean(slotObj && slotObj.has_cookie);
+    if (selAddRole) {
+      const preRole = String(slotObj?.policy_role || "full").trim().toLowerCase();
+      selAddRole.value = ["full", "judge_only", "extract_helper", "fallback_all"].includes(preRole) ? preRole : "full";
+    }
+    if (inpAddLabel) {
+      inpAddLabel.value = String(slotObj?.policy_label || "");
+    }
+    if (warnBox) {
+      if (isExisting) {
+        warnBox.textContent =
+          `⚠️ ${slotObj.label} (${slotObj.env_name}) đã có cookie trên đĩa. Bấm nút bên dưới sẽ ghi đè cookie mới và khởi động lại container ${slotObj.container_name}.`;
+        warnBox.classList.remove("hidden");
+      } else {
+        warnBox.classList.add("hidden");
+        warnBox.textContent = "";
+      }
+    }
+    if (btnSubmit && !btnSubmit.dataset.submitting) {
+      btnSubmit.textContent = isExisting
+        ? `🔄 Cập nhật & Khởi động lại TK #${chosenNum}`
+        : `🚀 Tạo & Khởi động TK #${chosenNum || ""}`;
+    }
+  };
+
+  try {
+    const info = await api("/api/provider/proxy-accounts/slots?probe=1&docker=1");
+    slotsData = Array.isArray(info.slots) ? info.slots : [];
+    if (selSlot) {
+      selSlot.innerHTML = slotsData
+        .map((s) => {
+          const tags = [];
+          if (s.online) tags.push(`Online · ${s.models_count} model`);
+          else if (s.configured_on_disk) tags.push(`Đã có ${s.env_name}`);
+          if (s.in_config) tags.push("trong cấu hình");
+          const suffix = tags.length ? tags.join(" · ") : "Trống — sẵn sàng thêm mới";
+          return `<option value="${s.slot}">${escapeHtml(s.label)} (${escapeHtml(s.env_name)}) — ${escapeHtml(suffix)}</option>`;
+        })
+        .join("");
+      const defSlot = info.next_free_slot || (slotsData[0] ? slotsData[0].slot : 1);
+      selSlot.value = String(defSlot);
+      selSlot.onchange = syncSelectedSlotUI;
+    }
+    if (banner) {
+      if (info.docker_running === false) {
+        banner.className = "rpd-probe-banner is-err";
+        banner.textContent = `✗ ${info.docker_error || "Docker Desktop chưa chạy."}`;
+      } else {
+        const onlineN = (info.online_urls || []).length;
+        const cfgN = (info.configured_urls || []).length;
+        banner.className = "rpd-probe-banner is-ok";
+        banner.textContent = info.next_free_slot
+          ? `✓ Docker sẵn sàng · Hiện có ${onlineN} cổng đang chạy (${cfgN} trong cấu hình) · Gợi ý tạo mới: TK #${info.next_free_slot} (:${4980 + Number(info.next_free_slot)})`
+          : `⚠️ Đã dùng hết ${info.max_slots || 8}/${info.max_slots || 8} slot. Bạn vẫn có thể chọn 1 slot cũ để cập nhật cookie mới.`;
+      }
+    }
+    if (btnSubmit) {
+      btnSubmit.disabled = info.docker_running === false;
+    }
+    syncSelectedSlotUI();
+  } catch (err) {
+    if (banner) {
+      banner.className = "rpd-probe-banner is-err";
+      banner.textContent = `✗ Không đọc được danh sách slot Proxy: ${err.message}`;
+    }
+    if (btnSubmit) btnSubmit.disabled = false;
+  }
+
+  if (btnPaste) {
+    btnPaste.onclick = async () => {
+      if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+        showToast("Trình duyệt không hỗ trợ đọc Clipboard tự động — hãy bấm Ctrl+V vào ô Cookie.", "warn");
+        if (inpCookies) inpCookies.focus();
+        return;
+      }
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (!txt || !txt.trim()) {
+          showToast("Clipboard đang trống. Hãy bấm '📋 Copy Cookie' trên tiện ích Chrome trước.", "warn");
+          return;
+        }
+        if (inpCookies) inpCookies.value = txt.trim();
+        showToast("Đã dán chuỗi Cookie từ Clipboard.");
+      } catch {
+        showToast("Trình duyệt chặn đọc Clipboard — hãy bấm Ctrl+V vào ô Cookie.", "warn");
+        if (inpCookies) inpCookies.focus();
+      }
+    };
+  }
+
+  if (btnSubmit) {
+    btnSubmit.onclick = async () => {
+      const cookies = (inpCookies?.value || "").trim();
+      if (!cookies) {
+        showToast("Hãy dán chuỗi Cookie Gemini Web trước khi khởi động.", "warn");
+        if (inpCookies) inpCookies.focus();
+        return;
+      }
+      const chosenNum = Number(selSlot?.value || 0);
+      const slotObj = slotsData.find((s) => Number(s.slot) === chosenNum);
+      const overwrite = Boolean(slotObj && slotObj.has_cookie);
+      const authUser = (inpAuthUser?.value || "").trim();
+      const chosenRole = (selAddRole?.value || "full").trim().toLowerCase();
+      const chosenLabel = (inpAddLabel?.value || "").trim();
+      const autoScale = Boolean(chkAutoScale?.checked);
+
+      btnSubmit.disabled = true;
+      btnSubmit.dataset.submitting = "1";
+      btnSubmit.textContent = "⏳ Đang khởi chạy container & kiểm tra model (5–20s)...";
+      if (banner) {
+        banner.className = "rpd-probe-banner";
+        banner.textContent = `⏳ Đang tạo ${slotObj ? slotObj.env_name : "proxy.env"}, chạy container Docker và xác thực với Google Web...`;
+      }
+      try {
+        const res = await api("/api/provider/proxy-accounts/add", {
+          method: "POST",
+          body: JSON.stringify({
+            slot: chosenNum || undefined,
+            cookies,
+            auth_user: authUser,
+            role: chosenRole,
+            label: chosenLabel,
+            overwrite,
+            auto_add_to_config: autoScale,
+            auto_scale_workers: autoScale,
+            probe: true,
+          }),
+        });
+        if (inpCookies) inpCookies.value = "";
+        store.LLM_PROVIDER = res.llm_provider || "openai_compat";
+        if (res.provider_info) store.PROVIDER_INFO = res.provider_info;
+        if (res.probe) store.PROXY_PROBE = res.probe;
+        if (Array.isArray(res.live_endpoints)) store.PROXY_ENDPOINTS = res.live_endpoints;
+        syncProviderBarUI(store.LLM_PROVIDER, store.PROVIDER_INFO, store.PROXY_PROBE);
+        _renderProxyModalAccountsList();
+        if (typeof _onProxyLockChanged === "function") {
+          _onProxyLockChanged(res);
+        }
+        modal.classList.add("hidden");
+        const mw = res.provider_info?.max_workers || res.pool_scaling?.max_workers || "";
+        const mwNote = mw ? ` · trần ${mw} luồng` : "";
+        showToast(
+          `✓ Đã khởi động ${res.label || `TK #${res.slot}`} (${(res.models || []).length} model${mwNote})! Tiện ích Chrome sẽ tự đồng bộ phiên.`
+        );
+        if (Array.isArray(res.warnings) && res.warnings.length > 0) {
+          showToast(res.warnings[0], "warn");
+        }
+        if (typeof onAdded === "function") {
+          await onAdded(res);
+        }
+      } catch (err) {
+        if (banner) {
+          banner.className = "rpd-probe-banner is-err";
+          banner.textContent = `✗ ${err.message}`;
+        }
+        showToast(`Không thể thêm tài khoản Proxy: ${err.message}`, "error");
+      } finally {
+        delete btnSubmit.dataset.submitting;
+        btnSubmit.disabled = false;
+        syncSelectedSlotUI();
+      }
+    };
+  }
+}
+
 export async function openProxyConfigModal(onAfterSave = null) {
   const modal = _ensureProxyModalDom();
   modal.classList.remove("hidden");
@@ -1158,12 +2181,22 @@ export async function openProxyConfigModal(onAfterSave = null) {
       if ($("chk-proxy-retry-until-draft")) $("chk-proxy-retry-until-draft").checked = Boolean(oc.retry_until_draft);
       if ($("chk-proxy-response-format")) $("chk-proxy-response-format").checked = oc.use_response_format !== false;
       if ($("chk-proxy-sys-as-user")) $("chk-proxy-sys-as-user").checked = Boolean(oc.send_system_as_user);
-      const reMap = oc.reasoning_effort || {};
-      if ($("sel-proxy-effort-le")) $("sel-proxy-effort-le").value = reMap.label_extract || "medium";
-      if ($("sel-proxy-effort-abs")) $("sel-proxy-effort-abs").value = reMap.abstract || "medium";
+      const effLe = _resolveEffectiveProxyEffort(oc, "label_extract", oc.model);
+      const effAbs = _resolveEffectiveProxyEffort(oc, "abstract", oc.model);
+      if ($("sel-proxy-effort-le")) $("sel-proxy-effort-le").value = effLe;
+      if ($("sel-proxy-effort-abs")) $("sel-proxy-effort-abs").value = effAbs;
+      if ($("inp-proxy-outage-threshold")) {
+        $("inp-proxy-outage-threshold").value = String(oc.model_outage_threshold ?? 0);
+      }
+      if ($("inp-proxy-outage-cooldown-min")) {
+        const cdSec = Number(oc.model_outage_cooldown_s ?? 600);
+        const cdMin = Math.max(1, Math.round(cdSec / 60));
+        $("inp-proxy-outage-cooldown-min").value = String(cdMin);
+      }
 
       if (data.provider_info) store.PROVIDER_INFO = data.provider_info;
       if (Array.isArray(data.live_endpoints)) store.PROXY_ENDPOINTS = data.live_endpoints;
+      if (Array.isArray(data.model_outages)) store.PROXY_MODEL_OUTAGES = data.model_outages;
       store.PROXY_PROBE = data.probe || null;
       _renderProxyModalProbe(data.probe || null);
       _renderProxyModalAccountsList();
@@ -1192,6 +2225,81 @@ export async function openProxyConfigModal(onAfterSave = null) {
     };
   }
 
+  const btnSyncChrome = $("btn-proxy-modal-sync-chrome");
+  if (btnSyncChrome) {
+    btnSyncChrome.onclick = async () => {
+      await syncProxyChromeDbsc(btnSyncChrome, async (res) => {
+        if (res?.provider_status?.probe) {
+          _renderProxyModalProbe(res.provider_status.probe);
+        } else {
+          await refreshModalData();
+        }
+        if (typeof onAfterSave === "function") {
+          await onAfterSave();
+        }
+      });
+    };
+  }
+
+  const btnAddAccount = $("btn-proxy-modal-add-account");
+  if (btnAddAccount) {
+    btnAddAccount.onclick = () => {
+      openProxyAddAccountModal(async () => {
+        await refreshModalData();
+        if (typeof onAfterSave === "function") {
+          await onAfterSave();
+        }
+      });
+    };
+  }
+
+  const btnScanPorts = $("btn-proxy-scan-ports");
+  if (btnScanPorts) {
+    btnScanPorts.onclick = async () => {
+      btnScanPorts.disabled = true;
+      btnScanPorts.textContent = "⏳ Đang quét :4981–:4988...";
+      try {
+        const res = await api("/api/provider/proxy-accounts/slots?probe=1&docker=0");
+        const onlineUrls = Array.isArray(res.online_urls) ? res.online_urls : [];
+        if (!onlineUrls.length) {
+          showToast(
+            "Không phát hiện container Proxy nào đang chạy trên :4981–:4988. Hãy bật start_proxy.bat hoặc bấm ➕ Thêm tài khoản mới.",
+            "warn"
+          );
+          return;
+        }
+        const curRaw = ($("inp-proxy-base-url")?.value || "").trim();
+        const curList = curRaw
+          .split(/[\r\n,]+/)
+          .map((s) => s.trim().replace(/\/+$/, ""))
+          .filter(Boolean);
+        const merged = Array.from(new Set([...curList, ...onlineUrls]));
+        const addedCount = merged.length - curList.length;
+        if ($("inp-proxy-base-url")) {
+          $("inp-proxy-base-url").value = merged.join("\n");
+        }
+        const workersInp = $("inp-proxy-workers");
+        if (workersInp) {
+          const curW = Number(workersInp.value || 1);
+          const targetW = Math.min(8, Math.max(curW, merged.length));
+          workersInp.value = String(targetW);
+        }
+        if (addedCount > 0) {
+          showToast(
+            `🔍 Phát hiện thêm ${addedCount} cổng Proxy đang chạy (tổng ${merged.length} cổng). Bấm 💾 Lưu cấu hình để áp dụng.`
+          );
+        } else {
+          showToast(`✓ Đã có đủ toàn bộ ${onlineUrls.length} cổng Proxy đang chạy trong danh sách.`);
+        }
+      } catch (err) {
+        showToast(`Lỗi quét cổng Proxy: ${err.message}`, "error");
+      } finally {
+        btnScanPorts.disabled = false;
+        btnScanPorts.textContent = "🔍 Quét cổng đang chạy";
+      }
+    };
+  }
+
   const btnSave = $("btn-proxy-modal-save");
   if (btnSave) {
     btnSave.onclick = async () => {
@@ -1212,6 +2320,8 @@ export async function openProxyConfigModal(onAfterSave = null) {
           min_interval_s: Number($("inp-proxy-interval")?.value ?? 12),
           max_workers: Number($("inp-proxy-workers")?.value ?? 1),
           timeout_s: Number($("inp-proxy-timeout")?.value ?? 630),
+          model_outage_threshold: Number($("inp-proxy-outage-threshold")?.value ?? 0),
+          model_outage_cooldown_s: Math.max(0, Number($("inp-proxy-outage-cooldown-min")?.value ?? 10)) * 60,
           strict_model: Boolean($("chk-proxy-strict-model")?.checked),
           require_reasoning: Boolean($("chk-proxy-require-reasoning")?.checked),
           retry_until_draft: Boolean($("chk-proxy-retry-until-draft")?.checked),
@@ -1242,9 +2352,17 @@ export async function openProxyConfigModal(onAfterSave = null) {
         if (Array.isArray(res.live_endpoints)) {
           store.PROXY_ENDPOINTS = res.live_endpoints;
         }
+        if (Array.isArray(res.model_outages)) {
+          store.PROXY_MODEL_OUTAGES = res.model_outages;
+        } else {
+          store.PROXY_MODEL_OUTAGES = [];
+        }
         _renderProxyModalProbe(res.probe || null);
         _renderProxyModalAccountsList();
         syncProviderBarUI(store.LLM_PROVIDER, store.PROVIDER_INFO, store.PROXY_PROBE);
+        if (typeof _onProxyLockChanged === "function") {
+          _onProxyLockChanged(res);
+        }
         if (typeof onAfterSave === "function") {
           await onAfterSave();
         }

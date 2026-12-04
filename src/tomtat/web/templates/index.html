@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Duyệt Tóm tắt - Biên soạn</title>
-  <link rel="stylesheet" href="/static/app.css?v=20261128b">
+  <link rel="stylesheet" href="/static/app.css?v=20261204a">
 </head>
 
 <body>
@@ -69,8 +69,11 @@
       <span id="proxy-retry-badge" class="rpd-pill rpd-active {% if not (provider_info or {}).get('retry_until_draft') %}hidden{% endif %}"
         title="Tự động chạy bù nhiều vòng các file gặp lỗi tạm thời cho tới khi TẤT CẢ file đều đạt Đã có nháp">🔁 Chạy đến đủ nháp</span>
       <span id="proxy-health-pill" class="rpd-pill rpd-ok">Chưa kiểm tra</span>
+      <span id="proxy-model-outages" class="proxy-model-outages hidden"></span>
       <span id="proxy-live-accounts" class="proxy-live-accounts"></span>
       <div class="proxy-bar-actions">
+        <button id="btn-proxy-sync-chrome" type="button" class="btn btn-sm rpd-detail-btn"
+          title="Tự động mở/đánh thức các Chrome profile cài tiện ích để làm mới DBSC, đẩy cookie sang tất cả container Proxy và thu nhỏ cửa sổ xuống taskbar">🌐 Đồng bộ Chrome</button>
         <button id="btn-proxy-probe" type="button" class="btn btn-sm rpd-detail-btn"
           title="Kiểm tra kết nối và danh sách model hiện có trên gemini-web-to-api">🔄 Kiểm tra Proxy</button>
         <button id="btn-proxy-config" type="button" class="btn btn-sm rpd-detail-btn"
@@ -94,7 +97,8 @@
         <input id="file-upload-input" type="file" accept=".docx" multiple class="hidden">
         <div class="upload-btn-row">
           <button id="btn-add-files" class="btn btn-primary" style="flex:1">+ Thêm file .docx</button>
-          <button id="btn-run-pending" class="btn" title="Chạy AI cho các file chưa xử lý">▶ Chạy AI</button>
+          <button id="btn-run-pending" class="btn" title="Chạy AI cho các file chưa xử lý và các file cần biên soạn lại">▶ Chạy AI</button>
+          <button id="btn-run-judge-pending" class="btn hidden" title="Chấm bù G-Eval hàng loạt cho các bài Đã có nháp chưa có điểm hoặc cần chấm lại">🎯 Chấm G-Eval</button>
           <button id="btn-stop-batch" class="btn btn-stop-ai hidden" title="Dừng tiến trình AI đang chạy">⏹
             Dừng</button>
         </div>
@@ -120,6 +124,7 @@
           <span>Tổng: <strong id="cnt-total">0</strong></span>
           <span>· Đã có nháp: <strong id="cnt-draft">0</strong></span>
           <span id="cnt-unprocessed-wrap">· Chưa xử lý: <strong id="cnt-unprocessed">0</strong></span>
+          <span id="cnt-stale-wrap" class="hidden">· Cần biên soạn lại: <strong id="cnt-stale">0</strong></span>
           <span id="cnt-suspicious-wrap" class="hidden">· Nghi hủy: <strong id="cnt-suspicious">0</strong></span>
           <span>· Đã duyệt: <strong id="cnt-approved">0</strong></span>
           <button id="btn-clear-all" class="btn-link-danger"
@@ -144,6 +149,8 @@
                 <option value="da_co_nhap">Đã có nháp</option>
                 <option value="chua_xu_ly">Chưa xử lý</option>
                 <option value="loi">Lỗi</option>
+                <option value="__stale_abstract__">↻ Cần biên soạn lại</option>
+                <option value="__needs_judge__">🎯 Chưa chấm G-Eval</option>
                 <option value="__suspicious_pending__">⚠️ Nghi hủy (chờ xem)</option>
                 <option value="__suspicious_invalid__">⛔ Đã đánh dấu hủy</option>
               </select>

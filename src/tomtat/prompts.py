@@ -132,25 +132,42 @@ ABSTRACT_SCHEMA = {
 JUDGE_SCHEMA = {
     "type": "object",
     "properties": {
+        "extract_ok": {
+            "type": "boolean",
+            "description": (
+                "Đánh giá Bản trích chọn có bao quát đủ các điều/khoản/ý trọng tâm của văn bản gốc, "
+                "không bỏ sót phần sau chuỗi đánh số, không cắt cụt giữa mệnh đề và không dính nhiễu OCR "
+                "(số trang lẻ, tiêu đề đầu trang, chú thích cắt cụt) hay không (true = đạt, false = cần sửa)."
+            ),
+        },
+        "extract_issue": {
+            "type": "string",
+            "description": (
+                "Nếu extract_ok=false: chỉ rõ các điều/khoản/ý trọng tâm bị bỏ sót hoặc chỗ cắt cụt/nhiễu OCR cần sửa "
+                "(kèm gợi ý dùng excerpts trích lọc ngắn từng khoản nếu cần); nếu extract_ok=true trả về chuỗi rỗng \"\"."
+            ),
+        },
         "issues": {
             "type": "array",
             "items": {"type": "string"},
             "description": (
                 "Phải phân tích và liệt kê TRƯỚC mọi vấn đề cụ thể phát hiện được "
-                "(bịa ý/suy diễn hoặc tự bịa luận điểm phản bác ngoài nguồn, sai hoặc làm tròn số liệu, "
+                "(bịa ý/suy diễn/tự đặt tổng số ngoài gốc hoặc tự bịa luận điểm phản bác ngoài nguồn, "
+                "rút gọn làm lệch quan hệ bổ ngữ/mục đích/mẫu số so sánh, lược mất từ tình thái/lượng từ/động từ định hướng, "
+                "treo chủ ngữ hoặc nhập nhằng chủ thể, sai hoặc làm tròn số liệu, "
                 "đổi dấu phẩy thập phân, đổi lập trường — gồm trung lập hóa quan điểm đấu tranh phù hợp chủ trương của Đảng; "
                 "áp nhầm giọng phê phán gay gắt thay vì trung lập, thận trọng cho cáo buộc chưa kiểm chứng/tin giả hoặc "
                 "quan điểm độc hại/nhạy cảm hướng về đối tượng khác không phải Việt Nam; hoặc trung lập hóa quá mức, "
                 "'tuột' chủ ngữ dẫn, thiếu ngoặc kép cụm từ quy chụp với nội dung phản động/xuyên tạc nhắm trực tiếp vào "
                 "Đảng Cộng sản Việt Nam và Nhà nước Việt Nam — lẫn phát ngôn với sự kiện, "
-                "bỏ sót ý chính/query, lỗi mạch văn hoặc sai quy tắc phong cách). "
+                "bỏ sót ý chính/query, tách thừa dòng trống sai số khối đa văn bản, lỗi mạch văn hoặc sai quy tắc phong cách). "
                 "Mỗi mục ghi rõ `[Tiêu chí] chỗ sai -> cách sửa ngắn gọn`; trả về [] nếu hoàn hảo."
             ),
         },
         "summary": {
             "type": "string",
             "description": (
-                "Nhận xét đối chiếu tổng quát ngắn gọn theo đủ 4 tiêu chí "
+                "Nhận xét đối chiếu tổng quát ngắn gọn cả Bản trích chọn và đủ 4 tiêu chí Bản biên soạn "
                 "(Phù hợp / Liền mạch / Trung thực / Trôi chảy) trước khi chốt điểm."
             ),
         },

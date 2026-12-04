@@ -36,7 +36,7 @@ Hãy rút gọn bản nháp ở trên thành bản tóm tắt biên soạn (`abs
 {% if (docs | length) > 1 %}
 2. **QUY TẮC ĐẶC BIỆT BẮT BUỘC CHO ĐA VĂN BẢN ({{ docs | length }} VĂN BẢN ĐỘC LẬP):**
    - **Mỗi bài ở file đa văn bản là độc lập (mỗi bài là một hàng), không dính líu gì tới nhau.** Vì vậy phần biên soạn cho từng bài cũng phải hoàn toàn độc lập.
-   - **Giữa các đoạn tóm tắt của từng văn bản BẮT BUỘC để trống 1 dòng** (tạo 1 dòng trắng phân cách giữa các đoạn trong chuỗi JSON). Tuyệt đối không viết dính liền nhau, KHÔNG viết chuỗi ký tự `\n\n` theo nghĩa đen và KHÔNG dùng `&#10;` hay `<br>`.
+   - **CHÍNH XÁC {{ docs | length }} KHỐI CÁCH NHAU 1 DÒNG TRỐNG:** Giữa các khối tóm tắt của từng văn bản BẮT BUỘC để trống đúng 1 dòng (`\n\n` thực trong JSON). **BÊN TRONG cùng một văn bản, TUYỆT ĐỐI KHÔNG chèn dòng trống (`\n\n`)** (tránh tách 2 văn bản thành 4–5 đoạn rời nhau); nếu bên trong 1 văn bản có tiêu đề hoặc gạch đầu dòng thì chỉ xuống dòng đơn (`\n`), hoặc gom gọn thành 1 đoạn liền mạch cho mỗi văn bản. KHÔNG viết chuỗi ký tự `\n\n` theo nghĩa đen và KHÔNG dùng `&#10;` hay `<br>`.
    - **TUYỆT ĐỐI KHÔNG thêm từ nối hoặc câu dẫn dắt giữa hai đoạn** (CẤM các từ/câu như: *"Trong chia sẻ khác"*, *"Ở một chia sẻ khác"*, *"Bên cạnh đó"*, *"Mặt khác"*, *"Ngoài ra"*, *"Văn bản 2..."*, v.v.).
    - Hãy **đâm thẳng trực tiếp vào tóm tắt nội dung** của từng văn bản (Ví dụ: thay vì viết *"Trong chia sẻ khác, ngành dịch vụ được xem là..."*, hãy viết thẳng: *"Ngành dịch vụ được xem là..."*).
 {% endif %}
@@ -47,6 +47,7 @@ Bản nháp ở trên đã bám sát nội dung gốc nhưng **VẪN VƯỢT QU�
 **NHIỆM VỤ DUY NHẤT:** Hãy **NÉN / RÚT GỌN MẠNH** trực tiếp trên bản nháp ở trên xuống còn khoảng **{{ compress_info.goal_low }}–{{ compress_info.goal_high }} tiếng** (tuyệt đối không vượt **{{ targets.short_max }} tiếng** — cần cắt giảm khoảng **{{ compress_info.cut_pct }}%** tổng số tiếng):
 - Bản nháp hiện có {{ compress_info.line_count }} dòng/mục (trung bình ~{{ compress_info.avg_words_per_line }} tiếng/dòng). Hãy rút ngắn mạnh TỪNG mục: loại bỏ diễn giải vòng vo, gộp các mục liệt kê/bài thuốc/quy trình tương đồng theo nhóm chủ đề hoặc công dụng, mỗi mục con chỉ giữ ý cốt lõi thật súc tích (~15–30 tiếng).
 - **GIỮ NGUYÊN các thuật ngữ chuyên ngành và con số hợp lệ đã có trong bản nháp**, ĐỒNG THỜI sửa sạch nếu bản nháp có lỗi chữ ngoại lai, từ tiếng Anh/song ngữ lọt vào (ví dụ sửa `brain/não`, `brain (não)` thành `não`) hoặc từ viết tắt tùy tiện (`VN` → `Việt Nam`, `CS` → `Cộng sản`, `CSVN` → `Cộng sản Việt Nam`, `ĐCSVN` → `Đảng Cộng sản Việt Nam`, `SN` → `sinh năm`, `NXB` → `Nhà xuất bản`, `ko`/`đc`...); **TUYỆT ĐỐI KHÔNG tự ý viết tắt thêm để rút ngắn số từ**, không tự thay từ đồng nghĩa lạ, TUYỆT ĐỐI KHÔNG bịa thêm ý hay số liệu ngoài bản nháp này.
+- **CHỐNG LỆCH NGHĨA KHI NÉN:** Khi rút gọn tuyệt đối KHÔNG gộp câu làm lệch quan hệ bổ ngữ/mục đích/mẫu số (vd không nén *"kế thừa Điều 18..., sửa đổi phù hợp quy định về giám sát"* thành *"kế thừa Điều 18... về giám sát"*), KHÔNG lược mất từ tình thái/lượng từ/động từ định hướng (`có thể`, `cần`, `phải`, `cam kết sẽ`, `một số`, `tăng`/`giảm`), KHÔNG làm treo chủ ngữ hoặc cắt cụt ngữ pháp (thiếu động từ liên kết/giới từ), KHÔNG tự bịa tổng số (*"ba nhiệm vụ"*, *"hai quan điểm"*) ngoài bản nháp. Trước khi xuất JSON, đối chiếu nhanh từng câu vừa nén để bảo đảm giữ nguyên đúng quan hệ nghĩa.
 - **BẮT BUỘC bảo toàn quy tắc 3 nhóm cho thông tin, quan điểm nhạy cảm, gây tranh cãi khi rút gọn:**
   - Với nhận định/cáo buộc chưa kiểm chứng, nghi tin giả HOẶC quan điểm độc hại, gây tranh cãi, nhạy cảm hướng về các đối tượng khác **không phải Việt Nam**: chỉ giữ cách trình bày **trung lập, thận trọng** và dẫn rõ nguồn phát ngôn ở ngôi thứ ba (KHÔNG thêm giọng/cụm dẫn phê phán gay gắt kiểu phản động).
   - Với quan điểm đấu tranh phù hợp chủ trương của Đảng: **giữ nguyên** lập trường, không chuyển thành trung lập (nếu bản nháp bị AI trung lập hóa thì phải khôi phục lại).
@@ -107,10 +108,13 @@ Hãy viết bản tóm tắt biên soạn (`abstract`) cho (các) văn bản g�
 
 ## NGUYÊN TẮC CỐT LÕI KHI BIÊN SOẠN
 1. **Trọng tâm là các ý trong bản trích chọn**, tổng hợp và diễn đạt lại cho mạch lạc. Được phép lấy thêm chi tiết từ văn bản gốc để câu văn rõ nghĩa và liền mạch.
-2. **Bám sát bản gốc và tối ưu BARTScore:**
+2. **Bám sát bản gốc, tối ưu BARTScore và CHỐNG LỆCH NGHĨA KHI RÚT GỌN (QUAN TRỌNG):**
    - **Dùng lại từ ngữ, thuật ngữ, cụm từ của bản gốc** ở những chỗ không cần đổi (thay từ đồng nghĩa tùy tiện sẽ làm tụt điểm BARTScore).
-   - **Tuyệt đối không bịa thêm ý hay số liệu ngoài bản gốc.**
+   - **Tuyệt đối không bịa thêm ý, số liệu, hay tự đặt tổng số/nhãn gom nhóm ngoài bản gốc** (không tự viết *"hai quan điểm"*, *"ba định hướng trọng tâm"*, *"để thúc đẩy..."* nếu bản gốc không nêu đúng như vậy).
    - **Mọi con số xuất hiện trong bản biên soạn đều phải có mặt nguyên dạng trong văn bản gốc** (không làm tròn số, không đổi dạng viết, giữ nguyên dấu phẩy thập phân như `18,5`).
+   - **Bảo toàn quan hệ bổ ngữ, mục đích và mẫu số khi nén câu:** Khi rút gọn câu dài có nhiều vế, tuyệt đối KHÔNG xóa từ nối/vế đệm theo cách làm cụm bổ nghĩa gắn nhầm sang đối tượng khác (Ví dụ: bản gốc viết *"Điều 16: Kế thừa Điều 18 Quy chế 290, sửa đổi, bổ sung một số nội dung đảm bảo phù hợp với các văn bản quy định về giám sát, phản biện xã hội"* thì TUYỆT ĐỐI KHÔNG rút thành *"Điều 16 (kế thừa, sửa đổi, bổ sung Điều 18 Quy chế 290 về giám sát, phản biện xã hội)"* vì làm sai nghĩa thành Điều 18 quy định về giám sát, phản biện xã hội; không gộp 2 chỉ tiêu khác mẫu số vào chung *"so với GDP"*).
+   - **Giữ nguyên từ tình thái, lượng từ và động từ định hướng:** Không lược bỏ các từ làm thay đổi độ chắc chắn/phạm vi/chiều biến động của bản gốc (`có thể`, `cần`, `phải`, `cam kết sẽ`, `một số`, `tăng`/`giảm`, `nhất là`, `trọng tâm là`...).
+   - **Không treo chủ ngữ, không nhập nhằng chủ thể, không cắt cụt ngữ pháp:** Mọi mệnh đề mở đầu/vế phụ phải gắn rõ chủ thể thực hiện hành động; không lược bỏ động từ liên kết/giới từ/danh từ đơn vị làm câu cụt nghĩa chỉ để ép số từ. Trước khi xuất JSON, rà soát lại từng câu vừa rút gọn với bản gốc để bảo đảm không câu nào bị lệch quan hệ nghĩa.
 3. **Định dạng văn bản thuần cho ô bảng Word:**
    - Đối với đơn văn bản, ngắt các đoạn văn bằng xuống dòng thực sự (dòng mới trong chuỗi JSON); TUYỆT ĐỐI KHÔNG viết hai ký tự `\n` theo nghĩa đen, KHÔNG dùng thực thể HTML/XML (`&#10;`, `&#13;`, `&#x0A;`, `&nbsp;`, `&amp;`, `&lt;`, `&gt;`...) và KHÔNG dùng thẻ HTML (`<br>`, `<br/>`) ra văn bản.
    - KHÔNG dùng ký hiệu Markdown (`**in đậm**`, `# tiêu đề`, `*in nghiêng*`).
@@ -121,7 +125,7 @@ Hãy viết bản tóm tắt biên soạn (`abstract`) cho (các) văn bản g�
 {% if (docs | length) > 1 %}
 4. **QUY TẮC ĐẶC BIỆT BẮT BUỘC CHO ĐA VĂN BẢN ({{ docs | length }} VĂN BẢN ĐỘC LẬP):**
    - **Mỗi bài ở file đa văn bản là độc lập (mỗi bài là một hàng), không dính líu gì tới nhau.** Vì vậy phần biên soạn cho từng bài cũng phải hoàn toàn độc lập.
-   - **Giữa các đoạn tóm tắt của từng văn bản BẮT BUỘC để trống 1 dòng** (tạo 1 dòng trắng phân cách giữa các đoạn trong chuỗi JSON). Tuyệt đối không viết dính liền nhau, KHÔNG viết chuỗi ký tự `\n\n` theo nghĩa đen và KHÔNG dùng `&#10;` hay `<br>`.
+   - **CHÍNH XÁC {{ docs | length }} KHỐI CÁCH NHAU 1 DÒNG TRỐNG:** Giữa các khối tóm tắt của từng văn bản BẮT BUỘC để trống đúng 1 dòng (`\n\n` thực trong JSON). **BÊN TRONG cùng một văn bản, TUYỆT ĐỐI KHÔNG chèn dòng trống (`\n\n`)** (tránh tách 2 văn bản thành 4–5 đoạn rời nhau); nếu bên trong 1 văn bản cần xuống dòng (tiêu đề, gạch đầu dòng hoặc ý con) thì chỉ xuống dòng đơn (`\n`), hoặc gom gọn thành 1 đoạn liền mạch cho mỗi văn bản. KHÔNG viết chuỗi ký tự `\n\n` theo nghĩa đen và KHÔNG dùng `&#10;` hay `<br>`.
    - **TUYỆT ĐỐI KHÔNG thêm từ nối hoặc câu dẫn dắt giữa hai đoạn** (CẤM các từ/câu như: *"Trong chia sẻ khác"*, *"Ở một chia sẻ khác"*, *"Bên cạnh đó"*, *"Mặt khác"*, *"Ngoài ra"*, *"Văn bản 2..."*, v.v.).
    - Hãy **đâm thẳng trực tiếp vào tóm tắt nội dung** của từng văn bản (Ví dụ: thay vì viết *"Trong chia sẻ khác, ngành dịch vụ được xem là..."*, hãy viết thẳng: *"Ngành dịch vụ được xem là..."*).
 {% endif %}

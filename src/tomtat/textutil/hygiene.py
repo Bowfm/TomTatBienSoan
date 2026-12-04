@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .core import _ROMAN_RE, nfc
+from .core import _ROMAN_RE, _next_all_caps_word, _no_split_after_dot, is_word_boundary_at, nfc
 
 
 _WIN_PATH_RE = re.compile(
@@ -844,5 +844,185 @@ def find_improper_abbreviations(
             _add(w, f"viết đầy đủ '{_SLANG_LOWER_ONLY_ABBREVS[w]}'", m.start(), m.end())
         if len(hits) >= max_items:
             return hits
+
+    return hits
+
+
+_OCR_NUMBER_INTRO_WORDS = frozenset({
+    "điều", "khoản", "mục", "phần", "chương", "bài", "tiết", "tập", "quyển",
+    "lớp", "quận", "phường", "tầng", "phòng", "tổ", "đội", "cấp", "bước",
+    "hình", "bảng", "biểu", "mẫu", "loại", "hạng", "giờ", "phút", "giây",
+})
+_OCR_COUNTABLE_LEAD_WORDS = frozenset({
+    # Tiêu đề danh sách / đơn vị đếm phổ biến có thể viết hoa ở đầu câu/tiêu đề ("5 Bước...", "10 Điều...", "24 Đại đội...")
+    "cách", "bước", "điều", "lý", "nguyên", "thói", "giải", "nhiệm", "mục", "bài",
+    "nội", "nhóm", "loại", "yếu", "quy", "tiêu", "vấn", "lời", "mẹo", "bí",
+    "chiến", "phương", "hình", "đặc", "dấu", "tác", "lợi", "hậu", "nguy", "điểm",
+    "câu", "từ", "chữ", "sự", "kỹ", "thủ", "kinh", "phép", "luật", "quyền",
+    "nghĩa", "trách", "tính", "nhân", "người", "nước", "quốc", "tỉnh", "thành",
+    "huyện", "xã", "bộ", "sở", "ban", "ngành", "cục", "vụ", "viện", "trung",
+    "ủy", "đảng", "công", "tập", "ngân", "bệnh", "trường", "đại", "tiểu", "sư",
+    "quân", "nghị", "thông", "quyết", "chỉ", "pháp", "hiến", "khoản", "phần",
+    "chương", "tháng", "ngày", "năm", "giờ", "phút", "giây", "lần", "triệu",
+    "tỷ", "tỉ", "nghìn", "ngàn", "trăm", "chục", "tấn", "tạ", "yến", "lít",
+    "mét", "usd", "vnd", "eur", "gbp", "jpy", "cny",
+})
+_OCR_LEADING_PAGE_RE = re.compile(
+    r'(?P<sep>^|\n|[.!?…]["”’\')\]]*\s+)(?P<num>\d{1,3})[ \t]+(?P<nxt>[A-ZÀ-ỸĐ][^\s.,;:!?()\[\]"\'“”‘’]*|[a-zđ]\))',
+    re.UNICODE,
+)
+_OCR_DOT_PAGE_RE = re.compile(
+    r'(?<!\d)(?:(?P<pre>\d{3,4})\.|(?P<ell>\.{3}|…))(?P<pg>\d{1,4})(?=\s|$|[.,;:!?])'
+)
+_OCR_PUNCT_DIGIT_RE = re.compile(
+    r'(?P<pre>[^\d\s])(?P<p>[”’",;])(?P<d>\d{1,3})(?=\s|$|[.,;:!?])'
+)
+
+
+def find_ocr_glued_noise(text: str | None, *, max_items: int = 10) -> list[str]:
+    """Phát hiện các cụm nhiễu sách in/OCR độ tin cậy cao trong văn bản trích chọn.
+
+    Gồm 5 nhóm (giữ tỷ lệ báo nhầm ~0% với mã kỹ thuật/tiêu đề đếm số như `Covid19`, `UBTVQH13`, `m2`, `32a`,
+    `17ha`, `ThS`, `100.000`, `5 Bước...`, `10 Điều...`, `28 năm...`):
+    1. Từ tiếng Việt có dấu (`à-ỹ`, `đĐ`) dính liền 1..4 chữ số ở cuối (`đã69`, `đạo71`, `địch1`, `TUẤN716`),
+       loại trừ handle/URL (`@hùng99`, `#việt2025`), mã có `/` hoặc `-` (`số15/2020`, `ngày12/5`),
+       số thập phân (`mức12.5`) và danh từ dẫn số thông dụng (`điều14`, `khoản3`, `năm1953`, `ngày12`, `tháng5`...).
+    2. Từ kết thúc chữ thường hoặc 1..4 chữ số dính liền cụm IN HOA đầu trang sách in có >= 2 từ IN HOA liên tiếp
+       (`tácKỶ YẾU`, `239KỶ YẾU`).
+    3. Dòng chỉ chứa duy nhất 1..4 chữ số trang đứng lẻ (`87`, `117`, `300`; bỏ qua năm 4 chữ số `1800..2199`).
+    4. Số trang đứng lẻ `2..999` ngay đầu dòng hoặc ngay sau dấu kết câu trước từ viết Hoa / mục `a)`..`z)`
+       (`87 Trải`, `85 Chúng`, `143 b)`, `706 NÂNG`), loại trừ danh từ đếm/tiêu đề (`5 Bước`, `10 Điều`, `200 USD`)
+       và viết tắt trước dấu chấm (`tr. 501`).
+    5. Số trang dính sát sau dấu chấm của năm/số 3–4 chữ số hoặc dấu ba chấm (`2013.79`, `501.55`, `...710`),
+       bảo toàn số ngăn hàng nghìn (`100.000`, `1.000`) và địa chỉ IP/phiên bản (`192.168.1.1`).
+    6. Số chú thích/số trang dính sát sau dấu ngoặc kép đóng (`”1`, `”2`, `’1`, `"1`) hoặc sau dấu phẩy/chấm phẩy
+       giữa 2 từ thường (`chủ quan,7 luôn`, `công dân;11 giải thích`), bảo toàn số thập phân/liệt kê (`18,5`, `Điều 1,2`).
+    """
+    s = nfc(text)
+    if not s:
+        return []
+    n = len(s)
+    hits: list[str] = []
+    seen: set[str] = set()
+
+    def _push(label: str) -> None:
+        if label and label not in seen and len(hits) < max_items:
+            seen.add(label)
+            hits.append(label)
+
+    # Nhóm 3: dòng chỉ chứa duy nhất số trang đứng lẻ ("87", "117", "300")
+    for ln in s.splitlines():
+        st_ln = ln.strip()
+        if st_ln.isdecimal() and 1 <= len(st_ln) <= 4:
+            if not (len(st_ln) == 4 and 1800 <= int(st_ln) <= 2199):
+                _push(st_ln)
+                if len(hits) >= max_items:
+                    return hits
+
+    # Nhóm 4: số trang đứng lẻ ngay đầu dòng / ngay sau dấu kết câu trước từ viết Hoa hoặc mục a)/b)
+    for m in _OCR_LEADING_PAGE_RE.finditer(s):
+        if len(hits) >= max_items:
+            return hits
+        num_s = m.group("num")
+        num_v = int(num_s)
+        if num_v < 2:
+            continue
+        sep = m.group("sep")
+        if sep and sep[0] == ".":
+            dot_idx = m.start()
+            if dot_idx > 0 and s[dot_idx - 1] != "." and _no_split_after_dot(s, 0, dot_idx):
+                continue
+        nxt = m.group("nxt")
+        nxt_key = nxt.rstrip(".").lower()
+        if nxt_key in _OCR_COUNTABLE_LEAD_WORDS:
+            continue
+        _push(f"{num_s} {nxt}")
+
+    # Nhóm 5: số trang dính sát sau dấu chấm của số 3..4 chữ số hoặc dấu ba chấm ("2013.79", "501.55", "...710")
+    for m in _OCR_DOT_PAGE_RE.finditer(s):
+        if len(hits) >= max_items:
+            return hits
+        pre = m.group("pre")
+        pg = m.group("pg")
+        if pre is not None:
+            if len(pre) == 3 and len(pg) == 3:
+                continue  # bảo toàn số hàng trăm nghìn như 100.000, 250.000
+            if m.start() > 0 and s[m.start() - 1] == ".":
+                continue  # bỏ qua chuỗi IP / số phiên bản
+            if m.end() + 1 < n and s[m.end()] == "." and s[m.end() + 1].isdecimal():
+                continue
+        _push(m.group(0))
+
+    # Nhóm 6: số chú thích/số trang dính ngay sau dấu ngoặc kép đóng (”1, ”2) hoặc dấu phẩy/chấm phẩy giữa câu (,7, ;11)
+    for m in _OCR_PUNCT_DIGIT_RE.finditer(s):
+        if len(hits) >= max_items:
+            return hits
+        pre = m.group("pre")
+        p = m.group("p")
+        d_str = m.group("d")
+        if p in ("”", "’"):
+            _push(f"{p}{d_str}")
+        elif p == '"':
+            if pre.isalpha() or pre in ".!?…":
+                _push(f"{p}{d_str}")
+        elif p in (",", ";"):
+            tail = s[m.end():]
+            if pre.islower() and re.match(r"^[ \t]+[a-zà-ỹđ]", tail):
+                _push(f"{p}{d_str}")
+
+    i = 0
+    while i < n and len(hits) < max_items:
+        while i < n and not s[i].isalnum():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        while i < n and s[i].isalnum():
+            i += 1
+        end = i
+        if start > 0 and s[start - 1] in "@#/":
+            continue
+        if end < n and s[end] == "@":
+            continue
+        tok = s[start:end]
+        cuts = [p for p in range(start + 1, end) if is_word_boundary_at(s, p)]
+        if not cuts:
+            continue
+
+        # Nhóm 1: từ tiếng Việt có dấu + 1..4 chữ số cuối token
+        if len(cuts) == 1:
+            cut = cuts[0]
+            a_part = s[start:cut]
+            d_part = s[cut:end]
+            if (
+                a_part.isalpha()
+                and d_part.isdecimal()
+                and 1 <= len(d_part) <= 4
+                and any(ord(c) > 127 for c in a_part)
+            ):
+                if end < n and s[end] in "/-":
+                    continue
+                if end + 1 < n and s[end] == "." and s[end + 1].isdecimal():
+                    continue
+                al = a_part.lower()
+                d_val = int(d_part)
+                if al in _OCR_NUMBER_INTRO_WORDS:
+                    continue
+                if al == "năm" and 1000 <= d_val <= 2199:
+                    continue
+                if al == "ngày" and 1 <= d_val <= 31:
+                    continue
+                if al == "tháng" and 1 <= d_val <= 12:
+                    continue
+                _push(tok)
+                continue
+
+        # Nhóm 2: chữ thường hoặc 1..4 chữ số dính liền tiêu đề đầu trang IN HOA (>= 2 từ IN HOA liên tiếp)
+        for cut in cuts:
+            if (s[cut - 1].islower() or s[cut - 1].isdecimal()) and s[cut].isupper():
+                nxt_caps = _next_all_caps_word(s, end)
+                if nxt_caps:
+                    _push(f"{tok} {nxt_caps}")
+                    break
 
     return hits

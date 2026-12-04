@@ -3266,16 +3266,22 @@ def test_bug_096_partial_sentence_extract_schema_prompts_units_pipeline_and_agen
                 model="mock-partial",
             )
 
+    # BUG-133: step_label_and_extract / step_extract tự bảo toàn dấu kết câu "." khi trích 1 phần bỏ vế phụ cuối câu
+    expected_pipeline_ext = (
+        "Chính phủ công bố kế hoạch tăng trưởng kinh tế 8% năm 2025. "
+        "Mục tiêu trọng tâm là đẩy mạnh đầu tư công và chuyển đổi số quốc gia.\n"
+        "Ngân hàng Nhà nước giữ ổn định tỷ giá và kiểm soát lạm phát dưới 4,5%."
+    )
     step_label_and_extract(ws, data, _PartialExtractClient(), renderer, cfg, st)
-    assert st["extract"]["text"] == ext_txt
-    assert st["extract"]["excerpts"]["1"]["1"] == ["Chính phủ công bố kế hoạch tăng trưởng kinh tế 8% năm 2025"]
+    assert st["extract"]["text"] == expected_pipeline_ext
+    assert st["extract"]["excerpts"]["1"]["1"] == ["Chính phủ công bố kế hoạch tăng trưởng kinh tế 8% năm 2025", "."]
     chk_le = run_checks(data, "báo chí - công luận", st["extract"]["text"], "", cfg)
     assert not any(i.code in ("not_verbatim", "out_of_order", "mid_cut") for i in chk_le.issues)
     assert [u["id"] for u in chk_le.matched_units] == [1, 3, 4]
 
     st2 = ws.default_state()
     step_extract(ws, data, _PartialExtractClient(), renderer, cfg, st2)
-    assert st2["extract"]["text"] == ext_txt
+    assert st2["extract"]["text"] == expected_pipeline_ext
     assert st2["extract"]["excerpts"]["1"]["3"] == ["Mục tiêu trọng tâm là đẩy mạnh đầu tư công", "và chuyển đổi số quốc gia."]
 
     # 7. scripts/agent_batch.py hỗ trợ trường `excerpts` và qua --strict không cảnh báo mid_cut
@@ -4062,3 +4068,1616 @@ def test_bug_114_short_partial_excerpts_same_unit_heading_and_verified_assembly_
     res_ins = CheckResult()
     check_extract(data, bad_insert, cfg, res_ins)
     assert any(i.code == "not_verbatim" for i in res_ins.errors)
+
+
+def test_bug_120_agent_batch_apply_syncs_label_review_flag_and_computed_majority(tmp_path, make_docx):
+    """BUG-120: scripts/agent_batch.py apply_results phải đồng bộ LABEL_REVIEW_FLAG và computed_majority.
+
+    - Khi chạy lại file từng có `confidence="trung_binh"` + cờ `LABEL_REVIEW_FLAG` (hoặc cờ mất Thinking cũ)
+      sang `confidence="cao"` khớp đa số `per_doc`, phải gỡ sạch cờ khỏi `state.json` và bản nháp mới.
+    - Ngược lại, khi gán `confidence="trung_binh"` hoặc `style != computed_majority` (tính theo tổng từ `per_doc`),
+      phải tự động gắn `LABEL_REVIEW_FLAG`.
+    """
+    import importlib.util
+    from tomtat.config import load_config
+    from tomtat.pipeline import step_inspect
+    from tomtat.pipeline.stale import LABEL_REVIEW_FLAG
+    from tomtat.state import FileWorkspace, read_json
+
+    inp_dir = tmp_path / "input"
+    work_dir = tmp_path / "work"
+    out_dir = tmp_path / "output"
+    inp_dir.mkdir()
+    work_dir.mkdir()
+    out_dir.mkdir()
+
+    # Tạo file đa văn bản M99120.docx (VB1 ngắn ~50 từ, VB2 dài ~85 từ)
+    docx_path = make_docx(
+        inp_dir / "M99120.docx",
+        [
+            "",
+            (
+                "Ngày 15 tháng 3 năm 2025 tại Hà Nội, Bộ Công Thương công bố báo cáo xuất khẩu quý đầu năm tăng 12,5% so với cùng kỳ. "
+                "Nhiều doanh nghiệp dệt may ghi nhận đơn hàng mới phục hồi mạnh mẽ từ thị trường châu Âu. "
+                "Các chuyên gia đánh giá triển vọng thương mại năm nay khá tích cực nhờ chính sách hỗ trợ kịp thời."
+            ),
+            (
+                "Trong những năm tháng công tác ở vùng núi xa xôi, tôi thường nhớ mãi những buổi tối ngồi quây quần bên bếp lửa cùng bà con địa phương. "
+                "Mọi người kể cho nhau nghe chuyện mùa màng, chuyện con cái đi học xa nhà với giọng nói mộc mạc chân thành. "
+                "Những kỷ niệm đời thường giản dị ấy đã giúp tôi thêm gắn bó với mảnh đất này suốt nhiều năm qua. "
+                "Mỗi khi có dịp quay lại thăm bản cũ, tôi đều cảm thấy ấm lòng như được trở về chính ngôi nhà thân quen của mình."
+            ),
+            "Gợi ý trích chọn AI.",
+            "Gợi ý biên soạn AI.",
+            "",
+            "",
+            "",
+        ],
+    )
+
+    cfg = load_config(root=PROJECT_ROOT)
+    cfg["paths"] = {
+        "input": str(inp_dir),
+        "output": str(out_dir),
+        "work": str(work_dir),
+        "prompts": str(PROJECT_ROOT / "prompts"),
+        "report": str(out_dir / "baocao.xlsx"),
+    }
+
+    ws = FileWorkspace(work_dir, docx_path)
+    st = ws.load_state()
+    un = step_inspect(ws, cfg, st)
+    st["label"] = {
+        "value": "sinh hoạt hằng ngày",
+        "model_label": "sinh hoạt hằng ngày",
+        "computed_majority": "sinh hoạt hằng ngày",
+        "confidence": "trung_binh",
+        "reason": "Nhãn cũ chưa chắc chắn.",
+        "model_used": "gemini-everyday-help",
+        "manual_edited": False,
+    }
+    st["flags"] = [
+        LABEL_REVIEW_FLAG,
+        "Thiếu suy luận (Thinking) ở bước Biên soạn — Proxy trả về 0 ký tự suy luận.",
+    ]
+    ws.save_state(st)
+
+    spec_mod = importlib.util.spec_from_file_location("agent_batch_mod_120", PROJECT_ROOT / "scripts" / "agent_batch.py")
+    assert spec_mod and spec_mod.loader
+    ab_mod = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(ab_mod)
+
+    # 1. Áp dụng kết quả mới confidence="cao" khớp đa số từ (VB2 dài hơn -> sinh hoạt hằng ngày): phải gỡ sạch cờ cũ
+    res_high = ab_mod.apply_results(
+        cfg,
+        {
+            "M99120": {
+                "style": "sinh hoạt hằng ngày",
+                "confidence": "cao",
+                "label_reason": "Văn bản 2 chiếm đa số số từ theo phong cách sinh hoạt hằng ngày.",
+                "per_doc": [
+                    {"doc": 1, "label": "báo chí - công luận", "reason": "Tin tức xuất khẩu có mốc ngày tháng."},
+                    {"doc": 2, "label": "sinh hoạt hằng ngày", "reason": "Hồi tưởng kỷ niệm đời thường ở ngôi thứ nhất."},
+                ],
+                "selections": {"1": [1], "2": [1]},
+                "abstract": (
+                    "Ngày 15 tháng 3 năm 2025 tại Hà Nội, Bộ Công Thương công bố xuất khẩu quý đầu tăng 12,5%.\n\n"
+                    "Người viết nhớ mãi những buổi tối quây quần bên bếp lửa cùng bà con vùng núi."
+                ),
+            }
+        },
+        strict=True,
+    )
+    assert res_high["saved"] == 1 and res_high["failed"] == 0, f"apply high failed: {res_high}"
+    st1 = ws.load_state()
+    assert st1["label"]["confidence"] == "cao"
+    assert st1["label"]["computed_majority"] == "sinh hoạt hằng ngày"
+    assert LABEL_REVIEW_FLAG not in (st1.get("flags") or [])
+    assert not any(str(f).startswith("Thiếu suy luận (Thinking)") for f in (st1.get("flags") or []))
+    snap1 = read_json(ws.drafts_dir / f"v{res_high['results'][0]['version']:03d}.json")
+    assert snap1 and LABEL_REVIEW_FLAG not in (snap1.get("flags") or [])
+
+    # 2. Khi confidence="trung_binh" -> phải gắn lại LABEL_REVIEW_FLAG
+    res_med = ab_mod.apply_results(
+        cfg,
+        {
+            "M99120": {
+                "style": "sinh hoạt hằng ngày",
+                "confidence": "trung_binh",
+                "label_reason": "Giao thoa hai phong cách.",
+                "keep_extract": True,
+                "abstract": (
+                    "Ngày 15 tháng 3 năm 2025 tại Hà Nội, Bộ Công Thương công bố xuất khẩu quý đầu tăng 12,5%.\n\n"
+                    "Người viết nhớ mãi những buổi tối quây quần bên bếp lửa cùng bà con vùng núi."
+                ),
+            }
+        },
+        strict=True,
+    )
+    assert res_med["saved"] == 1 and res_med["failed"] == 0, f"apply med failed: {res_med}"
+    assert LABEL_REVIEW_FLAG in (ws.load_state().get("flags") or [])
+
+    # 3. Khi confidence="cao" nhưng style != computed_majority -> vẫn phải gắn LABEL_REVIEW_FLAG và lưu đúng computed_majority
+    res_mismatch = ab_mod.apply_results(
+        cfg,
+        {
+            "M99120": {
+                "style": "báo chí - công luận",
+                "confidence": "cao",
+                "label_reason": "Thử lệch đa số từ.",
+                "per_doc": [
+                    {"doc": 1, "label": "báo chí - công luận", "reason": "Bản tin ngắn."},
+                    {"doc": 2, "label": "sinh hoạt hằng ngày", "reason": "Hồi tưởng dài hơn."},
+                ],
+                "keep_extract": True,
+                "abstract": (
+                    "Ngày 15 tháng 3 năm 2025 tại Hà Nội, Bộ Công Thương công bố xuất khẩu quý đầu tăng 12,5%.\n\n"
+                    "Tác giả kể lại kỷ niệm quây quần bên bếp lửa cùng bà con vùng núi xa xôi."
+                ),
+            }
+        },
+        strict=True,
+    )
+    assert res_mismatch["saved"] == 1 and res_mismatch["failed"] == 0, f"apply mismatch failed: {res_mismatch}"
+    st3 = ws.load_state()
+    assert st3["label"]["computed_majority"] == "sinh hoạt hằng ngày"
+    assert st3["label"]["value"] == "báo chí - công luận"
+    assert LABEL_REVIEW_FLAG in (st3.get("flags") or [])
+
+
+def test_bug_126_multi_doc_abstract_preserves_intra_doc_newlines_heals_titles_and_warns_mismatch():
+    """BUG-126 (1):
+    - `clean_multi_doc_abstract` khi đã có `\\n\\n` phân cách văn bản PHẢI giữ nguyên `\\n` đơn bên trong cùng
+      một văn bản (không xé 2 văn bản thành 4 đoạn rời như M6944).
+    - Tự ghép cặp `Tiêu đề\\n\\nThân bài` cho từng văn bản (như M6995) thành `Tiêu đề\\nThân bài` mà vẫn bảo toàn
+      ngoại lệ 1 tiêu đề chung duy nhất ở đầu bài (như M6876).
+    - `check_abstract` báo WARNING `multi_doc_block_mismatch` (không phải ERROR) khi số khối lệch `len(docs)`.
+    """
+    from tomtat.checks import CheckResult, check_abstract, clean_multi_doc_abstract
+    from tomtat.config import load_config
+
+    cfg = load_config()
+
+    # 1. Tái hiện M6944: LLM xuất đúng \n trong từng VB và \n\n giữa 2 VB -> phải giữ đúng 2 khối
+    raw_m6944 = (
+        "Khoản 3 quy định trách nhiệm của lực lượng vũ trang.\n"
+        "Điều 14 quy định trách nhiệm của chính quyền các cấp.\n\n"
+        "Mặt trận Tổ quốc Việt Nam thực hiện vai trò nòng cốt.\n"
+        "Điều 16 quy định trách nhiệm của các tổ chức chính trị - xã hội."
+    )
+    cleaned_m6944 = clean_multi_doc_abstract(raw_m6944, n_docs=2)
+    blocks_m6944 = cleaned_m6944.split("\n\n")
+    assert len(blocks_m6944) == 2
+    assert "\n" in blocks_m6944[0] and "\n" in blocks_m6944[1]
+
+    # 2. Tái hiện M6995: mỗi VB bị tách Tiêu đề\n\nThân bài (4 khối cho 2 VB) -> tự ghép về đúng 2 khối
+    raw_m6995 = (
+        "Biểu dương điển hình thi đua Quyết thắng\n\n"
+        "Đại hội ghi nhận các tập thể, cá nhân tiêu biểu hoàn thành xuất sắc nhiệm vụ.\n\n"
+        "Đẩy mạnh Phong trào thi đua Quyết thắng\n\n"
+        "Các đơn vị cần tiếp tục quán triệt lời kêu gọi thi đua ái quốc và nhân rộng điển hình."
+    )
+    cleaned_m6995 = clean_multi_doc_abstract(raw_m6995, n_docs=2)
+    blocks_m6995 = cleaned_m6995.split("\n\n")
+    assert len(blocks_m6995) == 2
+    assert blocks_m6995[0].startswith("Biểu dương điển hình thi đua Quyết thắng\nĐại hội ghi nhận")
+    assert blocks_m6995[1].startswith("Đẩy mạnh Phong trào thi đua Quyết thắng\nCác đơn vị cần")
+
+    # 3. Ngoại lệ 1 tiêu đề chung duy nhất ở đầu bài (M6876: 3 khối cho 2 VB) -> giữ nguyên & không cảnh báo oan
+    shared_title = (
+        "Hồ Chí Minh trong lòng bạn bè quốc tế\n\n"
+        "Văn bản một nêu nhận định về tấm gương và cống hiến lịch sử của Chủ tịch Hồ Chí Minh.\n\n"
+        "Văn bản hai khẳng định vai trò lãnh đạo các cuộc kháng chiến giành độc lập dân tộc."
+    )
+    cleaned_shared = clean_multi_doc_abstract(shared_title, n_docs=2)
+    assert len(cleaned_shared.split("\n\n")) == 3
+
+    data_2 = {
+        "docs": [
+            {"n": 1, "units": [{"id": 1, "text": "Văn bản một nêu nhận định về tấm gương và cống hiến lịch sử của Chủ tịch Hồ Chí Minh.", "words": 20}]},
+            {"n": 2, "units": [{"id": 1, "text": "Văn bản hai khẳng định vai trò lãnh đạo các cuộc kháng chiến giành độc lập dân tộc.", "words": 18}]},
+        ],
+        "budget": {"total_words": 100, "extract_min": 10, "extract_max": 50, "extract_target_mid": 30},
+    }
+    ext_dummy = " ".join(u["text"] for d in data_2["docs"] for u in d["units"]) * 2
+
+    res_shared = CheckResult()
+    check_abstract(data_2, "chính luận", ext_dummy, cleaned_shared, cfg, res_shared)
+    assert not any(i.code == "multi_doc_block_mismatch" for i in res_shared.issues)
+
+    # 4. Tách 4 đoạn thân bài cho 2 văn bản -> báo WARNING multi_doc_block_mismatch (không phải ERROR)
+    four_blocks = (
+        "Đoạn một thuộc văn bản một.\n\n"
+        "Đoạn hai cũng thuộc văn bản một.\n\n"
+        "Đoạn ba thuộc văn bản hai.\n\n"
+        "Đoạn bốn cũng thuộc văn bản hai."
+    )
+    res_four = CheckResult()
+    check_abstract(data_2, "hành chính - công vụ", ext_dummy, four_blocks, cfg, res_four)
+    mm_issues = [i for i in res_four.issues if i.code == "multi_doc_block_mismatch"]
+    assert len(mm_issues) == 1
+    assert mm_issues[0].level == "warning"
+
+    # 5. Đúng 2 khối sạch (kể cả có \n đơn bên trong) -> không có multi_doc_block_mismatch
+    res_ok = CheckResult()
+    check_abstract(data_2, "hành chính - công vụ", ext_dummy, cleaned_m6944, cfg, res_ok)
+    assert not any(i.code == "multi_doc_block_mismatch" for i in res_ok.issues)
+
+
+def test_bug_126_ocr_line_unwrap_and_legal_clause_trailing_gap_detection():
+    """BUG-126 (2):
+    - `unwrap_ocr_line_breaks` + `build_units` tự nối các dòng bị ngắt cứng OCR giữa câu (giữ nguyên văn 100% từ,
+      giữ tách dòng trước +/-/Điều/Khoản và tách riêng số trang lẻ), đồng thời `_no_split_after_dot` không cắt rời
+      `- Điều 14.` khỏi tên điều.
+    - Không làm thay đổi văn bản bình thường không có dấu hiệu ngắt dòng cứng OCR.
+    - `detect_doc_numbered_sequences` nhận diện chuỗi `+ Khoản 1..6` dưới `- Điều 14.` và `find_extract_numbered_sequence_gaps`
+      / `check_extract` bắt đúng lỗi cắt cụt đuôi khi chỉ chọn Khoản 1–2 và bỏ Khoản 3–6.
+    """
+    from tomtat.checks import CheckResult, check_extract
+    from tomtat.config import load_config
+    from tomtat.textutil import count_words
+    from tomtat.units import (
+        assemble_extract,
+        build_units,
+        compute_budget,
+        detect_doc_numbered_sequences,
+        find_extract_numbered_sequence_gaps,
+        unwrap_ocr_line_breaks,
+    )
+
+    cfg = load_config()
+    ocr_lines = [
+        "+ Khoản 3 được bổ sung mới so với Quy chế 290,",
+        "theo đó quy định trách nhiệm của lực lượng vũ",
+        "trang trong việc tham gia xây dựng, củng cố hệ thống chính",
+        "trị ở cơ sở trong tình hình mới. - Điều 14. Trách nhiệm của chính quyền các",
+        "cấp: Kế thừa Điều 16, Điều 27 Quy chế 290, sửa",
+        "đổi, bổ sung một số nội dung cho phù hợp. Theo đó:",
+        "+ Khoản 1 quy định chung về trách nhiệm của",
+        "chính quyền các cấp trong thực hiện chủ trương về dân vận. + Khoản 2 quy định trách nhiệm trong cải cách",
+        "hành chính; công khai, minh bạch chính sách, ngân sách nhà nước. + Khoản 3 quy định trách nhiệm trong thực",
+        "hiện dân chủ ở cơ sở; tiếp công dân, giải quyết khiếu nại, tố cáo.",
+        "117",
+        "+ Khoản 4 quy định trách nhiệm trong việc",
+        "nâng cao đạo đức công vụ và xử lý tham nhũng, tiêu cực. + Khoản 5 quy định trách nhiệm trong phối hợp",
+        "với ban dân vận, Mặt trận Tổ quốc Việt Nam cùng cấp. + Khoản 6 quy định trách nhiệm phân công",
+        "chủ tịch Ủy ban nhân dân phụ trách công tác dân vận.",
+    ]
+    raw_words = sum(count_words(ln) for ln in ocr_lines)
+    units = build_units(ocr_lines)
+    assert sum(u["words"] for u in units) == raw_words
+    assert any(u["text"].startswith("- Điều 14. Trách nhiệm của chính quyền các cấp:") for u in units)
+    assert any(u["text"] == "117" for u in units)
+    assert len(units) <= 12  # Đã gom các dòng vụn về đúng câu/khoản trọn vẹn
+
+    # Văn bản thường (không ngắt cứng giữa câu) không bị nối gộp oan
+    normal_paras = [
+        "ĐƠN KIẾN NGHỊ TIẾP XÚC CỬ TRI",
+        "Lần 3",
+        "Kính gửi: Ban Chấp hành Đảng bộ Thành phố",
+        "Tôi tên: Nguyễn Văn A.",
+        "Thường trú: Quận 1, Thành phố Hồ Chí Minh.",
+    ]
+    assert unwrap_ocr_line_breaks(normal_paras) == normal_paras
+
+    # Nhận diện đủ chuỗi Khoản 1..6 và bắt lỗi cắt cụt đuôi khi chỉ chọn Khoản 1–2
+    seqs = detect_doc_numbered_sequences(units)
+    assert len(seqs) == 1
+    assert [it["num"] for it in seqs[0]] == [1, 2, 3, 4, 5, 6]
+
+    data = {
+        "docs": [{"n": 1, "row": 1, "words": raw_words, "units": units}],
+        "budget": compute_budget(raw_words, cfg),
+        "query": "",
+    }
+    k_ids = {it["num"]: it["uid"] for it in seqs[0]}
+    truncated_sel = {1: [k_ids[1], k_ids[2]]}
+    gaps = find_extract_numbered_sequence_gaps(data, truncated_sel, max_words=data["budget"]["extract_max"])
+    assert len(gaps) == 1
+    assert gaps[0]["missing_trailing"] == ["Khoản 3", "Khoản 4", "Khoản 5", "Khoản 6"]
+    assert gaps[0]["severe"] is True
+
+    trunc_txt, _ = assemble_extract(data, truncated_sel)
+    res_trunc = CheckResult()
+    check_extract(data, trunc_txt, cfg, res_trunc, extract_selections=truncated_sel)
+    gap_warns = [i for i in res_trunc.issues if i.code == "numbered_sequence_gap"]
+    assert len(gap_warns) == 1
+    assert "Khoản 3" in gap_warns[0].message and "Khoản 6" in gap_warns[0].message
+
+    # Khi phủ đủ cả 6 khoản (dùng excerpts ngắn gọn) -> hết cảnh báo numbered_sequence_gap
+    full_sel = {1: [k_ids[k] for k in range(1, 7)]}
+    full_exc = {
+        1: {
+            k_ids[k]: [f"+ Khoản {k}"]
+            for k in range(1, 7)
+        }
+    }
+    full_txt, _ = assemble_extract(data, full_sel, excerpts=full_exc)
+    res_full = CheckResult()
+    check_extract(data, full_txt, cfg, res_full, extract_selections=full_sel, extract_excerpts=full_exc)
+    assert not any(i.code == "numbered_sequence_gap" for i in res_full.issues)
+
+
+def test_bug_126_judge_extract_ok_consistency_auto_rewrite_and_anti_regression_guard(tmp_path):
+    """BUG-126 (3):
+    - `JUDGE_SCHEMA` đặt `extract_ok`, `extract_issue`, `issues`, `summary` trước 4 điểm số (bảo toàn BUG-032).
+    - `step_judge` khi bật `rewrite_once_if_below=True`:
+      (a) Nếu `extract_ok=False` -> tự chạy lại 1 vòng `extract` (kèm `extract_issue`) -> `abstract` -> chấm lại G-Eval.
+      (b) Nếu `average >= 4.25` nhưng `consistency <= 4.0` (< `min_consistency=4.25`) -> vẫn tự viết lại 1 vòng `abstract`.
+      (c) Anti-regression guard: nếu bản viết lại bị chấm điểm G-Eval thấp hơn bản cũ -> hoàn tác sạch về bản cũ.
+    """
+    from tomtat.checks import run_checks
+    from tomtat.config import load_config
+    from tomtat.llm.base import LLMResult
+    from tomtat.pipeline import step_judge
+    from tomtat.prompts import JUDGE_SCHEMA, PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.units import compute_budget
+
+    # 1. Hợp đồng thứ tự khóa trong JUDGE_SCHEMA (`extract_ok`/`extract_issue` đứng đầu `properties`; `issues`/`summary` trước 4 điểm số)
+    score_keys = ("relevance", "coherence", "consistency", "fluency")
+    prop_keys = list(JUDGE_SCHEMA["properties"].keys())
+    req_keys = list(JUDGE_SCHEMA["required"])
+    for pre_k in ("extract_ok", "extract_issue", "issues", "summary"):
+        assert pre_k in prop_keys
+        for sk in score_keys:
+            assert prop_keys.index(pre_k) < prop_keys.index(sk)
+    for pre_k in ("issues", "summary"):
+        assert pre_k in req_keys
+        for sk in score_keys:
+            assert req_keys.index(pre_k) < req_keys.index(sk)
+
+    cfg = load_config()
+    cfg["judge"]["enabled"] = True
+    cfg["judge"]["rewrite_once_if_below"] = True
+    cfg["judge"]["min_average"] = 4.25
+    cfg["judge"]["min_consistency"] = 4.25
+    renderer = PromptRenderer(cfg.prompts_dir)
+
+    u1 = "Điều 14 quy định chính quyền các cấp thực hiện chủ trương dân vận, cải cách hành chính và công khai minh bạch ngân sách nhà nước."
+    u2 = "Khoản 3 quy định trách nhiệm thực hiện dân chủ ở cơ sở, tiếp công dân, đối thoại và giải quyết khiếu nại, tố cáo của nhân dân."
+    u3 = "Khoản 4 quy định nâng cao đạo đức công vụ, thanh tra, kiểm tra và xử lý tham nhũng, tiêu cực theo thẩm quyền."
+    u4 = "Khoản 5 quy định trách nhiệm phối hợp với ban dân vận, Mặt trận Tổ quốc Việt Nam và các tổ chức chính trị - xã hội cùng cấp."
+    u5 = "Khoản 6 quy định phân công chủ tịch Ủy ban nhân dân phụ trách công tác dân vận và chỉ đạo thực hiện Quy chế dân chủ cơ sở."
+    u6 = "Đây là quy định mới so với Quy chế 290 nhằm tăng cường và bảo đảm vai trò, trách nhiệm của chính quyền các cấp trong tình hình mới."
+    units = [
+        {"id": idx, "para": idx, "text": txt, "words": len(txt.split())}
+        for idx, txt in enumerate((u1, u2, u3, u4, u5, u6), start=1)
+    ]
+    total_w = sum(u["words"] for u in units)
+    units_data = {
+        "file": "S12601.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "budget": compute_budget(total_w, cfg),
+        "ai_extract": u1 + "\n" + u2,
+        "ai_abstract": "",
+    }
+
+    def _make_state(stem: str):
+        ws = FileWorkspace(tmp_path / "work", stem)
+        ext_t = u1
+        abs_t = "Điều 14 quy định chính quyền thực hiện dân vận, cải cách hành chính."
+        chk = run_checks(units_data, "hành chính - công vụ", ext_t, abs_t, cfg, extract_selections={1: [1]})
+        st = {
+            "file": f"{stem}.docx",
+            "stem": stem,
+            "status": "da_co_nhap",
+            "flags": [],
+            "label": {"value": "hành chính - công vụ", "confidence": "cao"},
+            "extract": {"selections": {"1": [1]}, "text": ext_t, "words": len(ext_t.split())},
+            "abstract": {"text": abs_t, "words": len(abs_t.split()), "attempts": 1},
+            "checks": chk.to_dict(),
+        }
+        ws.save_state(st)
+        return ws, st
+
+    # 2a. extract_ok=False -> gọi extract -> abstract -> judge lại và giữ bản mới tốt hơn
+    ws_a, st_a = _make_state("S126A")
+    steps_a: list[str] = []
+
+    class _ClientA:
+        def __init__(self):
+            self.j_calls = 0
+
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            steps_a.append(step)
+            if step == "judge":
+                self.j_calls += 1
+                if self.j_calls == 1:
+                    return LLMResult(
+                        text="",
+                        data={
+                            "extract_ok": False,
+                            "extract_issue": "Bỏ sót Khoản 3 về dân chủ ở cơ sở.",
+                            "issues": ["[Phù hợp] Thiếu nội dung Khoản 3 -> bổ sung."],
+                            "summary": "Thiếu Khoản 3.",
+                            "relevance": 3.5,
+                            "coherence": 4.5,
+                            "consistency": 4.5,
+                            "fluency": 4.5,
+                        },
+                        model="edu-judge",
+                        usage={},
+                    )
+                return LLMResult(
+                    text="",
+                    data={
+                        "extract_ok": True,
+                        "extract_issue": "",
+                        "issues": [],
+                        "summary": "Đầy đủ và chính xác.",
+                        "relevance": 5.0,
+                        "coherence": 5.0,
+                        "consistency": 5.0,
+                        "fluency": 5.0,
+                    },
+                    model="edu-judge",
+                    usage={},
+                )
+            if step == "extract":
+                assert "Khoản 3" in prompt
+                return LLMResult(
+                    text="",
+                    data={"selections": [{"doc": 1, "ids": [1, 2]}], "note": "Đã bổ sung Khoản 3"},
+                    model="pro-main",
+                    usage={},
+                )
+            assert step == "abstract"
+            return LLMResult(
+                text="",
+                data={
+                    "abstract": "Điều 14 quy định chính quyền thực hiện dân vận, cải cách hành chính, dân chủ ở cơ sở và tiếp công dân.",
+                    "note": "Đã bổ sung Khoản 3",
+                },
+                model="pro-main",
+                usage={},
+            )
+
+    step_judge(ws_a, units_data, _ClientA(), renderer, cfg, st_a)
+    assert steps_a == ["judge", "extract", "abstract", "judge"]
+    assert st_a["extract"]["selections"]["1"] == [1, 2]
+    assert st_a["judge"]["extract_ok"] is True
+    assert st_a["judge"]["average"] == 5.0
+    assert st_a["judge"]["rewritten"] is True
+
+    # 2b. average == 4.25 nhưng consistency == 4.0 (< 4.25) -> vẫn tự sửa 1 vòng abstract (không gọi lại extract)
+    ws_b, st_b = _make_state("S126B")
+    steps_b: list[str] = []
+
+    class _ClientB:
+        def __init__(self):
+            self.j_calls = 0
+
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            steps_b.append(step)
+            if step == "judge":
+                self.j_calls += 1
+                if self.j_calls == 1:
+                    return LLMResult(
+                        text="",
+                        data={
+                            "extract_ok": True,
+                            "extract_issue": "",
+                            "issues": ["[Nhất quán] Lệch quan hệ bổ ngữ -> sửa lại đúng gốc."],
+                            "summary": "Lệch nhẹ nghĩa ở 1 cụm.",
+                            "relevance": 4.5,
+                            "coherence": 4.5,
+                            "consistency": 4.0,
+                            "fluency": 4.0,
+                        },
+                        model="edu-judge",
+                        usage={},
+                    )
+                return LLMResult(
+                    text="",
+                    data={
+                        "extract_ok": True,
+                        "extract_issue": "",
+                        "issues": [],
+                        "summary": "Chuẩn nghĩa hoàn toàn.",
+                        "relevance": 4.5,
+                        "coherence": 4.5,
+                        "consistency": 5.0,
+                        "fluency": 4.5,
+                    },
+                    model="edu-judge",
+                    usage={},
+                )
+            assert step == "abstract"
+            return LLMResult(
+                text="",
+                data={
+                    "abstract": "Điều 14 quy định chính quyền thực hiện dân vận, cải cách hành chính.",
+                    "note": "Đã sửa đúng quan hệ nghĩa",
+                },
+                model="pro-main",
+                usage={},
+            )
+
+    step_judge(ws_b, units_data, _ClientB(), renderer, cfg, st_b)
+    assert steps_b == ["judge", "abstract", "judge"]
+    assert st_b["judge"]["consistency"] == 5.0
+    assert st_b["judge"]["rewritten"] is True
+
+    # 2c. Anti-regression guard: nếu bản viết lại bị điểm G-Eval thấp hơn -> hoàn tác về bản cũ
+    ws_c, st_c = _make_state("S126C")
+    orig_abs_c = st_c["abstract"]["text"]
+
+    class _ClientC:
+        def __init__(self):
+            self.j_calls = 0
+
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            if step == "judge":
+                self.j_calls += 1
+                if self.j_calls == 1:
+                    return LLMResult(
+                        text="",
+                        data={
+                            "extract_ok": True,
+                            "extract_issue": "",
+                            "issues": ["[Nhất quán] Lỗi nhẹ."],
+                            "summary": "4.0",
+                            "relevance": 4.0,
+                            "coherence": 4.0,
+                            "consistency": 4.0,
+                            "fluency": 4.0,
+                        },
+                        model="edu-judge",
+                        usage={},
+                    )
+                return LLMResult(
+                    text="",
+                    data={
+                        "extract_ok": True,
+                        "extract_issue": "",
+                        "issues": ["[Nhất quán] Nặng hơn."],
+                        "summary": "3.5",
+                        "relevance": 3.5,
+                        "coherence": 3.5,
+                        "consistency": 3.5,
+                        "fluency": 3.5,
+                    },
+                    model="edu-judge",
+                    usage={},
+                )
+            return LLMResult(
+                text="",
+                data={"abstract": "Bản viết lại kém hơn nhưng hợp lệ độ dài.", "note": "worse"},
+                model="pro-main",
+                usage={},
+            )
+
+    step_judge(ws_c, units_data, _ClientC(), renderer, cfg, st_c)
+    assert st_c["abstract"]["text"] == orig_abs_c
+    assert st_c["judge"]["average"] == 4.0
+    assert st_c["judge"]["rewritten"] is False
+
+
+def test_bug_126_prompts_skill_and_ui_contract_preserves_doc_first_lcp():
+    """BUG-126 (4): Kiểm tra hợp đồng prompt chống lệch nghĩa khi nén, bố cục đa văn bản,
+    phủ đều điều/khoản bằng `excerpts`, hiển thị `extract_issue` trên UI và giữ doc-first LCP < 250 (BUG-059)."""
+    from tomtat.prompts import PromptRenderer
+
+    root = PROJECT_ROOT
+    renderer = PromptRenderer(root / "prompts")
+
+    sys_txt = (root / "prompts" / "system.md").read_text(encoding="utf-8").lower()
+    assert "bảo toàn quan hệ ngữ nghĩa" in sys_txt
+
+    for name in ("extract.md", "label_extract.md"):
+        txt = (root / "prompts" / name).read_text(encoding="utf-8").lower()
+        assert "không dừng sớm" in txt and "excerpts" in txt and "ocr" in txt
+
+    abs_txt = (root / "prompts" / "abstract.md").read_text(encoding="utf-8").lower()
+    assert "chống lệch nghĩa" in abs_txt and "bổ ngữ" in abs_txt
+    assert "bên trong cùng một văn bản, tuyệt đối không chèn dòng trống" in abs_txt
+
+    judge_txt = (root / "prompts" / "judge.md").read_text(encoding="utf-8").lower()
+    assert "extract_ok" in judge_txt and "extract_issue" in judge_txt
+    assert "rút gọn làm lệch quan hệ ngữ nghĩa" in judge_txt
+
+    skill_txt = (root / ".agents" / "skills" / "tomtat-batch" / "SKILL.md").read_text(encoding="utf-8").lower()
+    assert "chống lệch nghĩa khi rút gọn" in skill_txt and "không dừng sớm" in skill_txt
+
+    ui_checks = (root / "src" / "tomtat" / "web" / "static" / "modules" / "editor" / "checks.js").read_text(encoding="utf-8")
+    assert "extract_ok === false" in ui_checks and "extract_issue" in ui_checks
+
+    # Bảo toàn doc-first LCP < 250 (BUG-059) ở cả hai nhánh abstract.md và judge.md
+    t_cfg = {"short_max": 100, "short_low": 65, "short_high": 85}
+    p_a = renderer.render(
+        "abstract.md",
+        style="hành chính - công vụ",
+        docs=[{"n": 1, "words": 50}, {"n": 2, "words": 50}],
+        extract="E1",
+        extract_words=40,
+        targets=t_cfg,
+        ratio_limit=0.70,
+        style_guide="",
+        merged_source="=== VĂN BẢN 1 ===\nNội dung bài A rất khác biệt hoàn toàn.\n\n=== VĂN BẢN 2 ===\nNội dung bài A2.",
+        source_text="",
+    )
+    p_b = renderer.render(
+        "abstract.md",
+        style="hành chính - công vụ",
+        docs=[{"n": 1, "words": 50}, {"n": 2, "words": 50}],
+        extract="E2",
+        extract_words=40,
+        targets=t_cfg,
+        ratio_limit=0.70,
+        style_guide="",
+        merged_source="=== VĂN BẢN 1 ===\nVăn bản B nói về quy định hành chính hoàn toàn khác.\n\n=== VĂN BẢN 2 ===\nVăn bản B2.",
+        source_text="",
+    )
+    lcp = 0
+    for c1, c2 in zip(p_a, p_b):
+        if c1 != c2:
+            break
+        lcp += 1
+    assert lcp < 250, f"abstract.md vi phạm doc-first LCP (BUG-059): lcp={lcp}"
+
+
+def test_bug_129_judge_extract_flag_never_truncated_and_legacy_expanded(tmp_path, make_docx):
+    """BUG-129 (1):
+    - `_sync_judge_flags` PHẢI lưu đầy đủ toàn văn `judge.extract_issue` (không cắt cứng `[:220]`
+      làm cụt giữa âm tiết như `', cầ'` trên `M6210.docx`).
+    - `expand_truncated_judge_extract_flags` (dùng trong `FileService.get_file_detail`, `save_draft`,
+      `collect_rows`) và `resolveDisplayFlag` (frontend `editor/core.js`) PHẢI tự động khôi phục
+      toàn văn cảnh báo cho các `state.json` cũ từng bị cắt `[:220]`.
+    """
+    import shutil
+    import subprocess
+
+    from tomtat.config import load_config
+    from tomtat.pipeline import JUDGE_EXTRACT_FLAG_PREFIX, expand_truncated_judge_extract_flags
+    from tomtat.pipeline.steps import _sync_judge_flags
+    from tomtat.report import collect_rows
+    from tomtat.services.file_service import FileService
+    from tomtat.state import FileWorkspace
+
+    m6210_issue = (
+        "Bản trích chọn đã bao quát đầy đủ các ý trọng tâm của cả hai văn bản, "
+        "nhưng còn dính nhiễu số trang sách in/OCR đứng lẻ bên trong vùng đánh dấu trích chọn "
+        "ở Văn bản 1 ('đã69 họp') và Văn bản 2 ('chỉ đạo71 tác chiến'), cần xóa bỏ các chữ số này."
+    )
+    assert len(m6210_issue) > 220
+
+    # 1. _sync_judge_flags giữ trọn vẹn cả chuỗi 244 ký tự lẫn chuỗi rất dài (> 600 ký tự)
+    st = {
+        "flags": [],
+        "judge": {
+            "average": 5.0,
+            "consistency": 5.0,
+            "extract_ok": False,
+            "extract_issue": m6210_issue,
+        },
+    }
+    _sync_judge_flags(st, 4.25, 4.25)
+    assert st["flags"] == [f"{JUDGE_EXTRACT_FLAG_PREFIX}: {m6210_issue}"]
+    assert st["flags"][0].endswith("cần xóa bỏ các chữ số này.")
+
+    long_issue = m6210_issue + " " + ("Chi tiết bổ sung về các khoản bị bỏ sót ở Văn bản 2. " * 10).strip()
+    st["judge"]["extract_issue"] = long_issue
+    _sync_judge_flags(st, 4.25, 4.25)
+    assert st["flags"] == [f"{JUDGE_EXTRACT_FLAG_PREFIX}: {long_issue}"]
+
+    # 2. expand_truncated_judge_extract_flags tự khôi phục state cũ bị cắt [:220]
+    legacy_flag = f"{JUDGE_EXTRACT_FLAG_PREFIX}: {m6210_issue[:220]}"
+    assert legacy_flag.endswith(", cầ")
+    legacy_st = {
+        "flags": [legacy_flag, "Cờ cảnh báo khác giữ nguyên."],
+        "judge": {"extract_ok": False, "extract_issue": m6210_issue},
+    }
+    assert expand_truncated_judge_extract_flags(legacy_st) == [
+        f"{JUDGE_EXTRACT_FLAG_PREFIX}: {m6210_issue}",
+        "Cờ cảnh báo khác giữ nguyên.",
+    ]
+    # Không đụng cờ khi extract_ok=True hoặc khi hậu tố không phải tiền tố của extract_issue
+    assert expand_truncated_judge_extract_flags(
+        {"flags": [legacy_flag], "judge": {"extract_ok": True, "extract_issue": m6210_issue}}
+    ) == [legacy_flag]
+    assert expand_truncated_judge_extract_flags(
+        {"flags": [f"{JUDGE_EXTRACT_FLAG_PREFIX}: nội dung khác"], "judge": {"extract_ok": False, "extract_issue": m6210_issue}}
+    ) == [f"{JUDGE_EXTRACT_FLAG_PREFIX}: nội dung khác"]
+
+    # 3. FileService.get_file_detail & report.collect_rows trả đủ cảnh báo từ state.json cũ
+    cfg = load_config()
+    cfg["paths"]["input"] = str(tmp_path / "input")
+    cfg["paths"]["output"] = str(tmp_path / "output")
+    cfg["paths"]["work"] = str(tmp_path / "work")
+    (tmp_path / "input").mkdir()
+    (tmp_path / "output").mkdir()
+    (tmp_path / "work").mkdir()
+    docx_path = make_docx(
+        tmp_path / "input" / "S99129.docx",
+        ["", "Chính phủ ban hành chính sách phát triển kinh tế xã hội bền vững trong năm 2025.", "", "", "", "", ""],
+    )
+    ws = FileWorkspace(cfg.work_dir, docx_path)
+    ws.save_state({
+        "file": "S99129.docx",
+        "stem": "S99129",
+        "source_path": str(docx_path),
+        "status": "da_co_nhap",
+        "flags": [legacy_flag],
+        "label": {"value": "chính luận", "confidence": "cao"},
+        "extract": {"selections": {"1": [1]}, "text": "Chính phủ ban hành chính sách phát triển kinh tế xã hội bền vững trong năm 2025.", "words": 16},
+        "abstract": {"text": "Chính phủ ban hành chính sách phát triển kinh tế xã hội bền vững.", "words": 13},
+        "judge": {"average": 5.0, "consistency": 5.0, "extract_ok": False, "extract_issue": m6210_issue},
+    })
+    detail = FileService(cfg).get_file_detail("S99129")
+    assert detail["state"]["flags"] == [f"{JUDGE_EXTRACT_FLAG_PREFIX}: {m6210_issue}"]
+    rows = collect_rows(cfg)
+    assert len(rows) == 1 and m6210_issue in rows[0]["warnings"]
+
+    # 4. CSS .flags-box bọc dòng an toàn & frontend core.js resolveDisplayFlag khớp 100%
+    layout_css = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "styles" / "layout.css").read_text(encoding="utf-8")
+    assert "overflow-wrap: anywhere;" in layout_css
+    node_exe = shutil.which("node")
+    if node_exe:
+        modules_dir = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules").as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+const {{ resolveDisplayFlag }} = await import("{modules_dir}/editor/core.js");
+const full = {m6210_issue!r};
+const prefix = "G-Eval phát hiện Bản trích chọn chưa đạt: ";
+const st = {{ judge: {{ extract_ok: false, extract_issue: full }} }};
+assert.equal(resolveDisplayFlag(prefix + full.slice(0, 220), st), prefix + full);
+assert.equal(resolveDisplayFlag("Cờ khác", st), "Cờ khác");
+assert.equal(resolveDisplayFlag(prefix + full.slice(0, 220), {{ judge: {{ extract_ok: true, extract_issue: full }} }}), prefix + full.slice(0, 220));
+"""
+        proc = subprocess.run([node_exe, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"Node BUG-129 core.js check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+
+def test_bug_129_ocr_glued_word_boundary_excerpts_checker_and_frontend_sync():
+    """BUG-129 (2):
+    - `is_word_boundary_at` / `is_word_boundary_match` / `index_subtokens` (Python) và `isWordBoundaryAt`
+      / `snapRangeToWordBoundaries` (JS `excerpt.js`) hỗ trợ đồng bộ ranh giới từ cho nhiễu OCR dính liền:
+      + Chữ + 1..4 số cuối token (`đã|69`, `đạo|71`, `địch|1.`, `hoặc|69`, `cho|63`, `Bộ|1`, `TUẤN|716`).
+      + 1..4 số đầu token + từ >= 2 chữ IN HOA hoặc có dấu (`239|KỶ`, `69|họp`, `71|Trải`).
+      + Chữ thường + tiêu đề IN HOA dính liền (`tác|KỶ YẾU`, `xây|KỶ YẾU`).
+    - Bảo toàn tuyệt đối hàng rào âm tính: KHÔNG cắt giữa từ (`tăng trư`, `hỉ`), giữa số (`195|3`),
+      mã ASCII IN HOA (`UBTVQH13`, `B52`, `COVID19`), hậu tố điều khoản/đơn vị (`32a`, `17ha`, `13km`,
+      `100 m2`, `50 km2`, `4G`, `5G`), công thức/trộn (`H2O`, `a1b2`), handle/hashtag (`@hùng99`, `#việt2025`),
+      từ viết hoa học vị/thương hiệu (`ThS`, `iPhone`, `MacBook`, `iOS`, `macOS`), `out_of_order`, chèn từ lạ.
+    """
+    import shutil
+    import subprocess
+
+    from tomtat.checks import CheckResult, check_extract, infer_excerpts_from_extract
+    from tomtat.config import load_config
+    from tomtat.textutil import index_subtokens, is_word_boundary_at
+    from tomtat.units import annotated_source_text, assemble_extract, compute_budget, normalize_excerpts
+
+    cfg = load_config()
+    units = [
+        {
+            "id": 1,
+            "para": 1,
+            "text": "Tháng 1 năm 1953, Ban Chấp hành Trung ương đã69 họp Hội nghị lần thứ tư.",
+            "words": 16,
+        },
+        {
+            "id": 2,
+            "para": 1,
+            "text": "Trung ương Đảng xác định tư tưởng chỉ đạo71 tác chiến của quân đội ta rất rõ ràng.",
+            "words": 18,
+        },
+        {
+            "id": 3,
+            "para": 1,
+            "text": "87 Trải qua hơn 10 ngày đêm chiến đấu, quân ta tiêu diệt 24 đại đội địch1.",
+            "words": 17,
+        },
+        {
+            "id": 4,
+            "para": 1,
+            "text": "Đồng chí được giao phụ trách công tác Đảng, công tácKỶ YẾU HỘI THẢO KHOA HỌC QUỐC GIA.",
+            "words": 18,
+        },
+        {
+            "id": 5,
+            "para": 1,
+            "text": "PGS.TS. NGUYỄN MINH TUẤN716 trình bày tham luận 239KỶ YẾU tăng cường cho63 Điện Biên Phủ.",
+            "words": 16,
+        },
+        {
+            "id": 6,
+            "para": 1,
+            "text": "Theo Nghị quyết 759/UBTVQH13, Điều 32a quy định diện tích 17ha, cách 13km, phòng 100 m2 và công nghệ 5G do ThS trình bày về B52, COVID19, H2O, iPhone, iOS.",
+            "words": 31,
+        },
+    ]
+    total_w = sum(u["words"] for u in units)
+    data = {
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "budget": compute_budget(total_w, cfg),
+    }
+
+    # 1. Exact M6210 / M6207 / M6136 / M6073 / M6213 / M6209 excerpts -> 0 warnings
+    raw_sel = [
+        {
+            "doc": 1,
+            "ids": [1, 2, 3, 4, 5],
+            "excerpts": [
+                {"id": 1, "spans": ["Tháng 1 năm 1953, Ban Chấp hành Trung ương đã", "họp Hội nghị lần thứ tư."]},
+                {"id": 2, "spans": ["Trung ương Đảng xác định tư tưởng chỉ đạo", "tác chiến của quân đội ta rất rõ ràng."]},
+                {"id": 3, "spans": ["Trải qua hơn 10 ngày đêm chiến đấu, quân ta tiêu diệt 24 đại đội địch"]},
+                {"id": 4, "spans": ["Đồng chí được giao phụ trách công tác Đảng, công tác"]},
+                {"id": 5, "spans": ["PGS.TS. NGUYỄN MINH TUẤN", "trình bày tham luận", "tăng cường cho", "Điện Biên Phủ."]},
+            ],
+        }
+    ]
+    exc_map, exc_warns = normalize_excerpts(data, raw_sel)
+    assert exc_warns == [], f"Unexpected excerpt warnings: {exc_warns}"
+    assert sorted(exc_map[1].keys()) == [1, 2, 3, 4, 5]
+
+    ext_text, _ = assemble_extract(data, raw_sel)
+    for noise in ("đã69", "đạo71", "địch1", "KỶ YẾU", "TUẤN716", "239", "cho63"):
+        assert noise not in ext_text
+    assert "Trung ương đã họp Hội nghị" in ext_text
+    assert "tư tưởng chỉ đạo tác chiến" in ext_text
+
+    # annotated_source_text đánh dấu tách sạch số trang ra ngoài cặp 【...】
+    ann = annotated_source_text(data, {1: [1, 2]}, excerpts={1: {1: exc_map[1][1], 2: exc_map[1][2]}})
+    assert "đã】69 【họp" in ann
+    assert "chỉ đạo】71 【tác chiến" in ann
+
+    # 2. check_extract đạt cả nhánh nhanh (có excerpts) lẫn nhánh chậm (sửa tay trong textarea, không có excerpts)
+    res_fast = CheckResult()
+    check_extract(data, ext_text, cfg, res_fast, extract_selections={1: [1, 2, 3, 4, 5]}, extract_excerpts=exc_map)
+    assert not any(i.code in ("not_verbatim", "out_of_order", "ocr_glued_noise") for i in res_fast.issues)
+
+    res_slow = CheckResult()
+    check_extract(data, ext_text, cfg, res_slow)
+    assert not any(i.code in ("not_verbatim", "out_of_order", "ocr_glued_noise") for i in res_slow.issues), (
+        f"Slow-path failed: {[(i.code, i.message) for i in res_slow.issues]}"
+    )
+    inf_sel, inf_exc = infer_excerpts_from_extract(data, ext_text)
+    assert inf_sel == {1: [1, 2, 3, 4, 5]}
+    assert inf_exc == exc_map
+
+    # Digit -> Vietnamese diacritic word ('69họp') cũng được nhận diện đúng ranh giới
+    assert is_word_boundary_at("69họp", 2) is True
+    assert index_subtokens("69họp đã69 tácKỶ UBTVQH13 32a 17ha m2 ThS") == [
+        "69", "họp", "đã", "69", "tác", "KỶ", "UBTVQH13", "32a", "17ha", "m2", "ThS",
+    ]
+
+    # 3. Hàng rào âm tính: không bao giờ tách sai giữa từ, số, mã ASCII, đơn vị, học vị/thương hiệu
+    indivisible = [
+        ("tăng trưởng", 8),    # trư|ởng
+        ("1953", 3),           # 195|3
+        ("UBTVQH13", 6),       # UBTVQH|13
+        ("B52", 1),            # B|52
+        ("COVID19", 5),        # COVID|19
+        ("32a", 2),            # 32|a
+        ("17ha", 2),           # 17|ha
+        ("13km", 2),           # 13|km
+        ("m2", 1),             # m|2
+        ("km2", 2),            # km|2
+        ("5G", 1),             # 5|G
+        ("H2O", 1),            # H|2O
+        ("H2O", 2),            # H2|O
+        ("a1b2", 1),           # a|1b2
+        ("a1b2", 3),           # a1b|2
+        ("@hùng99", 5),        # @hùng|99
+        ("#việt2025", 5),      # #việt|2025
+        ("ThS", 2),            # Th|S
+        ("iPhone", 1),         # i|Phone
+        ("MacBook", 3),        # Mac|Book
+        ("iOS", 1),            # i|OS
+        ("macOS", 3),          # mac|OS
+    ]
+    for token, pos in indivisible:
+        assert is_word_boundary_at(token, pos) is False, f"Should NOT split {token!r} at {pos}"
+
+    bad_cut_exc, bad_warns = normalize_excerpts(
+        data,
+        [{"doc": 1, "ids": [6], "excerpts": [{"id": 6, "spans": ["Theo Nghị quyết 759/UBTVQH"]}]}],
+    )
+    assert bad_cut_exc == {} and len(bad_warns) == 1
+
+    res_bad = CheckResult()
+    check_extract(data, "Theo Nghị quyết 759/UBTVQH, Điều 32 quy định diện tích 17", cfg, res_bad)
+    assert any(i.code == "not_verbatim" for i in res_bad.errors)
+
+    # Đảo thứ tự vẫn bắt out_of_order, chèn từ lạ vẫn bắt not_verbatim
+    res_ooo = CheckResult()
+    check_extract(
+        data,
+        "Trung ương Đảng xác định tư tưởng chỉ đạo tác chiến của quân đội ta rất rõ ràng. "
+        "Tháng 1 năm 1953, Ban Chấp hành Trung ương đã họp Hội nghị lần thứ tư.",
+        cfg,
+        res_ooo,
+    )
+    assert any(i.code == "out_of_order" for i in res_ooo.errors)
+
+    res_hal = CheckResult()
+    check_extract(
+        data,
+        "Tháng 1 năm 1953, Ban Chấp hành Trung ương đã khẩn họp Hội nghị lần thứ tư.",
+        cfg,
+        res_hal,
+    )
+    assert any(i.code == "not_verbatim" for i in res_hal.errors)
+
+    # 4. Frontend Node ESM sync (excerpt.js: isWordBoundaryAt, describeUnitDisplay, snapRangeToWordBoundaries)
+    node_exe = shutil.which("node")
+    if node_exe:
+        modules_dir = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules").as_uri()
+        script = f"""
+import assert from "node:assert/strict";
+const {{ store }} = await import("{modules_dir}/state.js");
+const {{ describeUnitDisplay, isWordBoundaryAt, snapRangeToWordBoundaries }} = await import("{modules_dir}/editor/excerpt.js");
+
+const u = {{
+  id: 4,
+  text: "Tháng 1 năm 1953, Ban Chấp hành Trung ương đã69 họp Hội nghị lần thứ tư.",
+  words: 16,
+}};
+store.SELECTIONS = {{ 1: new Set([4]) }};
+store.EXCERPTS = {{ 1: {{ 4: ["Tháng 1 năm 1953, Ban Chấp hành Trung ương đã", "họp Hội nghị lần thứ tư."] }} }};
+const d = describeUnitDisplay(1, u, true);
+assert.equal(d.isPartial, true);
+assert.ok(
+  d.textHtml.includes('<mark class="unit-excerpt-kept">Tháng 1 năm 1953, Ban Chấp hành Trung ương đã</mark><span class="unit-excerpt-omitted">69 </span><mark class="unit-excerpt-kept">họp Hội nghị lần thứ tư.</mark>'),
+  `Unexpected textHtml: ${{d.textHtml}}`
+);
+
+// snapRangeToWordBoundaries dừng đúng trước 69 và KỶ YẾU, không kéo theo nhiễu OCR
+const snap1 = snapRangeToWordBoundaries("Trung ương đã69 họp", 0, 12); // "Trung ương đ"
+assert.equal("Trung ương đã69 họp".slice(snap1.start, snap1.end), "Trung ương đã");
+const snap2 = snapRangeToWordBoundaries("công tácKỶ YẾU HỘI THẢO", 0, 7); // "công tá"
+assert.equal("công tácKỶ YẾU HỘI THẢO".slice(snap2.start, snap2.end), "công tác");
+// Không tách UBTVQH13, 32a, 17ha, m2, ThS, tăng trưởng
+const snap3 = snapRangeToWordBoundaries("UBTVQH13", 0, 5);
+assert.equal("UBTVQH13".slice(snap3.start, snap3.end), "UBTVQH13");
+for (const [tok, pos] of [["tăng trưởng", 8], ["1953", 3], ["UBTVQH13", 6], ["32a", 2], ["17ha", 2], ["m2", 1], ["ThS", 2], ["iPhone", 1], ["iOS", 1]]) {{
+  assert.equal(isWordBoundaryAt(tok, pos), false, `JS should NOT split ${{tok}} at ${{pos}}`);
+}}
+"""
+        proc = subprocess.run([node_exe, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"Node BUG-129 excerpt.js check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+
+def test_bug_129_ocr_glued_noise_detector_pipeline_auto_repair_and_prompts_contract(tmp_path):
+    """BUG-129 (3):
+    - `find_ocr_glued_noise` phát hiện chính xác nhiễu số trang/chú thích/tiêu đề IN HOA dính liền từ
+      (`đã69`, `đạo71`, `địch1.`, `TUẤN716`, `tácKỶ YẾU`, `239KỶ YẾU`, `40 năm9 sau`, `số173 tiền`),
+      không báo nhầm mã/đơn vị/danh từ dẫn số (`Covid19`, `iPhone15`, `m2`, `UBTVQH13`, `32a`, `17ha`,
+      `ThS`, `năm1953`, `ngày12`, `tháng5`, `điều14`, `khoản3`, `số15/2020`, `lớp12`, `@hùng99`).
+    - `check_extract` báo `WARNING ocr_glued_noise` (không ép `ERROR`) khi còn dính nhiễu, và sạch khi đã tách.
+    - `step_label_and_extract` tự kích hoạt 1 lượt `step_extract` sửa nhiễu OCR khi lượt 1 quên dùng `excerpts`,
+      và có chốt hoàn tác nếu lượt sửa không làm giảm số vị trí nhiễu.
+    - Prompt (`extract.md`, `label_extract.md`) và skill (`tomtat-batch/SKILL.md`) giữ doc-first LCP < 250.
+    """
+    from tomtat.checks import CheckResult, check_extract
+    from tomtat.config import load_config
+    from tomtat.llm import LLMResult
+    from tomtat.pipeline import step_label_and_extract
+    from tomtat.prompts import PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.textutil import find_ocr_glued_noise
+    from tomtat.units import compute_budget
+
+    noisy = (
+        "Ban Chấp hành Trung ương đã69 họp, xác định tư tưởng chỉ đạo71 tác chiến, "
+        "tiêu diệt 24 đại đội địch1. PGS.TS. NGUYỄN MINH TUẤN716 phụ trách công tácKỶ YẾU HỘI THẢO "
+        "và 239KỶ YẾU sau 40 năm9 cùng 10% số173 tiền."
+    )
+    hits = find_ocr_glued_noise(noisy, max_items=15)
+    assert set(hits) == {"đã69", "đạo71", "địch1", "TUẤN716", "tácKỶ YẾU", "239KỶ YẾU", "năm9", "số173"}
+
+    clean = (
+        "Covid19, iPhone15, Python3, HTML5, 100 m2, 50 km2, UBTVQH13, Điều 32a, 17ha, 13km, "
+        "ThS, năm1953, ngày12, tháng5, điều14, khoản3, số15/2020, ngày12/5, mức12.5, lớp12, "
+        "quận1, cấp2, @hùng99, #việt2025, iOS, macOS, B52, H2O."
+    )
+    assert find_ocr_glued_noise(clean) == []
+
+    cfg = load_config()
+    cfg["extract"]["max_attempts"] = 2
+    renderer = PromptRenderer(cfg.prompts_dir)
+
+    u1 = "Tháng 1 năm 1953, Ban Chấp hành Trung ương đã69 họp Hội nghị lần thứ tư."
+    u2 = "Tại Hội nghị, Chủ tịch Hồ Chí Minh đọc bản báo cáo quan trọng về quân sự và ruộng đất."
+    u3 = "Địch thất bại liên tiếp, buộc phải bị động phân tán lực lượng đối phó trên nhiều chiến trường."
+    u4 = "Quân ta giữ vững thế chủ động tiến công, nâng cao sức chiến đấu qua các chiến dịch lớn."
+    u5 = "Trung ương Đảng xác định tư tưởng chỉ đạo71 tác chiến của quân đội ta rất cụ thể."
+    u6 = "Chủ trương phát động quần chúng thực hiện cải cách ruộng đất để bồi dưỡng sức dân kháng chiến."
+    u7 = "Khối liên minh công nông và Mặt trận Dân tộc thống nhất ngày càng được củng cố vững chắc."
+    units_d1 = [{"id": i, "para": 1, "text": t, "words": len(t.split())} for i, t in enumerate((u1, u2, u3, u4), start=1)]
+    units_d2 = [{"id": i, "para": 1, "text": t, "words": len(t.split())} for i, t in enumerate((u5, u6, u7), start=1)]
+    total_w = sum(u["words"] for u in units_d1 + units_d2)
+    units_data = {
+        "file": "M99129.docx",
+        "kind": "M",
+        "query": "",
+        "docs": [
+            {"n": 1, "row": 1, "words": sum(u["words"] for u in units_d1), "units": units_d1},
+            {"n": 2, "row": 2, "words": sum(u["words"] for u in units_d2), "units": units_d2},
+        ],
+        "ai_extract": "",
+        "ai_abstract": "",
+        "budget": compute_budget(total_w, cfg),
+    }
+
+    # check_extract phát WARNING ocr_glued_noise (không phải ERROR)
+    res_w = CheckResult()
+    check_extract(data=units_data, extract=f"{u1}\n{u5}", cfg=cfg, res=res_w)
+    assert any(i.code == "ocr_glued_noise" and i.level == "warning" for i in res_w.warnings)
+    assert not any(i.code == "ocr_glued_noise" for i in res_w.errors)
+
+    # step_label_and_extract tự gọi 1 lượt step_extract khi lượt 1 quên tách đã69/đạo71
+    ws = FileWorkspace(tmp_path / "work", "M99129")
+    st = {"file": "M99129.docx", "stem": "M99129", "status": "chua_xu_ly", "flags": []}
+    seen_steps: list[str] = []
+
+    class _RepairClient:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            seen_steps.append(step)
+            if step == "label_extract":
+                return LLMResult(
+                    text="",
+                    data={
+                        "label": "chính luận",
+                        "per_doc": [
+                            {"doc": 1, "label": "chính luận", "reason": "ok"},
+                            {"doc": 2, "label": "chính luận", "reason": "ok"},
+                        ],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [1, 2]}, {"doc": 2, "ids": [1]}],
+                        "note": "pass1",
+                    },
+                    model="mock-pro",
+                    usage={},
+                )
+            assert step == "extract"
+            assert "đã69" in prompt and "đạo71" in prompt
+            return LLMResult(
+                text="",
+                data={
+                    "selections": [
+                        {
+                            "doc": 1,
+                            "ids": [1, 2],
+                            "excerpts": [
+                                {"id": 1, "spans": ["Tháng 1 năm 1953, Ban Chấp hành Trung ương đã", "họp Hội nghị lần thứ tư."]}
+                            ],
+                        },
+                        {
+                            "doc": 2,
+                            "ids": [1],
+                            "excerpts": [
+                                {"id": 1, "spans": ["Trung ương Đảng xác định tư tưởng chỉ đạo", "tác chiến của quân đội ta rất cụ thể."]}
+                            ],
+                        },
+                    ],
+                    "note": "cleaned",
+                },
+                model="mock-pro",
+                usage={},
+            )
+
+    step_label_and_extract(ws, units_data, _RepairClient(), renderer, cfg, st)
+    assert seen_steps == ["label_extract", "extract"]
+    assert "đã69" not in st["extract"]["text"] and "đạo71" not in st["extract"]["text"]
+    assert "đã họp" in st["extract"]["text"] and "chỉ đạo tác chiến" in st["extract"]["text"]
+    assert "1" in st["extract"]["excerpts"]["1"] and "1" in st["extract"]["excerpts"]["2"]
+
+    # Chốt hoàn tác: nếu lượt sửa vẫn giữ nguyên số lỗi nhiễu OCR -> giữ bản gốc lượt 1
+    ws_rb = FileWorkspace(tmp_path / "work", "M99129B")
+    st_rb = {"file": "M99129B.docx", "stem": "M99129B", "status": "chua_xu_ly", "flags": []}
+
+    class _NoImproveClient:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            if step == "label_extract":
+                return LLMResult(
+                    text="",
+                    data={
+                        "label": "chính luận",
+                        "per_doc": [
+                            {"doc": 1, "label": "chính luận", "reason": "ok"},
+                            {"doc": 2, "label": "chính luận", "reason": "ok"},
+                        ],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [1, 2]}, {"doc": 2, "ids": [1]}],
+                        "note": "pass1_keep",
+                    },
+                    model="mock-pro",
+                    usage={},
+                )
+            return LLMResult(
+                text="",
+                data={"selections": [{"doc": 1, "ids": [1]}, {"doc": 2, "ids": [1]}], "note": "still_noisy"},
+                model="mock-pro",
+                usage={},
+            )
+
+    step_label_and_extract(ws_rb, units_data, _NoImproveClient(), renderer, cfg, st_rb)
+    assert st_rb["extract"]["note"] == "pass1_keep"
+
+    # Hợp đồng prompt & skill + doc-first LCP < 250
+    for rel in ("prompts/extract.md", "prompts/label_extract.md"):
+        ptxt = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+        assert "đã69 họp" in ptxt and "excerpts" in ptxt and "KỶ YẾU" in ptxt
+        assert ptxt.index("{{ units_listing }}") < ptxt.index("# NHIỆM VỤ")
+    skill_txt = (PROJECT_ROOT / ".agents" / "skills" / "tomtat-batch" / "SKILL.md").read_text(encoding="utf-8")
+    assert "đã69 họp" in skill_txt and "excerpts" in skill_txt
+    p1 = renderer.render("extract.md", docs=[{"n": 1, "words": 50}], budget=units_data["budget"], query="", units_listing="[1] Văn bản thứ nhất rất khác biệt.", retry_message="", user_note="")
+    p2 = renderer.render("extract.md", docs=[{"n": 1, "words": 50}], budget=units_data["budget"], query="", units_listing="[1] Nội dung thứ hai hoàn toàn khác.", retry_message="", user_note="")
+    lcp = sum(1 for _ in __import__("itertools").takewhile(lambda ab: ab[0] == ab[1], zip(p1, p2)))
+    assert lcp < 250, f"extract.md vi phạm doc-first LCP: {lcp}"
+
+
+def test_bug_131_ocr_trailing_page_num_unwrap_standalone_detector_and_auto_repair(tmp_path):
+    """BUG-131:
+    1) `unwrap_ocr_line_breaks` + `build_units`: ở văn bản ngắt dòng cứng OCR có số trang đứng cuối dòng
+       ngay sau dấu kết câu (vd. `M6207`: `... về phía bắc. 87\\nTrải qua...`, `... nào nữa? 85\\nChúng có thể...`,
+       `... (nếu có). 143\\nb) Tiến hành...`), PHẢI tách riêng số trang thành đơn vị độc lập (`"87"`, `"85"`, `"143"`)
+       mà không xóa/sửa bất kỳ ký tự nào, để câu tiếp theo sạch ngay từ lúc `inspect`.
+       Đồng thời KHÔNG tách nhầm viết tắt (`tr. 501\\nKhiếu nại`), năm 4 chữ số (`1954`), dòng nối chữ thường
+       (`... 10 km. 20\\nnăm sau`), hay văn bản thường không ngắt cứng OCR.
+    2) `find_ocr_glued_noise`: phát hiện thêm dòng chỉ chứa số trang (`"87"`, `"117"`), số trang đứng lẻ đầu câu
+       (`"87 Trải qua..."`, `"... của chúng. 87 Trải qua..."`, `"143 b)..."`, `"706 NÂNG CAO..."`), và số trang
+       dính dấu chấm (`"2013.79"`, `"501.55"`, `"...710"`); KHÔNG báo nhầm `"28 năm..."`, `"5 Bước..."`,
+       `"10 Điều..."`, `"24 Đại đội..."`, `"200 USD"`, `"100.000"`, `"1.000"`, `"192.168.1.1"`, `"tr. 501 Khiếu"`.
+    3) `check_extract` + `step_label_and_extract`: tự cảnh báo và tự sửa 1 lượt cả khi câu CHỈ dính số trang
+       đứng lẻ đầu câu (`"87 Trải qua..."`, không kèm `địch1`); prompt/skill giữ doc-first LCP < 250.
+    """
+    from tomtat.checks import CheckResult, check_extract
+    from tomtat.config import load_config
+    from tomtat.llm import LLMResult
+    from tomtat.pipeline import step_label_and_extract
+    from tomtat.prompts import PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.textutil import find_ocr_glued_noise
+    from tomtat.units import build_units, compute_budget, unwrap_ocr_line_breaks
+
+    # 1. unwrap_ocr_line_breaks cô lập số trang cuối dòng OCR (M6207 D1 '85', D2 '87', M6146 '143 b)')
+    ocr_lines = [
+        "Trước đó hai ngày, ta đã tiêu diệt một bộ phận",
+        "quân địch ở Điện Biên Phủ tiến lên tại Bản Tấu cách Điện",
+        "Biên Phủ khoảng 10 km về phía bắc. 87",
+        "Trải qua hơn 10 ngày đêm chiến đấu, truy kích, bao",
+        "vây và tiêu diệt địch trong miền núi hiểm trở này.",
+        "Rồi đây, tình hình địch có thể biến hoá như thế",
+        "nào nữa? 85",
+        "Chúng có thể vừa giữ Điện Biên Phủ vừa giữ Lai",
+        "Châu, một nơi chính, một nơi phụ. 143",
+        "b) Tiến hành xác minh nội dung tố cáo",
+        "theo đúng trình tự pháp luật quy định.",
+    ]
+    unwrapped = unwrap_ocr_line_breaks(ocr_lines)
+    assert "87" in unwrapped and "85" in unwrapped and "143" in unwrapped
+    assert " ".join(unwrapped) == " ".join(ocr_lines)  # 0 ký tự bị mất hay sửa đổi
+    built = build_units(ocr_lines)
+    unit_texts = [u["text"] for u in built]
+    assert "87" in unit_texts and "85" in unit_texts and "143" in unit_texts
+    assert any(t.startswith("Trải qua hơn 10 ngày đêm") for t in unit_texts)
+    assert any(t.startswith("Chúng có thể vừa giữ Điện Biên Phủ") for t in unit_texts)
+    assert any(t.startswith("b) Tiến hành xác minh") for t in unit_texts)
+    assert not any(t.startswith(("87 ", "85 ", "143 ")) for t in unit_texts)
+
+    # Hàng rào âm tính cho unwrap_ocr_line_breaks: tr. 501, chữ thường nối tiếp ("20\nnăm sau"), năm 4 chữ số 1954
+    guard_ocr_lines = [
+        "Viện Ngôn ngữ học biên soạn Từ điển tiếng Việt, Nxb.",
+        "Đà Nẵng, 2004, tr. 501",
+        "Khiếu nại hành chính là việc cơ quan đề nghị xem xét",
+        "lại quyết định trái pháp luật trong khoảng 10 km. 20",
+        "năm sau tình hình vẫn tiếp tục chuyển biến tích cực",
+        "nhiều mặt và đạt kết quả cao. 1954",
+        "Chiến dịch lịch sử đã mở ra giai đoạn mới cho đất",
+        "nước trên nhiều phương diện.",
+    ]
+    unwrapped_guard = unwrap_ocr_line_breaks(guard_ocr_lines)
+    assert "501" not in unwrapped_guard
+    assert "20" not in unwrapped_guard
+    assert "1954" not in unwrapped_guard
+    assert any("tr. 501 Khiếu nại" in p for p in unwrapped_guard)
+    assert any("10 km. 20 năm sau" in p for p in unwrapped_guard)
+    assert any("1954 Chiến dịch" in p for p in unwrapped_guard)
+
+    # Văn bản bình thường (không ngắt dòng cứng OCR) tuyệt đối không bị đụng tới
+    normal_paras = [
+        "Đoạn một kết thúc bình thường. 87",
+        "Đoạn hai mở đầu bình thường.",
+        "Đoạn ba kết thúc rõ ràng.",
+        "Đoạn bốn cũng hoàn chỉnh.",
+    ]
+    assert unwrap_ocr_line_breaks(normal_paras) == normal_paras
+
+    # 2. find_ocr_glued_noise bắt đủ số trang đứng lẻ, đầu câu và dính dấu chấm; không báo nhầm tiêu đề/số liệu
+    noisy_standalone = (
+        "117\n"
+        "Ngày 13 tháng 12, quân ta tiêu diệt địch trên đường rút lui của chúng. "
+        "87 Trải qua hơn 10 ngày đêm chiến đấu, quân ta tiêu diệt 24 đại đội địch1.\n"
+        "143 b) Tiến hành xác minh theo Luật năm 2013.79 và tài liệu tr. 501.55 cùng năm 2022,...710\n"
+        "706 NÂNG CAO TÍNH LÝ LUẬN."
+    )
+    found = set(find_ocr_glued_noise(noisy_standalone, max_items=15))
+    assert {"117", "87 Trải", "địch1", "143 b)", "2013.79", "501.55", "...710", "706 NÂNG"}.issubset(found)
+
+    clean_prose = (
+        "1954\n"
+        "28 năm trong quân ngũ, ông tham gia nhiều chiến dịch lớn.\n"
+        "5 Bước xây dựng kế hoạch. 10 Điều cần biết về pháp luật. 7 Thói quen tốt.\n"
+        "24 Đại đội được tuyên dương. 15 Bộ, ngành phối hợp với 200 USD và 500 VND.\n"
+        "Tổng kinh phí đạt 1.000 tỷ đồng, diện tích 100.000 m2 và 250.000 hộ dân.\n"
+        "Địa chỉ máy chủ 192.168.1.1 phiên bản 2024.1.0, xem thêm tr. 501 Khiếu nại hành chính.\n"
+        "1 Việt Nam phát triển bền vững."
+    )
+    assert find_ocr_glued_noise(clean_prose) == []
+
+    # 3. check_extract & step_label_and_extract tự bắt và sửa câu CHỈ dính "87 Trải qua..." (không có địch1)
+    cfg = load_config()
+    cfg["extract"]["max_attempts"] = 2
+    renderer = PromptRenderer(cfg.prompts_dir)
+    s1 = "Ngày 10 tháng 12 năm 1953, tiếng súng tiến công của quân ta nổ trên mặt trận Lai Châu."
+    s2 = "Ngày 12 tháng 12 năm 1953, quân ta tiến vào giải phóng thị xã Lai Châu thắng lợi."
+    s3 = "87 Trải qua hơn 10 ngày đêm chiến đấu, quân ta giải phóng toàn bộ khu vực Lai Châu."
+    s4 = "Trong khi đó, các đơn vị của ta bám sát quân địch mới nhảy dù xuống Điện Biên Phủ."
+    s5 = "Quân địch bị bao vây chặt và bị chặn hoàn toàn đường rút chạy sang Thượng Lào."
+    s6 = "Thắng lợi này tạo điều kiện rất thuận lợi cho bước phát triển tiếp theo của chiến dịch."
+    units = [{"id": i, "para": 1, "text": t, "words": len(t.split())} for i, t in enumerate((s1, s2, s3, s4, s5, s6), start=1)]
+    total_w = sum(u["words"] for u in units)
+    units_data = {
+        "file": "S99130.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "ai_extract": "",
+        "ai_abstract": "",
+        "budget": compute_budget(total_w, cfg),
+    }
+
+    res_w = CheckResult()
+    check_extract(units_data, f"{s1} {s3}", cfg, res_w)
+    assert any(i.code == "ocr_glued_noise" and "87 Trải" in i.message for i in res_w.warnings)
+
+    ws = FileWorkspace(tmp_path / "work", "S99130")
+    st = {"file": "S99130.docx", "stem": "S99130", "status": "chua_xu_ly", "flags": []}
+    seen_steps: list[str] = []
+
+    class _LeadPageRepairClient:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            seen_steps.append(step)
+            if step == "label_extract":
+                return LLMResult(
+                    text="",
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [1, 3]}],
+                        "note": "pass1",
+                    },
+                    model="mock-pro",
+                    usage={},
+                )
+            assert step == "extract" and "87 Trải" in prompt
+            return LLMResult(
+                text="",
+                data={
+                    "selections": [{
+                        "doc": 1,
+                        "ids": [1, 3],
+                        "excerpts": [{"id": 3, "spans": ["Trải qua hơn 10 ngày đêm chiến đấu, quân ta giải phóng toàn bộ khu vực Lai Châu."]}],
+                    }],
+                    "note": "cleaned_lead_page",
+                },
+                model="mock-pro",
+                usage={},
+            )
+
+    step_label_and_extract(ws, units_data, _LeadPageRepairClient(), renderer, cfg, st)
+    assert seen_steps == ["label_extract", "extract"]
+    assert "87 Trải" not in st["extract"]["text"]
+    assert "Trải qua hơn 10 ngày đêm" in st["extract"]["text"]
+    assert st["extract"]["excerpts"] == {
+        "1": {"3": ["Trải qua hơn 10 ngày đêm chiến đấu, quân ta giải phóng toàn bộ khu vực Lai Châu."]}
+    }
+
+    for rel in ("prompts/extract.md", "prompts/label_extract.md", ".agents/skills/tomtat-batch/SKILL.md"):
+        assert "87 Trải qua" in (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+
+
+def test_bug_132_excerpt_span_attached_punctuation_join_and_matcher():
+    """BUG-132:
+    - `join_excerpt_spans` (dùng trong `assemble_extract`, `find_extract_ocr_glued_noise`, `trim_extract_selections`)
+      PHẢI ghép sát không chèn dấu cách thừa trước các span mở đầu bằng dấu câu đóng/ngắt (`.,;:!?)]}”’`)
+      hoặc dấu ngoặc kép đóng thuần dấu câu (`".`, `"`), ví dụ:
+      + `["... tiêu diệt 24 đại đội địch", "."]` -> `"... tiêu diệt 24 đại đội địch."` (không còn `"địch ."`).
+      + `["... Cờ giải phóng", ", cơ quan ngôn luận..."]` -> `"... Cờ giải phóng, cơ quan ngôn luận..."`.
+      + Đồng thời VẪN giữ dấu cách trước dấu ngoặc kép mở chứa chữ (`["... chỉ đạo", '"Phương châm...']`).
+    - `_UnitMatcherIndex` (`check_extract` slow-path & `infer_excerpts_from_extract`) PHẢI chấp nhận 0 lỗi
+      và suy diễn ngược chính xác khi người duyệt gõ tay trực tiếp `"đại đội địch."` hay `"Cờ giải phóng, cơ quan..."`
+      trong ô trích chọn (không có metadata `excerpts`), đồng thời chặn nghiêm mọi dấu câu tự bịa không có trong gốc.
+    """
+    from tomtat.checks import CheckResult, check_extract, infer_excerpts_from_extract
+    from tomtat.config import load_config
+    from tomtat.units import annotated_source_text, assemble_extract, compute_budget, join_excerpt_spans
+
+    # 1. Kiểm thử trực tiếp join_excerpt_spans
+    assert join_excerpt_spans(["tiêu diệt 24 đại đội địch", "."]) == "tiêu diệt 24 đại đội địch."
+    assert join_excerpt_spans(["Cờ giải phóng", ", cơ quan ngôn luận của Trung ương."]) == (
+        "Cờ giải phóng, cơ quan ngôn luận của Trung ương."
+    )
+    assert join_excerpt_spans(["quyền và nghĩa vụ", "; trách nhiệm của công dân."]) == (
+        "quyền và nghĩa vụ; trách nhiệm của công dân."
+    )
+    assert join_excerpt_spans(["kiên quyết không đánh", '".']) == 'kiên quyết không đánh".'
+    assert join_excerpt_spans(["tư tưởng chỉ đạo", '"Phương châm chung']) == 'tư tưởng chỉ đạo "Phương châm chung'
+    assert join_excerpt_spans(["Ban Chấp hành Trung ương đã", "họp Hội nghị lần thứ tư."]) == (
+        "Ban Chấp hành Trung ương đã họp Hội nghị lần thứ tư."
+    )
+
+    # 2. End-to-end M6207 ('địch1.') & M6137 ('phóng2, cơ quan...') — cả fast-path lẫn slow-path (sửa tay)
+    cfg = load_config()
+    units = [
+        {"id": 1, "para": 1, "text": "GIẢI PHÓNG LAI CHÂU, BAO VÂY ĐIỆN BIÊN PHỦ", "words": 9},
+        {
+            "id": 2,
+            "para": 2,
+            "text": "87 Trải qua hơn 10 ngày đêm chiến đấu, quân ta đã giải phóng toàn bộ khu vực Lai Châu, tiêu diệt 24 đại đội địch1.",
+            "words": 27,
+        },
+        {
+            "id": 3,
+            "para": 2,
+            "text": "Trong khi đó, các đơn vị của ta đã bám sát quân địch mới nhảy dù xuống Điện Biên Phủ.",
+            "words": 21,
+        },
+        {
+            "id": 4,
+            "para": 2,
+            "text": "Trung ương quyết định ra tờ Cờ giải phóng2, cơ quan ngôn luận của Trung ương Đảng.",
+            "words": 18,
+        },
+    ]
+    total_w = sum(u["words"] for u in units)
+    data = {
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "budget": compute_budget(total_w, cfg),
+    }
+
+    sel = {1: [2, 3, 4]}
+    exc = {
+        1: {
+            2: [
+                "Trải qua hơn 10 ngày đêm chiến đấu, quân ta đã giải phóng toàn bộ khu vực Lai Châu, tiêu diệt 24 đại đội địch",
+                ".",
+            ],
+            4: [
+                "Trung ương quyết định ra tờ Cờ giải phóng",
+                ", cơ quan ngôn luận của Trung ương Đảng.",
+            ],
+        }
+    }
+    ext_text, _ = assemble_extract(data, sel, excerpts=exc)
+    assert "tiêu diệt 24 đại đội địch. Trong khi đó" in ext_text
+    assert "địch ." not in ext_text
+    assert "Cờ giải phóng, cơ quan ngôn luận của Trung ương Đảng." in ext_text
+    assert "phóng ," not in ext_text
+
+    ann = annotated_source_text(data, sel, extract_text=ext_text, excerpts=exc)
+    assert "đại đội địch】1【.】" in ann
+    assert "Cờ giải phóng】2【, cơ quan ngôn luận của Trung ương Đảng.】" in ann
+
+    # Fast-path (có metadata excerpts)
+    res_fast = CheckResult()
+    check_extract(data, ext_text, cfg, res_fast, extract_selections=sel, extract_excerpts=exc)
+    assert not any(i.code in ("not_verbatim", "out_of_order", "ocr_glued_noise") for i in res_fast.issues)
+
+    # Slow-path (không có metadata excerpts — giả lập gõ tay dấu '.' và ',' trực tiếp trong textarea)
+    res_slow = CheckResult()
+    check_extract(data, ext_text, cfg, res_slow)
+    assert not any(i.code in ("not_verbatim", "out_of_order", "ocr_glued_noise") for i in res_slow.issues), (
+        f"Slow-path failed on attached punctuation: {[(i.code, i.message) for i in res_slow.issues]}"
+    )
+    inf_sel, inf_exc = infer_excerpts_from_extract(data, ext_text)
+    assert inf_sel == sel
+    assert inf_exc == exc
+
+    # 3. Hàng rào âm tính: tự bịa dấu câu không có trong đơn vị gốc vẫn bị chặn ERROR not_verbatim
+    res_bad_head = CheckResult()
+    check_extract(data, "GIẢI PHÓNG LAI CHÂU, BAO VÂY ĐIỆN BIÊN PHỦ.", cfg, res_bad_head)
+    assert any(i.code == "not_verbatim" for i in res_bad_head.errors)
+
+    res_bad_excl = CheckResult()
+    check_extract(
+        data,
+        "Trải qua hơn 10 ngày đêm chiến đấu, quân ta đã giải phóng toàn bộ khu vực Lai Châu, tiêu diệt 24 đại đội địch!",
+        cfg,
+        res_bad_excl,
+    )
+    assert any(i.code == "not_verbatim" for i in res_bad_excl.errors)
+
+
+def test_bug_133_excerpt_terminal_period_preservation_warning_and_quote_footnote_ocr(tmp_path):
+    """BUG-133:
+    1) `ensure_excerpt_terminal_punctuation`:
+       - Tự bảo toàn dấu kết câu (`.`, `!`, `?`) cho các câu trích 1 phần cắt bỏ vế phụ cuối câu
+         (vd. `M6199` D2[5]: `"... tinh thần chiến đấu suy sụp"` -> `["... tinh thần chiến đấu suy sụp", "."]`),
+         tự gọn dấu phẩy cuối span (`"... cách mạng,"` -> không tạo `",."`), tự giữ dấu ngoặc/ngoặc kép đóng
+         nguyên văn khi thiếu (`")."` ở `M6162`, `["”", "."]` cho `”4.` ở `M6192`), và bỏ qua gạch chân chú thích `___`.
+       - TUYỆT ĐỐI không gắn dấu chấm vào đề mục/tiêu đề (`1. Ban hành...`, `THƯ GỬI...`, `Thụ lý...`),
+         bullet ngắn (`- Mở hồ sơ...`), đoạn ngắn `< 6` từ, hay câu gốc không kết thúc bằng `.!?`.
+    2) `check_extract`:
+       - Phát `WARNING missing_excerpt_period` (không ép `ERROR`) khi câu trích 1 phần bị mất dấu chấm trước câu viết Hoa kế tiếp;
+         khi đã thêm dấu chấm thì `0` lỗi / `0` cảnh báo cả fast-path lẫn slow-path (kể cả gốc có `”4.` và `1. ___`).
+    3) `find_ocr_glued_noise` nhóm 6:
+       - Phát hiện số chú thích/số trang dính ngay sau dấu ngoặc kép đóng (`”1`, `”2`, `’1`, `"1`) và dấu phẩy/chấm phẩy
+         giữa 2 từ thường (`chủ quan,7 luôn`, `công dân;11 giải thích`), không báo nhầm `18,5`, `Điều 1,2`, `"10 năm"`.
+    4) `step_label_and_extract` và `prompts/{extract,label_extract}.md` + `SKILL.md` đồng bộ và giữ doc-first LCP < 250.
+    """
+    from tomtat.checks import CheckResult, check_extract
+    from tomtat.config import load_config
+    from tomtat.llm import LLMResult
+    from tomtat.pipeline import step_label_and_extract
+    from tomtat.prompts import PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.textutil import find_ocr_glued_noise
+    from tomtat.units import (
+        assemble_extract,
+        compute_budget,
+        ensure_excerpt_terminal_punctuation,
+    )
+
+    cfg = load_config()
+    units = [
+        {
+            "id": 1,
+            "para": 1,
+            "text": "1. Ban hành nội quy tiếp công dân Theo quy định của Luật tiếp công dân năm 2013.",
+            "words": 17,
+        },
+        {
+            "id": 2,
+            "para": 2,
+            "text": "Tuy nhiên, bọn tướng tá Pháp - Mỹ thừa nhận chất lượng ngày càng sút kém, tinh thần chiến đấu suy sụp, dù chúng đã vận dụng mọi thủ đoạn chiến tranh tâm lý.",
+            "words": 34,
+        },
+        {
+            "id": 3,
+            "para": 2,
+            "text": "Ngay trong mùa hè năm 1953, địch đã mở nhiều cuộc hành quân càn quét dữ dội.",
+            "words": 18,
+        },
+        {
+            "id": 4,
+            "para": 2,
+            "text": "Sinh ra trong gia đình có truyền thống yêu nước, cách mạng, lớn lên trên vùng đất giàu truyền thống lịch sử.",
+            "words": 23,
+        },
+        {
+            "id": 5,
+            "para": 2,
+            "text": "Đảng khẳng định “Đảng lãnh đạo cách mạng, chứ Đảng không thay nhân dân cầm quyền”4.",
+            "words": 17,
+        },
+        {
+            "id": 6,
+            "para": 2,
+            "text": "Đồng chí nhấn mạnh tổng kết thực tiễn để “đúc rút thành lý luận” vì chỉ có “lý luận đó mới hướng dẫn hành động” 1. _______________",
+            "words": 29,
+        },
+        {
+            "id": 7,
+            "para": 3,
+            "text": "- Mở hồ sơ giải quyết tố cáo (thời điểm mở hồ sơ là ngày tổ xác minh được thành lập).",
+            "words": 20,
+        },
+    ]
+    total_w = sum(u["words"] for u in units)
+    data = {
+        "file": "S99133.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "ai_extract": "",
+        "ai_abstract": "",
+        "budget": compute_budget(total_w, cfg),
+    }
+
+    sel = {1: [1, 2, 3, 4, 5, 6, 7]}
+    raw_exc = {
+        1: {
+            1: ["1. Ban hành nội quy tiếp công dân"],
+            2: ["Tuy nhiên, bọn tướng tá Pháp - Mỹ thừa nhận chất lượng ngày càng sút kém, tinh thần chiến đấu suy sụp"],
+            4: ["Sinh ra trong gia đình có truyền thống yêu nước, cách mạng,"],
+            5: ["Đảng khẳng định “Đảng lãnh đạo cách mạng, chứ Đảng không thay nhân dân cầm quyền"],
+            6: ["Đồng chí nhấn mạnh tổng kết thực tiễn để “đúc rút thành lý luận”"],
+            7: ["- Mở hồ sơ giải quyết tố cáo"],
+        }
+    }
+
+    # Trước khi chạy ensure_excerpt_terminal_punctuation -> check_extract phát WARNING missing_excerpt_period
+    raw_txt, _ = assemble_extract(data, sel, excerpts=raw_exc)
+    assert "chiến đấu suy sụp Ngay trong mùa hè" in raw_txt
+    res_warn = CheckResult()
+    check_extract(data, raw_txt, cfg, res_warn, extract_selections=sel, extract_excerpts=raw_exc)
+    assert any(i.code == "missing_excerpt_period" and i.level == "warning" for i in res_warn.warnings)
+
+    # Sau ensure_excerpt_terminal_punctuation -> bảo toàn dấu chấm sạch, không đụng tiêu đề [1] & bullet ngắn [7]
+    fixed_exc = ensure_excerpt_terminal_punctuation(data, sel, excerpts=raw_exc)
+    assert fixed_exc[1][1] == ["1. Ban hành nội quy tiếp công dân"]  # heading: giữ nguyên không chấm
+    assert fixed_exc[1][2] == [
+        "Tuy nhiên, bọn tướng tá Pháp - Mỹ thừa nhận chất lượng ngày càng sút kém, tinh thần chiến đấu suy sụp",
+        ".",
+    ]
+    assert fixed_exc[1][4] == ["Sinh ra trong gia đình có truyền thống yêu nước, cách mạng", "."]  # gọn dấu ',' -> không ',.'
+    assert fixed_exc[1][5] == [
+        "Đảng khẳng định “Đảng lãnh đạo cách mạng, chứ Đảng không thay nhân dân cầm quyền”",
+        ".",
+    ]
+    assert fixed_exc[1][6] == ["Đồng chí nhấn mạnh tổng kết thực tiễn để “đúc rút thành lý luận”", "."]
+    assert fixed_exc[1][7] == ["- Mở hồ sơ giải quyết tố cáo"]  # bullet ngắn: giữ nguyên không chấm
+
+    fixed_txt, _ = assemble_extract(data, sel, excerpts=fixed_exc)
+    assert "chiến đấu suy sụp. Ngay trong mùa hè" in fixed_txt
+    assert "cách mạng." in fixed_txt and ",." not in fixed_txt
+    assert "cầm quyền”." in fixed_txt
+    assert "thành lý luận”." in fixed_txt
+
+    # Đạt 0 lỗi & 0 cảnh báo missing_excerpt_period ở cả fast-path lẫn slow-path (gõ tay không metadata)
+    res_fast = CheckResult()
+    check_extract(data, fixed_txt, cfg, res_fast, extract_selections=sel, extract_excerpts=fixed_exc)
+    assert not any(i.code in ("not_verbatim", "out_of_order", "missing_excerpt_period") for i in res_fast.issues)
+    res_slow = CheckResult()
+    check_extract(data, fixed_txt, cfg, res_slow)
+    assert not any(i.code in ("not_verbatim", "out_of_order", "missing_excerpt_period") for i in res_slow.issues), (
+        f"Slow-path failed: {[(i.code, i.message) for i in res_slow.issues]}"
+    )
+
+    # Nhóm 6 find_ocr_glued_noise: bắt ”1, ”2, ,7, ;11; không báo nhầm 18,5 / Điều 1,2 / "10 năm"
+    noisy_q = 'Thành quả “chưa từng có”2. Không chủ quan,7 luôn cảnh giác; quyền của công dân;11 giải thích rõ.'
+    assert set(find_ocr_glued_noise(noisy_q, max_items=10)) == {"”2", ",7", ";11"}
+    clean_q = 'Tăng 18,5% theo Điều 1,2 quy định; bài viết nêu "10 năm đổi mới" và đạt 1.264 triệu đôla.'
+    assert find_ocr_glued_noise(clean_q) == []
+
+    # Pipeline step_label_and_extract tự động gọi ensure_excerpt_terminal_punctuation
+    ws = FileWorkspace(tmp_path / "work", "S99133")
+    st = {"file": "S99133.docx", "stem": "S99133", "status": "chua_xu_ly", "flags": []}
+    renderer = PromptRenderer(cfg.prompts_dir)
+
+    class _Client133:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            return LLMResult(
+                text="",
+                data={
+                    "label": "chính luận",
+                    "per_doc": [{"doc": 1, "label": "chính luận", "reason": "ok"}],
+                    "confidence": "cao",
+                    "reason": "ok",
+                    "selections": [{
+                        "doc": 1,
+                        "ids": [2, 3],
+                        "excerpts": [{
+                            "id": 2,
+                            "spans": ["Tuy nhiên, bọn tướng tá Pháp - Mỹ thừa nhận chất lượng ngày càng sút kém, tinh thần chiến đấu suy sụp"],
+                        }],
+                    }],
+                    "note": "ok",
+                },
+                model="mock-pro",
+                usage={},
+            )
+
+    step_label_and_extract(ws, data, _Client133(), renderer, cfg, st)
+    assert "tinh thần chiến đấu suy sụp. Ngay trong mùa hè" in st["extract"]["text"]
+    assert st["extract"]["excerpts"]["1"]["2"][-1] == "."
+
+    for rel in ("prompts/extract.md", "prompts/label_extract.md"):
+        assert "tinh thần chiến đấu suy sụp" in (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+
+
+
+
+
+

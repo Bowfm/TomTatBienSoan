@@ -32,7 +32,25 @@ def api_batch_start():
         except (TypeError, ValueError):
             concurrency = None
     use_mock = bool(payload.get("mock", _mock()))
-    return jsonify(_batch_mgr().start(stems, concurrency, use_mock))
+    raw_prio = payload.get("priority_stems")
+    priority_stems = [str(s) for s in raw_prio if s] if isinstance(raw_prio, list) else None
+    raw_mode = str(payload.get("mode") or "pipeline").strip().lower()
+    mode = "judge" if raw_mode == "judge" else "pipeline"
+    mgr = _batch_mgr()
+    if mode == "judge":
+        return jsonify(mgr.start(stems, concurrency, use_mock, mode="judge"))
+    if priority_stems:
+        return jsonify(mgr.start(stems, concurrency, use_mock, priority_stems=priority_stems))
+    return jsonify(mgr.start(stems, concurrency, use_mock))
+
+
+@bp.post("/api/batch/judge-start")
+def api_batch_judge_start():
+    """Khởi động đợt chấm bù G-Eval hàng loạt cho các bài Đã có nháp chưa chấm / stale judge (BUG-128)."""
+    payload = request.get_json(silent=True) or {}
+    stems = payload.get("stems") or []
+    use_mock = bool(payload.get("mock", _mock()))
+    return jsonify(_batch_mgr().start(stems, None, use_mock, mode="judge"))
 
 
 @bp.get("/api/batch/status")

@@ -3,8 +3,11 @@ package providers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"sync"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 )
@@ -109,5 +112,57 @@ func TestGenerateContentSkipsSessionCheckForLowThinkingLevel(t *testing.T) {
 	}
 	if checks != 0 {
 		t.Fatalf("expected 0 session checks for low thinking level, got %d", checks)
+	}
+}
+
+func TestVerifySessionAfterMissingReasoningAndUpdateCookiesNoDeadlock(t *testing.T) {
+	t.Chdir(t.TempDir())
+	model := generationTestModels()[0]
+	var client *Client
+	client = &Client{
+		at:           "test-token",
+		cookieHeader: "__Secure-1PSID=abc; __Secure-1PSIDTS=ts0",
+		cookies:      &CookieStore{Secure1PSID: "abc", Secure1PSIDTS: "ts0"},
+		cachedModels: []geminiModel{model},
+		healthy:      true,
+		log:          zap.NewNop(),
+		sessionValidator: func(ctx context.Context, cookieHeader string) error {
+			time.Sleep(1 * time.Millisecond)
+			return nil
+		},
+		sessionCheckFn: func(ctx context.Context) error {
+			// Simulate the production path that acquires sessionMu while checking the session.
+			client.sessionMu.Lock()
+			time.Sleep(1 * time.Millisecond)
+			client.sessionMu.Unlock()
+			return nil
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				_ = client.verifySessionAfterMissingReasoning(context.Background())
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 1; i <= 40; i++ {
+				hdr := fmt.Sprintf("__Secure-1PSID=abc; __Secure-1PSIDTS=ts%d", i)
+				_, _ = client.UpdateCookies(context.Background(), hdr)
+			}
+		}()
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock detected between verifySessionAfterMissingReasoning and UpdateCookies")
 	}
 }

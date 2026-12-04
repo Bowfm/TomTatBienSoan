@@ -38,7 +38,15 @@ from ..memory import (
     update_distilled_rules,
 )
 from ..models import FileState, UnitsData
-from ..pipeline import Pipeline, _mark_stale_after, finalize_status, process_file, step_inspect, sync_manual_label_metadata
+from ..pipeline import (
+    Pipeline,
+    _mark_stale_after,
+    expand_truncated_judge_extract_flags,
+    finalize_status,
+    process_file,
+    step_inspect,
+    sync_manual_label_metadata,
+)
 from ..prompts import DISTILL_RULES_SCHEMA, PromptRenderer
 from ..report import _infer_model_from_logs, collect_rows, infer_step_models_from_logs, write_reports
 from ..state import (
@@ -378,6 +386,7 @@ class FileService:
             st["extract"].pop("excerpts", None)
         st["checks"] = chk.to_dict()
         sync_suspicious_state(st, units_data, work_dir=self.cfg.work_dir)
+        st["flags"] = expand_truncated_judge_extract_flags(st)
         if st["status"] not in (STATUS_APPROVED, STATUS_EXPORTED):
             st["status"] = STATUS_DRAFT if chk.ok else STATUS_PENDING
 
@@ -953,6 +962,7 @@ class FileService:
             )
             st["checks"] = chk.to_dict()
         sync_suspicious_state(st, units_data, work_dir=self.cfg.work_dir)
+        st["flags"] = expand_truncated_judge_extract_flags(st)
         step_models = infer_step_models_from_logs(ws, st)
         for step_name, m_name in step_models.items():
             if step_name == "label" and isinstance(st.get("label"), dict) and st["label"].get("manual_edited"):
@@ -1008,6 +1018,7 @@ class FileService:
         ws, st, units_data = self.inspect_file(docx_path)
         rule_hits = [h["rule_id"] for h in evaluate_suspicious_rules(units_data)] if units_data else []
         sync_suspicious_state(st, units_data, work_dir=self.cfg.work_dir)
+        st["flags"] = expand_truncated_judge_extract_flags(st)
         st["suspicious_decision"] = clean_dec
         st["suspicious_decided_at"] = now_iso() if clean_dec else None
         if clean_dec == SUSPICIOUS_DECISION_INVALID:

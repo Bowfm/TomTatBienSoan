@@ -6,6 +6,7 @@ and can be invoked directly with:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import py_compile
 import re
 import shutil
@@ -81,8 +82,8 @@ def check_frontend_js() -> list[str]:
 
     js_files = sorted(static_dir.rglob("*.js"))
     node_exe = shutil.which("node")
-    if node_exe:
-        for js_file in js_files:
+    if node_exe and js_files:
+        def _check_one_js(js_file: Path) -> str | None:
             res = subprocess.run(
                 [node_exe, "--check", str(js_file)],
                 capture_output=True,
@@ -93,7 +94,13 @@ def check_frontend_js() -> list[str]:
             )
             if res.returncode != 0:
                 msg = (res.stderr or res.stdout or "").strip()
-                errors.append(f"JS syntax error in {js_file.relative_to(ROOT)}: {msg}")
+                return f"JS syntax error in {js_file.relative_to(ROOT)}: {msg}"
+            return None
+
+        with ThreadPoolExecutor(max_workers=min(8, len(js_files))) as pool:
+            for err in pool.map(_check_one_js, js_files):
+                if err:
+                    errors.append(err)
 
     exports_by_file: dict[Path, set[str]] = {}
     for js_file in js_files:

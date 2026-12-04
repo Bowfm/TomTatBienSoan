@@ -17,9 +17,17 @@ from ...services.client_service import get_live_client_if_any, make_client, rese
 from ...services.provider_service import (
     get_provider_status,
     lock_proxy_account,
+    reset_proxy_model_outage,
     save_provider_config,
+    set_proxy_account_policy,
     unlock_proxy_account,
 )
+from ...proxy_sync import PROXY_DIR_REL
+from ...services.proxy_account_service import (
+    add_proxy_account,
+    list_proxy_slots,
+)
+from ...services.proxy_chrome_sync import trigger_chrome_dbsc_sync
 from ._helpers import get_cfg as _cfg, get_file_service as _service, is_mock_mode as _mock
 
 bp = Blueprint("system", __name__)
@@ -316,3 +324,120 @@ def api_proxy_account_unlock():
         live_client_fn=get_live_client_if_any,
     )
     return jsonify(resp), code
+
+
+@bp.post("/api/provider/proxy-accounts/policy")
+def api_proxy_account_policy():
+    """Đặt vai trò phân phối (`full`, `extract_helper`, `fallback_all`, `custom`) cho 1 tài khoản Proxy (đồng bộ nóng khi batch đang chạy)."""
+    payload = request.get_json(silent=True) or {}
+    resp, code = set_proxy_account_policy(
+        _cfg(),
+        payload,
+        batch_mgr=current_app.config.get("TOMTAT_BATCH_MGR"),
+        live_client_fn=get_live_client_if_any,
+    )
+    return jsonify(resp), code
+
+
+@bp.post("/api/provider/proxy-models/reset-outage")
+def api_proxy_model_reset_outage():
+    """Gỡ trạng thái tạm hạ nhiệt nghẽn của 1 hoặc toàn bộ model Proxy để thử lại model chính ngay."""
+    payload = request.get_json(silent=True) or {}
+    resp, code = reset_proxy_model_outage(
+        _cfg(),
+        payload,
+        live_client_fn=get_live_client_if_any,
+    )
+    return jsonify(resp), code
+
+
+@bp.get("/api/provider/proxy-accounts/slots")
+def api_proxy_account_slots():
+    """Liệt kê và (tùy chọn) quét trạng thái 8 slot Proxy Web cục bộ (:4981–:4988)."""
+    probe_running = request.args.get("probe", "1").strip().lower() in ("1", "true", "yes")
+    check_docker = request.args.get("docker", "1").strip().lower() in ("1", "true", "yes")
+    resp = list_proxy_slots(
+        _cfg(),
+        probe_running=probe_running,
+        check_docker=check_docker,
+    )
+    return jsonify(resp)
+
+
+@bp.post("/api/provider/proxy-accounts/add")
+def api_proxy_account_add():
+    """Tạo file proxyN.env, khởi chạy container Docker mới (:4981–:4988) và tự thêm vào config.local.yaml."""
+    payload = request.get_json(silent=True) or {}
+    resp, code = add_proxy_account(
+        _cfg(),
+        payload,
+        batch_mgr=current_app.config.get("TOMTAT_BATCH_MGR"),
+        probe_fn=probe_openai_compat,
+        reset_client_fn=reset_cached_client,
+    )
+    return jsonify(resp), code
+
+
+@bp.post("/api/provider/proxy-accounts/sync-chrome")
+def api_proxy_account_sync_chrome():
+    """Tự động mở/đánh thức các Chrome profile cài tiện ích để làm mới DBSC & đẩy cookie sang Proxy."""
+    cfg = _cfg()
+    cfg.reload()
+    payload = request.get_json(silent=True) or {}
+    oc = cfg.get("openai_compat") or {}
+
+    raw_profs = payload.get("profiles")
+    explicit_profiles: list[str] | None = None
+    if isinstance(raw_profs, list):
+        cleaned = [str(x).strip() for x in raw_profs if str(x or "").strip()]
+        if cleaned:
+            explicit_profiles = cleaned
+    elif isinstance(oc.get("chrome_sync_profiles"), list):
+        cleaned = [str(x).strip() for x in oc.get("chrome_sync_profiles") if str(x or "").strip()]
+        if cleaned:
+            explicit_profiles = cleaned
+
+    if "minimize" in payload:
+        minimize = bool(payload.get("minimize"))
+    else:
+        minimize = bool(oc.get("chrome_sync_minimize", True))
+
+    try:
+        wait_timeout_s = float(payload.get("wait_timeout_s", 35.0))
+    except (TypeError, ValueError):
+        wait_timeout_s = 35.0
+    wait_timeout_s = max(3.0, min(90.0, wait_timeout_s))
+
+    proxy_dir = cfg.root / PROXY_DIR_REL
+    sync_result = trigger_chrome_dbsc_sync(
+        proxy_dir,
+        minimize=minimize,
+        wait_timeout_s=wait_timeout_s,
+        explicit_profiles=explicit_profiles,
+    )
+
+    recovered_urls = [
+        str(row.get("base_url") or "").strip().rstrip("/")
+        for row in (sync_result.get("slots") or [])
+        if row.get("models_ok") and row.get("base_url")
+    ]
+    if recovered_urls:
+        live_client = get_live_client_if_any()
+        if live_client is not None and hasattr(live_client, "reset_endpoint_health"):
+            try:
+                live_client.reset_endpoint_health(
+                    urls=recovered_urls,
+                    only_kinds={"session_expired", "auth", "connection", "missing_reasoning"},
+                )
+            except Exception:
+                pass
+
+    status_resp = get_provider_status(
+        cfg,
+        do_check=True,
+        check_proxy=True,
+        probe_fn=probe_openai_compat,
+        live_client_fn=get_live_client_if_any,
+    )
+    sync_result["provider_status"] = status_resp
+    return jsonify(sync_result), 200

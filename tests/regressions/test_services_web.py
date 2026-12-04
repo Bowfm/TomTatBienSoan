@@ -5828,3 +5828,1019 @@ assert.equal(txtExtract.value, unit17.text);
 """
     proc = subprocess.run([node_exe, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Node BUG-111 check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+
+def test_bug_127_process_file_cli_and_api_auto_rerun_from_abstract_for_stale_drafts(
+    tmp_path, monkeypatch
+):
+    """BUG-127 (1): Tầng lõi `process_file`, CLI `tomtat process` (không `--force`) và API `/api/process-batch`
+    tự nhận diện file `da_co_nhap` đang có `stale_steps` chứa `'abstract'` (do đổi phong cách chức năng
+    hoặc sửa Bản trích chọn) để chạy lại mới hoàn toàn từ `Biên soạn → tự chấm G-Eval`:
+    - Không gọi `label`/`extract`/`label_extract`, không truyền bản biên soạn cũ làm nháp tham chiếu.
+    - Giữ nguyên tuyệt đối nhãn mới & Bản trích chọn hiện có (kể cả khi Bản trích chọn sửa tay có lỗi cơ học).
+    - Tự sao lưu `auto:before_ai` và lưu mốc mới `ai:from_abstract`, xóa sạch `stale_steps`.
+    - Vẫn bỏ qua file `da_co_nhap` sạch, file đã bấm `Giữ nguyên` (`dismiss_stale=True`), và file Đã duyệt/Đã xuất.
+    - Khi `step_abstract` lỗi tạm thời (`LLMError`), bảo toàn bản biên soạn cũ + cờ `stale_steps` để lượt retry sau chạy lại đúng từ Biên soạn.
+    - `collect_rows()` / `GET /api/files` trả thêm `stale_steps` và `stale_reason`."""
+    import argparse
+    import shutil
+
+    from tomtat.cli import cmd_process
+    from tomtat.config import load_config
+    from tomtat.llm import LLMError, MockClient
+    from tomtat.pipeline import process_file
+    from tomtat.state import STATUS_APPROVED, STATUS_DRAFT, STATUS_EXPORTED, FileWorkspace
+    from tomtat.web import create_app
+
+    fixture = PROJECT_ROOT / "samples" / "M54629.docx"
+    assert fixture.exists()
+
+    inp_dir = tmp_path / "input"
+    out_dir = tmp_path / "output"
+    work_dir = tmp_path / "work"
+    inp_dir.mkdir()
+    out_dir.mkdir()
+    work_dir.mkdir()
+
+    f_style = inp_dir / "M12701.docx"
+    f_clean = inp_dir / "M12702.docx"
+    f_approved = inp_dir / "M12703.docx"
+    f_ext_err = inp_dir / "M12704.docx"
+    for dst in (f_style, f_clean, f_approved, f_ext_err):
+        shutil.copy(fixture, dst)
+
+    cfg = load_config()
+    cfg["paths"].update({"input": str(inp_dir), "output": str(out_dir), "work": str(work_dir)})
+    cfg["combine_label_extract"] = False
+    cfg["parallel_label_extract"] = False
+    cfg["batch_auto_retries"] = 1
+    cfg["judge"]["enabled"] = True
+    cfg["judge"]["only_if_checks_ok"] = True
+    cfg["judge"]["rewrite_once_if_below"] = False
+    monkeypatch.setattr(cfg, "reload", lambda: cfg)
+
+    base_client = MockClient(cfg)
+    for dst in (f_style, f_clean, f_approved, f_ext_err):
+        res0 = process_file(dst, cfg, base_client, force=True, restart=True)
+        assert res0["state"]["status"] == STATUS_DRAFT
+
+    # Đánh dấu f_approved là đã duyệt + gắn stale -> PHẢI bị bỏ qua hoàn toàn
+    ws_app = FileWorkspace(work_dir, f_approved)
+    st_app = ws_app.load_state()
+    st_app["status"] = STATUS_EXPORTED
+    st_app["stale_steps"] = ["abstract", "judge"]
+    st_app["stale_reason"] = "Nhãn phong cách đã thay đổi từ 'báo chí - công luận' sang 'khoa học'"
+    ws_app.save_state(st_app)
+
+    app = create_app(cfg, mock=True)
+    tc = app.test_client()
+
+    # Sửa phong cách f_style qua /save (auto_save=True)
+    ws_style = FileWorkspace(work_dir, f_style)
+    st_s0 = ws_style.load_state()
+    orig_style = st_s0["label"]["value"]
+    new_style = "chính luận" if orig_style != "chính luận" else "khoa học"
+    orig_ext = st_s0["extract"]["text"]
+    sentinel_old_abs = "BAN_BIEN_SOAN_PHONG_CACH_CU_KHONG_DUOC_TAI_SU_DUNG " + st_s0["abstract"]["text"]
+    st_s0["abstract"]["text"] = sentinel_old_abs
+    ws_style.save_state(st_s0)
+
+    r_save = tc.post(
+        "/api/file/M12701/save",
+        json={
+            "style": new_style,
+            "extract": orig_ext,
+            "abstract": sentinel_old_abs,
+            "auto_save": True,
+        },
+    )
+    assert r_save.status_code == 200
+    assert r_save.get_json()["state"]["stale_steps"] == ["abstract", "judge"]
+
+    # /api/files phải trả stale_steps & stale_reason cho M12701
+    rows = tc.get("/api/files").get_json()["files"]
+    row_map = {r["file"]: r for r in rows}
+    assert row_map["M12701.docx"]["stale_steps"] == ["abstract", "judge"]
+    assert "Nhãn phong cách đã thay đổi" in row_map["M12701.docx"]["stale_reason"]
+    assert row_map["M12702.docx"]["stale_steps"] == []
+
+    # Theo dõi bước gọi AI + prompt (lần đầu abstract cố tình fail để kiểm tra ghi đè an toàn & giữ stale)
+    recorded: list[tuple[str, str, str]] = []
+    fail_once = {"done": False}
+
+    class SpyClient(MockClient):
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            stem_k = Path(log_dir).parent.name if log_dir is not None else ""
+            recorded.append((stem_k, step, prompt))
+            if stem_k == "M12701" and step == "abstract" and not fail_once["done"]:
+                fail_once["done"] = True
+                raise LLMError("503 Service Unavailable")
+            return super().generate_json(
+                step, system, prompt, schema, log_dir=log_dir, attempt=attempt, context=context
+            )
+
+    spy = SpyClient(cfg)
+
+    # 1. File sạch & file đã duyệt/đã xuất phải bị bỏ qua khi force=False
+    assert process_file(f_clean, cfg, spy, force=False)["skipped"] is True
+    assert process_file(f_approved, cfg, spy, force=False)["skipped"] is True
+    st_app["status"] = STATUS_APPROVED
+    ws_app.save_state(st_app)
+    assert process_file(f_approved, cfg, spy, force=False)["skipped"] is True
+    assert recorded == []
+
+    # 2. Lần đầu chạy M12701 (force=False) gặp lỗi 503 ở abstract -> giữ nguyên abstract cũ + stale_steps
+    res_err = process_file(f_style, cfg, spy, force=False)
+    assert res_err.get("error")
+    st_after_err = ws_style.load_state()
+    assert st_after_err["abstract"]["text"] == sentinel_old_abs
+    assert "abstract" in st_after_err["stale_steps"]
+    assert [step for stem_k, step, _ in recorded if stem_k == "M12701"] == ["abstract"]
+
+    # 3. Chạy lại M12701 qua force=False (hoặc retry) -> chỉ chạy abstract (mới hoàn toàn) + judge
+    recorded.clear()
+    res_ok = process_file(f_style, cfg, spy, force=False)
+    assert res_ok["skipped"] is False
+    assert res_ok.get("auto_from_abstract") is True
+    steps_12701 = [step for stem_k, step, _ in recorded if stem_k == "M12701"]
+    assert "label" not in steps_12701
+    assert "extract" not in steps_12701
+    assert "label_extract" not in steps_12701
+    assert steps_12701[0] == "abstract"
+    assert "judge" in steps_12701
+    # Tuyệt đối không đưa bản biên soạn phong cách cũ vào prompt abstract mới
+    first_abs_prompt = next(p for stem_k, step, p in recorded if stem_k == "M12701" and step == "abstract")
+    assert "BAN_BIEN_SOAN_PHONG_CACH_CU_KHONG_DUOC_TAI_SU_DUNG" not in first_abs_prompt
+    st_s1 = ws_style.load_state()
+    assert st_s1["label"]["value"] == new_style
+    assert st_s1["label"]["manual_edited"] is True
+    assert st_s1["extract"]["text"] == orig_ext
+    assert st_s1["stale_steps"] == []
+    assert st_s1["stale_reason"] is None
+    vers = ws_style.list_draft_versions()
+    assert vers[0]["source"] == "ai:from_abstract"
+    assert any(v["source"] == "auto:before_ai" for v in vers)
+
+    # 4. Đổi phong cách rồi bấm "Giữ nguyên (không sửa)" (dismiss_stale=True) -> bỏ qua khi force=False
+    third_style = "hành chính - công vụ"
+    tc.post(
+        "/api/file/M12701/save",
+        json={"style": third_style, "extract": orig_ext, "abstract": st_s1["abstract"]["text"], "auto_save": True},
+    )
+    tc.post(
+        "/api/file/M12701/save",
+        json={
+            "style": third_style,
+            "extract": orig_ext,
+            "abstract": st_s1["abstract"]["text"],
+            "auto_save": True,
+            "dismiss_stale": True,
+        },
+    )
+    recorded.clear()
+    assert process_file(f_style, cfg, spy, force=False)["skipped"] is True
+    assert recorded == []
+
+    # 5. File sửa tay Bản trích chọn có lỗi cơ học -> giữ nguyên tuyệt đối extract, KHÔNG gọi step_extract!
+    ws_ee = FileWorkspace(work_dir, f_ext_err)
+    st_ee0 = ws_ee.load_state()
+    broken_custom_ext = "Đoạn trích chọn tự sửa không nguyên văn để tạo lỗi cơ học."
+    tc.post(
+        "/api/file/M12704/save",
+        json={
+            "style": st_ee0["label"]["value"],
+            "extract": broken_custom_ext,
+            "abstract": st_ee0["abstract"]["text"],
+            "custom_edited": True,
+            "auto_save": True,
+        },
+    )
+    assert "abstract" in ws_ee.load_state()["stale_steps"]
+    recorded.clear()
+    res_ee = process_file(f_ext_err, cfg, spy, force=True, restart=False)
+    assert res_ee.get("auto_from_abstract") is True
+    steps_ee = [step for stem_k, step, _ in recorded if stem_k == "M12704"]
+    assert "label" not in steps_ee and "extract" not in steps_ee and "label_extract" not in steps_ee
+    assert "abstract" in steps_ee
+    assert ws_ee.load_state()["extract"]["text"] == broken_custom_ext
+    assert ws_ee.load_state()["stale_steps"] == []
+
+    # 6. CLI `cmd_process(..., force=False)` & API `/api/process-batch` (`force=False`) cùng tự chạy file stale draft
+    st_c0 = FileWorkspace(work_dir, f_clean).load_state()
+    alt_clean_style = "sinh hoạt hằng ngày" if st_c0["label"]["value"] != "sinh hoạt hằng ngày" else "khoa học"
+    tc.post(
+        "/api/file/M12702/save",
+        json={
+            "style": alt_clean_style,
+            "extract": st_c0["extract"]["text"],
+            "abstract": st_c0["abstract"]["text"],
+            "auto_save": True,
+        },
+    )
+    recorded.clear()
+    monkeypatch.setattr("tomtat.cli._build_client", lambda c, mock=False: spy)
+    rc = cmd_process(
+        argparse.Namespace(
+            target=str(inp_dir),
+            workers=1,
+            force=False,
+            only=None,
+            mock=True,
+            ignore_mismatch=False,
+            allow_suspicious=False,
+        ),
+        cfg,
+    )
+    assert rc == 0
+    assert [step for stem_k, step, _ in recorded if stem_k == "M12702"][0] == "abstract"
+    assert all(step not in ("label", "extract", "label_extract") for stem_k, step, _ in recorded if stem_k == "M12702")
+    assert all(stem_k != "M12703" for stem_k, _, _ in recorded)  # Đã duyệt không chạy
+    assert FileWorkspace(work_dir, f_clean).load_state()["stale_steps"] == []
+
+    # /api/process-batch với force=False
+    st_c1 = FileWorkspace(work_dir, f_clean).load_state()
+    alt_clean_style2 = "chính luận" if st_c1["label"]["value"] != "chính luận" else "báo chí - công luận"
+    tc.post(
+        "/api/file/M12702/save",
+        json={
+            "style": alt_clean_style2,
+            "extract": st_c1["extract"]["text"],
+            "abstract": st_c1["abstract"]["text"],
+            "auto_save": True,
+        },
+    )
+    recorded.clear()
+    monkeypatch.setattr("tomtat.web.routes.process.make_client", lambda c, force_mock=False: spy)
+    r_pb = tc.post(
+        "/api/process-batch",
+        json={"stems": ["M12701", "M12702", "M12703"], "force": False, "mock": True},
+    )
+    assert r_pb.status_code == 200
+    d_pb = r_pb.get_json()
+    assert d_pb["ran"] == ["M12702.docx"]
+    assert "M12701.docx" in d_pb["skipped"]
+    assert "M12703.docx" in d_pb["skipped"]
+    assert all(step not in ("label", "extract", "label_extract") for stem_k, step, _ in recorded if stem_k == "M12702")
+
+
+def test_bug_127_batch_manager_prioritizes_stale_abstract_merges_mid_batch_and_never_overwrites_extract(
+    tmp_path, monkeypatch
+):
+    """BUG-127 (2): `BatchManager.start` ưu tiên file `Cần biên soạn lại` lên đầu hàng đợi (cả khi khởi động
+    mới lẫn khi nạp thêm giữa batch đang chạy), cho phép nạp lại file vừa hoàn tất trong cùng batch nếu người
+    dùng vừa sửa phong cách/trích chọn (nhưng KHÔNG nạp lại file sạch đã xong), và không tự retry đè `extract`
+    khi `extract` do người dùng sửa tay đang có lỗi cơ học."""
+    import shutil
+    import threading
+    import time
+
+    from tomtat.config import load_config
+    from tomtat.llm import MockClient
+    from tomtat.pipeline import process_file
+    from tomtat.services.batch_service import BatchManager
+    from tomtat.services.file_service import FileService
+    from tomtat.state import FileWorkspace
+
+    fixture = PROJECT_ROOT / "samples" / "M54629.docx"
+    inp_dir = tmp_path / "input"
+    out_dir = tmp_path / "output"
+    work_dir = tmp_path / "work"
+    inp_dir.mkdir()
+    out_dir.mkdir()
+    work_dir.mkdir()
+
+    stems = ["M127N1", "M127S1", "M127N2", "M127S2", "M127N3", "M127ERR"]
+    for s in stems:
+        shutil.copy(fixture, inp_dir / f"{s}.docx")
+
+    cfg = load_config()
+    cfg["paths"].update({"input": str(inp_dir), "output": str(out_dir), "work": str(work_dir)})
+    cfg["combine_label_extract"] = False
+    cfg["parallel_label_extract"] = False
+    cfg["batch_auto_retries"] = 1
+    cfg["batch_retry_cooldown_s"] = 0.0
+    cfg["judge"]["enabled"] = False
+    monkeypatch.setattr(cfg, "reload", lambda: cfg)
+
+    svc = FileService(cfg)
+    base_cli = MockClient(cfg)
+    for s in ("M127S1", "M127S2", "M127ERR"):
+        res_init = process_file(inp_dir / f"{s}.docx", cfg, base_cli, force=True, restart=True)
+        assert res_init["state"]["abstract"]["text"], f"Setup failed for {s}"
+        st0 = FileWorkspace(work_dir, inp_dir / f"{s}.docx").load_state()
+        if s == "M127ERR":
+            svc.save_draft(
+                s,
+                style=st0["label"]["value"],
+                extract="Trích chọn sửa tay lỗi cơ học không nguyên văn.",
+                abstract=st0["abstract"]["text"],
+                custom_edited=True,
+                create_version=False,
+            )
+        else:
+            alt = "chính luận" if st0["label"]["value"] != "chính luận" else "khoa học"
+            svc.save_draft(
+                s,
+                style=alt,
+                extract=st0["extract"]["text"],
+                abstract=st0["abstract"]["text"],
+                create_version=False,
+            )
+
+    order_seen: list[str] = []
+    steps_by_stem: dict[str, list[str]] = {}
+    n1_entered = threading.Event()
+    release_n1 = threading.Event()
+
+    class OrderedSpyClient(MockClient):
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            stem_k = Path(log_dir).parent.name if log_dir is not None else ""
+            if not order_seen or order_seen[-1] != stem_k:
+                order_seen.append(stem_k)
+            steps_by_stem.setdefault(stem_k, []).append(step)
+            if stem_k == "M127N1" and step == "label":
+                n1_entered.set()
+                release_n1.wait(timeout=5.0)
+            return super().generate_json(
+                step, system, prompt, schema, log_dir=log_dir, attempt=attempt, context=context
+            )
+
+    mgr = BatchManager(cfg, client_factory=lambda c, force_mock=False: OrderedSpyClient(c))
+
+    # 1. Khởi động với thứ tự trộn [M127N1, M127S1, M127N2, M127S2] -> PHẢI ưu tiên [M127S1, M127S2] trước rồi mới [M127N1, M127N2]
+    r_start = mgr.start(["M127N1", "M127S1", "M127N2", "M127S2"], concurrency=1, use_mock=True)
+    assert r_start["ok"] is True
+    assert r_start["priority_stems"] == ["M127S1", "M127S2"]
+
+    assert n1_entered.wait(timeout=5.0), "M127N1 phải bắt đầu sau khi M127S1 và M127S2 chạy xong"
+    assert order_seen[:3] == ["M127S1", "M127S2", "M127N1"]
+    assert steps_by_stem["M127S1"] == ["abstract"]
+    assert steps_by_stem["M127S2"] == ["abstract"]
+
+    # 2. Giữa lúc M127N1 đang chạy, sửa lại phong cách cho M127S1 (đã completed ngay trong batch này!),
+    #    giữ M127S2 sạch, và nạp thêm [M127S1, M127S2, M127N3] -> M127S1 đẩy lên ĐẦU trước M127N2, M127S2 bị bỏ qua, M127N3 nối cuối!
+    st_s1_done = FileWorkspace(work_dir, inp_dir / "M127S1.docx").load_state()
+    alt2 = "sinh hoạt hằng ngày" if st_s1_done["label"]["value"] != "sinh hoạt hằng ngày" else "hành chính - công vụ"
+    svc.save_draft(
+        "M127S1",
+        style=alt2,
+        extract=st_s1_done["extract"]["text"],
+        abstract=st_s1_done["abstract"]["text"],
+        create_version=False,
+    )
+    r_merge = mgr.start(["M127S1", "M127S2", "M127N3"], concurrency=1, use_mock=True, priority_stems=["M127S1"])
+    assert r_merge["ok"] is True
+    assert r_merge["merged_into_active_batch"] is True
+    assert r_merge["enqueued"] == ["M127S1", "M127N3"]
+    assert r_merge["priority_enqueued"] == ["M127S1"]
+    bst_mid = mgr.status()
+    assert bst_mid["batch_pending_stems"] == ["M127S1", "M127N2", "M127N3"]
+    assert "M127S1" not in bst_mid["completed"]
+    assert "M127S2" in bst_mid["completed"]
+    release_n1.set()
+
+    deadline = time.time() + 10.0
+    while mgr.status()["active"] and time.time() < deadline:
+        time.sleep(0.02)
+    bst_end = mgr.status()
+    assert bst_end["active"] is False
+    assert bst_end["done_count"] == bst_end["total"] == 5
+    assert bst_end["err_count"] == 0
+    assert order_seen == ["M127S1", "M127S2", "M127N1", "M127S1", "M127N2", "M127N3"]
+    assert steps_by_stem["M127S1"] == ["abstract", "abstract"]
+    assert steps_by_stem["M127S2"] == ["abstract"]
+
+    # 3. File sửa tay extract có lỗi cơ học: batch chạy đúng 1 lượt abstract, KHÔNG auto-retry đè extract
+    steps_by_stem.clear()
+    r_err_ext = mgr.start(["M127ERR"], concurrency=1, use_mock=True)
+    assert r_err_ext["ok"] is True
+    deadline = time.time() + 10.0
+    while mgr.status()["active"] and time.time() < deadline:
+        time.sleep(0.02)
+    assert mgr.status()["retry_round"] == 0
+    assert "extract" not in steps_by_stem.get("M127ERR", [])
+    assert "label" not in steps_by_stem.get("M127ERR", [])
+    assert set(steps_by_stem.get("M127ERR", [])) == {"abstract"}
+    assert (
+        FileWorkspace(work_dir, inp_dir / "M127ERR.docx").load_state()["extract"]["text"]
+        == "Trích chọn sửa tay lỗi cơ học không nguyên văn."
+    )
+
+
+def test_bug_127_frontend_sidebar_badge_filter_counter_mid_batch_and_autosave_flush_contract():
+    """BUG-127 (3): Hợp đồng giao diện Web & Node ESM:
+    - Cột trái hiển thị nhãn `↻ Cần biên soạn lại`, bộ đếm `#cnt-stale-wrap`, bộ lọc `__stale_abstract__`.
+    - `autoSaveSilent` cập nhật ngay badge/bộ đếm ở cột trái khi đổi phong cách và gỡ khi bấm `Giữ nguyên`.
+    - Nút `#btn-run-pending` vẫn bấm được khi `BATCH_ACTIVE=true` (hiện `▶ Chạy AI (+N)`), chỉ khóa khi `BATCH_STOPPED=true`.
+    - `runPendingFiles()` flush lưu ngầm trước, ưu tiên file cần biên soạn lại trước file chưa xử lý,
+      bỏ qua file Đã duyệt kể cả khi có `stale_steps`, và gửi kèm `priority_stems`."""
+    import shutil
+    import subprocess
+
+    static_dir = PROJECT_ROOT / "src" / "tomtat" / "web" / "static"
+    tpl = (PROJECT_ROOT / "src" / "tomtat" / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    css = (static_dir / "styles" / "editor.css").read_text(encoding="utf-8")
+
+    assert 'id="cnt-stale-wrap"' in tpl
+    assert 'id="cnt-stale"' in tpl
+    assert 'value="__stale_abstract__"' in tpl
+    assert ".badge-stale-abstract" in css
+
+    node_exe = shutil.which("node")
+    if not node_exe:
+        return
+
+    modules_dir = (static_dir / "modules").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+
+function makeClassList() {{
+  const s = new Set();
+  return {{
+    add: (...xs) => xs.forEach((x) => s.add(x)),
+    remove: (...xs) => xs.forEach((x) => s.delete(x)),
+    toggle: (x, force) => (force === undefined ? (s.has(x) ? s.delete(x) : s.add(x)) : (force ? s.add(x) : s.delete(x))),
+    contains: (x) => s.has(x),
+  }};
+}}
+
+function makeEl(id = "") {{
+  const el = {{
+    id,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    disabled: false,
+    checked: false,
+    scrollTop: 0,
+    scrollLeft: 0,
+    dataset: {{}},
+    style: {{}},
+    children: [],
+    classList: makeClassList(),
+    appendChild(child) {{
+      this.children.push(child);
+      return child;
+    }},
+    addEventListener() {{}},
+    querySelector() {{ return makeEl(); }},
+    querySelectorAll() {{ return []; }},
+    removeAttribute(k) {{ if (k === "title") this.title = ""; }},
+  }};
+  return el;
+}}
+
+const els = new Map();
+for (const id of [
+  "file-list", "done-list", "filter-status", "cnt-total", "cnt-draft", "cnt-unprocessed",
+  "cnt-stale", "cnt-stale-wrap", "cnt-suspicious", "cnt-suspicious-wrap", "cnt-approved",
+  "badge-pending", "done-count", "cnt-unprocessed-wrap", "btn-clear-pending", "btn-clear-approved",
+  "batch-progress", "btn-stop-batch", "btn-run-pending", "sel-concurrency", "toast", "chk-mock",
+  "sel-style", "txt-extract", "txt-abstract", "cur-version-badge", "version-dirty-badge",
+  "btn-save", "btn-rollback-prev", "label-conf", "label-reason", "label-per-doc", "model-badge-label",
+  "cur-meta", "flags-box", "label-stale-prompt", "abstract-stale-prompt", "suspicious-review-banner",
+  "card-extract", "stale-badge-extract", "card-abstract", "stale-badge-abstract",
+  "judge-card", "stale-badge-judge"
+]) {{
+  els.set(id, makeEl(id));
+}}
+els.get("sel-concurrency").value = "auto";
+els.get("cnt-stale-wrap").classList.add("hidden");
+
+globalThis.document = {{
+  getElementById: (id) => els.get(id) || null,
+  createElement: (tag) => makeEl(tag),
+  querySelectorAll: () => [],
+  activeElement: null,
+}};
+globalThis.window = {{ confirm: () => true }};
+
+const fetchCalls = [];
+let serverFiles = [
+  {{ file: "F1.docx", status: "chua_xu_ly", status_vi: "chưa xử lý", label: "", stale_steps: [], stale_reason: "", n_errors: 0, n_warnings: 0 }},
+  {{ file: "F2.docx", status: "da_co_nhap", status_vi: "đã có nháp", label: "khoa học", stale_steps: ["abstract", "judge"], stale_reason: "Nhãn phong cách đã thay đổi từ 'báo chí - công luận' sang 'khoa học'", n_errors: 0, n_warnings: 0 }},
+  {{ file: "F3.docx", status: "da_co_nhap", status_vi: "đã có nháp", label: "chính luận", stale_steps: [], stale_reason: "", n_errors: 0, n_warnings: 0 }},
+  {{ file: "F4.docx", status: "da_xuat", status_vi: "đã xuất", label: "khoa học", stale_steps: ["abstract"], stale_reason: "Nhãn phong cách đã thay đổi", n_errors: 0, n_warnings: 0 }},
+  {{ file: "F5.docx", status: "da_co_nhap", status_vi: "đã có nháp", label: "sinh hoạt", stale_steps: ["abstract"], stale_reason: "Bản trích chọn vừa được chỉnh sửa", suspicious_decision: "invalid", n_errors: 0, n_warnings: 0 }},
+];
+let serverBatchActive = false;
+let serverBatchPending = [];
+
+globalThis.fetch = async (url, opts = {{}}) => {{
+  const body = opts.body ? JSON.parse(opts.body) : null;
+  fetchCalls.push({{ url, method: opts.method || "GET", body }});
+  if (url === "/api/file/F3/save") {{
+    const isDismiss = Boolean(body && body.dismiss_stale);
+    const nextStale = isDismiss ? [] : ["abstract", "judge"];
+    const nextReason = isDismiss ? null : "Nhãn phong cách đã thay đổi từ 'chính luận' sang 'khoa học'";
+    serverFiles[2] = {{
+      ...serverFiles[2],
+      label: body.style,
+      stale_steps: nextStale,
+      stale_reason: nextReason || "",
+    }};
+    return {{
+      ok: true,
+      status: 200,
+      json: async () => ({{
+        ok: true,
+        state: {{
+          stem: "F3",
+          status: "da_co_nhap",
+          status_vi: "đã có nháp",
+          updated_at: "2026-12-04T05:00:00",
+          label: {{ value: body.style, manual_edited: true, confidence: "thu_cong", reason: "Sửa tay" }},
+          extract: {{ text: body.extract, words: 5 }},
+          abstract: {{ text: body.abstract, words: 3 }},
+          checks: {{ n_errors: 0, n_warnings: 0 }},
+          flags: [],
+          stale_steps: nextStale,
+          stale_reason: nextReason,
+        }},
+      }}),
+    }};
+  }}
+  if (url === "/api/files") {{
+    return {{
+      ok: true,
+      status: 200,
+      json: async () => ({{
+        files: serverFiles.map((r) => ({{ ...r }})),
+        llm_provider: "gemini",
+        has_api_key: true,
+        running_stems: serverBatchActive ? ["F1"] : [],
+        batch_active: serverBatchActive,
+        batch_pending_stems: [...serverBatchPending],
+      }}),
+    }};
+  }}
+  if (url === "/api/batch/start") {{
+    return {{
+      ok: true,
+      status: 200,
+      json: async () => ({{
+        ok: true,
+        merged_into_active_batch: serverBatchActive,
+        enqueued: body.stems,
+        message: "OK",
+      }}),
+    }};
+  }}
+  if (url === "/api/batch/status") {{
+    return {{
+      ok: true,
+      status: 200,
+      json: async () => ({{ active: false, all_running: [], queued_rerun_stems: [] }}),
+    }};
+  }}
+  return {{ ok: true, status: 200, json: async () => ({{}}) }};
+}};
+
+const {{ store }} = await import("{modules_dir}/state.js");
+const {{
+  isRowStaleAbstract,
+  pendingFiles,
+  renderFileList,
+  syncRunningProgressBar,
+}} = await import("{modules_dir}/sidebar.js");
+const {{ autoSaveSilent, dismissStalePrompt }} = await import("{modules_dir}/editor.js");
+const {{ runPendingFiles, stopBatchTracking }} = await import("{modules_dir}/batch.js");
+
+store.SORT_ORDER = "asc";
+store.FILES = serverFiles.map((r) => ({{ ...r }}));
+
+// 1. isRowStaleAbstract: chỉ true cho file chưa duyệt & không bị đánh dấu hủy
+assert.equal(isRowStaleAbstract(store.FILES[0]), false);
+assert.equal(isRowStaleAbstract(store.FILES[1]), true);
+assert.equal(isRowStaleAbstract(store.FILES[2]), false);
+assert.equal(isRowStaleAbstract(store.FILES[3]), false); // da_xuat
+assert.equal(isRowStaleAbstract(store.FILES[4]), false); // invalid
+
+// 2. renderFileList: hiện badge '↻ Cần biên soạn lại', bộ đếm & tooltip động
+renderFileList();
+assert.equal(els.get("cnt-stale").textContent, 1);
+assert.equal(els.get("cnt-stale-wrap").classList.contains("hidden"), false);
+const f2Item = els.get("file-list").children.find((li) => li.dataset.stem === "F2");
+assert.ok(f2Item.innerHTML.includes("badge-stale-abstract"));
+assert.ok(f2Item.innerHTML.includes("↻ Cần biên soạn lại"));
+assert.ok(els.get("btn-run-pending").title.includes("1 file cần biên soạn lại"));
+assert.ok(els.get("btn-run-pending").title.includes("1 file chưa xử lý"));
+
+// 3. Bộ lọc __stale_abstract__
+els.get("filter-status").value = "__stale_abstract__";
+assert.deepEqual(pendingFiles().map((r) => r.file), ["F2.docx"]);
+els.get("filter-status").value = "";
+
+// 4. Khi BATCH_ACTIVE=true, #btn-run-pending VẪN mở khóa và hiện (+N) cho file mới sửa ngoài hàng đợi
+store.BATCH_ACTIVE = true;
+store.BATCH_STOPPED = false;
+store.BATCH_PROGRESS_TEXT = "⏳ Đang chạy...";
+store.RUNNING_STEMS = new Set(["F1"]);
+store.BATCH_PENDING_STEMS = new Set();
+syncRunningProgressBar();
+assert.equal(els.get("btn-run-pending").disabled, false);
+assert.equal(els.get("btn-run-pending").textContent, "▶ Chạy AI (+1)");
+store.BATCH_STOPPED = true;
+syncRunningProgressBar();
+assert.equal(els.get("btn-run-pending").disabled, true);
+store.BATCH_ACTIVE = false;
+store.BATCH_STOPPED = false;
+store.RUNNING_STEMS = new Set();
+
+// 5. autoSaveSilent cập nhật ngay sidebar khi đổi phong cách F3, và dismissStalePrompt gỡ ngay
+store.CURRENT_STEM = "F3";
+store.CURRENT_STATE = {{
+  stem: "F3",
+  status: "da_co_nhap",
+  status_vi: "đã có nháp",
+  label: {{ value: "chính luận" }},
+  extract: {{ text: "Nội dung trích chọn mẫu", words: 5 }},
+  abstract: {{ text: "Tóm tắt mẫu", words: 3 }},
+  stale_steps: [],
+  stale_reason: null,
+  flags: [],
+}};
+store.CURRENT_UNITS = {{ docs: [{{ n: 1, units: [] }}], budget: {{ total_words: 20 }} }};
+els.get("sel-style").value = "khoa học";
+els.get("txt-extract").value = "Nội dung trích chọn mẫu";
+els.get("txt-abstract").value = "Tóm tắt mẫu";
+
+await autoSaveSilent({{ refreshFlags: true, refreshLabel: true }});
+assert.equal(els.get("cnt-stale").textContent, 2);
+await dismissStalePrompt();
+assert.equal(els.get("cnt-stale").textContent, 1);
+
+// 6. Đổi #sel-style của F3 mà CHƯA gọi autoSaveSilent -> runPendingFiles() PHẢI flush save trước rồi ưu tiên [F2, F3, F1]
+els.get("sel-style").value = "sinh hoạt";
+store.CURRENT_STATE.label.value = "khoa học";
+fetchCalls.length = 0;
+await runPendingFiles();
+stopBatchTracking();
+
+const urls = fetchCalls.map((c) => c.url);
+const saveIdx = urls.indexOf("/api/file/F3/save");
+const filesIdx = urls.indexOf("/api/files");
+const startIdx = urls.indexOf("/api/batch/start");
+assert.ok(saveIdx !== -1 && saveIdx < filesIdx && filesIdx < startIdx, `Sai thứ tự flush->list->start: ${{urls}}`);
+const startCall = fetchCalls[startIdx];
+assert.deepEqual(startCall.body.stems, ["F2", "F3", "F1"]);
+assert.deepEqual(startCall.body.priority_stems, ["F2", "F3"]);
+"""
+    proc = subprocess.run([node_exe, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node BUG-127 check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+
+def test_bug_128_commit_draft_before_judge_and_stop_during_judge_and_rewrite_rollback(
+    tmp_path: Path, monkeypatch
+):
+    """BUG-128:
+    1. Khi `judge.enabled=True`, ngay sau `step_abstract` (TRƯỚC khi vào `step_judge`),
+       trạng thái `Đã có nháp` (`STATUS_DRAFT`) và bản chụp nháp đã được lưu xuống đĩa.
+    2. Bấm Dừng giữa vòng 1 auto-judge: giữ nguyên `STATUS_DRAFT`, gắn `JUDGE_STOPPED_FLAG`,
+       trả `judge_cancelled=True` (không trả `cancelled=True`), không tạo version trùng,
+       và `BatchManager` tính vào `Hoàn thành` (`completed`/`done_count`) thay vì `cancelled`.
+    3. Bấm Dừng giữa lúc `rewrite_once_if_below=True` đang sửa lại vòng 2:
+       hoàn tác sạch `extract`/`abstract`/`checks` về vòng 1, giữ nguyên điểm `st['judge']` vòng 1,
+       gắn `JUDGE_REWRITE_STOPPED_FLAG`.
+    4. Chấm tay đơn lẻ `only_step='judge'` bị Dừng: nếu đã có điểm cũ (`had_prev_judge=True`)
+       giữ nguyên điểm cũ và KHÔNG gắn `JUDGE_STOPPED_FLAG`; nếu chưa có điểm thì gắn cờ."""
+    import threading
+    from tomtat.llm import LLMCancelledError, MockClient
+    from tomtat.llm.base import LLMResult
+    from tomtat.pipeline import process_file
+    from tomtat.pipeline.steps import JUDGE_REWRITE_STOPPED_FLAG, JUDGE_STOPPED_FLAG
+    from tomtat.services.batch_service import BatchManager
+    from tomtat.state import FileWorkspace, STATUS_DRAFT
+
+    # --- Case 1 & 2a: Chốt nháp trước judge + dừng giữa vòng 1 auto-judge ---
+    cfg, inp = _setup_version_test_env(tmp_path / "c1", monkeypatch)
+    cfg["judge"]["enabled"] = True
+    cfg["judge"]["only_if_checks_ok"] = True
+    cfg["judge"]["rewrite_once_if_below"] = False
+    ws = FileWorkspace(cfg.work_dir, inp)
+    observed_before_judge: dict = {}
+    cancel_ev1 = threading.Event()
+
+    class _CancelOnRound1Judge(MockClient):
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            if step == "judge":
+                st_disk = ws.load_state()
+                observed_before_judge["status"] = st_disk.get("status")
+                observed_before_judge["versions_count"] = len(ws.list_draft_versions())
+                cancel_ev1.set()
+                raise LLMCancelledError("Người dùng đã bấm dừng ở bước judge")
+            return super().generate_json(step, system, prompt, schema, **kwargs)
+
+    out1 = process_file(inp, cfg, _CancelOnRound1Judge(cfg), force=True, restart=True, cancel_event=cancel_ev1)
+    assert observed_before_judge["status"] == STATUS_DRAFT
+    assert observed_before_judge["versions_count"] == 1
+    assert out1["state"]["status"] == STATUS_DRAFT
+    assert out1.get("judge_cancelled") is True
+    assert not out1.get("cancelled")
+    assert JUDGE_STOPPED_FLAG in (out1["state"].get("flags") or [])
+    assert out1["state"].get("judge") is None
+    assert len(ws.list_draft_versions()) == 1, "Không được nhân đôi version khi judge bị dừng"
+
+    # --- Case 2b: BatchManager tính judge_cancelled vào completed / done_count ---
+    cfg_b, inp_b = _setup_version_test_env(tmp_path / "c2", monkeypatch)
+    cfg_b["judge"]["enabled"] = True
+    cfg_b["judge"]["only_if_checks_ok"] = True
+    cfg_b["judge"]["rewrite_once_if_below"] = False
+    entered_judge = threading.Event()
+    mgr = BatchManager(cfg_b, client_factory=lambda c, force_mock=False: _BatchStopJudgeClient(c))
+
+    class _BatchStopJudgeClient(MockClient):
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            if step == "judge":
+                entered_judge.set()
+                mgr.stop()
+                raise LLMCancelledError("Dừng batch khi đang chấm G-Eval")
+            return super().generate_json(step, system, prompt, schema, **kwargs)
+
+    monkeypatch.setattr(cfg_b, "reload", lambda: cfg_b)
+    r_start = mgr.start([inp_b.stem], concurrency=1)
+    assert r_start.get("ok") is True
+    assert entered_judge.wait(timeout=10.0)
+    deadline = time.time() + 10.0
+    while mgr.status()["active"] and time.time() < deadline:
+        time.sleep(0.05)
+    st_bm = mgr.status()
+    assert st_bm["active"] is False
+    assert inp_b.stem in st_bm["completed"]
+    assert st_bm["done_count"] == 1
+    assert inp_b.stem not in st_bm["cancelled"]
+
+    # --- Case 3: Dừng giữa rewrite_once_if_below -> rollback sạch về nháp vòng 1 + giữ điểm vòng 1 ---
+    cfg_r, inp_r = _setup_version_test_env(tmp_path / "c3", monkeypatch)
+    cfg_r["judge"]["enabled"] = True
+    cfg_r["judge"]["only_if_checks_ok"] = True
+    cfg_r["judge"]["rewrite_once_if_below"] = True
+    cfg_r["judge"]["min_average"] = 4.25
+    cfg_r["judge"]["min_consistency"] = 4.25
+    ws_r = FileWorkspace(cfg_r.work_dir, inp_r)
+    cancel_ev3 = threading.Event()
+    abs_counter = {"n": 0}
+    r1_abstract_holder: dict = {}
+
+    class _CancelMidRewriteClient(MockClient):
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            if step == "abstract":
+                abs_counter["n"] += 1
+                if abs_counter["n"] == 1:
+                    res = super().generate_json(step, system, prompt, schema, **kwargs)
+                    r1_abstract_holder["text"] = res.data["abstract"]
+                    return res
+                # Vòng 2 (rewrite sau judge) -> giả lập người dùng bấm Dừng
+                cancel_ev3.set()
+                raise LLMCancelledError("Dừng giữa lúc tự sửa lại vòng 2")
+            if step == "judge":
+                return LLMResult(
+                    data={
+                        "extract_ok": True,
+                        "extract_issue": "",
+                        "issues": ["Cần diễn đạt sát ý gốc hơn"],
+                        "summary": "Nhất quán hơi thấp",
+                        "relevance": 4.5,
+                        "coherence": 4.5,
+                        "consistency": 3.5,
+                        "fluency": 4.5,
+                    },
+                    text="{}",
+                    model="gemini-everyday-help",
+                    missing_reasoning=False,
+                )
+            return super().generate_json(step, system, prompt, schema, **kwargs)
+
+    out3 = process_file(inp_r, cfg_r, _CancelMidRewriteClient(cfg_r), force=True, restart=True, cancel_event=cancel_ev3)
+    st3 = ws_r.load_state()
+    assert abs_counter["n"] == 2
+    assert st3["status"] == STATUS_DRAFT
+    assert out3.get("judge_cancelled") is True
+    assert not out3.get("cancelled")
+    assert st3["abstract"]["text"].strip() == r1_abstract_holder["text"].strip()
+    assert st3["judge"] is not None and st3["judge"]["consistency"] == 3.5
+    assert JUDGE_REWRITE_STOPPED_FLAG in (st3.get("flags") or [])
+    assert JUDGE_STOPPED_FLAG not in (st3.get("flags") or [])
+
+    # --- Case 4: Chấm tay đơn lẻ only_step='judge' bị dừng ---
+    class _AlwaysCancelJudge(MockClient):
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            if step == "judge":
+                raise LLMCancelledError("Dừng chấm tay")
+            return super().generate_json(step, system, prompt, schema, **kwargs)
+
+    # 4a. Đã có điểm cũ -> giữ nguyên điểm cũ, KHÔNG thêm JUDGE_STOPPED_FLAG
+    st_prev = ws_r.load_state()
+    st_prev["flags"] = []
+    ws_r.save_state(st_prev)
+    ev4a = threading.Event()
+    ev4a.set()
+    process_file(inp_r, cfg_r, _AlwaysCancelJudge(cfg_r), only_step="judge", cancel_event=ev4a)
+    st4a = ws_r.load_state()
+    assert st4a["judge"] is not None and st4a["judge"]["consistency"] == 3.5
+    assert JUDGE_STOPPED_FLAG not in (st4a.get("flags") or [])
+
+    # 4b. Chưa có điểm cũ -> gắn JUDGE_STOPPED_FLAG và giữ STATUS_DRAFT
+    st_empty = ws_r.load_state()
+    st_empty["judge"] = None
+    st_empty["flags"] = []
+    ws_r.save_state(st_empty)
+    ev4b = threading.Event()
+    ev4b.set()
+    process_file(inp_r, cfg_r, _AlwaysCancelJudge(cfg_r), only_step="judge", cancel_event=ev4b)
+    st4b = ws_r.load_state()
+    assert st4b["status"] == STATUS_DRAFT
+    assert st4b.get("judge") is None
+    assert JUDGE_STOPPED_FLAG in (st4b.get("flags") or [])
+
+
+def test_bug_128_batch_judge_backfill_scope_cooldown_wait_hard_stop_and_ui_contract(
+    tmp_path: Path, monkeypatch
+):
+    """BUG-128:
+    - `is_state_eligible_for_judge_backfill` lọc đúng bài Đã có nháp chưa chấm hoặc `stale` `judge`
+      (bỏ qua đã duyệt/xuất, lỗi cơ học, stale `abstract`, nghi hủy chưa xác nhận hoặc hủy tay).
+    - `BatchManager(mode='judge')` & `POST /api/batch/judge-start`:
+      (a) Kẹp concurrency theo `get_eligible_endpoint_count('judge')` (=1 khi có 1 TK Edu `judge_only`).
+      (b) Khi gặp `missing_reasoning` tạm nghỉ có hẹn giờ -> KHÔNG chuyển thành `STATUS_ERROR`,
+          KHÔNG spam cờ bỏ qua, đẩy lại đầu hàng đợi, tự chờ đếm ngược rồi thăm dò & chấm xong toàn bộ.
+      (c) Khi gặp lỗi cứng (`session_expired`) -> dừng sạch đợt chấm bù, giữ nguyên `STATUS_DRAFT` không spam cờ.
+    - Hợp đồng Web UI: nút `#btn-run-judge-pending`, bộ lọc `__needs_judge__`, `runPendingJudgeFiles`,
+      `_formatMissingReasoningCooldownRemSec`, `data-modal-reset-missing-reasoning`, `endpoint_missing_reasoning_cooldown`."""
+    import shutil
+    from tomtat.llm import OpenAICompatClient
+    from tomtat.pipeline import process_file
+    from tomtat.services.batch_service import BatchManager, is_state_eligible_for_judge_backfill
+    from tomtat.state import FileWorkspace, STATUS_APPROVED, STATUS_DRAFT, STATUS_ERROR, STATUS_EXPORTED
+
+    # 1. Ma trận lọc is_state_eligible_for_judge_backfill
+    def _mk_state(**over):
+        base = {
+            "status": STATUS_DRAFT,
+            "extract": {"text": "Trích chọn chuẩn."},
+            "abstract": {"text": "Biên soạn chuẩn."},
+            "checks": {"ok": True, "n_errors": 0},
+            "judge": None,
+            "stale_steps": [],
+            "is_suspicious": False,
+            "suspicious_decision": None,
+        }
+        base.update(over)
+        return base
+
+    assert is_state_eligible_for_judge_backfill(_mk_state()) is True
+    assert is_state_eligible_for_judge_backfill(_mk_state(judge={"average": 4.5}, stale_steps=["judge"])) is True
+    assert is_state_eligible_for_judge_backfill(_mk_state(judge={"average": 4.5}, stale_steps=[])) is False
+    assert is_state_eligible_for_judge_backfill(_mk_state(status=STATUS_APPROVED)) is False
+    assert is_state_eligible_for_judge_backfill(_mk_state(status=STATUS_EXPORTED)) is False
+    assert is_state_eligible_for_judge_backfill(_mk_state(checks={"ok": False, "n_errors": 1})) is False
+    assert is_state_eligible_for_judge_backfill(_mk_state(stale_steps=["abstract", "judge"])) is False
+    assert is_state_eligible_for_judge_backfill(_mk_state(is_suspicious=True)) is False
+    assert is_state_eligible_for_judge_backfill(_mk_state(is_suspicious=True, suspicious_decision="valid")) is True
+    assert is_state_eligible_for_judge_backfill(_mk_state(is_suspicious=False, suspicious_decision="invalid")) is False
+
+    # 2. Chuẩn bị 2 file Đã có nháp chưa chấm G-Eval trên môi trường 2 Pro + 1 Edu (judge_only)
+    cfg, inp1 = _setup_version_test_env(tmp_path / "bf", monkeypatch)
+    inp2 = cfg.input_dir / "M54630.docx"
+    shutil.copy2(inp1, inp2)
+    cfg["judge"]["enabled"] = False
+    cfg["judge"]["only_if_checks_ok"] = True
+    cfg["judge"]["rewrite_once_if_below"] = False
+    mock_seed = MockClient(cfg)
+    process_file(inp1, cfg, mock_seed, force=True, restart=True)
+    process_file(inp2, cfg, mock_seed, force=True, restart=True)
+
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    pro2 = "http://127.0.0.1:4982/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+    cfg["llm"] = {"provider": "openai_compat"}
+    cfg["max_workers"] = 3
+    cfg["workers"] = 3
+    cfg["judge"]["enabled"] = True
+    cfg["openai_compat"] = {
+        "base_url": pro1,
+        "base_urls": [pro1, pro2, edu5],
+        "api_key": "dummy",
+        "model": "gemini-deeper-analysis",
+        "fallback_models": [],
+        "model_by_step": {"judge": "gemini-everyday-help"},
+        "reasoning_effort": {"judge": "high"},
+        "strict_model": True,
+        "require_reasoning": False,
+        "min_interval_s": 0.0,
+        "jitter_s": [0.0, 0.0],
+        "backoff_base_s": 0.0,
+        "backoff_max_s": 0.0,
+        "max_retries": 0,
+        "max_workers": 3,
+        "endpoint_policies": {edu5: {"role": "judge_only", "label": "TK Edu"}},
+    }
+
+    cli = OpenAICompatClient(cfg)
+    cli._missing_reasoning_base_cooldown_s = 0.25
+    attempt_state = {"calls": 0, "mode": "mr_once"}
+    judge_json = json.dumps(
+        {
+            "extract_ok": True,
+            "extract_issue": "",
+            "issues": [],
+            "summary": "Đạt chuẩn",
+            "relevance": 5,
+            "coherence": 5,
+            "consistency": 5,
+            "fluency": 5,
+        }
+    )
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        assert ep_u == edu5, f"Chấm bù G-Eval chỉ được dùng TK Edu, không được gọi {ep_u}"
+        attempt_state["calls"] += 1
+        if attempt_state["mode"] == "mr_once" and attempt_state["calls"] == 1:
+            return _FakeResp(
+                200,
+                {
+                    "model": "gemini-everyday-help",
+                    "requested_model": "gemini-everyday-help",
+                    "choices": [{"message": {"content": judge_json}}],  # 0-Thinking -> cooldown 0.25s
+                },
+            )
+        if attempt_state["mode"] == "session_expired":
+            return _FakeResp(
+                401,
+                {"error": {"message": "cookie expired: __Secure-1PSID invalid"}},
+            )
+        return _FakeResp(
+            200,
+            {
+                "model": "gemini-everyday-help",
+                "requested_model": "gemini-everyday-help",
+                "choices": [{"message": {"content": judge_json, "reasoning_content": "Thinking OK"}}],
+            },
+        )
+
+    cli._http_post = fake_post  # type: ignore[method-assign]
+    monkeypatch.setattr(cfg, "reload", lambda: cfg)
+    monkeypatch.setattr("tomtat.services.batch_service.get_live_client_if_any", lambda _c: cli)
+    monkeypatch.setattr("tomtat.services.client_service.get_live_client_if_any", lambda _c: cli)
+
+    # 2a. Gặp missing_reasoning -> tự chờ đếm ngược, requeue, KHÔNG lỗi file, chấm xong cả 2 bài, concurrency bị kẹp về 1
+    mgr = BatchManager(cfg, client_factory=lambda _c, force_mock=False: cli)
+    res_start = mgr.start([], mode="judge", concurrency=3)
+    assert res_start["ok"] is True
+    assert res_start["mode"] == "judge"
+    assert res_start["concurrency"] == 1
+    deadline = time.time() + 12.0
+    while mgr.status()["active"] and time.time() < deadline:
+        time.sleep(0.05)
+    st_done = mgr.status()
+    assert st_done["active"] is False
+    assert st_done["err_count"] == 0
+    assert sorted(st_done["completed"]) == sorted([inp1.stem, inp2.stem])
+    assert attempt_state["calls"] == 3  # 1 lần 0-Thinking + 2 lần thành công
+    for p in (inp1, inp2):
+        fs = FileWorkspace(cfg.work_dir, p).load_state()
+        assert fs["status"] == STATUS_DRAFT
+        assert fs["judge"] is not None and fs["judge"]["average"] == 5.0
+        assert not any(str(f).startswith("Bỏ qua bước tự chấm G-Eval") for f in (fs.get("flags") or []))
+
+    # 2b. Gặp lỗi cứng (session_expired) -> dừng sạch, không biến file thành STATUS_ERROR, không spam cờ
+    for p in (inp1, inp2):
+        w = FileWorkspace(cfg.work_dir, p)
+        fs = w.load_state()
+        fs["judge"] = None
+        fs["flags"] = []
+        w.save_state(fs)
+    attempt_state["mode"] = "session_expired"
+    res_hard = mgr.start([], mode="judge", concurrency=3)
+    assert res_hard["ok"] is True
+    deadline = time.time() + 10.0
+    while mgr.status()["active"] and time.time() < deadline:
+        time.sleep(0.05)
+    st_hard = mgr.status()
+    assert st_hard["active"] is False
+    assert st_hard["done_count"] == 0
+    for p in (inp1, inp2):
+        fs = FileWorkspace(cfg.work_dir, p).load_state()
+        assert fs["status"] == STATUS_DRAFT and fs["status"] != STATUS_ERROR
+        assert not any(str(f).startswith("Bỏ qua bước tự chấm G-Eval") for f in (fs.get("flags") or []))
+
+    # 3. Hợp đồng route + Frontend UI
+    proc_py = (PROJECT_ROOT / "src" / "tomtat" / "web" / "routes" / "process.py").read_text(encoding="utf-8")
+    html = (PROJECT_ROOT / "src" / "tomtat" / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    sidebar_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "sidebar.js").read_text(encoding="utf-8")
+    batch_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "batch.js").read_text(encoding="utf-8")
+    prov_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
+    logs_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "modals" / "logs.js").read_text(encoding="utf-8")
+    app_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "/api/batch/judge-start" in proc_py
+    assert 'id="btn-run-judge-pending"' in html
+    assert 'value="__needs_judge__"' in html
+    assert "isRowNeedsJudge" in sidebar_js
+    assert "runPendingJudgeFiles" in batch_js and "runPendingJudgeFiles" in app_js
+    assert "_formatMissingReasoningCooldownRemSec" in prov_js
+    assert "data-modal-reset-missing-reasoning" in prov_js
+    assert "endpoint_missing_reasoning_cooldown" in logs_js
+    assert "endpoint_missing_reasoning_probe_failover" in logs_js
+

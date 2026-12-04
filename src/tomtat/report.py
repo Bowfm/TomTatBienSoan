@@ -10,6 +10,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from .docx_io import filename_kind
+from .pipeline.stale import expand_truncated_judge_extract_flags
 from .state import STATUS_VI, FileWorkspace, discover_docx_files
 
 HEADERS = [
@@ -138,7 +139,7 @@ def collect_rows(cfg: dict, files: list[Path] | None = None, reverse: bool = Tru
         susp_info = resolve_suspicious_status(st, units if units else None, work_dir=cfg.work_dir)
         susp_confirmed_valid = susp_info["suspicious_decision"] == SUSPICIOUS_DECISION_VALID
 
-        warn_msgs = list(st.get("flags") or [])
+        warn_msgs = expand_truncated_judge_extract_flags(st)
         dismissed_susp_warns = 0
         for iss in issues:
             is_susp_issue = iss.get("code") == "suspicious_file" or "[CẢNH BÁO HỦY BÀI]" in str(iss.get("message") or "")
@@ -185,6 +186,8 @@ def collect_rows(cfg: dict, files: list[Path] | None = None, reverse: bool = Tru
             "updated_at": st.get("updated_at", ""),
             "current_step": st.get("current_step") or "",
             "current_version": int(st.get("current_version") or 0),
+            "stale_steps": list(st.get("stale_steps") or []),
+            "stale_reason": str(st.get("stale_reason") or ""),
         })
     return rows
 

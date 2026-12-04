@@ -286,12 +286,21 @@ class FileWorkspace:
         *,
         restored_from: int | None = None,
         approved: bool = False,
+        replace_version: int | None = None,
     ) -> int:
         """Lưu một bản chụp nháp vào drafts\\vNNN.json để có thể khôi phục."""
         self.ensure_dirs()
         with _STATE_IO_LOCK:
             existing = self._iter_version_files()
-            next_v = (existing[0][0] + 1) if existing else 1
+            if (
+                replace_version is not None
+                and int(replace_version) > 0
+                and existing
+                and existing[0][0] == int(replace_version)
+            ):
+                next_v = int(replace_version)
+            else:
+                next_v = (existing[0][0] + 1) if existing else 1
             lb = st.get("label") or {}
             ext = st.get("extract") or {}
             ab = st.get("abstract") or {}

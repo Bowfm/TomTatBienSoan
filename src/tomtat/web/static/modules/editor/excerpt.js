@@ -4,6 +4,22 @@ import { $, escapeHtml, showToast } from "../utils.js";
 import { assembleFromSelections } from "./checks.js";
 
 const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+const LETTER_RE = /\p{L}/u;
+const LOWER_RE = /\p{Ll}/u;
+const UPPER_RE = /\p{Lu}/u;
+const DECIMAL_RE = /\p{Nd}/u;
+const METRIC_UNIT_ALNUM_TOKENS = new Set([
+  "m2",
+  "m3",
+  "km2",
+  "km3",
+  "cm2",
+  "cm3",
+  "mm2",
+  "mm3",
+  "dm2",
+  "dm3",
+]);
 
 export function countWordsRough(text) {
   return String(text || "")
@@ -111,11 +127,103 @@ function isWordChar(ch) {
   return Boolean(ch && WORD_CHAR_RE.test(ch));
 }
 
+function isLetter(ch) {
+  return Boolean(ch && LETTER_RE.test(ch));
+}
+
+function isLower(ch) {
+  return Boolean(ch && LOWER_RE.test(ch));
+}
+
+function isUpper(ch) {
+  return Boolean(ch && UPPER_RE.test(ch));
+}
+
+function isDecimal(ch) {
+  return Boolean(ch && DECIMAL_RE.test(ch));
+}
+
+function hasNonAscii(str) {
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) > 127) return true;
+  }
+  return false;
+}
+
+function nextTokenIsAllCaps(text, pos) {
+  const n = text.length;
+  let i = pos;
+  while (i < n && /\s/.test(text[i])) i++;
+  if (i === pos || i >= n || !isLetter(text[i])) return false;
+  const start = i;
+  while (i < n && isLetter(text[i])) {
+    if (!isUpper(text[i])) return false;
+    i++;
+  }
+  return i - start >= 2 && (i === n || !isWordChar(text[i]));
+}
+
+export function isWordBoundaryAt(text, pos) {
+  const n = text.length;
+  if (pos <= 0 || pos >= n) return true;
+  const left = text[pos - 1];
+  const right = text[pos];
+  if (!isWordChar(left) || !isWordChar(right)) return true;
+
+  // 1. Chữ cái -> 1..4 chữ số cuối token (vd. đã|69, đạo|71, địch|1., cho|63, TUẤN|716)
+  if (isLetter(left) && isDecimal(right)) {
+    let dEnd = pos;
+    while (dEnd < n && isDecimal(text[dEnd])) dEnd++;
+    const dLen = dEnd - pos;
+    if (dLen >= 1 && dLen <= 4 && (dEnd === n || !isWordChar(text[dEnd]))) {
+      let aStart = pos - 1;
+      while (aStart > 0 && isLetter(text[aStart - 1])) aStart--;
+      if (aStart > 0 && (text[aStart - 1] === "@" || text[aStart - 1] === "#" || isWordChar(text[aStart - 1]))) {
+        return false;
+      }
+      if (METRIC_UNIT_ALNUM_TOKENS.has(text.slice(aStart, dEnd).toLowerCase())) {
+        return false;
+      }
+      const aPart = text.slice(aStart, pos);
+      if (isLower(left) && (aPart.length >= 2 || left.charCodeAt(0) > 127)) return true;
+      if (isUpper(left) && aPart.length >= 2 && hasNonAscii(aPart)) return true;
+    }
+    return false;
+  }
+
+  // 2. 1..4 chữ số đầu token -> chữ cái (vd. 239|KỶ, 69|họp, 71|Trải)
+  if (isDecimal(left) && isLetter(right)) {
+    let dStart = pos - 1;
+    while (dStart > 0 && isDecimal(text[dStart - 1])) dStart--;
+    const dLen = pos - dStart;
+    if (dLen >= 1 && dLen <= 4 && (dStart === 0 || !isWordChar(text[dStart - 1]))) {
+      let aEnd = pos;
+      while (aEnd < n && isLetter(text[aEnd])) aEnd++;
+      if (aEnd < n && isWordChar(text[aEnd])) return false;
+      const aPart = text.slice(pos, aEnd);
+      if (aPart.length >= 2 && (isUpper(right) || hasNonAscii(aPart))) return true;
+    }
+    return false;
+  }
+
+  // 3. Chữ thường -> cụm >= 2 chữ IN HOA tiêu đề đầu trang OCR dính liền (vd. tác|KỶ YẾU)
+  if (isLower(left) && isUpper(right)) {
+    let uEnd = pos;
+    while (uEnd < n && isUpper(text[uEnd])) uEnd++;
+    const uLen = uEnd - pos;
+    if (uLen >= 2 && (uEnd === n || !isLower(text[uEnd]))) {
+      const uPart = text.slice(pos, uEnd);
+      if (uLen >= 3 || hasNonAscii(uPart) || nextTokenIsAllCaps(text, uEnd)) return true;
+    }
+    return false;
+  }
+
+  return false;
+}
+
 function isWordBoundaryMatch(text, start, end) {
   if (start < 0 || end <= start || end > text.length) return false;
-  const leftOk = start === 0 || !isWordChar(text[start - 1]) || !isWordChar(text[start]);
-  const rightOk = end === text.length || !isWordChar(text[end]) || !isWordChar(text[end - 1]);
-  return leftOk && rightOk;
+  return isWordBoundaryAt(text, start) && isWordBoundaryAt(text, end);
 }
 
 function escapeRegExp(s) {
@@ -208,11 +316,11 @@ export function snapRangeToWordBoundaries(rawText, rawStart, rawEnd) {
   while (end > start && /\s/.test(text[end - 1])) end--;
   if (end <= start) return null;
 
-  // Tự động bám gọn theo ranh giới từ (không bao giờ cắt cụt giữa từ)
-  while (start > 0 && isWordChar(text[start - 1]) && isWordChar(text[start])) {
+  // Tự động bám gọn theo ranh giới từ (hỗ trợ tách nhiễu OCR dính liền như đã|69, tác|KỶ YẾU)
+  while (start > 0 && !isWordBoundaryAt(text, start)) {
     start--;
   }
-  while (end < text.length && isWordChar(text[end - 1]) && isWordChar(text[end])) {
+  while (end < text.length && !isWordBoundaryAt(text, end)) {
     end++;
   }
   return end > start ? { start, end } : null;

@@ -52,6 +52,13 @@ type Client struct {
 	maxRetries       int
 	cachedModels     []geminiModel
 	defaultTemporary bool
+	// toolFlag40Rejected records that this account rejected inner[49]=40 with
+	// BardErrorInfo 1061 (e.g. Google Workspace for Education accounts), so
+	// subsequent turns skip the anti-hang tool flag without wasting a round trip.
+	toolFlag40Rejected bool
+	// deleteConversationFn is an optional test seam invoked instead of the real
+	// GzXR5e RPC when cleaning up temporary chats that used inner[49]=40.
+	deleteConversationFn func(ctx context.Context, cid string)
 
 	// requestTimeout, initialThinkTimeout, firstResponseTimeout and streamIdleTimeout
 	// bound a StreamGenerate read; zero disables them. errorReplies are canned failure answers to retry.
@@ -75,8 +82,13 @@ type Client struct {
 	sessionCheckFn func(ctx context.Context) error
 	// missingReasoningCheckMu throttles live session re-checks triggered by
 	// zero-thinking responses so concurrent requests do not spam GET /app.
+	// Lock ordering invariant: NEVER hold missingReasoningCheckMu while acquiring
+	// sessionMu (UpdateCookies / Init / startAutoRefresh hold sessionMu before
+	// calling clearSessionExpiredState, which acquires missingReasoningCheckMu).
 	missingReasoningCheckMu sync.Mutex
 	lastMissingReasonCheck  time.Time
+	sessionCheckInFlight    bool
+	sessionGeneration       uint64
 	sessionExpiredErr       error
 
 	// sessionMu serializes the operations that replace the Gemini session
@@ -673,6 +685,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 	sessionID := c.sessionID
 	language := c.language
 	generationID := c.generationID
+	toolFlag40Rejected := c.toolFlag40Rejected
 	c.mu.Unlock()
 	if language == "" {
 		language = "en"
@@ -698,16 +711,22 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 	// retry carries a fresh request UUID and _reqid like the web UI's Redo,
 	// instead of resending a byte-identical request that Google may still hold
 	// as stuck.
-	buildAttempt := func() (formBody, generateURL string, modelHeaders map[string]string, err error) {
+	buildAttempt := func(allowAntiHangToolFlag, hasCookie bool) (formBody, generateURL string, modelHeaders map[string]string, usedAntiHangToolFlag bool, err error) {
 		requestID := strings.ToUpper(uuid.NewString())
 		inner := buildGenerateInner(prompt, uploadedFiles, selectedModel.ModelNumber, language, requestID, c.defaultTemporary)
 		inner[80] = thinkingLevel
 		if metadata != nil {
 			inner[2] = metadata
 		}
+		if allowAntiHangToolFlag && hasCookie && config.Video == nil && config.Music == nil && !config.Canvas {
+			if toolFlag, ok := antiHangToolFlagForModel(selectedModel.ModelNumber); ok && inner[49] == nil {
+				inner[49] = toolFlag
+				usedAntiHangToolFlag = true
+			}
+		}
 		modelHeaders, err = buildGeminiModelHeaders(selectedModel, requestID, generationID, thinkingLevel)
 		if err != nil {
-			return "", "", nil, err
+			return "", "", nil, false, err
 		}
 		if config.Video != nil {
 			inner = applyVideoInner(inner, config.Video.AspectRatio)
@@ -718,7 +737,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		}
 		if config.Video != nil || config.Music != nil || config.Canvas {
 			if err := applyWebToolModelHeader(modelHeaders); err != nil {
-				return "", "", nil, err
+				return "", "", nil, false, err
 			}
 		}
 
@@ -744,7 +763,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 			queryValues.Set("f.sid", sessionID)
 		}
 		generateURL = geminiAccountURL(EndpointGenerate, c.authUser) + "?" + queryValues.Encode()
-		return formBody, generateURL, modelHeaders, nil
+		return formBody, generateURL, modelHeaders, usedAntiHangToolFlag, nil
 	}
 
 	maxAttempts := c.maxRetries
@@ -768,10 +787,13 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 	}
 
 	totalStart := time.Now()
+	allowAntiHangToolFlag := !toolFlag40Rejected
+	retriedWithoutToolFlag := false
+	skipNextBackoff := false
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if attempt > 1 {
+		if attempt > 1 && !skipNextBackoff {
 			backoff := time.Duration(1<<uint(attempt-2)) * time.Second
 			c.log.Warn("Retrying GenerateContent",
 				zap.Int("attempt", attempt),
@@ -785,6 +807,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 				return nil, ctx.Err()
 			}
 		}
+		skipNextBackoff = false
 
 		c.mu.RLock()
 		attemptCookieHdr := c.cookieHeader
@@ -793,7 +816,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 			attemptCookieHdr = cookieHdr
 		}
 
-		formBody, generateURL, modelHeaders, err := buildAttempt()
+		formBody, generateURL, modelHeaders, usedAntiHangToolFlag, err := buildAttempt(allowAntiHangToolFlag, attemptCookieHdr != "")
 		if err != nil {
 			return nil, err
 		}
@@ -856,6 +879,21 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 				return nil, ctxErr
 			}
 			lastErr = annotateAttachmentError(err, len(uploadedFiles))
+			if usedAntiHangToolFlag && IsToolFlagUnsupportedError(lastErr) && !retriedWithoutToolFlag {
+				c.mu.Lock()
+				c.toolFlag40Rejected = true
+				c.mu.Unlock()
+				allowAntiHangToolFlag = false
+				retriedWithoutToolFlag = true
+				skipNextBackoff = true
+				maxAttempts++
+				c.log.Warn("Account rejected anti-hang tool flag 40 (BardErrorInfo 1061); disabling for this session and retrying without inner[49]=40",
+					zap.String("model", selectedModel.ID),
+					zap.Int("model_number", selectedModel.ModelNumber),
+					zap.Error(lastErr),
+				)
+				continue
+			}
 			if IsRateLimitError(lastErr) {
 				c.log.Warn("Gemini stream rate-limited (1155); failing fast without immediate retry",
 					zap.Error(lastErr),
@@ -880,6 +918,21 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		if parseErr != nil {
 			parseErr = annotateAttachmentError(parseErr, len(uploadedFiles))
 			lastErr = parseErr
+			if usedAntiHangToolFlag && IsToolFlagUnsupportedError(parseErr) && !retriedWithoutToolFlag {
+				c.mu.Lock()
+				c.toolFlag40Rejected = true
+				c.mu.Unlock()
+				allowAntiHangToolFlag = false
+				retriedWithoutToolFlag = true
+				skipNextBackoff = true
+				maxAttempts++
+				c.log.Warn("Account rejected anti-hang tool flag 40 (BardErrorInfo 1061); disabling for this session and retrying without inner[49]=40",
+					zap.String("model", selectedModel.ID),
+					zap.Int("model_number", selectedModel.ModelNumber),
+					zap.Error(parseErr),
+				)
+				continue
+			}
 			var rejected *RequestRejectedError
 			if errors.As(parseErr, &rejected) && !rejected.Retryable() {
 				c.log.Warn("Gemini rejected the request; not retrying",
@@ -975,6 +1028,17 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 					continue
 				}
 				result.Images[i].B64JSON = encoded
+			}
+		}
+		// Setting inner[49]=40 overrides Gemini Web's inner[45]=1 temporary-chat
+		// flag, leaving one history entry per request. When the caller wants
+		// temporary single-turn requests (defaultTemporary && metadata == nil),
+		// delete the created conversation via GzXR5e so account history stays clean.
+		if c.defaultTemporary && usedAntiHangToolFlag && metadata == nil && strings.HasPrefix(result.ConversationID, "c_") {
+			if c.deleteConversationFn != nil {
+				c.deleteConversationFn(ctx, result.ConversationID)
+			} else if at != "" && attemptCookieHdr != "" {
+				go c.deleteConversation(result.ConversationID, at, attemptCookieHdr, buildLabel, sessionID, language)
 			}
 		}
 		return result, nil
@@ -1151,6 +1215,91 @@ func buildGenerateInner(prompt string, files []uploadedFile, modelNumber int, la
 	return inner
 }
 
+const (
+	// geminiAntiHangToolMode is the web app's field-49 tool flag required by
+	// 4 Neon (modelNumber=3, "Deeper analysis") and 4 Carbon (modelNumber=8,
+	// "Code & complex work") on signed-in accounts when BotGuard tokens
+	// (inner[3]/[4]) are absent. Without it StreamGenerate stalls indefinitely
+	// after the initial 186B frame + 38B keepalive heartbeats.
+	geminiAntiHangToolMode = 40
+	// geminiDeleteConversationRPC is Gemini Web's batchexecute RPC ID for
+	// deleting a conversation by cid ("c_...").
+	geminiDeleteConversationRPC = "GzXR5e"
+)
+
+// antiHangToolFlagForModel returns the inner[49] tool flag that prevents
+// 4 Neon (3) and 4 Carbon (8) from stalling on signed-in requests without
+// browser BotGuard tokens.
+func antiHangToolFlagForModel(modelNumber int) (int, bool) {
+	switch modelNumber {
+	case 3, 8:
+		return geminiAntiHangToolMode, true
+	default:
+		return 0, false
+	}
+}
+
+// deleteConversation deletes a single conversation created during a temporary
+// request whose inner[45]=1 flag was overridden by inner[49]=40.
+func (c *Client) deleteConversation(cid, at, cookieHeader, buildLabel, sessionID, language string) {
+	if !strings.HasPrefix(cid, "c_") || at == "" || cookieHeader == "" {
+		return
+	}
+	if language == "" {
+		language = "en"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	query := url.Values{
+		"rpcids":      {geminiDeleteConversationRPC},
+		"hl":          {language},
+		"_reqid":      {fmt.Sprintf("%d", rand.Intn(90000)+10000)},
+		"rt":          {"c"},
+		"source-path": {geminiSourcePath(c.authUser)},
+	}
+	if buildLabel != "" {
+		query.Set("bl", buildLabel)
+	}
+	if sessionID != "" {
+		query.Set("f.sid", sessionID)
+	}
+	cidPayload, err := json.Marshal([]string{cid})
+	if err != nil {
+		return
+	}
+	freq, err := json.Marshal([][]interface{}{{[]interface{}{geminiDeleteConversationRPC, string(cidPayload), nil, "generic"}}})
+	if err != nil {
+		return
+	}
+	form := url.Values{
+		"at":    {at},
+		"f.req": {string(freq)},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, geminiAccountURL(EndpointBatchExec, c.authUser)+"?"+query.Encode(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return
+	}
+	for name, value := range DefaultHeaders {
+		req.Header.Set(name, value)
+	}
+	req.Header.Set("Cookie", cookieHeader)
+
+	hClient := &http.Client{Timeout: 15 * time.Second}
+	resp, err := hClient.Do(req)
+	if err != nil {
+		if c.log != nil {
+			c.log.Debug("Temporary conversation cleanup failed", zap.String("cid", cid), zap.Error(err))
+		}
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && c.log != nil {
+		c.log.Debug("Temporary conversation cleanup returned non-200", zap.String("cid", cid), zap.Int("status", resp.StatusCode))
+	}
+}
+
 func (c *Client) StartChat(options ...ChatOption) ChatSession {
 	config := &ChatConfig{}
 	for _, opt := range options {
@@ -1196,6 +1345,18 @@ func (c *Client) IsHealthy() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.healthy
+}
+
+// ToolFlag40Rejected reports whether this account rejected the inner[49]=40
+// anti-hang tool flag with BardErrorInfo 1061 (e.g. Google Workspace for
+// Education accounts).
+func (c *Client) ToolFlag40Rejected() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.toolFlag40Rejected
 }
 
 // RequestTimeout returns the configured end-to-end request timeout (0 = unlimited,
@@ -1248,6 +1409,7 @@ func (c *Client) parseResponse(text string) (*Response, error) {
 	seenAudio := make(map[string]bool)
 	conversationID := ""
 	var labels reasoningLabels
+	var lastThoughtText string
 	var rejected *RequestRejectedError
 
 	lines := strings.Split(text, "\n")
@@ -1292,9 +1454,13 @@ func (c *Client) parseResponse(text string) (*Response, error) {
 				}
 				collectImages(payload, imagesByURL)
 				// Thinking models stream their thought summary as a status
-				// label on small wrb.fr frames before the answer arrives.
+				// label on small wrb.fr frames before the answer arrives, or
+				// directly inside candidates[0][37] (e.g. 4 Neon with inner[49]=40).
 				if label := extractReasoningLabel(payload); label != "" {
 					labels.add(label)
+				}
+				if thought := extractThoughtText(payload); thought != "" {
+					lastThoughtText = thought
 				}
 				if um := findUsageMetadata(payload); um != nil {
 					// Later frames win: streamed responses repeat metadata,
@@ -1408,9 +1574,14 @@ func (c *Client) parseResponse(text string) (*Response, error) {
 		if strings.TrimSpace(cleanText) == "" && len(images) == 0 && len(videos) == 0 && len(audios) == 0 && len(canvases) == 0 {
 			return nil, fmt.Errorf("%w: answer text empty after sanitization (labels=%d, bytes=%d)", errEmptyGenerateResponse, len(labels.labels), len(text))
 		}
-		// Label frames are the modern shape; the <ctrl94>/<ctrl95> block is
-		// kept as a fallback for captures that still inline the old trace.
+		// Label frames are the classic thinking-summary shape; 4 Neon with
+		// inner[49]=40 omits label frames and puts the accumulated reasoning
+		// text in candidates[0][37]; the <ctrl94>/<ctrl95> block is kept as a
+		// legacy fallback.
 		reasoning := labels.text()
+		if reasoning == "" && lastThoughtText != "" {
+			reasoning = normalizeThoughtText(lastThoughtText)
+		}
 		if reasoning == "" {
 			reasoning = markerReasoning
 		}
@@ -1438,8 +1609,8 @@ func (c *Client) parseResponse(text string) (*Response, error) {
 	if rejected != nil {
 		return nil, rejected
 	}
-	if len(labels.labels) > 0 || sawEmptyCandidate {
-		return nil, fmt.Errorf("%w: stream ended before answer arrived (labels=%d, bytes=%d)", errEmptyGenerateResponse, len(labels.labels), len(text))
+	if len(labels.labels) > 0 || lastThoughtText != "" || sawEmptyCandidate {
+		return nil, fmt.Errorf("%w: stream ended before answer arrived (labels=%d, thought_chars=%d, bytes=%d)", errEmptyGenerateResponse, len(labels.labels), len(lastThoughtText), len(text))
 	}
 	sample := text
 	if len(sample) > 500 {
@@ -1559,15 +1730,36 @@ func IsEmptyResponseError(err error) bool {
 type bardError struct {
 	msg         string
 	rateLimited bool
+	codes       []int
 }
 
 func (e *bardError) Error() string { return e.msg }
+
+func (e *bardError) hasCode(want int) bool {
+	if e == nil {
+		return false
+	}
+	for _, code := range e.codes {
+		if code == want {
+			return true
+		}
+	}
+	return false
+}
 
 // IsRateLimitError reports whether err is a Gemini Web BardErrorInfo rate-limit
 // error (e.g. code 1155 "Too many requests. Try again later.").
 func IsRateLimitError(err error) bool {
 	var be *bardError
 	return errors.As(err, &be) && be.rateLimited
+}
+
+// IsToolFlagUnsupportedError reports whether err is a Gemini Web BardErrorInfo
+// error 1061 ("Gemini isn't available for your account. (1061)"), returned by
+// Google Workspace for Education (.edu) accounts when inner[49]=40 is sent.
+func IsToolFlagUnsupportedError(err error) bool {
+	var be *bardError
+	return errors.As(err, &be) && be.hasCode(1061)
 }
 
 // SessionExpiredError reports that the authenticated Gemini Web cookie session
@@ -1622,6 +1814,7 @@ func (c *Client) clearSessionExpiredState() {
 	c.missingReasoningCheckMu.Lock()
 	c.sessionExpiredErr = nil
 	c.lastMissingReasonCheck = time.Time{}
+	c.sessionGeneration++
 	c.missingReasoningCheckMu.Unlock()
 }
 
@@ -1636,15 +1829,25 @@ func (c *Client) verifySessionAfterMissingReasoning(ctx context.Context) error {
 	}
 
 	c.missingReasoningCheckMu.Lock()
-	defer c.missingReasoningCheckMu.Unlock()
-
 	if c.sessionExpiredErr != nil {
-		return c.sessionExpiredErr
+		err := c.sessionExpiredErr
+		c.missingReasoningCheckMu.Unlock()
+		return err
 	}
-	if c.sessionCheckFn == nil && !c.lastMissingReasonCheck.IsZero() && time.Since(c.lastMissingReasonCheck) < missingReasoningSessionCheckInterval {
+	if c.sessionCheckInFlight || (c.sessionCheckFn == nil && !c.lastMissingReasonCheck.IsZero() && time.Since(c.lastMissingReasonCheck) < missingReasoningSessionCheckInterval) {
+		c.missingReasoningCheckMu.Unlock()
 		return nil
 	}
 	c.lastMissingReasonCheck = time.Now()
+	c.sessionCheckInFlight = true
+	gen := c.sessionGeneration
+	c.missingReasoningCheckMu.Unlock()
+
+	defer func() {
+		c.missingReasoningCheckMu.Lock()
+		c.sessionCheckInFlight = false
+		c.missingReasoningCheckMu.Unlock()
+	}()
 
 	checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -1666,7 +1869,15 @@ func (c *Client) verifySessionAfterMissingReasoning(ctx context.Context) error {
 	}
 
 	expired := &SessionExpiredError{Cause: err}
+	c.missingReasoningCheckMu.Lock()
+	if c.sessionGeneration != gen {
+		// UpdateCookies / Init / refresh loop already installed a newer session while this probe ran.
+		c.missingReasoningCheckMu.Unlock()
+		return nil
+	}
 	c.sessionExpiredErr = expired
+	c.missingReasoningCheckMu.Unlock()
+
 	c.mu.Lock()
 	c.healthy = false
 	c.cachedModels = nil
@@ -1773,7 +1984,7 @@ func extractBardErrorDetail(item []interface{}) *bardError {
 	} else {
 		msg = "Google Gemini Web returned a BardErrorInfo block."
 	}
-	return &bardError{msg: msg, rateLimited: rateLimited}
+	return &bardError{msg: msg, rateLimited: rateLimited, codes: codes}
 }
 
 func collectImages(value any, out map[string]Image) {

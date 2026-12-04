@@ -61,6 +61,15 @@ func (s *OpenAIService) RequestTimeout() time.Duration {
 	return s.client.RequestTimeout()
 }
 
+// ToolFlag40Rejected reports whether the underlying Gemini account rejected
+// inner[49]=40 with BardErrorInfo 1061 (e.g. Workspace for Education).
+func (s *OpenAIService) ToolFlag40Rejected() bool {
+	if s == nil || s.client == nil {
+		return false
+	}
+	return s.client.ToolFlag40Rejected()
+}
+
 // ValidateChatCompletion performs checks that must finish before an HTTP
 // streaming response is opened.
 func (s *OpenAIService) ValidateChatCompletion(req dto.ChatCompletionRequest) error {

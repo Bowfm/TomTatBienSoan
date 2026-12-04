@@ -33,6 +33,7 @@ openai_compat:
     judge: low
     distill_rules: low
   reasoning_effort_by_model: {} # Tùy chọn ghi đè reasoning_effort riêng cho từng model (vd: gemini-everyday-help: {label_extract: high, extract: high, abstract: high})
+  endpoint_policies: {}         # Tùy chọn phân vai theo từng URL Proxy (vd tài khoản .edu: role=extract_helper bỏ model chính, chỉ phụ label_extract/judge bằng fallback để giữ 100% abstract trên TK Pro)
   timeout_s: 630                # Trần đọc HTTP (giây); đặt 630s (dư 30s so với proxy đã nới lên 10 phút và vẫn cao hơn trần 5 phút mặc định của gemini-web-to-api)
   min_interval_s: 12.0          # Giãn nhịp tối thiểu (giây) giữa 2 request để tránh Google Web gắn cờ bot (~5 req/phút)
   jitter_s: [0.5, 2.0]          # Độ trễ ngẫu nhiên (giây) cộng thêm giữa các request
@@ -41,6 +42,8 @@ openai_compat:
   deadline_breaker_threshold: 0 # 0 = KHÔNG tự dừng ngang đợt chạy hàng loạt khi gặp lỗi quá hạn/stream stalled (chạy tiếp tới hết danh sách); đặt >= 2 để bật cầu dao dừng sớm sau N file quá hạn liên tiếp
   retry_until_draft: false      # true: khi chạy hàng loạt trên Proxy Web, tự động chạy bù nhiều vòng cho các file lỗi tạm thời cho tới khi TẤT CẢ file đều đạt Đã có nháp (chỉ dừng khi bấm Dừng hoặc hết phiên/Thinking ở mọi tài khoản)
   fallback_on_transient_errors: true  # true (mặc định): trượt sang fallback_models cả khi model chính gặp lỗi tạm thời (504/timeout/5xx/JSON); false: chỉ dùng fallback_models khi tài khoản thực sự bị hạ cấp, mất Thinking hoặc không hỗ trợ model (lỗi tạm thời giữ nguyên model chính để retry_until_draft chạy lại)
+  model_outage_threshold: 0     # 0 = tắt; >= 2: bật mạch ngắt nghẽn toàn pool — sau N lỗi nghẽn liên tiếp (HTTP 504 treo stream / 502 phản hồi rỗng / timeout, bỏ qua 429 từng TK và refusal) tự động đóng băng tạm model chính cho cả pool để chạy thẳng fallback_models (0s chờ oan)
+  model_outage_cooldown_s: 600  # thời gian hạ nhiệt cố định (giây, mặc định 600s = 10 phút) khi mạch ngắt nghẽn mở; hết chu kỳ tự thả đúng 1 lượt thăm dò hồi phục model chính trong khi các tài khoản còn lại vẫn chạy fallback_models
   backoff_base_s: 3.0           # Thời gian nghỉ cơ sở khi thử lại (giây)
   backoff_max_s: 15.0           # Trần nghỉ tối đa khi thử lại (giây)
   max_workers: 1                # Trần luồng song song an toàn cho proxy 1 tài khoản Google (tránh CAPTCHA / block phiên)
@@ -225,6 +228,7 @@ judge:
   enabled: false              # Tắt mặc định để tiết kiệm RPD model lite cho các bước chính (vẫn bấm nút 'AI: Chấm G-Eval' thủ công trên từng file khi cần)
   only_if_checks_ok: true      # Chỉ gọi API chấm G-Eval khi bài đã vượt qua toàn bộ kiểm tra cơ học (tránh lãng phí lượt gọi)
   min_average: 4.25
+  min_consistency: 4.25        # Ngưỡng tối thiểu riêng cho Độ nhất quán (4.0 trở xuống = có lỗi lệch nghĩa/bịa ý cần cảnh báo hoặc tự sửa 1 vòng)
   rewrite_once_if_below: false
 
 # ---------------- Bố cục file ----------------

@@ -343,3 +343,32 @@ func TestCookieStatusFingerprintIsShortAndRedacted(t *testing.T) {
 		t.Fatalf("status = %+v, want a populated update time and non-negative age", status)
 	}
 }
+
+func TestUpdateCookiesPreservesToolFlag40RejectedOnSamePSIDAndResetsOnAccountChange(t *testing.T) {
+	c := newCookieTestClient(t, func(context.Context, string) error { return nil })
+	c.mu.Lock()
+	c.toolFlag40Rejected = true
+	c.mu.Unlock()
+
+	if !c.ToolFlag40Rejected() {
+		t.Fatal("expected ToolFlag40Rejected() == true before rotation")
+	}
+
+	// Same __Secure-1PSID with rotated __Secure-1PSIDTS (15-min extension sync) must keep the flag.
+	sameAccount := "SID=sid-1; __Secure-1PSID=" + testCookiePSID + "; __Secure-1PSIDTS=rotated-ts-1"
+	if _, err := c.UpdateCookies(context.Background(), sameAccount); err != nil {
+		t.Fatalf("same-account rotation failed: %v", err)
+	}
+	if !c.ToolFlag40Rejected() {
+		t.Fatal("ToolFlag40Rejected() was reset on same-account __Secure-1PSIDTS rotation; expected true")
+	}
+
+	// Switching to a different __Secure-1PSID must reset the flag so a new Pro account uses inner[49]=40.
+	otherAccount := "SID=sid-2; __Secure-1PSID=different-account-psid; __Secure-1PSIDTS=rotated-ts-2"
+	if _, err := c.UpdateCookies(context.Background(), otherAccount); err != nil {
+		t.Fatalf("account-switch update failed: %v", err)
+	}
+	if c.ToolFlag40Rejected() {
+		t.Fatal("ToolFlag40Rejected() stayed true after switching __Secure-1PSID; expected false")
+	}
+}

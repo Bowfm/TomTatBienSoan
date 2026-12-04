@@ -200,6 +200,14 @@ export function buildLogSummaryHtml(lg) {
     ) {
       const stTxt = lg.strikes_429 ? ` (tạm hạ nhiệt ${lg.strikes_429}/3)` : "";
       stBadge = `<span style="color:#b45309;font-weight:700">⏳ QUÁ TẢI XỬ LÝ NỀN${stTxt}: ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "endpoint_refusal_failover") {
+      stBadge = `<span style="color:#b45309;font-weight:700">🔄 ĐÃ CHUYỂN TÀI KHOẢN KHÁC (TK đang tạm nghỉ từ chối): ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "endpoint_downgrade_retry") {
+      stBadge = `<span style="color:#b45309;font-weight:700">🔄 HẠ CẤP THOÁNG QUA 1/2 (đã chuyển bài sang TK khỏe, chưa cách ly): ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "endpoint_downgrade_cooldown" || lg.action === "endpoint_downgrade_probe_failover") {
+      stBadge = `<span style="color:#b45309;font-weight:700">⏳ TẠM NGHỈ HẠ CẤP MODEL (tự thăm dò hồi phục): ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "model_outage_fallback") {
+      stBadge = `<span style="color:#b45309;font-weight:700">⚡ CHUYỂN SANG MODEL DỰ PHÒNG (mạch ngắt nghẽn): ${escapeHtml(lg.error)}</span>`;
     } else if (lg.action === "retry_refusal") {
       stBadge = `<span style="color:#b45309;font-weight:700">🚫 GEMINI WEB TỪ CHỐI (đang tự thử lại): ${escapeHtml(lg.error)}</span>`;
     } else if (lg.action === "refusal" || lg.refusal_detected) {
@@ -210,6 +218,8 @@ export function buildLogSummaryHtml(lg) {
       stBadge = `<span style="color:#b91c1c;font-weight:700">⏳ GIỚI HẠN TỐC ĐỘ 429/1155: ${escapeHtml(lg.error)}</span>`;
     } else if (lg.action === "retry_missing_reasoning") {
       stBadge = `<span style="color:#b45309;font-weight:700">🧠⚠️ THIẾU THINKING (đang tự thử lại): ${escapeHtml(lg.error)}</span>`;
+    } else if (lg.action === "endpoint_missing_reasoning_cooldown" || lg.action === "endpoint_missing_reasoning_probe_failover") {
+      stBadge = `<span style="color:#b45309;font-weight:700">⏳ TẠM NGHỈ THIẾU THINKING (tự thăm dò mỗi 10 phút): ${escapeHtml(lg.error)}</span>`;
     } else if (lg.action === "missing_reasoning" || lg.missing_reasoning) {
       stBadge = `<span style="color:#b91c1c;font-weight:700">🧠✕ THIẾU THINKING (đã từ chối): ${escapeHtml(lg.error)}</span>`;
     } else {

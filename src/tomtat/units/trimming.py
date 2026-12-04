@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter
 
 from ..textutil import bigrams, count_words, nfc, norm
-from .core import _lower_tokens, assemble_extract, compute_budget, normalize_excerpts, normalize_selections
+from .core import _lower_tokens, assemble_extract, compute_budget, join_excerpt_spans, normalize_excerpts, normalize_selections
 from .structure import (
     _parse_numbered_item_marker,
     detect_doc_numbered_sequences,
@@ -113,7 +113,7 @@ def trim_extract_selections(
             uid = u["id"]
             if uid not in chosen:
                 continue
-            eff_text = " ".join(doc_exc[uid]) if uid in doc_exc else u["text"]
+            eff_text = join_excerpt_spans(doc_exc[uid]) if uid in doc_exc else u["text"]
             w = count_words(eff_text) if uid in doc_exc else int(u.get("words") or count_words(eff_text))
             unit_words[(dn, uid)] = w
             u_bi = bigrams(eff_text)

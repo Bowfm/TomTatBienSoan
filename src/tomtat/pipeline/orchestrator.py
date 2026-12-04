@@ -26,6 +26,7 @@ from ..prompts import PromptRenderer
 from ..state import (
     DONE_STATUSES,
     STATUS_APPROVED,
+    STATUS_DRAFT,
     STATUS_ERROR,
     STATUS_EXPORTED,
     STATUS_MANUAL,
@@ -42,9 +43,13 @@ from .stale import (
     _format_ai_version_note,
     _mark_stale_after,
     _remove_flag,
+    is_stale_abstract_only,
+    needs_abstract_rerun,
     sync_manual_label_metadata,
 )
 from .steps import (
+    JUDGE_REWRITE_STOPPED_FLAG,
+    JUDGE_STOPPED_FLAG,
     _generate_abstract_loop,
     finalize_status,
     step_abstract,
@@ -176,6 +181,7 @@ def _clear_judge_skip_flags(st: dict) -> None:
     st["flags"] = [
         f for f in (st.get("flags") or [])
         if not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
+        and not str(f).startswith("Đã dừng thủ công trong lúc tự sửa lại theo góp ý G-Eval")
     ]
 
 def _clear_judge_state(st: dict) -> None:
@@ -186,6 +192,9 @@ def _clear_judge_state(st: dict) -> None:
         f for f in (st.get("flags") or [])
         if not str(f).startswith("Điểm G-Eval tự chấm (")
         and not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
+        and not str(f).startswith("Đã dừng thủ công trong lúc tự sửa lại theo góp ý G-Eval")
+        and not str(f).startswith("Độ nhất quán G-Eval (")
+        and not str(f).startswith("G-Eval phát hiện Bản trích chọn")
     ]
 
 class _LinkedCancelEvent:
@@ -328,6 +337,34 @@ def _run_label_and_extract_parallel(
         st["status"] = STATUS_PENDING
     ws.save_state(st)
 
+def _commit_draft_before_judge(
+    ws: FileWorkspace,
+    units_data: UnitsData,
+    cfg: dict,
+    st: FileState,
+    *,
+    ignore_mismatch: bool,
+    version_source: str,
+    version_note: str,
+) -> int | None:
+    """Chốt ngay trạng thái `Đã có nháp` + bản chụp nháp sau khi xong `abstract`, TRƯỚC khi vào `judge` (BUG-128).
+
+    Chỉ chạy khi `judge.enabled=True` để không thay đổi số phiên bản khi tắt G-Eval tự động.
+    Trả về số version vừa lưu (`int`) nếu đã ghi snapshot mới để cuối chuỗi cập nhật tại chỗ
+    (không đẻ thêm version trùng, bảo toàn `BUG-057`), hoặc `None` nếu không ghi mới.
+    """
+    if not bool((cfg.get("judge") or {}).get("enabled", False)):
+        return None
+    if not ((st.get("extract") or {}).get("text") and (st.get("abstract") or {}).get("text")):
+        return None
+    finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
+    saved_ver: int | None = None
+    if ws.differs_from_latest_version(st):
+        saved_ver = ws.save_draft_version(st, source=version_source, note=version_note)
+    ws.save_state(st)
+    return saved_ver
+
+
 def _run_judge_if_eligible(
     ws: FileWorkspace,
     units_data: UnitsData,
@@ -346,6 +383,10 @@ def _run_judge_if_eligible(
     Trả về `(ran_judge, skipped_reason)`:
     - Nếu bị chặn bởi `only_if_checks_ok`, ghi cờ giải thích rõ lý do lên `st["flags"]`
       để người dùng không nhầm tưởng pipeline bỏ sót bước chấm G-Eval.
+    - Nếu người dùng bấm Dừng (`LLMCancelledError`) khi bài đã xong `abstract` (`BUG-128`):
+      giữ nguyên bản nháp đã hoàn tất (`Đã có nháp` nếu đạt kiểm tra cơ học) và chỉ gắn cờ;
+      nếu dừng lúc đang tự sửa lại vòng 2 (`rewrite_once_if_below`), `step_judge` đã hoàn tác
+      về bản nháp vòng 1 và giữ điểm G-Eval vòng 1 kèm cờ `JUDGE_REWRITE_STOPPED_FLAG`.
     """
     j_cfg = cfg.get("judge", {})
     if not j_cfg.get("enabled", False):
@@ -371,11 +412,17 @@ def _run_judge_if_eligible(
         backup_cb("judge")
         st["current_step"] = "judge"
         ws.save_state(st)
-        # Bước judge tự động trong chuỗi chạy lại luôn dùng chuỗi Flash-Lite cấu hình riêng (BUG-032),
-        # tránh tiêu tốn RPD của model 20 RPD/key mà người dùng khóa cho bước trích chọn/biên soạn.
+        # Bước judge tự động trong chuỗi chạy lại luôn dùng chuỗi cấu hình riêng (BUG-032),
+        # tránh tiêu tốn RPD của model chính mà người dùng khóa cho bước trích chọn/biên soạn.
         with bind_model_override(None):
             step_judge(ws, units_data, client, renderer, cfg, st)
         return True, None
+    except LLMCancelledError:
+        if JUDGE_REWRITE_STOPPED_FLAG in (st.get("flags") or []) and st.get("judge"):
+            return True, JUDGE_REWRITE_STOPPED_FLAG
+        _add_flag(st, JUDGE_STOPPED_FLAG)
+        ws.save_state(st)
+        return False, JUDGE_STOPPED_FLAG
     except LLMError as judge_exc:
         reason = f"Bỏ qua bước tự chấm G-Eval ({judge_exc})."
         _add_flag(st, reason)
@@ -394,7 +441,12 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
     ws = FileWorkspace(cfg.work_dir, docx_path)
     st = ws.load_state()
     if not force and not only_step and st["status"] in DONE_STATUSES:
-        return {"skipped": True, "state": st}
+        allow_stale_draft = (
+            st["status"] == STATUS_DRAFT
+            and needs_abstract_rerun(st)
+        )
+        if not allow_stale_draft:
+            return {"skipped": True, "state": st}
 
     eff_cancel = cancel_event if cancel_event is not None else get_active_cancel_event()
     clean_note = nfc(str(user_note or "")).strip()[:1000]
@@ -402,6 +454,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
     ai_ver_note = _format_ai_version_note(clean_note, clean_model)
     prev_status = st.get("status")
     had_local_edits = ws.differs_from_latest_version(st)
+    had_prev_judge = bool(st.get("judge"))
     mutated_by_ai = False
 
     if renderer is None:
@@ -445,6 +498,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         and not f.startswith("Gọi Gemini thất bại")
         and not f.startswith("Gọi Gemini tạm nghỉ")
         and not f.startswith("Bỏ qua bước tự chấm G-Eval")
+        and not f.startswith("Đã dừng thủ công trong lúc tự sửa lại theo góp ý G-Eval")
         and "UndefinedError" not in f
         and "APITimeoutError" not in f
         and "TimeoutError" not in f
@@ -463,7 +517,12 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         "from_extract": "extract",
         "from_abstract": "abstract",
     }
-    st["current_step"] = init_step_map.get(only_step, only_step) if only_step else "inspect"
+    auto_from_abstract = (not only_step) and (not restart) and is_stale_abstract_only(st)
+    st["current_step"] = (
+        init_step_map.get(only_step, only_step)
+        if only_step
+        else ("abstract" if auto_from_abstract else "inspect")
+    )
     ws.save_state(st)
     pre_ai_backed_up = False
 
@@ -505,6 +564,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 label_changed = False
                 new_label = prev_label
                 judge_skipped_reason: str | None = None
+                pre_saved_draft_ver: int | None = None
                 if only_step == "label":
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "label"
@@ -579,6 +639,15 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     _clear_judge_state(st)
                     ws.save_state(st)
+                    pre_saved_draft_ver = _commit_draft_before_judge(
+                        ws,
+                        units_data,
+                        cfg,
+                        st,
+                        ignore_mismatch=ignore_mismatch,
+                        version_source="ai:from_extract",
+                        version_note=ai_ver_note,
+                    )
 
                     _, judge_skipped_reason = _run_judge_if_eligible(
                         ws,
@@ -590,7 +659,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                         ignore_mismatch=ignore_mismatch,
                         eff_cancel=eff_cancel,
                         backup_cb=_backup_before_ai,
-                        force_check=True,
+                        force_check=pre_saved_draft_ver is None,
                     )
                 elif only_step == "from_abstract":
                     check_not_cancelled(eff_cancel)
@@ -600,6 +669,15 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     mutated_by_ai = True
                     _clear_judge_state(st)
                     ws.save_state(st)
+                    pre_saved_draft_ver = _commit_draft_before_judge(
+                        ws,
+                        units_data,
+                        cfg,
+                        st,
+                        ignore_mismatch=ignore_mismatch,
+                        version_source="ai:from_abstract",
+                        version_note=ai_ver_note,
+                    )
 
                     _, judge_skipped_reason = _run_judge_if_eligible(
                         ws,
@@ -611,7 +689,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                         ignore_mismatch=ignore_mismatch,
                         eff_cancel=eff_cancel,
                         backup_cb=_backup_before_ai,
-                        force_check=True,
+                        force_check=pre_saved_draft_ver is None,
                     )
                 elif only_step == "abstract":
                     if not st["label"]["value"]:
@@ -645,11 +723,18 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
                 st["current_step"] = None
                 if only_step != "inspect":
-                    ws.save_draft_version(st, source=f"ai:{only_step}", note=ai_ver_note)
+                    ws.save_draft_version(
+                        st,
+                        source=f"ai:{only_step}",
+                        note=ai_ver_note,
+                        replace_version=pre_saved_draft_ver,
+                    )
                 ws.save_state(st)
                 res_out: dict = {"skipped": False, "state": st}
                 if judge_skipped_reason:
                     res_out["judge_skipped_reason"] = judge_skipped_reason
+                    if judge_skipped_reason in (JUDGE_STOPPED_FLAG, JUDGE_REWRITE_STOPPED_FLAG):
+                        res_out["judge_cancelled"] = True
                 if only_step in ("label", "label_extract"):
                     res_out.update({
                         "label_changed": label_changed,
@@ -710,6 +795,63 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
 
             ran_ai = False
 
+            # Nếu file chỉ đang stale từ bước Biên soạn (vd đổi phong cách chức năng hoặc sửa Bản trích chọn)
+            # và đã có sẵn phong cách hợp lệ + Bản trích chọn không rỗng -> luôn giữ nguyên phong cách &
+            # Bản trích chọn hiện tại (tuyệt đối không ghi đè trích chọn kể cả khi có lỗi cơ học),
+            # chạy lại Biên soạn mới hoàn toàn -> xóa G-Eval cũ -> tự chấm G-Eval (giống `from_abstract`).
+            if auto_from_abstract:
+                sync_manual_label_metadata(
+                    st,
+                    (st.get("label") or {}).get("value", ""),
+                    cfg,
+                )
+                check_not_cancelled(eff_cancel)
+                _backup_before_ai("from_abstract")
+                st["current_step"] = "abstract"
+                ws.save_state(st)
+                step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                mutated_by_ai = True
+                ran_ai = True
+                _clear_judge_state(st)
+                ws.save_state(st)
+                pre_saved_auto_abs_ver = _commit_draft_before_judge(
+                    ws,
+                    units_data,
+                    cfg,
+                    st,
+                    ignore_mismatch=ignore_mismatch,
+                    version_source="ai:from_abstract",
+                    version_note=ai_ver_note,
+                )
+
+                _, judge_skipped_reason = _run_judge_if_eligible(
+                    ws,
+                    units_data,
+                    client,
+                    renderer,
+                    cfg,
+                    st,
+                    ignore_mismatch=ignore_mismatch,
+                    eff_cancel=eff_cancel,
+                    backup_cb=_backup_before_ai,
+                    force_check=pre_saved_auto_abs_ver is None,
+                )
+                finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
+                st["current_step"] = None
+                ws.save_draft_version(
+                    st,
+                    source="ai:from_abstract",
+                    note=ai_ver_note,
+                    replace_version=pre_saved_auto_abs_ver,
+                )
+                ws.save_state(st)
+                res_auto_abs: dict = {"skipped": False, "state": st, "auto_from_abstract": True}
+                if judge_skipped_reason:
+                    res_auto_abs["judge_skipped_reason"] = judge_skipped_reason
+                    if judge_skipped_reason in (JUDGE_STOPPED_FLAG, JUDGE_REWRITE_STOPPED_FLAG):
+                        res_auto_abs["judge_cancelled"] = True
+                return res_auto_abs
+
             # Kiểm tra trạng thái hiện có của Bước 1 (label) và Bước 2 (extract)
             has_valid_label = bool(
                 (st.get("label") or {}).get("value") in STYLES
@@ -736,8 +878,9 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 )
                 has_valid_extract = len(chk_prev.of(level="error", target="extract")) == 0
 
+            stale_now = set(st.get("stale_steps") or [])
             need_label = restart or not has_valid_label
-            need_extract = restart or not has_valid_extract
+            need_extract = restart or ("extract" in stale_now) or not has_valid_extract
 
             from ..llm import GeminiClient
             can_combine_le = bool(cfg.get("combine_label_extract", False))
@@ -828,12 +971,19 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     has_valid_extract = bool(prev_ext_text and prev_ext_sels and prev_ext_words > 0)
 
             # Bước 3: Biên soạn tóm tắt (abstract)
-            # 100% hoàn thành nghĩa là: có text, words > 0, và chk_abs.ok
+            # 100% hoàn thành nghĩa là: có text, words > 0, không bị đánh dấu stale, và chk_abs.ok
             prev_abs_text = (st.get("abstract") or {}).get("text", "")
             prev_abs_words = (st.get("abstract") or {}).get("words", 0)
+            abstract_is_stale = needs_abstract_rerun(st)
             has_valid_abstract = False
             abstract_regenerated = False
-            if prev_abs_text and prev_abs_words > 0 and has_valid_label and has_valid_extract:
+            if (
+                prev_abs_text
+                and prev_abs_words > 0
+                and has_valid_label
+                and has_valid_extract
+                and not abstract_is_stale
+            ):
                 chk_abs = run_checks(
                     units_data,
                     st["label"]["value"],
@@ -870,18 +1020,31 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             else:
                 check_not_cancelled(eff_cancel)
                 _backup_before_ai("abstract")
-                st["abstract"] = {}  # Nếu bước trước làm dở/chưa xong 100%, hủy bỏ và làm lại từ đầu bước này
+                if not abstract_is_stale:
+                    st["abstract"] = {}  # Nếu bước trước làm dở/chưa xong 100%, hủy bỏ và làm lại từ đầu bước này
                 _clear_judge_state(st)
-                mutated_by_ai = True
                 st["current_step"] = "abstract"
                 ws.save_state(st)
                 step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                mutated_by_ai = True
                 ran_ai = True
                 abstract_regenerated = True
 
             # Bước 4: Tự chấm G-Eval (nếu được bật, chưa có điểm và đạt ngưỡng kiểm tra cơ học khi bật gatekeeper)
+            # BUG-128: Chốt ngay trạng thái `Đã có nháp` + bản chụp phiên bản ngay khi xong `abstract`
+            # trước khi bước vào `judge`, để file được coi là đã có nháp kể cả khi dừng lúc đang chấm G-Eval.
             judge_skipped_reason: str | None = None
+            pre_saved_full_ver: int | None = None
             if restart or abstract_regenerated or not st.get("judge"):
+                pre_saved_full_ver = _commit_draft_before_judge(
+                    ws,
+                    units_data,
+                    cfg,
+                    st,
+                    ignore_mismatch=ignore_mismatch,
+                    version_source="ai:pipeline",
+                    version_note=ai_ver_note,
+                )
                 ran_judge, judge_skipped_reason = _run_judge_if_eligible(
                     ws,
                     units_data,
@@ -892,7 +1055,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     ignore_mismatch=ignore_mismatch,
                     eff_cancel=eff_cancel,
                     backup_cb=_backup_before_ai,
-                    force_check=abstract_regenerated,
+                    force_check=abstract_regenerated and pre_saved_full_ver is None,
                 )
                 if ran_judge:
                     mutated_by_ai = True
@@ -900,16 +1063,30 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
 
             finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
             st["current_step"] = None
-            if ran_ai or ws.differs_from_latest_version(st):
+            if pre_saved_full_ver is not None:
+                ws.save_draft_version(
+                    st,
+                    source="ai:pipeline",
+                    note=ai_ver_note,
+                    replace_version=pre_saved_full_ver,
+                )
+            elif ran_ai or ws.differs_from_latest_version(st):
                 ws.save_draft_version(st, source="ai:pipeline", note=ai_ver_note)
             ws.save_state(st)
             res_full: dict = {"skipped": False, "state": st}
             if judge_skipped_reason:
                 res_full["judge_skipped_reason"] = judge_skipped_reason
+                if judge_skipped_reason in (JUDGE_STOPPED_FLAG, JUDGE_REWRITE_STOPPED_FLAG):
+                    res_full["judge_cancelled"] = True
             return res_full
     except LLMCancelledError:
+        interrupted_step = st.get("current_step")
         st["current_step"] = None
         st["error_message"] = None
+        if interrupted_step == "judge":
+            if JUDGE_REWRITE_STOPPED_FLAG not in (st.get("flags") or []):
+                if not had_prev_judge and not st.get("judge"):
+                    _add_flag(st, JUDGE_STOPPED_FLAG)
         if not mutated_by_ai and not had_local_edits and prev_status in (STATUS_APPROVED, STATUS_EXPORTED):
             st["status"] = prev_status
         elif (st.get("extract") or {}).get("text") and (st.get("abstract") or {}).get("text"):

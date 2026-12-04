@@ -167,8 +167,16 @@ class MockClient(BaseClient):
         return {"abstract": text, "note": "Giả lập: ghép các câu đầu của bản trích chọn."}
 
     def _mock_judge(self, ctx, attempt):
-        return {"relevance": 4.5, "coherence": 4.5, "consistency": 5, "fluency": 4.5,
-                "issues": [], "summary": "Giả lập (--mock): không chấm thật."}
+        return {
+            "extract_ok": True,
+            "extract_issue": "",
+            "issues": [],
+            "summary": "Giả lập (--mock): không chấm thật.",
+            "relevance": 4.5,
+            "coherence": 4.5,
+            "consistency": 5,
+            "fluency": 4.5,
+        }
 
     def _mock_distill_rules(self, ctx, attempt):
         corrs = ctx.get("label_corrections") or []

@@ -37,7 +37,7 @@ PROXY_SRC_BLOAT_FILES = frozenset({"readme.md", "taskfile.yml", ".air.toml"})
 
 
 def is_proxy_env_rel(norm_rel: str) -> bool:
-    """Trả về True cho `proxy.env`, `proxy2.env`..`proxy4.env` (không khớp `proxy.env.example`)."""
+    """Trả về True cho `proxy.env`, `proxy2.env`..`proxy8.env` (không khớp `proxy.env.example`)."""
     clean = str(norm_rel or "").replace("\\", "/").lstrip("/")
     return "/" not in clean and bool(PROXY_ENV_FILE_RE.match(clean))
 

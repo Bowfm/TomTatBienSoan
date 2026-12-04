@@ -1,5 +1,5 @@
 // Quản lý cột bên trái: danh sách Chờ duyệt & Đã duyệt, lọc, sắp xếp, xóa file
-import { formatProxyBadgeText, renderProxyLiveAccounts, syncProviderBarUI } from "./provider.js";
+import { formatProxyBadgeText, renderProxyLiveAccounts, renderProxyModelOutages, syncProviderBarUI } from "./provider.js";
 import { formatPauseVi, isStemBusy, isStemOutageQueued, isStemQueued, isStemRunning, store } from "./state.js";
 import { $, api, escapeHtml, setText, showToast, withPreservedScroll } from "./utils.js";
 
@@ -49,13 +49,94 @@ export function getEffectiveAllowedWorkers(serverAllowed = null) {
   return srv;
 }
 
+export function syncRunPendingButtonUI() {
+  const runBtn = $("btn-run-pending");
+  if (!runBtn) return;
+  const files = Array.isArray(store.FILES) ? store.FILES : [];
+  const batchPending = store.BATCH_PENDING_STEMS instanceof Set ? store.BATCH_PENDING_STEMS : new Set();
+  const isBatchActive = Boolean(store.BATCH_ACTIVE);
+  const isJudgeBatch = isBatchActive && store.BATCH_MODE === "judge";
+  let staleCount = 0;
+  let unprocCount = 0;
+  let needsJudgeCount = 0;
+  for (const r of files) {
+    if (!r || isApprovedStatus(r.status) || isRowSuspiciousBlocked(r)) continue;
+    const stem = String(r.file || "").replace(/\.docx$/i, "");
+    if (!stem || isStemBusy(stem)) continue;
+    const isStale = isRowStaleAbstract(r);
+    const inBatchQueue = isBatchActive && batchPending.has(stem);
+    if (isStale) {
+      if (!inBatchQueue) staleCount += 1;
+    } else if (isRowUnprocessed(r)) {
+      if (!inBatchQueue) unprocCount += 1;
+    }
+    if (isRowNeedsJudge(r) && !(isJudgeBatch && inBatchQueue)) {
+      needsJudgeCount += 1;
+    }
+  }
+  const judgeBtn = $("btn-run-judge-pending");
+  if (judgeBtn) {
+    if (needsJudgeCount > 0) {
+      judgeBtn.classList.remove("hidden");
+      if (isJudgeBatch) {
+        judgeBtn.disabled = Boolean(store.BATCH_STOPPED);
+        judgeBtn.textContent = `🎯 G-Eval (+${needsJudgeCount})`;
+        judgeBtn.title = `Nạp thêm ${needsJudgeCount} bài Đã có nháp vào đợt chấm bù G-Eval đang chạy`;
+      } else if (isBatchActive) {
+        judgeBtn.disabled = true;
+        judgeBtn.textContent = `🎯 G-Eval (${needsJudgeCount})`;
+        judgeBtn.title = `Có ${needsJudgeCount} bài Đã có nháp chưa chấm / cần chấm lại G-Eval (đợi batch AI chính chạy xong hoặc bấm Dừng)`;
+      } else {
+        judgeBtn.disabled = false;
+        judgeBtn.textContent = `🎯 G-Eval (${needsJudgeCount})`;
+        judgeBtn.title = `Chấm bù G-Eval hàng loạt cho ${needsJudgeCount} bài Đã có nháp chưa có điểm hoặc cần chấm lại`;
+      }
+    } else {
+      judgeBtn.classList.add("hidden");
+      judgeBtn.disabled = false;
+      judgeBtn.textContent = "🎯 Chấm G-Eval";
+    }
+  }
+  const addable = staleCount + unprocCount;
+  if (isBatchActive) {
+    if (isJudgeBatch) {
+      runBtn.disabled = true;
+      runBtn.textContent = "▶ Chạy AI";
+      runBtn.title = "Đang chạy đợt chấm bù G-Eval hàng loạt — đợi xong hoặc bấm Dừng trước khi chạy batch AI chính";
+      return;
+    }
+    runBtn.disabled = Boolean(store.BATCH_STOPPED);
+    runBtn.textContent = addable > 0 ? `▶ Chạy AI (+${addable})` : "▶ Chạy AI";
+    if (staleCount > 0 && unprocCount > 0) {
+      runBtn.title = `Nạp thêm vào batch đang chạy: ưu tiên ${staleCount} file cần biên soạn lại lên đầu và ${unprocCount} file chưa xử lý/lỗi`;
+    } else if (staleCount > 0) {
+      runBtn.title = `Nạp thêm ${staleCount} file cần biên soạn lại lên đầu hàng đợi batch đang chạy`;
+    } else if (unprocCount > 0) {
+      runBtn.title = `Nạp thêm ${unprocCount} file chưa xử lý/lỗi vào hàng đợi batch đang chạy`;
+    } else {
+      runBtn.title = "Batch AI đang chạy — bấm nếu bạn vừa sửa phong cách hoặc Bản trích chọn để nạp thêm vào đầu hàng đợi";
+    }
+    return;
+  }
+  runBtn.disabled = false;
+  runBtn.textContent = "▶ Chạy AI";
+  if (staleCount > 0 && unprocCount > 0) {
+    runBtn.title = `Chạy AI: ưu tiên ${staleCount} file cần biên soạn lại trước, sau đó ${unprocCount} file chưa xử lý/lỗi`;
+  } else if (staleCount > 0) {
+    runBtn.title = `Chạy AI: chạy lại từ bước Biên soạn cho ${staleCount} file vừa sửa phong cách hoặc Bản trích chọn`;
+  } else if (unprocCount > 0) {
+    runBtn.title = `Chạy AI cho ${unprocCount} file chưa xử lý/lỗi`;
+  } else {
+    runBtn.title = "Chạy AI cho các file chưa xử lý và các file cần biên soạn lại";
+  }
+}
+
 export function syncRunningProgressBar(batchProgressText = null) {
   if (batchProgressText !== null) {
     store.BATCH_PROGRESS_TEXT = batchProgressText || "";
   }
   const box = $("batch-progress");
   const stopBtn = $("btn-stop-batch");
-  const runBtn = $("btn-run-pending");
   if (!box) return;
 
   if (store.BATCH_ACTIVE && store.BATCH_PROGRESS_TEXT) {
@@ -67,7 +148,7 @@ export function syncRunningProgressBar(batchProgressText = null) {
       stopBtn.textContent = store.BATCH_STOPPED ? "⏳ Đang dừng..." : "⏹ Dừng";
       stopBtn.title = "Dừng toàn bộ tiến trình AI đang chạy";
     }
-    if (runBtn) runBtn.disabled = true;
+    syncRunPendingButtonUI();
     return;
   }
 
@@ -133,7 +214,7 @@ export function syncRunningProgressBar(batchProgressText = null) {
       stopBtn.textContent = allStopping ? "⏳ Đang dừng..." : "⏹ Dừng";
       stopBtn.title = "Dừng tiến trình AI đang chạy";
     }
-    if (runBtn) runBtn.disabled = false;
+    syncRunPendingButtonUI();
     return;
   }
 
@@ -143,7 +224,7 @@ export function syncRunningProgressBar(batchProgressText = null) {
     stopBtn.disabled = false;
     stopBtn.textContent = "⏹ Dừng";
   }
-  if (runBtn) runBtn.disabled = false;
+  syncRunPendingButtonUI();
 }
 
 export function sortFiles(list) {
@@ -161,11 +242,36 @@ export function isRowSuspiciousBlocked(r) {
   return Boolean(r && ((r.is_suspicious && r.suspicious_decision !== "valid") || r.suspicious_decision === "invalid"));
 }
 
+export function isRowStaleAbstract(r) {
+  if (!r || isApprovedStatus(r.status) || r.suspicious_decision === "invalid") return false;
+  return Array.isArray(r.stale_steps) && r.stale_steps.includes("abstract");
+}
+
+export function isRowNeedsJudge(r) {
+  if (!r || r.status !== "da_co_nhap" || isRowSuspiciousBlocked(r) || isRowStaleAbstract(r)) return false;
+  if (Number(r.n_errors || 0) > 0) return false;
+  const hasScore = r.geval !== "" && r.geval !== null && r.geval !== undefined;
+  const staleJudge = Array.isArray(r.stale_steps) && r.stale_steps.includes("judge");
+  return !hasScore || staleJudge;
+}
+
+export function isRowUnprocessed(r) {
+  if (!r || isApprovedStatus(r.status)) return false;
+  return (
+    r.status === "chua_xu_ly" ||
+    r.status === "loi" ||
+    r.status === "dang_lam_do" ||
+    r.status === "can_xu_ly_tay"
+  );
+}
+
 export function pendingFiles() {
   const f = $("filter-status") ? $("filter-status").value : "";
   const list = store.FILES.filter((r) => {
     if (isApprovedStatus(r.status)) return false;
     if (!f) return true;
+    if (f === "__stale_abstract__") return isRowStaleAbstract(r);
+    if (f === "__needs_judge__") return isRowNeedsJudge(r);
     if (f === "__suspicious_pending__") return Boolean(r.is_suspicious && !r.suspicious_decision);
     if (f === "__suspicious_invalid__") return Boolean(r.suspicious_decision === "invalid");
     return r.status === f;
@@ -428,14 +534,28 @@ export async function loadFileList(keepCurrent = true, opts = {}) {
     }
     store.RUNNING_ENDPOINTS = nextEndpoints;
   }
+  if (Array.isArray(data.batch_pending_stems)) {
+    store.BATCH_PENDING_STEMS = new Set(data.batch_pending_stems);
+  }
+  if (data.batch_active !== undefined) {
+    store.BATCH_ACTIVE = Boolean(data.batch_active);
+    store.BATCH_MODE = store.BATCH_ACTIVE ? String(data.batch_mode || "pipeline") : "pipeline";
+    if (!store.BATCH_ACTIVE) {
+      store.BATCH_PENDING_STEMS = new Set();
+    }
+  }
   if (Array.isArray(data.proxy_endpoints)) {
     store.PROXY_ENDPOINTS = data.proxy_endpoints;
+  }
+  if (Array.isArray(data.proxy_model_outages)) {
+    store.PROXY_MODEL_OUTAGES = data.proxy_model_outages;
   }
   const llmProvider = data.llm_provider || "gemini";
   store.LLM_PROVIDER = llmProvider;
   store.PROVIDER_INFO = data.provider_info || null;
   syncProviderBarUI(llmProvider, store.PROVIDER_INFO, store.PROXY_PROBE);
   renderProxyLiveAccounts(store.PROXY_ENDPOINTS);
+  renderProxyModelOutages(store.PROXY_MODEL_OUTAGES);
 
   if (data.pool_scaling) {
     syncPoolScalingUI(data.pool_scaling, { preserveAllowedWorkers: Boolean(data.allowed_workers) });
@@ -523,7 +643,9 @@ export async function loadFileList(keepCurrent = true, opts = {}) {
         curRow.n_warnings !== ((st.checks || {}).n_warnings || 0) ||
         Boolean(curRow.is_suspicious) !== Boolean(st.is_suspicious) ||
         (curRow.suspicious_decision || "") !== (st.suspicious_decision || "") ||
-        Number(curRow.current_version || 0) !== Number(st.current_version || 0);
+        Number(curRow.current_version || 0) !== Number(st.current_version || 0) ||
+        JSON.stringify(curRow.stale_steps || []) !== JSON.stringify(st.stale_steps || []) ||
+        (curRow.stale_reason || "") !== (st.stale_reason || "");
       const activeId = document.activeElement ? document.activeElement.id : "";
       const isActivelyEditing =
         !isStemBusy(store.CURRENT_STEM) &&
@@ -601,7 +723,14 @@ function buildFileItemState(r, defaultPillText) {
       suspBadge = `<span class="badge-suspicious" title="Không chạy tự động — bấm để xem nội dung và quyết định hợp lệ hay hủy: ${escapeHtml(reasonsHint)}">⚠️ Nghi hủy</span>`;
     }
   }
-  return { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge };
+  let staleBadge = "";
+  if (!isBusy && isRowStaleAbstract(r) && !isRowSuspiciousBlocked(r)) {
+    const staleHint = r.stale_reason
+      ? `${r.stale_reason} — Bấm '▶ Chạy AI' để tự động chạy lại từ bước Biên soạn (giữ nguyên phong cách & Bản trích chọn).`
+      : "Đã chỉnh sửa phong cách hoặc Bản trích chọn — Bấm '▶ Chạy AI' để chạy lại từ bước Biên soạn.";
+    staleBadge = `<span class="badge-stale-abstract" title="${escapeHtml(staleHint)}">↻ Cần biên soạn lại</span>`;
+  }
+  return { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge, staleBadge };
 }
 
 export function syncActiveFileItem() {
@@ -627,15 +756,22 @@ export function renderFileList() {
     (r) => r.status === "chua_xu_ly" || r.status === "dang_lam_do" || r.status === "can_xu_ly_tay"
   ).length;
   const errorCount = allPending.filter((r) => r.status === "loi").length;
+  const staleCount = allPending.filter((r) => isRowStaleAbstract(r)).length;
   const suspBlockedCount = allPending.filter((r) => isRowSuspiciousBlocked(r)).length;
 
   setText("cnt-total", store.FILES.length);
   setText("cnt-draft", draftCount);
   setText("cnt-unprocessed", unprocessedCount);
+  setText("cnt-stale", staleCount);
   setText("cnt-suspicious", suspBlockedCount);
   setText("cnt-approved", allApproved.length);
   setText("badge-pending", allPending.length);
   setText("done-count", allApproved.length);
+  const staleWrap = $("cnt-stale-wrap");
+  if (staleWrap) {
+    staleWrap.classList.toggle("hidden", staleCount === 0);
+    staleWrap.title = `${staleCount} file đã sửa phong cách/trích chọn — sẽ được ưu tiên chạy lại từ bước Biên soạn khi bấm '▶ Chạy AI'`;
+  }
   const suspWrap = $("cnt-suspicious-wrap");
   if (suspWrap) {
     suspWrap.classList.toggle("hidden", suspBlockedCount === 0);
@@ -661,13 +797,13 @@ export function renderFileList() {
       const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
       const target = frag || ul;
       for (const r of list) {
-        const { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge } = buildFileItemState(r, r.status_vi);
+        const { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge, staleBadge } = buildFileItemState(r, r.status_vi);
         const li = document.createElement("li");
         li.className = "file-item" + (stem === store.CURRENT_STEM ? " active" : "");
         li.dataset.stem = stem;
         li.innerHTML = `
           <div class="file-item-top">
-            <span style="display:inline-flex;align-items:center;gap:6px">${escapeHtml(r.file)} ${suspBadge}</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">${escapeHtml(r.file)} ${suspBadge} ${staleBadge}</span>
             <span style="display:flex;align-items:center;gap:4px">
               <span class="status-pill ${pillClass}">${escapeHtml(pillText)}</span>
               ${stopItemHtml}
@@ -700,6 +836,7 @@ export function renderFileList() {
     }
   });
   renderDoneList();
+  syncRunPendingButtonUI();
 }
 
 export function renderDoneList() {

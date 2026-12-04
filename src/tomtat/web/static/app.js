@@ -1,5 +1,5 @@
 // Điểm khởi chạy giao diện duyệt bài (ES Module Entry Point)
-import { runPendingFiles, startBatchPolling, startBatchPollingFallback, stopBatch, uploadFiles } from "./modules/batch.js";
+import { runPendingFiles, runPendingJudgeFiles, startBatchPolling, startBatchPollingFallback, stopBatch, uploadFiles } from "./modules/batch.js";
 import {
   approveAndExport,
   onStyleChange,
@@ -27,6 +27,7 @@ import {
   probeProxyStatus,
   registerProxyLockChangedHandler,
   switchLLMProvider,
+  syncProxyChromeDbsc,
 } from "./modules/provider.js";
 import {
   approvedFiles,
@@ -45,6 +46,9 @@ window.addEventListener("DOMContentLoaded", () => {
   $("btn-add-files").addEventListener("click", () => $("file-upload-input").click());
   $("file-upload-input").addEventListener("change", (e) => uploadFiles(e.target.files, false));
   $("btn-run-pending").addEventListener("click", runPendingFiles);
+  if ($("btn-run-judge-pending")) {
+    $("btn-run-judge-pending").addEventListener("click", runPendingJudgeFiles);
+  }
 
   if ($("btn-clear-all")) {
     $("btn-clear-all").addEventListener("click", () => {
@@ -139,6 +143,11 @@ window.addEventListener("DOMContentLoaded", () => {
   if ($("btn-provider-proxy")) {
     $("btn-provider-proxy").addEventListener("click", () =>
       switchLLMProvider("openai_compat", () => loadFileList(true))
+    );
+  }
+  if ($("btn-proxy-sync-chrome")) {
+    $("btn-proxy-sync-chrome").addEventListener("click", () =>
+      syncProxyChromeDbsc($("btn-proxy-sync-chrome"))
     );
   }
   if ($("btn-proxy-probe")) {

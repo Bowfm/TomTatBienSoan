@@ -9,7 +9,16 @@ import re
 from typing import TYPE_CHECKING
 
 from ..docx_io import DocxError, check_filename_convention, detect_layout, filename_kind, load_table, row_text
-from ..textutil import bigrams, count_words, nfc, norm, split_sentences
+from ..textutil import (
+    _no_split_after_dot,
+    bigrams,
+    count_words,
+    find_ocr_glued_noise,
+    is_word_boundary_match,
+    nfc,
+    norm,
+    split_sentences,
+)
 
 if TYPE_CHECKING:
     from ..models import DocSegment, DocumentBudget, UnitItem, UnitsData
@@ -17,6 +26,125 @@ if TYPE_CHECKING:
 EXTRACT_MARK_OPEN = "【"
 EXTRACT_MARK_CLOSE = "】"
 _TOKEN_RE = re.compile(r"[0-9A-Za-zÀ-ỹđĐ]+", re.UNICODE)
+_OCR_TERMINAL_PUNCT_RE = re.compile(r'[.!?…:]["”’\')\]]*\d*$')
+_OCR_NEW_ITEM_RE = re.compile(
+    r"^(?:[-–—+•·▪▫●○◆◇■□►▸*]\s*\S|"
+    r"(?:chương|phần|mục|điều|khoản|bài|tiết|phụ\s+lục)\s+(?:\d+|[IVXLCDM]+)\b|"
+    r"(?:\d{1,2}|[IVXLCDM]{1,5})[.)]\s+\S)",
+    re.IGNORECASE,
+)
+_OCR_PAGE_NUM_RE = re.compile(r"^\d{1,4}$")
+_OCR_TRAILING_PAGE_NUM_RE = re.compile(r'^(?P<body>.+?[.!?…]["”’\')\]]*)\s+(?P<page>\d{1,4})$')
+_OCR_ALPHA_ITEM_RE = re.compile(r"^[a-zđ]\)\s+\S")
+_ATTACH_PUNCT_HEAD = frozenset(".,;:!?)]}”’")
+_EXCERPT_HEADING_PREFIX_RE = re.compile(
+    r"^(?:(?:\d{1,2}|[IVXLCDM]{1,5}|[a-zđA-ZĐ])[.)]\s+|"
+    r"(?:chương|phần|mục|điều|khoản|bài|tiết|phụ\s+lục)\s+(?:\d+|[IVXLCDM]+)\b)",
+    re.IGNORECASE,
+)
+_EXCERPT_BULLET_PREFIX_RE = re.compile(r"^[-–—+•·▪▫●○◆◇■□►▸*\uf0b7]\s*")
+_TRAILING_FOOTNOTE_BAR_RE = re.compile(r"\s*_{3,}.*$")
+
+
+def join_excerpt_spans(spans: list[str] | tuple[str, ...]) -> str:
+    """Ghép các `spans` trong cùng một đơn vị trích chọn mà không chèn dấu cách thừa trước dấu câu đóng/ngắt.
+
+    Ví dụ:
+    - `["... tiêu diệt 24 đại đội địch", "."]` -> `"... tiêu diệt 24 đại đội địch."`
+    - `["... Cờ giải phóng", ", cơ quan ngôn luận"]` -> `"... Cờ giải phóng, cơ quan ngôn luận"`
+    - `["... không đánh", "\"."]` -> `"... không đánh\"."` (nhưng `["... chỉ đạo", "\"Phương châm..."]` vẫn cách 1 dấu cách).
+    """
+    out = ""
+    for raw_sp in spans:
+        sp = str(raw_sp or "").strip()
+        if not sp:
+            continue
+        if not out:
+            out = sp
+        elif sp[0] in _ATTACH_PUNCT_HEAD or (sp[0] == '"' and not any(ch.isalnum() for ch in sp)):
+            out += sp
+        else:
+            out += " " + sp
+    return out
+
+
+def _is_ocr_all_caps_heading(line: str) -> bool:
+    """Tiêu đề ngắn viết HOA toàn bộ (không kết thúc bằng dấu phẩy/chấm phẩy/gạch nối)."""
+    t = line.strip()
+    if not t or t[-1] in ",;-–—(":
+        return False
+    w = count_words(t)
+    if w == 0 or w > 18:
+        return False
+    letters = [ch for ch in t if ch.isalpha()]
+    return len(letters) >= 4 and all(ch.isupper() for ch in letters)
+
+
+def unwrap_ocr_line_breaks(paras: list[str]) -> list[str]:
+    """Tự động nối các dòng bị ngắt cứng kiểu PDF/OCR ngay giữa câu/từ (vd `lực lượng vũ\\ntrang`).
+
+    Chỉ kích hoạt khi văn bản có dấu hiệu rõ ràng của ngắt dòng cứng OCR (nhiều dòng liên tiếp
+    không kết thúc bằng dấu kết câu và dòng ngay sau mở đầu bằng chữ thường không phải mục liệt kê),
+    tuyệt đối KHÔNG tác động lên văn bản bình thường và KHÔNG sửa đổi bất kỳ ký tự/từ nào ngoài
+    việc thay xuống dòng giữa câu bằng 1 dấu cách để giữ nguyên văn 100%.
+    """
+    non_empty = [nfc(p).strip() for p in paras if nfc(p).strip()]
+    if len(non_empty) < 4:
+        return non_empty
+
+    hard_lower_wraps = 0
+    total_breaks = len(non_empty) - 1
+    for i in range(total_breaks):
+        prev = non_empty[i]
+        nxt = non_empty[i + 1]
+        if _OCR_PAGE_NUM_RE.fullmatch(prev) or _OCR_PAGE_NUM_RE.fullmatch(nxt):
+            continue
+        if _OCR_NEW_ITEM_RE.match(nxt):
+            continue
+        if _OCR_TERMINAL_PUNCT_RE.search(prev):
+            continue
+        if nxt[0].islower() or prev.endswith((",", ";", "-", "–", "—")):
+            hard_lower_wraps += 1
+
+    is_ocr_wrapped = (
+        (hard_lower_wraps >= 3 and (hard_lower_wraps / total_breaks) >= 0.20)
+        or (hard_lower_wraps >= 2 and (hard_lower_wraps / total_breaks) >= 0.30)
+    )
+    if not is_ocr_wrapped:
+        return non_empty
+
+    merged: list[str] = [non_empty[0]]
+    for nxt in non_empty[1:]:
+        prev = merged[-1]
+        m_trail_pg = _OCR_TRAILING_PAGE_NUM_RE.match(prev)
+        if m_trail_pg:
+            body = m_trail_pg.group("body")
+            page = m_trail_pg.group("page")
+            is_year = len(page) == 4 and 1800 <= int(page) <= 2199
+            abbr_dot = body.endswith(".") and not body.endswith("..") and _no_split_after_dot(body, 0, len(body) - 1)
+            nxt_starts_new_block = (
+                nxt[0].isupper()
+                or not nxt[0].isalnum()
+                or bool(_OCR_NEW_ITEM_RE.match(nxt))
+                or bool(_OCR_ALPHA_ITEM_RE.match(nxt))
+            )
+            if not is_year and not abbr_dot and nxt_starts_new_block:
+                merged[-1] = body
+                merged.append(page)
+                merged.append(nxt)
+                continue
+        keep_break = (
+            bool(_OCR_PAGE_NUM_RE.fullmatch(prev))
+            or bool(_OCR_PAGE_NUM_RE.fullmatch(nxt))
+            or bool(_OCR_NEW_ITEM_RE.match(nxt))
+            or _is_ocr_all_caps_heading(prev)
+            or (prev.endswith(":") and (nxt[0].isupper() or bool(_OCR_NEW_ITEM_RE.match(nxt))))
+        )
+        if keep_break:
+            merged.append(nxt)
+        else:
+            merged[-1] = f"{prev} {nxt}"
+    return merged
 
 
 def units_content_digest(units_data: dict) -> bytes:
@@ -30,9 +158,10 @@ def units_content_digest(units_data: dict) -> bytes:
 
 
 def build_units(paras: list[str]) -> list[UnitItem]:
-    """Chia các đoạn của một văn bản thành đơn vị đánh số từ 1."""
+    """Chia các đoạn của một văn bản thành đơn vị đánh số từ 1 (tự nối dòng ngắt cứng OCR giữa câu nếu có)."""
+    clean_paras = unwrap_ocr_line_breaks(paras)
     units, uid, para_no = [], 0, 0
-    for p in paras:
+    for p in clean_paras:
         if not p.strip():
             continue
         para_no += 1
@@ -110,9 +239,7 @@ def _find_verbatim_span_in_unit(u_text: str, span: str, start_pos: int = 0) -> t
         if idx < 0:
             return None
         end = idx + sp_len
-        left_ok = (idx == 0) or (not u_text[idx - 1].isalnum()) or (not span[0].isalnum())
-        right_ok = (end == u_len) or (not u_text[end].isalnum()) or (not span[-1].isalnum())
-        if left_ok and right_ok:
+        if is_word_boundary_match(u_text, idx, end):
             return (idx, end)
         search_from = idx + 1
     return None
@@ -244,6 +371,120 @@ def normalize_excerpts(
 
     return clean_out, warnings
 
+
+def _is_excerpt_heading_like(joined: str, rest: str) -> bool:
+    """Nhận diện đoạn trích là đề mục/tiêu đề ngắn hoặc mục gạch đầu dòng không cần ghép dấu chấm cuối câu."""
+    t = joined.strip()
+    if not t:
+        return True
+    w = count_words(t)
+    if w < 6:
+        return True
+    letters = [ch for ch in t if ch.isalpha()]
+    if len(letters) >= 4 and all(ch.isupper() for ch in letters):
+        return True
+    rest_starts_upper_sent = bool(rest and rest[0] == " " and len(rest) > 1 and rest[1].isupper())
+    if _EXCERPT_HEADING_PREFIX_RE.match(t) and w <= 24 and rest_starts_upper_sent:
+        return True
+    if w <= 16 and rest_starts_upper_sent:
+        return True
+    if _EXCERPT_BULLET_PREFIX_RE.match(t) and w <= 18 and not re.search(r"[.!?…]", t):
+        return True
+    return False
+
+
+def ensure_excerpt_terminal_punctuation(
+    data: dict,
+    selections,
+    excerpts=None,
+) -> dict[int, dict[int, list[str]]]:
+    """Tự động bảo toàn dấu kết câu nguyên văn (`.`, `!`, `?`) cho các câu trích lọc 1 phần (`excerpts`) cắt bỏ vế phụ cuối câu.
+
+    - Chỉ bổ sung khi câu gốc kết thúc bằng `.`/`!`/`?` (bỏ qua gạch chân chú thích `___`), đoạn trích là câu trần thuật
+      hoàn chỉnh (>= 6 từ, không phải tiêu đề/đề mục/gạch đầu dòng ngắn) và chưa có dấu kết câu ở cuối.
+    - Nếu cắt ở dấu phẩy cuối span (vd. `"... cách mạng,"`), gọn dấu phẩy đó trước khi ghép `"."`.
+    - Nếu thiếu dấu đóng ngoặc `)` hoặc ngoặc kép `”` ngay liền sau span trong câu gốc (vd. `")."` hoặc `”4.`),
+      tự giữ kèm dấu đóng nguyên văn trước `"."`.
+    - Mọi span sau khi bổ sung đều được xác minh lại qua `normalize_excerpts` để đảm bảo nguyên văn 100%.
+    """
+    sel, _ = normalize_selections(data, selections)
+    exc_map, _ = normalize_excerpts(data, selections, excerpts=excerpts)
+    if not exc_map:
+        return exc_map
+
+    docs_map = {
+        int(d["n"]): {int(u["id"]): norm(u["text"]) for u in (d.get("units") or ())}
+        for d in (data.get("docs") or ())
+    }
+    updated: dict[int, dict[int, list[str]]] = {}
+    for dn, u_map in exc_map.items():
+        units_map = docs_map.get(dn) or {}
+        sel_ids = set(sel.get(dn) or ())
+        for uid, orig_spans in u_map.items():
+            spans = list(orig_spans)
+            if uid not in sel_ids or not spans:
+                updated.setdefault(dn, {})[uid] = spans
+                continue
+            u_text = units_map.get(uid, "")
+            orig_clean = _TRAILING_FOOTNOTE_BAR_RE.sub("", u_text).strip()
+            if not orig_clean or orig_clean[-1] not in ".!?":
+                updated.setdefault(dn, {})[uid] = spans
+                continue
+            term = orig_clean[-1]
+            joined = join_excerpt_spans(spans)
+            if not joined:
+                updated.setdefault(dn, {})[uid] = spans
+                continue
+            last_ch = joined[-1]
+            if last_ch in ".!?…:;":
+                updated.setdefault(dn, {})[uid] = spans
+                continue
+            if len(joined) >= 2 and last_ch in '”’"' and joined[-2] in ".!?…":
+                updated.setdefault(dn, {})[uid] = spans
+                continue
+
+            # Xác định phần đuôi ngay sau span cuối trong câu gốc
+            cur_pos = 0
+            last_end = -1
+            for sp in spans:
+                found = _find_verbatim_span_in_unit(u_text, norm(sp), cur_pos)
+                if found is None:
+                    last_end = -1
+                    break
+                cur_pos = found[1]
+                last_end = found[1]
+            if last_end < 0:
+                updated.setdefault(dn, {})[uid] = spans
+                continue
+            rest = u_text[last_end:]
+            if _is_excerpt_heading_like(joined, rest):
+                updated.setdefault(dn, {})[uid] = spans
+                continue
+
+            cand_spans = list(spans)
+            if cand_spans[-1].endswith(","):
+                trimmed_last = cand_spans[-1].rstrip(",").rstrip()
+                if trimmed_last:
+                    cand_spans[-1] = trimmed_last
+
+            joined_now = join_excerpt_spans(cand_spans)
+            rest_after = u_text[last_end:]
+            if joined_now.count("(") > joined_now.count(")") and rest_after.startswith(f"){term}"):
+                cand_spans.append(f"){term}")
+            elif joined_now.count("“") > joined_now.count("”") and re.match(rf'^”\d{{0,4}}{re.escape(term)}', rest_after):
+                cand_spans.extend(["”", term])
+            else:
+                cand_spans.append(term)
+
+            # Xác minh nguyên văn 100% trước khi chấp nhận
+            verified, warns = normalize_excerpts(data, {dn: [uid]}, excerpts={dn: {uid: cand_spans}})
+            if not warns and dn in verified and uid in verified[dn]:
+                updated.setdefault(dn, {})[uid] = verified[dn][uid]
+            else:
+                updated.setdefault(dn, {})[uid] = spans
+
+    return updated
+
 def assemble_extract(data: dict, selections, *, excerpts=None) -> tuple[str, dict]:
     """Ghép nguyên văn các đơn vị (hoặc các phần ý chính `excerpts` trong đơn vị) theo đúng thứ tự gốc.
 
@@ -264,7 +505,7 @@ def assemble_extract(data: dict, selections, *, excerpts=None) -> tuple[str, dic
         for i in ids:
             u = units[i]
             if i in doc_exc:
-                piece = " ".join(doc_exc[i])
+                piece = join_excerpt_spans(doc_exc[i])
                 w_add = count_words(piece)
             else:
                 piece = u["text"]
@@ -279,6 +520,34 @@ def assemble_extract(data: dict, selections, *, excerpts=None) -> tuple[str, dic
             out_lines.append(" ".join(cur))
         per_doc[dn] = words
     return "\n".join(out_lines), per_doc
+
+
+def find_extract_ocr_glued_noise(
+    data: dict,
+    selections,
+    *,
+    excerpts=None,
+    max_items: int = 10,
+) -> list[dict]:
+    """Liệt kê các đơn vị đã chọn trong bản trích chọn còn dính nhiễu sách in/OCR gắn liền từ gốc."""
+    sel, _ = normalize_selections(data, selections)
+    exc_map, _ = normalize_excerpts(data, selections, excerpts=excerpts)
+    out: list[dict] = []
+    for d in data.get("docs") or ():
+        dn = int(d["n"])
+        ids = sel.get(dn) or []
+        if not ids:
+            continue
+        units = {int(u["id"]): u["text"] for u in (d.get("units") or ())}
+        doc_exc = exc_map.get(dn) or {}
+        for uid in ids:
+            piece = join_excerpt_spans(doc_exc[uid]) if uid in doc_exc else units.get(uid, "")
+            toks = find_ocr_glued_noise(piece, max_items=max_items - len(out))
+            for tok in toks:
+                out.append({"doc": dn, "id": uid, "token": tok})
+                if len(out) >= max_items:
+                    return out
+    return out
 
 def parse_spec(spec: str) -> dict[int, list[int]]:
     """'1: 1-3, 6\\n2: 4' -> {1: [1,2,3,6], 2: [4]} (định dạng spec của skill)."""

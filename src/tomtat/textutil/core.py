@@ -48,6 +48,128 @@ _DOMAIN_TLDS = frozenset({
     "jpg", "jpeg", "png", "gif", "webp", "mp3", "mp4", "zip", "rar",
 })
 _ALPHA_WORD_RE = re.compile(r"[A-Za-zÀ-ỹđĐ]+")
+_METRIC_UNIT_ALNUM_TOKENS = frozenset({
+    "m2", "m3", "km2", "km3", "cm2", "cm3", "mm2", "mm3", "dm2", "dm3",
+})
+
+
+def _next_all_caps_word(text: str, pos: int) -> str:
+    """Trả về từ chữ IN HOA nguyên khối (>= 2 chữ cái) đứng ngay sau khoảng trắng từ `pos`, hoặc chuỗi rỗng."""
+    n = len(text)
+    i = pos
+    while i < n and text[i].isspace():
+        i += 1
+    if i == pos or i >= n or not text[i].isalpha():
+        return ""
+    start = i
+    while i < n and text[i].isalpha():
+        i += 1
+    word = text[start:i]
+    if len(word) >= 2 and all(ch.isupper() for ch in word) and (i == n or not text[i].isalnum()):
+        return word
+    return ""
+
+
+def is_word_boundary_at(text: str, pos: int) -> bool:
+    """Kiểm tra vị trí `pos` giữa `text[pos - 1]` và `text[pos]` có phải ranh giới từ hợp lệ.
+
+    Ngoài khoảng trắng/dấu câu/ký hiệu (`BUG-112`), nhận diện thêm 3 ranh giới dính nhiễu OCR/sách in (`BUG-129`):
+    1. Chữ cái -> 1..4 chữ số ở cuối cụm chữ-số (`đã|69`, `đạo|71`, `địch|1.`, `cho|63`, `Bộ|1`, `TUẤN|716`),
+       nhưng giữ nguyên mã viết tắt ASCII IN HOA (`UBTVQH13`, `B52`, `COVID19`, `QH15`), đơn vị đo
+       (`m2`, `km2`, `cm3`), công thức hóa học (`H2O`), chuỗi trộn (`a1b2`) và `@handle`/`#hashtag`.
+    2. 1..4 chữ số ở đầu cụm chữ-số -> từ >= 2 chữ cái viết HOA hoặc có dấu tiếng Việt
+       (`239|KỶ`, `69|họp`, `71|Trải`), nhưng giữ nguyên `32a`, `26b`, `17ha`, `13km`, `4G`, `5G`.
+    3. Chữ thường -> cụm >= 2 chữ IN HOA nguyên khối kiểu tiêu đề đầu trang OCR dính liền
+       (`tác|KỶ YẾU`, `xây|KỶ YẾU`), nhưng giữ nguyên `ThS`, `iPhone`, `MacBook`, `iOS`, `macOS`.
+    """
+    n = len(text)
+    if pos <= 0 or pos >= n:
+        return True
+    left = text[pos - 1]
+    right = text[pos]
+    if not left.isalnum() or not right.isalnum():
+        return True
+
+    # 1. Chữ cái -> 1..4 chữ số cuối token (vd. đã|69, đạo|71, địch|1., cho|63, TUẤN|716)
+    if left.isalpha() and right.isdecimal():
+        d_end = pos
+        while d_end < n and text[d_end].isdecimal():
+            d_end += 1
+        d_len = d_end - pos
+        if 1 <= d_len <= 4 and (d_end == n or not text[d_end].isalnum()):
+            a_start = pos - 1
+            while a_start > 0 and text[a_start - 1].isalpha():
+                a_start -= 1
+            if a_start > 0 and (text[a_start - 1] in "@#" or text[a_start - 1].isalnum()):
+                return False
+            if text[a_start:d_end].lower() in _METRIC_UNIT_ALNUM_TOKENS:
+                return False
+            a_part = text[a_start:pos]
+            if left.islower() and (len(a_part) >= 2 or ord(left) > 127):
+                return True
+            if left.isupper() and len(a_part) >= 2 and any(ord(c) > 127 for c in a_part):
+                return True
+        return False
+
+    # 2. 1..4 chữ số đầu token -> chữ cái (vd. 239|KỶ, 69|họp, 71|Trải)
+    if left.isdecimal() and right.isalpha():
+        d_start = pos - 1
+        while d_start > 0 and text[d_start - 1].isdecimal():
+            d_start -= 1
+        d_len = pos - d_start
+        if 1 <= d_len <= 4 and (d_start == 0 or not text[d_start - 1].isalnum()):
+            a_end = pos
+            while a_end < n and text[a_end].isalpha():
+                a_end += 1
+            if a_end < n and text[a_end].isalnum():
+                return False
+            a_part = text[pos:a_end]
+            if len(a_part) >= 2 and (right.isupper() or any(ord(c) > 127 for c in a_part)):
+                return True
+        return False
+
+    # 3. Chữ thường -> cụm >= 2 chữ IN HOA tiêu đề đầu trang OCR dính liền (vd. tác|KỶ YẾU)
+    if left.islower() and right.isupper():
+        u_end = pos
+        while u_end < n and text[u_end].isupper():
+            u_end += 1
+        u_len = u_end - pos
+        if u_len >= 2 and (u_end == n or not text[u_end].islower()):
+            u_part = text[pos:u_end]
+            if (
+                u_len >= 3
+                or any(ord(c) > 127 for c in u_part)
+                or bool(_next_all_caps_word(text, u_end))
+            ):
+                return True
+        return False
+
+    return False
+
+
+def is_word_boundary_match(text: str, start: int, end: int) -> bool:
+    """Kiểm tra đoạn `[start:end]` trong `text` nằm đúng ranh giới từ ở cả hai đầu."""
+    if start < 0 or end <= start or end > len(text):
+        return False
+    return is_word_boundary_at(text, start) and is_word_boundary_at(text, end)
+
+
+def index_subtokens(text: str) -> list[str]:
+    """Tách chuỗi thành mọi subtoken `isalnum()` liên tiếp đồng bộ 100% với `is_word_boundary_at`."""
+    tokens: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and not text[i].isalnum():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        i += 1
+        while i < n and text[i].isalnum() and not is_word_boundary_at(text, i):
+            i += 1
+        tokens.append(text[start:i])
+    return tokens
 
 def configure(abbreviations: Iterable[str] | None = None,
               heading_words: Iterable[str] | None = None) -> TextConfig:
@@ -132,9 +254,12 @@ def _no_split_after_dot(text: str, start: int, dot_pos: int, config: TextConfig 
         and _is_number_marker(prior_raw)
     ):
         return True
-    # đề mục: "Điều 5. ...", "Chương II. ...", "Phụ lục 1. ..."
-    if 2 <= len(before) <= 3 and _is_number_marker(prior_raw):
-        head = " ".join(before[:-1]).lower()
+    # đề mục: "Điều 5. ...", "- Điều 14. ...", "Chương II. ...", "Phụ lục 1. ..."
+    head_tokens = list(before[:-1])
+    while head_tokens and all(_is_sentence_starter_prefix_char(c) for c in head_tokens[0]):
+        head_tokens = head_tokens[1:]
+    if 1 <= len(head_tokens) <= 2 and _is_number_marker(prior_raw):
+        head = " ".join(head_tokens).lower()
         if head in cfg.heading_words:
             return True
     return False

@@ -13,8 +13,9 @@ llm:
 
 openai_compat:
   base_url: "http://127.0.0.1:4981/openai/v1"
-  # Nếu chạy nhiều tài khoản Proxy (mỗi container 1 cổng & 1 cookie riêng trong tools/gemini-web-proxy/proxy.env..proxy4.env :4981–:4984),
-  # bỏ chú thích khối base_urls bên dưới và nâng max_workers tương ứng (1 luồng / tài khoản, tối đa 8):
+  # Nếu chạy nhiều tài khoản Proxy (mỗi container 1 cổng & 1 cookie riêng trong tools/gemini-web-proxy/proxy.env..proxy8.env :4981–:4988),
+  # có thể bấm "➕ Thêm tài khoản mới" ngay trong Web UI → ⚙️ Cấu hình Proxy,
+  # hoặc bỏ chú thích khối base_urls bên dưới và nâng max_workers tương ứng (1 luồng / tài khoản, tối đa 8):
   # base_urls:
   #   - "http://127.0.0.1:4981/openai/v1"
   #   - "http://127.0.0.1:4982/openai/v1"
@@ -36,6 +37,11 @@ openai_compat:
   # lỗi tạm thời (HTTP 504 treo stream, timeout, 5xx, phản hồi rỗng...) thay vì trượt sớm sang
   # fallback_models; fallback_models chỉ dùng khi tài khoản thực sự bị hạ cấp / mất Thinking / không hỗ trợ model.
   fallback_on_transient_errors: false
+  # Mạch ngắt nghẽn toàn pool: sau 2 lỗi nghẽn liên tiếp (HTTP 504 treo stream / 502 rỗng / timeout,
+  # bỏ qua 429 từng tài khoản và refusal bộ lọc), tạm hạ nhiệt model chính 10 phút (600s) để toàn bộ
+  # tài khoản chạy thẳng fallback_models (0s chờ oan); cứ mỗi 10 phút tự thả đúng 1 lượt thăm dò hồi phục.
+  model_outage_threshold: 2
+  model_outage_cooldown_s: 600
   max_workers: 1
   min_interval_s: 12.0
   jitter_s: [0.5, 2.0]
@@ -64,3 +70,15 @@ openai_compat:
   #     label_extract: high
   #     extract: high
   #     abstract: high
+  # Tùy chọn phân vai riêng cho từng tài khoản Proxy (ví dụ TK #5 là tài khoản Google Workspace .edu
+  # không chạy được gemini-deeper-analysis qua Proxy -> cho gánh riêng label_extract/judge bằng
+  # gemini-everyday-help mức high để tăng tốc ~28% và giữ 100% abstract trên các tài khoản Pro):
+  # endpoint_policies:
+  #   "http://127.0.0.1:4985/openai/v1":
+  #     role: judge_only              # full | extract_helper | judge_only | fallback_all | custom
+  #     label: "TK Edu"
+  #     disabled_models:
+  #       - "gemini-deeper-analysis"
+  #     allowed_steps: [judge]
+  #     prefer_for_allowed_steps: true
+  #     exclusive_for_allowed_steps: true

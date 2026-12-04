@@ -70,9 +70,11 @@ type streamReadStats struct {
 }
 
 // extractThoughtText reads Gemini Web's expandable thinking prose stored at
-// payload[4][0][37] (typically `[["<markdown thought>"]]` or `["<thought>"]`).
-// Keeping track of it ensures the watchdog does not prematurely abort an
-// actively thinking turn whose status heading label has not yet changed.
+// payload[4][0][37] (typically `[["<markdown thought>"], [<rich-text duplicate>]]`
+// or `["<thought>"]`). Preferring the primary text slice at first[37][0] avoids
+// duplicating rich-text mirror blocks carried in first[37][1] on 4 Neon / 4 Carbon.
+// Keeping track of it ensures both the watchdog and parseResponse recognize active
+// thinking even when payload[2]["7"][5][0] status labels are absent.
 func extractThoughtText(payload []interface{}) string {
 	if len(payload) <= 4 {
 		return ""
@@ -85,25 +87,52 @@ func extractThoughtText(payload []interface{}) string {
 	if !ok || len(first) <= 37 || first[37] == nil {
 		return ""
 	}
-	var parts []string
-	var collect func(v interface{}, depth int)
-	collect = func(v interface{}, depth int) {
-		if depth > 2 || v == nil {
-			return
+	collectStrings := func(v interface{}, maxDepth int) string {
+		var parts []string
+		var walk func(node interface{}, depth int)
+		walk = func(node interface{}, depth int) {
+			if depth > maxDepth || node == nil {
+				return
+			}
+			switch t := node.(type) {
+			case string:
+				if trimmed := strings.TrimSpace(t); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			case []interface{}:
+				for _, elem := range t {
+					walk(elem, depth+1)
+				}
+			}
 		}
-		switch t := v.(type) {
-		case string:
-			if trimmed := strings.TrimSpace(t); trimmed != "" {
-				parts = append(parts, trimmed)
-			}
-		case []interface{}:
-			for _, elem := range t {
-				collect(elem, depth+1)
-			}
+		walk(v, 0)
+		return strings.Join(parts, "\n")
+	}
+	// Primary layout: first[37] is `[[primaryText...], richTextDuplicate...]`.
+	// Reading element [0] when it yields text prevents duplicating the same
+	// reasoning lines from rich-text nodes in element [1].
+	if outer, ok := first[37].([]interface{}); ok && len(outer) > 0 {
+		if primary := collectStrings(outer[0], 1); primary != "" {
+			return primary
 		}
 	}
-	collect(first[37], 0)
-	return strings.Join(parts, "\n")
+	return collectStrings(first[37], 2)
+}
+
+// normalizeThoughtText collapses runs of blank lines (e.g. "\n\n\n" between
+// 4 Neon reasoning headings in candidates[0][37]) into single newlines so the
+// exported ReasoningText matches the clean line-by-line format of status labels.
+func normalizeThoughtText(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	rawLines := strings.Split(text, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			lines = append(lines, trimmed)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // scanFrames inspects the complete lines of data starting at offset and returns

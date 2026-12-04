@@ -6,7 +6,7 @@
   <style>
     body {
       font-family: "Segoe UI", system-ui, sans-serif;
-      width: 340px;
+      width: 350px;
       margin: 0;
       padding: 12px 14px;
       background: #f8fafc;
@@ -68,6 +68,9 @@
       display: flex;
       gap: 8px;
     }
+    .actions-sub {
+      margin-top: 8px;
+    }
     button {
       flex: 1;
       padding: 7px 10px;
@@ -81,9 +84,61 @@
     .btn-primary:hover { background: #1d4ed8; }
     .btn-secondary { background: #e2e8f0; color: #0f172a; }
     .btn-secondary:hover { background: #cbd5e1; }
+    .btn-copy {
+      background: #ecfdf5;
+      color: #065f46;
+      border: 1px solid #6ee7b7;
+    }
+    .btn-copy:hover { background: #d1fae5; }
     button:disabled { opacity: 0.6; cursor: wait; }
-    .ep-list { font-size: 11px; color: #475569; margin-top: 4px; }
+    .ep-list { font-size: 11px; color: #475569; margin-top: 6px; }
     .ep-item { display: flex; justify-content: space-between; padding: 2px 0; }
+    .ep-offline-summary {
+      margin-top: 4px;
+      padding-top: 4px;
+      border-top: 1px dashed #e2e8f0;
+      color: #94a3b8;
+      font-size: 10.5px;
+    }
+    .copy-feedback {
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    .copy-feedback.is-ok {
+      background: #ecfdf5;
+      border: 1px solid #6ee7b7;
+      color: #065f46;
+    }
+    .copy-feedback.is-err {
+      background: #fef2f2;
+      border: 1px solid #fca5a5;
+      color: #991b1b;
+    }
+    .copy-feedback.is-warn {
+      background: #fffbeb;
+      border: 1px solid #fcd34d;
+      color: #92400e;
+    }
+    .manual-copy-wrap {
+      margin-top: 6px;
+    }
+    .manual-copy-box {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      border: 1px solid #94a3b8;
+      border-radius: 6px;
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      color: #0f172a;
+      background: #ffffff;
+      resize: vertical;
+    }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
@@ -101,6 +156,10 @@
         <option value="acc2">Cố định TK #2 (:4982)</option>
         <option value="acc3">Cố định TK #3 (:4983)</option>
         <option value="acc4">Cố định TK #4 (:4984)</option>
+        <option value="acc5">Cố định TK #5 (:4985)</option>
+        <option value="acc6">Cố định TK #6 (:4986)</option>
+        <option value="acc7">Cố định TK #7 (:4987)</option>
+        <option value="acc8">Cố định TK #8 (:4988)</option>
       </select>
     </div>
     <div class="row">
@@ -117,6 +176,13 @@
   <div class="actions">
     <button id="btn-sync" class="btn-secondary">Đẩy cookie ngay</button>
     <button id="btn-refresh-sync" class="btn-primary">Làm mới DBSC + Đẩy</button>
+  </div>
+  <div class="actions actions-sub">
+    <button id="btn-copy-cookie" class="btn-copy" title="Sao chép trọn bộ Cookie Gemini Web (đủ 26–27 cookies) để dán trực tiếp vào Web UI → Cấu hình Proxy → Thêm tài khoản mới">📋 Copy Cookie (để thêm TK mới)</button>
+  </div>
+  <div id="copy-feedback" class="copy-feedback hidden"></div>
+  <div id="manual-copy-wrap" class="manual-copy-wrap hidden">
+    <textarea id="manual-copy-box" class="manual-copy-box" rows="3" readonly></textarea>
   </div>
 
   <script src="popup.js"></script>

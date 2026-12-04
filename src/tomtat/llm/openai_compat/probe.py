@@ -105,6 +105,9 @@ def _probe_single_openai_endpoint(
                     and any("pro" in m.lower() or "neon" in m.lower() for m in models)
                 )
             )
+            tool40_rejected = (
+                str((getattr(resp, "headers", None) or {}).get("X-Gemini-Tool40-Rejected") or "").strip() == "1"
+            )
             return {
                 "ok": True,
                 "reachable": True,
@@ -114,6 +117,7 @@ def _probe_single_openai_endpoint(
                 "model_matched": model_matched,
                 "remote_models": models,
                 "hidden_models": filtered_out,
+                "tool40_rejected": tool40_rejected,
                 "status_code": 200,
                 "latency_ms": latency_ms,
                 "error": "",

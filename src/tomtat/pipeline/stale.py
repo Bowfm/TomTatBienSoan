@@ -16,6 +16,31 @@ STALE_DEPENDENTS: dict[str, tuple[str, ...]] = {
     "judge": (),
 }
 LABEL_REVIEW_FLAG = "Cần xem kỹ nhãn phong cách (mức chắc chắn thấp/trung bình hoặc lệch đa số)."
+JUDGE_EXTRACT_FLAG_PREFIX = "G-Eval phát hiện Bản trích chọn chưa đạt"
+
+
+def expand_truncated_judge_extract_flags(st: dict | None) -> list[str]:
+    """Khôi phục nội dung đầy đủ cho cờ `G-Eval phát hiện Bản trích chọn chưa đạt` từng bị cắt `[:220]` ở state cũ."""
+    if not isinstance(st, dict):
+        return []
+    flags = [str(f) for f in (st.get("flags") or [])]
+    j = st.get("judge") or {}
+    if not flags or not isinstance(j, dict) or j.get("extract_ok") is not False:
+        return flags
+    full_msg = nfc(str(j.get("extract_issue") or "")).strip()
+    if not full_msg:
+        return flags
+    colon_prefix = f"{JUDGE_EXTRACT_FLAG_PREFIX}: "
+    out: list[str] = []
+    for f in flags:
+        f_nfc = nfc(f)
+        if f_nfc.startswith(colon_prefix):
+            part = f_nfc[len(colon_prefix):]
+            if part and len(full_msg) > len(part) and full_msg.startswith(part):
+                out.append(f"{colon_prefix}{full_msg}")
+                continue
+        out.append(f)
+    return out
 
 
 def _add_flag(st: dict, flag: str) -> None:
@@ -73,6 +98,27 @@ def _clear_stale(st: dict, step: str) -> None:
     st["stale_steps"] = stale
     if not stale:
         st["stale_reason"] = None
+
+
+def needs_abstract_rerun(st: dict | None) -> bool:
+    """Trả True nếu file đang có cờ stale cần chạy lại bước Biên soạn (đổi phong cách / sửa Bản trích chọn)."""
+    if not isinstance(st, dict):
+        return False
+    stale = st.get("stale_steps") or []
+    return "abstract" in stale
+
+
+def is_stale_abstract_only(st: dict | None) -> bool:
+    """Trả True khi file chỉ cần chạy lại từ Biên soạn (`abstract` stale, `extract` không stale)
+    và đã sẵn có nhãn phong cách hợp lệ cùng Bản trích chọn không rỗng."""
+    if not isinstance(st, dict):
+        return False
+    stale = set(st.get("stale_steps") or [])
+    if "abstract" not in stale or "extract" in stale:
+        return False
+    cur_lb = nfc(str((st.get("label") or {}).get("value") or "")).strip()
+    cur_ext = nfc(str((st.get("extract") or {}).get("text") or "")).strip()
+    return cur_lb in STYLES and bool(cur_ext)
 
 def _format_ai_version_note(user_note: str = "", model_override: str | None = None) -> str:
     """Tạo chuỗi ghi chú ngắn gọn lưu vào mốc version AI khi có chọn đích danh model hoặc ghi chú AI."""
