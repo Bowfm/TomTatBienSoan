@@ -6785,12 +6785,16 @@ def test_bug_128_batch_judge_backfill_scope_cooldown_wait_hard_stop_and_ui_contr
     monkeypatch.setattr("tomtat.services.batch_service.get_live_client_if_any", lambda _c: cli)
     monkeypatch.setattr("tomtat.services.client_service.get_live_client_if_any", lambda _c: cli)
 
-    # 2a. Gặp missing_reasoning -> tự chờ đếm ngược, requeue, KHÔNG lỗi file, chấm xong cả 2 bài, concurrency bị kẹp về 1
+    # 2a. BUG-128 (+ BUG-141 mặc định allow_pro_judge_backfill=False):
+    #     Chấm bù G-Eval chỉ dùng TK Edu (concurrency=1, all_accounts=False, 0 đụng Pro);
+    #     lượt 1 thiếu Thinking -> tạm nghỉ 0.25s, requeue, KHÔNG biến thành STATUS_ERROR,
+    #     KHÔNG spam cờ bỏ qua, tự thăm dò hồi phục & chấm xong toàn bộ trên TK Edu.
     mgr = BatchManager(cfg, client_factory=lambda _c, force_mock=False: cli)
     res_start = mgr.start([], mode="judge", concurrency=3)
     assert res_start["ok"] is True
     assert res_start["mode"] == "judge"
     assert res_start["concurrency"] == 1
+    assert res_start.get("all_accounts") is False
     deadline = time.time() + 12.0
     while mgr.status()["active"] and time.time() < deadline:
         time.sleep(0.05)
@@ -6798,14 +6802,14 @@ def test_bug_128_batch_judge_backfill_scope_cooldown_wait_hard_stop_and_ui_contr
     assert st_done["active"] is False
     assert st_done["err_count"] == 0
     assert sorted(st_done["completed"]) == sorted([inp1.stem, inp2.stem])
-    assert attempt_state["calls"] == 3  # 1 lần 0-Thinking + 2 lần thành công
+    assert attempt_state["calls"] == 3  # 1 lần 0-Thinking + 2 lần chấm OK trên TK Edu
     for p in (inp1, inp2):
         fs = FileWorkspace(cfg.work_dir, p).load_state()
         assert fs["status"] == STATUS_DRAFT
         assert fs["judge"] is not None and fs["judge"]["average"] == 5.0
         assert not any(str(f).startswith("Bỏ qua bước tự chấm G-Eval") for f in (fs.get("flags") or []))
 
-    # 2b. Gặp lỗi cứng (session_expired) -> dừng sạch, không biến file thành STATUS_ERROR, không spam cờ
+    # 2b. Gặp lỗi cứng (session_expired trên TK Edu) -> dừng sạch, không biến file thành STATUS_ERROR, không spam cờ
     for p in (inp1, inp2):
         w = FileWorkspace(cfg.work_dir, p)
         fs = w.load_state()
@@ -6843,4 +6847,1135 @@ def test_bug_128_batch_judge_backfill_scope_cooldown_wait_hard_stop_and_ui_contr
     assert "data-modal-reset-missing-reasoning" in prov_js
     assert "endpoint_missing_reasoning_cooldown" in logs_js
     assert "endpoint_missing_reasoning_probe_failover" in logs_js
+
+
+def test_bug_138_judge_backfill_parallel_with_pro_reruns_and_disjoint_lane_scheduling(
+    tmp_path: Path, monkeypatch
+):
+    """BUG-138:
+    Khi đang chạy đợt chấm bù G-Eval (`mode='judge'`) trên cụm Multi-Account Proxy có TK `.edu`
+    vai trò `judge_only` độc quyền (vd 1 Pro khóa tạm + 3 Pro mở + 1 Edu mở = 4/5 TK mở):
+    1. `start(..., mode='judge')` vẫn trả `concurrency == 1` cho bản thân làn chấm (`BUG-128`),
+       NHƯNG KHÔNG được bóp `_batch_requested_concurrency` / `allowed_workers` toàn cục về `1`
+       (`allowed_workers` phải bằng `4`).
+    2. 3 lượt `Chạy lại cả bài` (`R1, R2, R3`) phải chạy song song ngay cùng `J1` (`4/4` luồng).
+    3. Lượt `Chạy lại cả bài` thứ 4 (`R4`) vào hàng chờ; khi `J1` chấm xong trên Edu trong lúc 3 Pro
+       còn bận, `R4` KHÔNG cướp slot của Edu -> `J2` lập tức chấm tiếp (`4/4` luồng).
+    4. Lượt rerun thủ công `step='judge'` (`RJ`) gửi sau `R4` KHÔNG bị nghẽn đầu hàng sau `R4` và
+       được ưu tiên trước `J3` ngay khi `J2` xong.
+    5. Khi rerun gửi `concurrency=1` tường minh, làn `judge` phải nhường slot khi xong bài để
+       KHÔNG bỏ đói rerun; khi tất cả Pro bị khóa (`non_judge_endpoints == 0`), rerun `step='all'`
+       vẫn được nhận slot để fail-fast rõ ràng thay vì treo vĩnh viễn trong hàng chờ.
+    6. Trả `queue_reason` rõ ràng khi hàng chờ do đầy làn riêng trong lúc tổng slot chưa đầy,
+       và hợp đồng Web UI (`batch.js`, `rerun.js`) tách bạch `Đang chấm:` / `Chạy lại:` + `queue_reason`."""
+    import threading
+    import time as _time
+    import tomtat.pipeline as pl_mod
+    import tomtat.services.batch_service as bs
+    from tomtat.llm import OpenAICompatClient
+    from tomtat.llm.openai_compat.locks import lock_proxy_account_on_disk, unlock_proxy_accounts_on_disk
+    from tomtat.state import FileWorkspace, STATUS_DRAFT
+    from tomtat.web import create_app
+
+    cfg, seed_docx = _setup_version_test_env(tmp_path / "b138", monkeypatch)
+    sample_bytes = seed_docx.read_bytes()
+    seed_docx.unlink(missing_ok=True)
+    for stem in ("J1", "J2", "J3", "R1", "R2", "R3", "R4", "RJ"):
+        p = cfg.input_dir / f"{stem}.docx"
+        p.write_bytes(sample_bytes)
+        ws = FileWorkspace(cfg.work_dir, p)
+        ws.save_state({
+            "file": f"{stem}.docx",
+            "stem": stem,
+            "status": STATUS_DRAFT,
+            "label": {"value": "chính luận", "confidence": "cao"},
+            "extract": {"text": "Câu trích mẫu hợp lệ.", "words": 5, "selections": {"1": [1]}},
+            "abstract": {"text": "Tóm tắt mẫu.", "words": 3},
+            "checks": {"ok": True, "n_errors": 0, "issues": []},
+            "judge": None if stem.startswith("J") else {"average": 4.5},
+            "stale_steps": [],
+            "is_suspicious": False,
+            "suspicious_decision": None,
+        })
+
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    pro2 = "http://127.0.0.1:4982/openai/v1"
+    pro3 = "http://127.0.0.1:4983/openai/v1"
+    pro4 = "http://127.0.0.1:4984/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+    cfg["llm"] = {"provider": "openai_compat"}
+    cfg["max_workers"] = 3
+    cfg["workers"] = 3
+    cfg["judge"]["enabled"] = True
+    cfg["openai_compat"] = {
+        "base_url": pro1,
+        "base_urls": [pro1, pro2, pro3, pro4, edu5],
+        "api_key": "dummy",
+        "model": "gemini-deeper-analysis",
+        "fallback_models": ["gemini-everyday-help"],
+        "model_by_step": {"judge": "gemini-everyday-help"},
+        "strict_model": True,
+        "require_reasoning": True,
+        "min_interval_s": 0.0,
+        "jitter_s": [0.0, 0.0],
+        "backoff_base_s": 0.0,
+        "backoff_max_s": 0.0,
+        "max_retries": 0,
+        "max_workers": 5,
+        "endpoint_policies": {edu5: {"role": "judge_only", "label": "TK Edu"}},
+    }
+    monkeypatch.setattr(cfg, "reload", lambda: cfg)
+
+    # Khóa tạm TK#1 (đúng kịch bản người dùng: còn 3 Pro + 1 Edu = 4/5 TK mở)
+    lock_proxy_account_on_disk(cfg, pro1, note="tạm khóa lỗi nhẹ")
+    cli = OpenAICompatClient(cfg)
+    assert cli.get_eligible_endpoint_count("judge") == 1
+    assert cli.get_judge_lane_capacity() == {
+        "disjoint": True,
+        "judge_endpoints": 1,
+        "non_judge_endpoints": 3,
+        "unlocked_endpoints": 4,
+    }
+
+    entered: dict[str, threading.Event] = {}
+    gates: dict[str, threading.Event] = {}
+
+    def _reset_events():
+        for s in ("J1", "J2", "J3", "R1", "R2", "R3", "R4", "RJ"):
+            entered[s] = threading.Event()
+            gates[s] = threading.Event()
+
+    _reset_events()
+
+    def fake_proc(docx_path, cfg_, client, **kw):
+        stem = Path(docx_path).stem
+        if stem in entered:
+            entered[stem].set()
+        if stem in gates:
+            gates[stem].wait(timeout=8.0)
+        ws = FileWorkspace(cfg_.work_dir, docx_path)
+        st = ws.load_state()
+        st["status"] = STATUS_DRAFT
+        st["judge"] = {"average": 5.0}
+        ws.save_state(st)
+        return {"skipped": False, "state": st}
+
+    monkeypatch.setattr(bs, "process_file", fake_proc)
+    monkeypatch.setattr(pl_mod, "process_file", fake_proc)
+    monkeypatch.setattr("tomtat.services.batch_service.get_live_client_if_any", lambda _c: cli)
+    monkeypatch.setattr("tomtat.services.client_service.get_live_client_if_any", lambda _c: cli)
+    monkeypatch.setattr("tomtat.web.routes.process.make_client", lambda _c, force_mock=False: cli)
+
+    app = create_app(cfg, mock=False)
+    mgr = app.config["TOMTAT_BATCH_MGR"]
+    mgr._client_factory = lambda _c, force_mock=False: cli
+    tc = app.test_client()
+
+    # 1. BUG-138 (+ BUG-141 mặc định allow_pro_judge_backfill=False):
+    #    Khởi động Chấm bù G-Eval (J1, J2, J3) trước -> chỉ chạy 1 luồng trên TK Edu (concurrency == 1),
+    #    KHÔNG bóp allowed_workers toàn cục (vẫn bằng 4), để 3 lượt R1, R2, R3 chạy song song ngay (4/4)!
+    res_j = tc.post("/api/batch/judge-start", json={"stems": ["J1", "J2", "J3"], "mock": False}).get_json()
+    assert res_j["ok"] is True
+    assert res_j["mode"] == "judge"
+    assert res_j["concurrency"] == 1
+    assert res_j.get("all_accounts") is False
+    assert entered["J1"].wait(timeout=3.0)
+    _time.sleep(0.08)
+    assert not entered["J2"].is_set(), "Mặc định tắt Pro chấm bù -> làn judge_only chỉ có 1 TK Edu nên không thả J2 song song J1"
+
+    for rs in ("R1", "R2", "R3"):
+        resp = tc.post(f"/api/file/{rs}/rerun", json={"step": "all", "async": True, "concurrency": "auto", "mock": False})
+        assert resp.status_code == 202
+        body = resp.get_json()
+        assert body["queued"] is False, f"{rs} phải chạy ngay trên TK Pro rảnh: {body}"
+        assert body["allowed_workers"] == 4
+        assert entered[rs].wait(timeout=3.0)
+
+    st_full = tc.get("/api/batch/status").get_json()
+    assert st_full["allowed_workers"] == 4
+    assert st_full["active_worker_count"] == 4
+    assert sorted(st_full["all_running"]) == ["J1", "R1", "R2", "R3"]
+
+    # 2. Khi J1 đang chiếm Edu và R1..R3 đang chiếm 3 Pro, bấm rerun thủ công step='judge' (RJ) -> chờ riêng làn judge
+    rj_early = tc.post("/api/file/RJ/rerun", json={"step": "judge", "async": True, "concurrency": "auto", "mock": False}).get_json()
+    assert rj_early["queued"] is True
+    assert "1/1" in rj_early["queue_reason"] or rj_early["queue_position"] == 1
+    tc.post("/api/file/RJ/stop")
+    _time.sleep(0.05)
+
+    # 3. R4 (all) phải vào hàng chờ #1
+    r4 = tc.post("/api/file/R4/rerun", json={"step": "all", "async": True, "concurrency": "auto", "mock": False}).get_json()
+    assert r4["queued"] is True and r4["queue_position"] == 1
+
+    # 4. J1 xong trên Edu trong khi R1..R3 vẫn chiếm đủ 3/3 Pro -> R4 KHÔNG cướp slot, J2 lập tức chạy trên Edu
+    gates["J1"].set()
+    assert entered["J2"].wait(timeout=3.0)
+    _time.sleep(0.08)
+    assert not entered["R4"].is_set(), "R4 (Pro) không được cướp slot của TK Edu khi cả 3 TK Pro đang bận"
+    assert sorted(tc.get("/api/batch/status").get_json()["all_running"]) == ["J2", "R1", "R2", "R3"]
+
+    # 5. Bấm RJ (step='judge') sau R4 -> khi J2 xong, RJ chạy ngay (vượt R4 ở làn khác & ưu tiên trước J3)
+    rj = tc.post("/api/file/RJ/rerun", json={"step": "judge", "async": True, "concurrency": "auto", "mock": False}).get_json()
+    assert rj["queued"] is True
+    gates["J2"].set()
+    assert entered["RJ"].wait(timeout=3.0)
+    _time.sleep(0.08)
+    assert not entered["J3"].is_set()
+    assert not entered["R4"].is_set()
+
+    # 6. Xong RJ -> J3 chạy trên Edu; xong R1 (trả 1 Pro) -> R4 lập tức chạy trên Pro
+    gates["RJ"].set()
+    assert entered["J3"].wait(timeout=3.0)
+    gates["R1"].set()
+    assert entered["R4"].wait(timeout=3.0)
+
+    for s in ("J3", "R2", "R3", "R4"):
+        gates[s].set()
+    deadline = _time.time() + 6.0
+    while _time.time() < deadline:
+        st_idle = tc.get("/api/batch/status").get_json()
+        if not st_idle["active"] and not st_idle["all_running"] and not st_idle["queued_rerun_stems"]:
+            break
+        _time.sleep(0.02)
+    assert not st_idle["active"] and not st_idle["all_running"]
+
+    # 8. Khi Edu tạm nghỉ (missing_reasoning cooldown) và mặc định allow_pro_judge_backfill=False:
+    #    judge-start vào chế độ chờ TK Edu (waiting_proxy_unlock=True), 3 Pro chạy R1..R3, R4 chờ kèm queue_reason 3/3!
+    for js in ("J1", "J2"):
+        w = FileWorkspace(cfg.work_dir, cfg.input_dir / f"{js}.docx")
+        s_d = w.load_state()
+        s_d["judge"] = None
+        w.save_state(s_d)
+    _reset_events()
+    edu_ep = next(ep for ep in cli._endpoints if ep.base_url == edu5)
+    cli._missing_reasoning_base_cooldown_s = 60.0
+    cli._record_endpoint_missing_reasoning(edu_ep, "gemini-everyday-help", "0-Thinking")
+    res_cool = tc.post("/api/batch/judge-start", json={"stems": ["J1", "J2"], "mock": False}).get_json()
+    assert res_cool["ok"] is True and res_cool.get("waiting_proxy_unlock") is True
+    for rs in ("R1", "R2", "R3"):
+        b = tc.post(f"/api/file/{rs}/rerun", json={"step": "all", "async": True, "concurrency": "auto", "mock": False}).get_json()
+        assert b["queued"] is False
+        assert entered[rs].wait(timeout=3.0)
+    r4_cool = tc.post("/api/file/R4/rerun", json={"step": "all", "async": True, "concurrency": "auto", "mock": False}).get_json()
+    assert r4_cool["queued"] is True
+    assert "3/3" in r4_cool["queue_reason"] and "1 TK" in r4_cool["queue_reason"]
+    tc.post("/api/batch/stop")
+    for s in ("R1", "R2", "R3", "R4"):
+        gates[s].set()
+    cli.reset_endpoint_missing_reasoning_cooldowns()
+    deadline = _time.time() + 6.0
+    while _time.time() < deadline:
+        st_idle = tc.get("/api/batch/status").get_json()
+        if not st_idle["active"] and not st_idle["all_running"] and not st_idle["queued_rerun_stems"]:
+            break
+        _time.sleep(0.02)
+
+    # 9. Rerun gửi concurrency=1 tường minh khi mode='judge' đang chạy -> KHÔNG bị bỏ đói bởi J2
+    _reset_events()
+    assert tc.post("/api/batch/start", json={"stems": ["J1", "J2"], "mode": "judge", "concurrency": 1, "mock": False}).get_json()["ok"] is True
+    assert entered["J1"].wait(timeout=3.0)
+    r1_one = tc.post("/api/file/R1/rerun", json={"step": "all", "async": True, "concurrency": 1, "mock": False}).get_json()
+    assert r1_one["queued"] is True and r1_one["allowed_workers"] == 1
+    gates["J1"].set()
+    assert entered["R1"].wait(timeout=3.0), "Rerun concurrency=1 không được bị J2 bỏ đói"
+    gates["R1"].set()
+    assert entered["J2"].wait(timeout=3.0)
+    gates["J2"].set()
+    deadline = _time.time() + 6.0
+    while _time.time() < deadline:
+        st_idle = tc.get("/api/batch/status").get_json()
+        if not st_idle["active"] and not st_idle["all_running"] and not st_idle["queued_rerun_stems"]:
+            break
+        _time.sleep(0.02)
+
+    # 10. Khóa hết Pro (non_judge_endpoints == 0, chỉ mở Edu) -> rerun step='all' vẫn lấy được slot để fail-fast
+    for js in ("J1", "J2"):
+        w = FileWorkspace(cfg.work_dir, cfg.input_dir / f"{js}.docx")
+        s_d = w.load_state()
+        s_d["judge"] = None
+        w.save_state(s_d)
+    for pu in (pro2, pro3, pro4):
+        lock_proxy_account_on_disk(cfg, pu, note="khóa test")
+    cli.sync_manual_locks()
+    assert cli.get_judge_lane_capacity() == {
+        "disjoint": True,
+        "judge_endpoints": 1,
+        "non_judge_endpoints": 0,
+        "unlocked_endpoints": 1,
+    }
+    _reset_events()
+    assert tc.post("/api/batch/judge-start", json={"stems": ["J1", "J2"], "mock": False}).get_json()["ok"] is True
+    assert entered["J1"].wait(timeout=3.0)
+    r1_nopro = tc.post("/api/file/R1/rerun", json={"step": "all", "async": True, "concurrency": "auto", "mock": False}).get_json()
+    assert r1_nopro["queued"] is True
+    gates["J1"].set()
+    assert entered["R1"].wait(timeout=3.0), "Khi non_judge_endpoints==0, rerun phải được vào chạy để fail-fast"
+    gates["R1"].set()
+    gates["J2"].set()
+    deadline = _time.time() + 6.0
+    while _time.time() < deadline:
+        st_idle = tc.get("/api/batch/status").get_json()
+        if not st_idle["active"] and not st_idle["all_running"] and not st_idle["queued_rerun_stems"]:
+            break
+        _time.sleep(0.02)
+
+    # 11. Policy custom không tách rời (allowed_steps=['judge', 'extract'], exclusive=True) -> disjoint=False
+    unlock_proxy_accounts_on_disk(cfg, [pro2, pro3, pro4])
+    cfg["openai_compat"]["endpoint_policies"] = {
+        edu5: {
+            "role": "custom",
+            "label": "TK Mix",
+            "allowed_steps": ["judge", "extract"],
+            "exclusive_for_allowed_steps": True,
+        }
+    }
+    cli.sync_config(cfg)
+    mix_cap = cli.get_judge_lane_capacity()
+    assert mix_cap["disjoint"] is False and mix_cap["judge_endpoints"] == 1 and mix_cap["unlocked_endpoints"] == 4
+
+    # 12. Hợp đồng Frontend UI (batch.js tách Đang chấm / Chạy lại, rerun.js hiển thị queue_reason)
+    batch_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "batch.js").read_text(encoding="utf-8")
+    rerun_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "editor" / "rerun.js").read_text(encoding="utf-8")
+    assert "Chạy lại: ${rerunList}" in batch_js
+    assert "judgePauseNote" in batch_js
+    assert "data.queue_reason" in rerun_js
+
+
+def test_bug_139_concurrent_pipeline_and_judge_backfill_priority_stop_sweep_and_ui_contract(
+    tmp_path: Path, monkeypatch
+):
+    """BUG-139:
+    Chạy song song 2 chiều `▶ Chạy AI` (`pipeline`) và `🎯 Chấm bù G-Eval` (`judge`) trên cùng `BatchManager`:
+    1. Chiều 1 (`pipeline` đang chạy -> bấm `🎯 G-Eval` trên cụm 3 Pro + 1 Edu `judge_only`):
+       - `pipeline` tự co về `3` luồng Pro (`non_judge_cap`), `judge` chạy song song ngay trên `1` luồng Edu (`4/4` luồng).
+       - Ưu tiên tuyệt đối `TK Edu` cho bài chính: khi `edu5` đang bận bài chính (`in_flight=1`) hoặc có luồng bài chính
+         đang chờ chấm (`_high_priority_judge_waiters > 0`), chấm bù nhường (`waiting_state == 'yielding_to_pipeline'`),
+         và trong `_acquire_endpoint_all_probes` luồng bài chính luôn giành `edu5` trước luồng `bind_judge_backfill_context(True)`.
+       - Quét động: tự bỏ qua bài chấm bù vừa được duyệt tay (`STATUS_APPROVED`); tự gom thêm bài từ `pipeline` vừa xong
+         `Đã có nháp` nhưng bị bỏ qua G-Eval (`judge=None`).
+    2. `POST /api/batch/judge-stop`: dừng riêng đợt chấm bù mà KHÔNG ngắt đợt `▶ Chạy AI` chính.
+    3. Chiều 2 (`judge` đang chạy -> bấm `▶ Chạy AI`): chạy song song ngay trên 3 TK Pro; khi `pipeline` xong trước,
+       `status()['active']` vẫn `True`, `mode` chuyển mượt sang `'judge'` và `pipeline_batch.last_finished` có đủ thống kê.
+    4. Pool dùng chung (không có `judge_only`, `disjoint=False`): bấm `🎯 G-Eval` lúc `pipeline` đang chạy sẽ tự xếp chờ
+       (`waiting_state == 'waiting_pipeline_done'`, `queued_after_pipeline=True`) rồi tự động chạy nối tiếp ngay khi xong.
+    5. `POST /api/batch/stop`: dừng sạch cả 2 làn.
+    6. Hợp đồng Web UI (Node.js): cả `#btn-run-judge-pending` lẫn `#btn-run-pending` đều mở khóa 2 chiều và
+       `syncRunningProgressBar` hiển thị dòng thứ 2 + nút `#btn-stop-judge-batch`."""
+    import subprocess
+    import threading
+    import time as _time
+    import tomtat.pipeline as pl_mod
+    import tomtat.services.batch_service as bs
+    from tomtat.llm import OpenAICompatClient, bind_judge_backfill_context
+    from tomtat.llm.openai_compat.locks import lock_proxy_account_on_disk
+    from tomtat.state import FileWorkspace, STATUS_APPROVED, STATUS_DRAFT, STATUS_PENDING
+    from tomtat.web import create_app
+
+    cfg, seed_docx = _setup_version_test_env(tmp_path / "b139", monkeypatch)
+    sample_bytes = seed_docx.read_bytes()
+    seed_docx.unlink(missing_ok=True)
+    all_stems = ("P1", "P2", "P3", "P4", "J1", "J2", "J3")
+    for stem in all_stems:
+        p = cfg.input_dir / f"{stem}.docx"
+        p.write_bytes(sample_bytes)
+
+    def _seed_states():
+        for stem in all_stems:
+            p = cfg.input_dir / f"{stem}.docx"
+            ws = FileWorkspace(cfg.work_dir, p)
+            is_j = stem.startswith("J")
+            ws.save_state({
+                "file": f"{stem}.docx",
+                "stem": stem,
+                "status": STATUS_DRAFT if is_j else STATUS_PENDING,
+                "label": {"value": "chính luận", "confidence": "cao"},
+                "extract": {"text": "Câu trích mẫu hợp lệ.", "words": 5, "selections": {"1": [1]}},
+                "abstract": {"text": "Tóm tắt mẫu." if is_j else "", "words": 3 if is_j else 0},
+                "checks": {"ok": True, "n_errors": 0, "issues": []},
+                "judge": None,
+                "stale_steps": [] if is_j else ["abstract", "judge"],
+                "is_suspicious": False,
+                "suspicious_decision": None,
+            })
+
+    _seed_states()
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    pro2 = "http://127.0.0.1:4982/openai/v1"
+    pro3 = "http://127.0.0.1:4983/openai/v1"
+    pro4 = "http://127.0.0.1:4984/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+    cfg["llm"] = {"provider": "openai_compat"}
+    cfg["max_workers"] = 3
+    cfg["workers"] = 3
+    cfg["judge"]["enabled"] = True
+    cfg["openai_compat"] = {
+        "base_url": pro1,
+        "base_urls": [pro1, pro2, pro3, pro4, edu5],
+        "api_key": "dummy",
+        "model": "gemini-deeper-analysis",
+        "fallback_models": ["gemini-everyday-help"],
+        "model_by_step": {"judge": "gemini-everyday-help"},
+        "strict_model": True,
+        "require_reasoning": True,
+        "min_interval_s": 0.0,
+        "jitter_s": [0.0, 0.0],
+        "backoff_base_s": 0.0,
+        "backoff_max_s": 0.0,
+        "max_retries": 0,
+        "max_workers": 5,
+        "endpoint_policies": {edu5: {"role": "judge_only", "label": "TK Edu"}},
+    }
+    monkeypatch.setattr(cfg, "reload", lambda: cfg)
+
+    lock_proxy_account_on_disk(cfg, pro1, note="khóa TK#1")
+    cli = OpenAICompatClient(cfg)
+    edu_ep = next(ep for ep in cli._endpoints if ep.base_url == edu5)
+
+    # 0. Kiểm thử ưu tiên cấp pool (_acquire_endpoint_all_probes): luồng bài chính luôn giành edu5 trước chấm bù
+    with cli._pool_lock:
+        edu_ep.in_flight = 1
+        edu_ep.active_stem = "HOLD"
+        edu_ep.active_step = "judge"
+    acq_order: list[str] = []
+    backfill_ready = threading.Event()
+    high_ready = threading.Event()
+
+    def _low_worker():
+        backfill_ready.set()
+        with bind_judge_backfill_context(True):
+            ep, _m, *_ = cli._acquire_endpoint_all_probes(
+                candidate_models=["gemini-everyday-help"],
+                excluded_by_model={},
+                active_stem="J_LOW",
+                active_step="judge",
+            )
+            acq_order.append("backfill")
+            cli._release_endpoint(ep, completed_request=False)
+
+    def _high_worker():
+        high_ready.set()
+        ep, _m, *_ = cli._acquire_endpoint_all_probes(
+            candidate_models=["gemini-everyday-help"],
+            excluded_by_model={},
+            active_stem="P_HIGH",
+            active_step="judge",
+        )
+        acq_order.append("pipeline")
+        cli._release_endpoint(ep, completed_request=False)
+
+    t_low = threading.Thread(target=_low_worker, daemon=True)
+    t_high = threading.Thread(target=_high_worker, daemon=True)
+    t_low.start()
+    assert backfill_ready.wait(timeout=2.0)
+    _time.sleep(0.05)
+    t_high.start()
+    assert high_ready.wait(timeout=2.0)
+    # Chờ high_worker đăng ký _high_priority_judge_waiters == 1
+    dl_w = _time.time() + 2.0
+    while _time.time() < dl_w:
+        if getattr(cli, "_high_priority_judge_waiters", 0) >= 1:
+            break
+        _time.sleep(0.01)
+    assert cli.has_busy_or_waiting_judge_endpoint() is True
+    cli._release_endpoint(edu_ep, completed_request=False)
+    t_high.join(timeout=3.0)
+    t_low.join(timeout=3.0)
+    assert acq_order == ["pipeline", "backfill"], f"Luồng bài chính phải giành TK Edu trước chấm bù: {acq_order}"
+
+    # Chuẩn bị app & fake process_file cho kịch bản 1..5
+    entered: dict[str, threading.Event] = {}
+    gates: dict[str, threading.Event] = {}
+    judge_calls: list[str] = []
+    skip_judge_for_pipeline_stems: set[str] = set()
+
+    def _reset_sync():
+        judge_calls.clear()
+        skip_judge_for_pipeline_stems.clear()
+        for s in all_stems:
+            entered[s] = threading.Event()
+            gates[s] = threading.Event()
+
+    def _wait_all_idle(tc_client, timeout: float = 8.0) -> dict:
+        dl = _time.time() + timeout
+        st_out: dict = {}
+        while _time.time() < dl:
+            st_out = tc_client.get("/api/batch/status").get_json()
+            if not st_out["active"] and not st_out["all_running"] and not st_out["queued_rerun_stems"]:
+                return st_out
+            _time.sleep(0.02)
+        return st_out
+
+    def fake_proc(docx_path, cfg_, client, **kw):
+        stem = Path(docx_path).stem
+        only_step = kw.get("only_step")
+        if only_step == "judge":
+            judge_calls.append(stem)
+        if stem in entered:
+            entered[stem].set()
+        if stem in gates:
+            gates[stem].wait(timeout=8.0)
+        ws = FileWorkspace(cfg_.work_dir, docx_path)
+        st = ws.load_state()
+        st["status"] = STATUS_DRAFT
+        st["abstract"] = {"text": "Tóm tắt mới.", "words": 3}
+        st["checks"] = {"ok": True, "n_errors": 0, "issues": []}
+        st["stale_steps"] = []
+        if only_step == "judge" or stem not in skip_judge_for_pipeline_stems:
+            st["judge"] = {"average": 5.0}
+        else:
+            st["judge"] = None
+            st["flags"] = ["Bỏ qua bước tự chấm G-Eval (TK Edu tạm nghỉ)."]
+        ws.save_state(st)
+        return {"skipped": False, "state": st}
+
+    monkeypatch.setattr(bs, "process_file", fake_proc)
+    monkeypatch.setattr(pl_mod, "process_file", fake_proc)
+    monkeypatch.setattr("tomtat.services.batch_service.get_live_client_if_any", lambda _c: cli)
+    monkeypatch.setattr("tomtat.services.client_service.get_live_client_if_any", lambda _c: cli)
+    monkeypatch.setattr("tomtat.web.routes.process.make_client", lambda _c, force_mock=False: cli)
+
+    app = create_app(cfg, mock=False)
+    mgr = app.config["TOMTAT_BATCH_MGR"]
+    mgr._client_factory = lambda _c, force_mock=False: cli
+    tc = app.test_client()
+
+    # 1. Chiều 1: Chạy AI (P1..P4) đang chạy 4/4 -> bấm Chấm bù G-Eval (J1..J3) chạy song song + ưu tiên Edu + quét động
+    _reset_sync()
+    skip_judge_for_pipeline_stems.add("P2")  # P2 sẽ chốt nháp không có G-Eval -> tự gom vào chấm bù!
+    r_pipe = tc.post("/api/batch/start", json={"stems": ["P1", "P2", "P3", "P4"], "mock": False}).get_json()
+    assert r_pipe["ok"] is True
+    for ps in ("P1", "P2", "P3", "P4"):
+        assert entered[ps].wait(timeout=3.0)
+
+    r_jb = tc.post("/api/batch/judge-start", json={"stems": ["J1", "J2", "J3"], "mock": False}).get_json()
+    assert r_jb["ok"] is True
+    assert r_jb["concurrent_with_pipeline"] is True
+    assert r_jb["queued_after_pipeline"] is False
+
+    # Thả P1 -> pipeline giữ đúng 3 luồng Pro (P2, P3, P4), nhường 1 luồng Edu cho J1 ngay lập tức (4/4)
+    gates["P1"].set()
+    assert entered["J1"].wait(timeout=3.0), "J1 phải chạy song song ngay khi P1 trả 1 slot"
+    st_dual = tc.get("/api/batch/status").get_json()
+    assert st_dual["active"] is True
+    assert st_dual["pipeline_active"] is True
+    assert st_dual["judge_active"] is True
+    assert st_dual["allowed_workers"] == 4
+    assert sorted(st_dual["all_running"]) == ["J1", "P2", "P3", "P4"]
+    assert st_dual["judge_batch"]["running"] == ["J1"]
+    files_snap = tc.get("/api/files").get_json()
+    assert files_snap["pipeline_batch_active"] is True
+    assert files_snap["judge_batch_active"] is True
+
+    # Duyệt tay J3 trên đĩa khi J3 còn trong hàng chờ -> phải tự bỏ qua không gọi judge
+    w_j3 = FileWorkspace(cfg.work_dir, cfg.input_dir / "J3.docx")
+    s_j3 = w_j3.load_state()
+    s_j3["status"] = STATUS_APPROVED
+    w_j3.save_state(s_j3)
+
+    # Giả lập bài chính P3 đang chiếm TK Edu -> thả J1 -> J2 phải nhường (yielding_to_pipeline)
+    with cli._pool_lock:
+        edu_ep.in_flight = 1
+        edu_ep.active_stem = "P3"
+        edu_ep.active_step = "judge"
+    gates["J1"].set()
+    _time.sleep(0.25)
+    assert not entered["J2"].is_set(), "J2 phải nhường khi TK Edu đang bận chấm bài chính P3"
+    st_yield = tc.get("/api/batch/status").get_json()
+    assert st_yield["judge_batch"]["waiting_state"] == "yielding_to_pipeline"
+
+    # P2 xong nháp (bị bỏ qua G-Eval) -> tự động gom P2 vào hàng đợi chấm bù!
+    entered["P2"].clear()
+    gates["P2"].set()
+    dl_p2 = _time.time() + 3.0
+    while _time.time() < dl_p2:
+        if "P2" in tc.get("/api/batch/status").get_json()["judge_pending_stems"]:
+            break
+        _time.sleep(0.02)
+    assert "P2" in tc.get("/api/batch/status").get_json()["judge_pending_stems"]
+
+    # Thả TK Edu -> J2 chạy ngay; thả J2 + P3 + P4 -> P2 tự được chấm bù, J3 bị bỏ qua!
+    cli._release_endpoint(edu_ep, completed_request=False)
+    assert entered["J2"].wait(timeout=3.0)
+    gates["P3"].set()
+    gates["P4"].set()
+    gates["J2"].set()
+    assert entered["P2"].wait(timeout=3.0), "P2 (bị bỏ qua G-Eval từ đợt chính) phải tự được chấm bù"
+    st_done1 = _wait_all_idle(tc)
+    assert not st_done1["active"]
+    assert "J3" not in judge_calls, f"J3 đã duyệt tay nên không được chấm bù: {judge_calls}"
+    assert set(judge_calls) == {"J1", "J2", "P2"}
+
+    # 2. POST /api/batch/judge-stop dừng riêng chấm bù, KHÔNG ngắt đợt Chạy AI chính
+    _seed_states()
+    _reset_sync()
+    assert tc.post("/api/batch/start", json={"stems": ["P1", "P2", "P3"], "mock": False}).get_json()["ok"] is True
+    for ps in ("P1", "P2", "P3"):
+        assert entered[ps].wait(timeout=3.0)
+    assert tc.post("/api/batch/judge-start", json={"stems": ["J1", "J2"], "mock": False}).get_json()["ok"] is True
+    assert entered["J1"].wait(timeout=3.0)
+
+    r_jstop = tc.post("/api/batch/judge-stop").get_json()
+    assert r_jstop["ok"] is True
+    gates["J1"].set()
+    dl_js = _time.time() + 3.0
+    while _time.time() < dl_js:
+        st_mid = tc.get("/api/batch/status").get_json()
+        if not st_mid["judge_active"]:
+            break
+        _time.sleep(0.02)
+    assert st_mid["judge_active"] is False
+    assert st_mid["pipeline_active"] is True
+    assert not entered["J2"].is_set()
+    for ps in ("P1", "P2", "P3"):
+        gates[ps].set()
+    st_after_jstop = _wait_all_idle(tc)
+    assert st_after_jstop["pipeline_batch"]["done_count"] == 3
+    assert st_after_jstop["pipeline_batch"]["stopped"] is False
+
+    # 3. Chiều 2 (BUG-139 + BUG-141 mặc định allow_pro_judge_backfill=False):
+    #    Chấm bù đang chạy 1 luồng trên TK Edu (J1) -> bấm Chạy AI (P1..P3) chạy song song ngay trên 3 Pro (4/4);
+    #    khi pipeline xong trước, active vẫn True và mode chuyển mượt sang 'judge'!
+    _seed_states()
+    _reset_sync()
+    assert tc.post("/api/batch/judge-start", json={"stems": ["J1", "J2"], "mock": False}).get_json()["ok"] is True
+    assert entered["J1"].wait(timeout=3.0)
+    _time.sleep(0.08)
+    assert not entered["J2"].is_set()
+    r_p2 = tc.post("/api/batch/start", json={"stems": ["P1", "P2", "P3"], "mock": False}).get_json()
+    assert r_p2["ok"] is True
+    for ps in ("P1", "P2", "P3"):
+        assert entered[ps].wait(timeout=3.0), f"{ps} phải chạy song song ngay trên 3 TK Pro rảnh"
+    for ps in ("P1", "P2", "P3"):
+        gates[ps].set()
+    dl_pf = _time.time() + 3.0
+    while _time.time() < dl_pf:
+        st_trans = tc.get("/api/batch/status").get_json()
+        if not st_trans["pipeline_active"] and st_trans["judge_active"]:
+            break
+        _time.sleep(0.02)
+    assert st_trans["active"] is True
+    assert st_trans["mode"] == "judge"
+    assert st_trans["pipeline_batch"]["last_finished"]["done_count"] == 3
+    gates["J1"].set()
+    assert entered["J2"].wait(timeout=3.0)
+    gates["J2"].set()
+    _wait_all_idle(tc)
+
+    # 4. Pool dùng chung (không có judge_only, disjoint=False) -> bấm G-Eval lúc Chạy AI tự xếp chờ rồi chạy nối tiếp
+    cfg["openai_compat"]["endpoint_policies"] = {}
+    cli.sync_config(cfg)
+    assert cli.get_judge_lane_capacity()["disjoint"] is False
+    _seed_states()
+    _reset_sync()
+    assert tc.post("/api/batch/start", json={"stems": ["P1", "P2"], "mock": False}).get_json()["ok"] is True
+    assert entered["P1"].wait(timeout=3.0)
+    assert entered["P2"].wait(timeout=3.0)
+    r_seq = tc.post("/api/batch/judge-start", json={"stems": ["J1", "J2"], "mock": False}).get_json()
+    assert r_seq["ok"] is True
+    assert r_seq["queued_after_pipeline"] is True
+    _time.sleep(0.2)
+    assert not entered["J1"].is_set(), "Trên pool dùng chung, chấm bù phải chờ đợt Chạy AI xong mới chạy"
+    assert tc.get("/api/batch/status").get_json()["judge_batch"]["waiting_state"] == "waiting_pipeline_done"
+    gates["P1"].set()
+    gates["P2"].set()
+    assert entered["J1"].wait(timeout=3.0), "Chấm bù phải tự động chạy ngay khi đợt Chạy AI xong"
+    assert entered["J2"].wait(timeout=3.0)
+    gates["J1"].set()
+    gates["J2"].set()
+    _wait_all_idle(tc)
+
+    # 5. POST /api/batch/stop dừng sạch cả 2 làn
+    cfg["openai_compat"]["endpoint_policies"] = {edu5: {"role": "judge_only", "label": "TK Edu"}}
+    cli.sync_config(cfg)
+    _seed_states()
+    _reset_sync()
+    assert tc.post("/api/batch/start", json={"stems": ["P1", "P2"], "mock": False}).get_json()["ok"] is True
+    assert entered["P1"].wait(timeout=3.0)
+    assert tc.post("/api/batch/judge-start", json={"stems": ["J1", "J2"], "mock": False}).get_json()["ok"] is True
+    assert entered["J1"].wait(timeout=3.0)
+    assert tc.post("/api/batch/stop").get_json()["ok"] is True
+    for s in all_stems:
+        gates[s].set()
+    st_stop_both = _wait_all_idle(tc)
+    assert not st_stop_both["pipeline_active"] and not st_stop_both["judge_active"]
+    assert not entered["J2"].is_set()
+
+    # 6. Hợp đồng Web UI (Node.js): 2 nút mở 2 chiều & thanh tiến độ 2 dòng kèm #btn-stop-judge-batch
+    proc_py = (PROJECT_ROOT / "src" / "tomtat" / "web" / "routes" / "process.py").read_text(encoding="utf-8")
+    files_py = (PROJECT_ROOT / "src" / "tomtat" / "web" / "routes" / "files.py").read_text(encoding="utf-8")
+    batch_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "batch.js").read_text(encoding="utf-8")
+    layout_css = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "styles" / "layout.css").read_text(encoding="utf-8")
+    assert "/api/batch/judge-stop" in proc_py
+    assert "judge_batch_active" in files_py
+    assert "stopJudgeBatch" in batch_js and "waiting_pipeline_done" in batch_js and "yielding_to_pipeline" in batch_js
+    assert ".batch-progress-judge-line" in layout_css and ".btn-stop-judge-inline" in layout_css
+
+    sidebar_url = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "sidebar.js").as_uri()
+    state_url = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "state.js").as_uri()
+    node_code = f"""
+import assert from "node:assert/strict";
+const els = new Map();
+function makeEl(id, tag = "div") {{
+  const cls = new Set();
+  const listeners = {{}};
+  const el = {{
+    id, tagName: tag.toUpperCase(), value: "", textContent: "", title: "", disabled: false, children: [],
+    className: "",
+    classList: {{ add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c) }},
+    appendChild: (c) => {{ el.children.push(c); return c; }},
+    replaceChildren: (...kids) => {{ el.children = kids; }},
+    addEventListener: (ev, fn) => {{ listeners[ev] = fn; }},
+    click: () => {{ if (listeners.click) listeners.click(); }},
+  }};
+  if (id) els.set(id, el);
+  return el;
+}}
+for (const id of ["btn-run-pending", "btn-run-judge-pending", "batch-progress", "btn-stop-batch"]) makeEl(id);
+globalThis.document = {{
+  getElementById: (id) => els.get(id) || null,
+  createElement: (tag) => makeEl("", tag),
+}};
+const {{ store }} = await import("{state_url}");
+const {{ syncRunPendingButtonUI, syncRunningProgressBar, registerStopJudgeBatchHandler }} = await import("{sidebar_url}");
+
+store.FILES = [
+  {{ file: "P1.docx", status: "chua_xu_ly", stale_steps: ["abstract"] }},
+  {{ file: "J1.docx", status: "da_co_nhap", checks_ok: true, n_errors: 0, judge_avg: null, stale_steps: [] }},
+];
+// Đang Chạy AI -> nút G-Eval VẪN mở để bật song song!
+store.BATCH_ACTIVE = true;
+store.PIPELINE_BATCH_ACTIVE = true;
+store.JUDGE_BATCH_ACTIVE = false;
+store.BATCH_MODE = "pipeline";
+store.BATCH_PENDING_STEMS = new Set(["P1"]);
+syncRunPendingButtonUI();
+assert.equal(els.get("btn-run-judge-pending").disabled, false);
+assert.equal(els.get("btn-run-judge-pending").textContent, "🎯 G-Eval (1)");
+
+// Đang Chấm bù -> nút Chạy AI VẪN mở để bật song song!
+store.PIPELINE_BATCH_ACTIVE = false;
+store.JUDGE_BATCH_ACTIVE = true;
+store.BATCH_MODE = "judge";
+store.JUDGE_PENDING_STEMS = new Set(["J1"]);
+syncRunPendingButtonUI();
+assert.equal(els.get("btn-run-pending").disabled, false);
+
+// Cả 2 cùng chạy -> hiển thị 2 dòng kèm nút dừng riêng G-Eval gọi đúng handler
+let stoppedJudge = 0;
+registerStopJudgeBatchHandler(() => {{ stoppedJudge += 1; }});
+store.PIPELINE_BATCH_ACTIVE = true;
+store.JUDGE_BATCH_ACTIVE = true;
+store.BATCH_MODE = "pipeline";
+syncRunningProgressBar("⏳ Đang chạy 4/4 (1/29)", "🎯 Chấm bù song song (2/38)");
+const box = els.get("batch-progress");
+assert.equal(box.children.length, 2);
+const inlineStopBtn = box.children[1].children.find((c) => c.id === "btn-stop-judge-batch");
+assert.ok(inlineStopBtn);
+assert.equal(inlineStopBtn.textContent, "⏹ Dừng G-Eval");
+inlineStopBtn.click();
+assert.equal(stoppedJudge, 1);
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_code],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+    )
+    assert proc.returncode == 0, f"Node test BUG-139 thất bại:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+
+def test_bug_140_post_batch_auto_judge_handoff_preemption_manual_single_and_ui_contract(
+    tmp_path: Path, monkeypatch
+):
+    """BUG-140 / BUG-141:
+    0. Mặc định (`allow_pro_judge_backfill=False`, chưa chọn dùng TK Pro chấm bù G-Eval) khi TK Edu bị khóa:
+       - Đợt `▶ Chạy AI` chạy xong KHÔNG tự động huy động TK Pro chấm bù (`auto_started_judge=False`, 0 lượt Pro).
+       - Bấm `🎯 G-Eval` (`POST /api/batch/judge-start`) từ chối rõ ràng (`ok=False`, 0 lượt Pro).
+       - Bấm tay đơn lẻ `AI: Chấm G-Eval` cũng từ chối/fail-fast theo TK Edu (0 lượt Pro).
+    1. Khi người dùng chủ động bật tùy chọn `allow_pro_judge_backfill=True` (qua API nóng
+       `POST /api/provider/proxy-judge-pro-backfill`, hoạt động cả khi batch đang chạy) và `judge.enabled=true`:
+       - Đợt `▶ Chạy AI` (`pipeline`) chạy xong hết lượt trên cụm TK Pro (trong lúc chạy chính tuyệt đối
+         không dùng Pro cho `judge` inline) -> ngay khi kết thúc tự nhiên, tự động chuyển giao nguyên tử
+         (`active` không rơi về `False`) sang Chấm bù G-Eval cho TOÀN BỘ bài Đã có nháp thiếu G-Eval
+         (gồm cả bài vừa chạy lẫn bài cũ, bỏ qua bài nghi hủy) trên toàn bộ TK Pro mở bằng model chính
+         `gemini-deeper-analysis` (`high`).
+    2. Guard an toàn:
+       - Người dùng KHÔNG có TK `judge_only` -> KHÔNG tự động bật Chấm bù cuối batch.
+       - Khi `judge.enabled=false` hoặc người dùng bấm `⏹ Dừng` -> KHÔNG tự động bật Chấm bù cuối batch.
+    3. Thu hồi & mở rộng động khi có bài mới xen vào:
+       - Đang chấm bù G-Eval toàn cụm trên 2 Pro (Edu khóa) -> bấm `▶ Chạy AI` cho bài mới:
+         lượt Pro đang chấm dở chạy nốt, KHÔNG giao thêm bài G-Eval cho Pro (làn chấm bù chuyển `waiting_pipeline_done`),
+         Pro chạy xong bài mới rồi tự động quay lại chấm nốt hàng đợi G-Eval.
+    4. Bấm `🎯 G-Eval` trong lúc `▶ Chạy AI` đang chạy và TK Edu bị khóa -> xếp chờ (`queued_after_pipeline=True`),
+       không báo lỗi từ chối, xong đợt chính tự chạy trên Pro.
+    5. Bấm tay nút `AI: Chấm G-Eval` đơn lẻ khi TK Edu bị khóa (cả lúc rảnh lẫn lúc `▶ Chạy AI` đang chạy)
+       -> cho phép TK Pro chấm ngay bằng `gemini-deeper-analysis` (`high`).
+    6. Hợp đồng chính sách & Web UI (`policies.py`, `index.html`, `provider.js`, `batch.js`, `app.js`)."""
+    import threading
+    import time as _time
+    import tomtat.pipeline as pl_mod
+    import tomtat.services.batch_service as bs
+    from tomtat.llm import OpenAICompatClient, is_judge_all_accounts_context
+    from tomtat.llm.openai_compat.locks import lock_proxy_account_on_disk
+    from tomtat.llm.openai_compat.policies import format_policy_summary_vi, list_policy_presets_meta
+    from tomtat.state import FileWorkspace, STATUS_DRAFT, STATUS_PENDING
+    from tomtat.web import create_app
+
+    cfg, seed_docx = _setup_version_test_env(tmp_path / "b140", monkeypatch)
+    sample_bytes = seed_docx.read_bytes()
+    seed_docx.unlink(missing_ok=True)
+
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    pro2 = "http://127.0.0.1:4982/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+
+    cfg["llm"] = {"provider": "openai_compat"}
+    cfg["max_workers"] = 3
+    cfg["workers"] = 3
+    cfg["judge"]["enabled"] = True
+    cfg["judge"]["only_if_checks_ok"] = True
+    cfg["judge"]["rewrite_once_if_below"] = False
+    cfg["openai_compat"] = {
+        "base_url": pro1,
+        "base_urls": [pro1, pro2, edu5],
+        "api_key": "dummy",
+        "model": "gemini-deeper-analysis",
+        "fallback_models": ["gemini-everyday-help"],
+        "model_by_step": {"judge": "gemini-everyday-help"},
+        "reasoning_effort": {"label_extract": "high", "abstract": "high", "judge": "high"},
+        "reasoning_effort_by_model": {
+            "gemini-deeper-analysis": {"label_extract": "high", "abstract": "high"},
+            "gemini-everyday-help": {"judge": "high"},
+        },
+        "strict_model": True,
+        "require_reasoning": True,
+        "fallback_on_transient_errors": False,
+        "min_interval_s": 0.0,
+        "jitter_s": [0.0, 0.0],
+        "backoff_base_s": 0.0,
+        "backoff_max_s": 0.0,
+        "max_retries": 0,
+        "max_workers": 3,
+        "allow_pro_judge_backfill": False,
+        "endpoint_policies": {edu5: {"role": "judge_only", "label": "TK Edu"}},
+    }
+    monkeypatch.setattr(cfg, "reload", lambda: cfg)
+
+    # Khóa tạm TK Edu vô thời hạn (đúng kịch bản người dùng)
+    lock_proxy_account_on_disk(cfg, edu5, note="Edu hạ cấp liên tục")
+    cli = OpenAICompatClient(cfg)
+
+    http_calls: list[tuple[str, str, str, str]] = []
+    http_lock = threading.Lock()
+    judge_json = json.dumps(
+        {
+            "extract_ok": True,
+            "extract_issue": "",
+            "issues": [],
+            "summary": "Đạt chuẩn",
+            "relevance": 5,
+            "coherence": 5,
+            "consistency": 5,
+            "fluency": 5,
+        }
+    )
+
+    def fake_http_post(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        m = str(payload.get("model") or "")
+        eff = str(payload.get("reasoning_effort") or "")
+        with http_lock:
+            http_calls.append((ep_u, m, eff, "all_ctx" if is_judge_all_accounts_context() else "strict_ctx"))
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{"message": {"content": judge_json, "reasoning_content": "Deep judge thinking"}}],
+            },
+        )
+
+    cli._http_post = fake_http_post  # type: ignore[method-assign]
+
+    stems_all = ("P1", "P2", "OLD1", "SUSP1", "J1", "J2", "J3", "J4", "P_NEW", "SINGLE1")
+    for s in stems_all:
+        (cfg.input_dir / f"{s}.docx").write_bytes(sample_bytes)
+
+    def _write_st(stem: str, *, status: str, has_judge: bool, suspicious: bool = False):
+        ws = FileWorkspace(cfg.work_dir, cfg.input_dir / f"{stem}.docx")
+        ws.save_state({
+            "file": f"{stem}.docx",
+            "stem": stem,
+            "status": status,
+            "label": {"value": "chính luận", "confidence": "cao"},
+            "extract": {"text": "Câu trích mẫu hợp lệ.", "words": 5, "selections": {"1": [1]}},
+            "abstract": {"text": "Tóm tắt mẫu." if status == STATUS_DRAFT else "", "words": 3 if status == STATUS_DRAFT else 0},
+            "checks": {"ok": True, "n_errors": 0, "issues": []},
+            "judge": {"average": 4.8} if has_judge else None,
+            "stale_steps": [] if status == STATUS_DRAFT else ["abstract", "judge"],
+            "is_suspicious": suspicious,
+            "suspicious_decision": None,
+        })
+
+    def _seed_scenario_1():
+        for s in stems_all:
+            _write_st(s, status=STATUS_DRAFT, has_judge=True)
+        _write_st("P1", status=STATUS_PENDING, has_judge=False)
+        _write_st("P2", status=STATUS_PENDING, has_judge=False)
+        _write_st("OLD1", status=STATUS_DRAFT, has_judge=False)
+        _write_st("SUSP1", status=STATUS_DRAFT, has_judge=False, suspicious=True)
+
+    entered: dict[str, threading.Event] = {}
+    gates: dict[str, threading.Event] = {}
+    proc_log: list[tuple[str, str, bool]] = []
+    proc_lock = threading.Lock()
+    use_gates = {"enabled": False}
+
+    def _reset_sync(enable_gates: bool = False):
+        proc_log.clear()
+        http_calls.clear()
+        use_gates["enabled"] = enable_gates
+        for s in stems_all:
+            entered[s] = threading.Event()
+            gates[s] = threading.Event()
+
+    def _wait_all_idle(tc_client, timeout: float = 8.0) -> dict:
+        dl = _time.time() + timeout
+        st_out: dict = {}
+        while _time.time() < dl:
+            st_out = tc_client.get("/api/batch/status").get_json()
+            if not st_out["active"] and not st_out["all_running"] and not st_out["queued_rerun_stems"]:
+                return st_out
+            _time.sleep(0.02)
+        return st_out
+
+    def fake_proc(docx_path, cfg_, client, **kw):
+        stem = Path(docx_path).stem
+        only_step = kw.get("only_step") or "pipeline"
+        in_all_ctx = is_judge_all_accounts_context()
+        with proc_lock:
+            proc_log.append((stem, only_step, in_all_ctx))
+        if stem in entered:
+            entered[stem].set()
+        if use_gates["enabled"] and stem in gates:
+            gates[stem].wait(timeout=8.0)
+        ws = FileWorkspace(cfg_.work_dir, docx_path)
+        st = ws.load_state()
+        if only_step == "judge":
+            # Gọi thật tới OpenAICompatClient để kiểm chứng định tuyến endpoint + model deeper-analysis (high)
+            from tomtat.prompts import JUDGE_SCHEMA
+
+            res_j = client.generate_json("judge", "Sys", f"JUDGE:{stem}", JUDGE_SCHEMA)
+            st["judge"] = {"average": 5.0, "model_used": res_j.model}
+            st["stale_steps"] = []
+            ws.save_state(st)
+            return {"skipped": False, "state": st}
+        # Chạy pipeline: tạo nháp; thử gọi inline judge (phải fail-fast do TK Edu khóa, 0 đụng Pro)
+        st["status"] = STATUS_DRAFT
+        st["abstract"] = {"text": "Bản biên soạn mới.", "words": 4}
+        st["checks"] = {"ok": True, "n_errors": 0, "issues": []}
+        st["stale_steps"] = []
+        st["judge"] = None
+        if cfg_.get("judge", {}).get("enabled"):
+            from tomtat.llm import LLMError
+            from tomtat.prompts import JUDGE_SCHEMA
+
+            try:
+                res_inline = client.generate_json("judge", "Sys", f"INLINE:{stem}", JUDGE_SCHEMA)
+                st["judge"] = {"average": 5.0, "model_used": res_inline.model}
+            except LLMError as exc:
+                st["flags"] = [f"Bỏ qua bước tự chấm G-Eval ({exc})."]
+        ws.save_state(st)
+        return {"skipped": False, "state": st}
+
+    monkeypatch.setattr(bs, "process_file", fake_proc)
+    monkeypatch.setattr(pl_mod, "process_file", fake_proc)
+    monkeypatch.setattr("tomtat.services.batch_service.get_live_client_if_any", lambda _c: cli)
+    monkeypatch.setattr("tomtat.services.client_service.get_live_client_if_any", lambda _c: cli)
+    monkeypatch.setattr("tomtat.web.routes.process.make_client", lambda _c, force_mock=False: cli)
+
+    app = create_app(cfg, mock=False)
+    mgr = app.config["TOMTAT_BATCH_MGR"]
+    mgr._client_factory = lambda _c, force_mock=False: cli
+    tc = app.test_client()
+
+    # 0. BUG-141 Opt-in mặc định (allow_pro_judge_backfill=False) khi TK Edu đang khóa vô thời hạn:
+    #    - Chạy AI xong KHÔNG tự bật chấm bù trên Pro, 0 lượt gọi Pro cho judge!
+    #    - Bấm 🎯 G-Eval từ chối rõ (ok=False, 0 lượt Pro).
+    #    - Bấm tay đơn lẻ AI: Chấm G-Eval cũng fail-fast theo TK Edu (0 lượt Pro).
+    _seed_scenario_1()
+    _reset_sync(enable_gates=False)
+    r_off = tc.post("/api/batch/start", json={"stems": ["P1", "P2"], "mock": False}).get_json()
+    assert r_off["ok"] is True
+    st_off = _wait_all_idle(tc, timeout=8.0)
+    assert st_off["pipeline_batch"]["last_finished"]["auto_started_judge"] is False
+    assert not any(stp == "judge" for _, stp, _ in proc_log)
+    assert http_calls == [], f"Khi tắt allow_pro_judge_backfill tuyệt đối không được gọi Pro chấm G-Eval: {http_calls}"
+
+    r_jb_off = tc.post("/api/batch/judge-start", json={"stems": ["P1", "OLD1"], "mock": False}).get_json()
+    assert r_jb_off["ok"] is False
+    assert "Cho TK Pro chấm bù G-Eval" in r_jb_off["message"]
+    assert http_calls == []
+
+    _write_st("SINGLE1", status=STATUS_DRAFT, has_judge=False)
+    r_single_off = tc.post("/api/file/SINGLE1/rerun", json={"step": "judge", "async": False, "mock": False})
+    assert r_single_off.status_code != 200 or not r_single_off.get_json().get("ok")
+    assert http_calls == [], "Chấm tay đơn lẻ khi tắt tùy chọn cũng chỉ dùng TK Chuyên Chấm G-Eval"
+
+    # Kiểm chứng API bật/tắt nóng POST /api/provider/proxy-judge-pro-backfill (lưu config.local.yaml, chạy cả khi batch bận)
+    import yaml
+    monkeypatch.setattr("tomtat.services.provider_service._is_batch_busy", lambda _m: True)
+    r_tog_bad = tc.post("/api/provider/proxy-judge-pro-backfill", json={})
+    assert r_tog_bad.status_code == 400
+    r_tog_on = tc.post("/api/provider/proxy-judge-pro-backfill", json={"enabled": True})
+    assert r_tog_on.status_code == 200
+    tog_body = r_tog_on.get_json()
+    assert tog_body["ok"] is True and tog_body["allow_pro_judge_backfill"] is True
+    assert (yaml.safe_load((cfg.root / "config.local.yaml").read_text(encoding="utf-8")) or {}).get(
+        "openai_compat", {}
+    ).get("allow_pro_judge_backfill") is True
+    monkeypatch.setattr("tomtat.services.provider_service._is_batch_busy", lambda _m: False)
+    cfg["openai_compat"]["allow_pro_judge_backfill"] = True
+
+    # 1. Tự động nối tiếp cuối đợt Chạy AI khi bật allow_pro_judge_backfill=True và TK Edu đang khóa
+    #    -> chấm bù toàn cụm (P1, P2, OLD1; bỏ qua SUSP1)
+    _seed_scenario_1()
+    _reset_sync(enable_gates=False)
+    r_start = tc.post("/api/batch/start", json={"stems": ["P1", "P2"], "mock": False}).get_json()
+    assert r_start["ok"] is True
+    st_end = _wait_all_idle(tc, timeout=10.0)
+    assert st_end["active"] is False
+    assert st_end["pipeline_batch"]["last_finished"]["auto_started_judge"] is True
+    assert st_end["pipeline_batch"]["last_finished"]["auto_judge_count"] == 3
+    judged_stems = {s for s, stp, in_all in proc_log if stp == "judge" and in_all}
+    assert judged_stems == {"P1", "P2", "OLD1"}, f"Phải tự động chấm bù đủ P1, P2, OLD1 (bỏ qua SUSP1): {proc_log}"
+    assert "SUSP1" not in judged_stems
+    # Mọi lượt judge đều chạy trên Pro với model chính deeper-analysis mức high (0 lượt chạm Edu bị khóa)
+    assert len(http_calls) == 3
+    assert all(ep in (pro1, pro2) and m == "gemini-deeper-analysis" and eff == "high" for ep, m, eff, _ in http_calls)
+    for s_ok in ("P1", "P2", "OLD1"):
+        fs_ok = FileWorkspace(cfg.work_dir, cfg.input_dir / f"{s_ok}.docx").load_state()
+        assert fs_ok["judge"] is not None and fs_ok["judge"]["model_used"] == "gemini-deeper-analysis"
+
+    # 2a. Guard: judge.enabled=False -> KHÔNG tự động chấm bù cuối batch
+    _seed_scenario_1()
+    _reset_sync(enable_gates=False)
+    cfg["judge"]["enabled"] = False
+    assert tc.post("/api/batch/start", json={"stems": ["P1"], "mock": False}).get_json()["ok"] is True
+    st_no_j = _wait_all_idle(tc)
+    assert st_no_j["pipeline_batch"]["last_finished"]["auto_started_judge"] is False
+    assert not any(stp == "judge" for _, stp, _ in proc_log)
+    cfg["judge"]["enabled"] = True
+
+    # 2b. Guard: Không có TK judge_only -> KHÔNG tự động chấm bù cuối batch
+    _seed_scenario_1()
+    _reset_sync(enable_gates=False)
+    cfg["openai_compat"]["endpoint_policies"] = {}
+    cli.sync_config(cfg)
+    assert tc.post("/api/batch/start", json={"stems": ["P1"], "mock": False}).get_json()["ok"] is True
+    st_non_ex = _wait_all_idle(tc)
+    assert st_non_ex["pipeline_batch"]["last_finished"]["auto_started_judge"] is False
+    assert not any(stp == "judge" for _, stp, _ in proc_log)
+    cfg["openai_compat"]["endpoint_policies"] = {edu5: {"role": "judge_only", "label": "TK Edu"}}
+    cli.sync_config(cfg)
+
+    # 3. Thu hồi & mở rộng động: đang chấm bù G-Eval toàn cụm trên 2 Pro (J1..J4, Edu khóa)
+    #    -> bấm Chạy AI (P_NEW): J1/J2 chạy nốt, KHÔNG giao J3/J4 cho Pro trong lúc P_NEW chạy,
+    #    P_NEW xong -> 2 Pro tự quay lại chấm nốt J3, J4 (+ P_NEW)!
+    for s in stems_all:
+        _write_st(s, status=STATUS_DRAFT, has_judge=True)
+    for js in ("J1", "J2", "J3", "J4"):
+        _write_st(js, status=STATUS_DRAFT, has_judge=False)
+    _write_st("P_NEW", status=STATUS_PENDING, has_judge=False)
+    _reset_sync(enable_gates=True)
+    rj_all = tc.post("/api/batch/judge-start", json={"stems": ["J1", "J2", "J3", "J4"], "mock": False}).get_json()
+    assert rj_all["ok"] is True and rj_all["concurrency"] == 2 and rj_all["all_accounts"] is True
+    assert entered["J1"].wait(timeout=3.0) and entered["J2"].wait(timeout=3.0)
+    assert tc.post("/api/batch/start", json={"stems": ["P_NEW"], "mock": False}).get_json()["ok"] is True
+    gates["J1"].set()
+    assert entered["P_NEW"].wait(timeout=3.0), "P_NEW phải lập tức thu hồi slot Pro vừa trống từ J1"
+    gates["J2"].set()
+    _time.sleep(0.15)
+    assert not entered["J3"].is_set() and not entered["J4"].is_set(), (
+        "Khi P_NEW đang chạy và Edu khóa, KHÔNG được giao thêm J3/J4 cho TK Pro"
+    )
+    assert tc.get("/api/batch/status").get_json()["judge_batch"]["waiting_state"] == "waiting_pipeline_done"
+    # Thả P_NEW -> P_NEW xong nháp -> 2 Pro lập tức mở lại chấm nốt J3, J4 và P_NEW!
+    entered["P_NEW"].clear()
+    gates["P_NEW"].set()
+    assert entered["J3"].wait(timeout=3.0) and entered["J4"].wait(timeout=3.0)
+    gates["J3"].set()
+    gates["J4"].set()
+    gates["P_NEW"].set()
+    _wait_all_idle(tc, timeout=10.0)
+    done_judges = {s for s, stp, _ in proc_log if stp == "judge"}
+    assert {"J1", "J2", "J3", "J4", "P_NEW"}.issubset(done_judges)
+
+    # 4. Bấm 🎯 G-Eval khi ▶ Chạy AI đang chạy và TK Edu bị khóa -> xếp chờ (không báo lỗi) rồi tự chạy trên Pro
+    for s in stems_all:
+        _write_st(s, status=STATUS_DRAFT, has_judge=True)
+    _write_st("P1", status=STATUS_PENDING, has_judge=False)
+    _write_st("J1", status=STATUS_DRAFT, has_judge=False)
+    _reset_sync(enable_gates=True)
+    assert tc.post("/api/batch/start", json={"stems": ["P1"], "mock": False}).get_json()["ok"] is True
+    assert entered["P1"].wait(timeout=3.0)
+    r_q = tc.post("/api/batch/judge-start", json={"stems": ["J1"], "mock": False}).get_json()
+    assert r_q["ok"] is True and r_q["queued_after_pipeline"] is True
+    _time.sleep(0.12)
+    assert not entered["J1"].is_set()
+    gates["P1"].set()
+    gates["J1"].set()
+    assert entered["J1"].wait(timeout=3.0)
+    _wait_all_idle(tc, timeout=10.0)
+
+    # 5. Bấm tay nút đơn lẻ "AI: Chấm G-Eval" khi TK Edu bị khóa (cả lúc rảnh lẫn lúc ▶ Chạy AI đang chạy)
+    for s in stems_all:
+        _write_st(s, status=STATUS_DRAFT, has_judge=True)
+    _write_st("SINGLE1", status=STATUS_DRAFT, has_judge=False)
+    _reset_sync(enable_gates=False)
+    r_single_idle = tc.post("/api/file/SINGLE1/rerun", json={"step": "judge", "async": False, "mock": False})
+    assert r_single_idle.status_code == 200
+    assert r_single_idle.get_json()["ok"] is True
+    assert http_calls[-1][0] in (pro1, pro2) and http_calls[-1][1:3] == ("gemini-deeper-analysis", "high")
+
+    # Lúc ▶ Chạy AI đang chạy (chiếm 1/2 Pro) và Edu khóa -> bấm tay SINGLE1 vẫn chạy ngay trên Pro còn lại!
+    _write_st("P1", status=STATUS_PENDING, has_judge=False)
+    _write_st("SINGLE1", status=STATUS_DRAFT, has_judge=False)
+    _reset_sync(enable_gates=True)
+    assert tc.post("/api/batch/start", json={"stems": ["P1"], "mock": False}).get_json()["ok"] is True
+    assert entered["P1"].wait(timeout=3.0)
+    gates["SINGLE1"].set()
+    r_single_busy = tc.post("/api/file/SINGLE1/rerun", json={"step": "judge", "async": False, "mock": False})
+    assert r_single_busy.status_code == 200
+    assert r_single_busy.get_json()["ok"] is True
+    assert http_calls[-1][0] in (pro1, pro2) and http_calls[-1][1:3] == ("gemini-deeper-analysis", "high")
+    gates["P1"].set()
+    _wait_all_idle(tc, timeout=10.0)
+
+    # 6. Hợp đồng chính sách & Web UI (BUG-140 / BUG-141)
+    summary_vi = format_policy_summary_vi({"role": "judge_only", "allowed_steps": ["judge"], "exclusive_for_allowed_steps": True})
+    assert "TK Pro" in summary_vi and "tùy chọn" in summary_vi
+    presets = list_policy_presets_meta("gemini-deeper-analysis", ["gemini-everyday-help"], judge_model="gemini-everyday-help")
+    assert [p["role"] for p in presets] == ["full", "judge_only"]
+    p_judge = next(p for p in presets if p["role"] == "judge_only")
+    assert "gemini-deeper-analysis" in p_judge["description"]
+    assert "Cho TK Pro chấm bù G-Eval" in p_judge["description"]
+    html = (PROJECT_ROOT / "src" / "tomtat" / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    prov_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js").read_text(encoding="utf-8")
+    batch_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "batch.js").read_text(encoding="utf-8")
+    app_js = (PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'id="chk-pro-judge-backfill"' in html
+    assert 'id="wrap-pro-judge-backfill"' in html
+    assert 'id="proxy-pro-judge-badge"' in html
+    assert "/api/provider/proxy-judge-pro-backfill" in prov_js
+    assert "chk-proxy-pro-judge-backfill" in prov_js
+    assert "toggleProJudgeBackfill" in prov_js and "toggleProJudgeBackfill" in app_js
+    assert "syncProJudgeBackfillUI" in prov_js and "syncProJudgeBackfillUI" in batch_js
+    assert "extract_helper" not in prov_js and "fallback_all" not in prov_js
+    assert "auto_started_judge" in batch_js and "all_accounts" in batch_js and "toàn cụm" in batch_js
+
+
+
 

@@ -685,6 +685,30 @@ def _load_local_chrome_sync_prefs(project_root: Path) -> tuple[list[str] | None,
         return None, True
 
 
+def resolve_proxy_dir_arg(raw: str, default_dir: Path) -> Path:
+    """Chuẩn hóa `--proxy-dir` từ file .bat (BUG-131).
+
+    `cmd.exe` truyền `"%~dp0"` (kết thúc bằng `\\`) thành `\\"` -> Windows hiểu là dấu nháy literal,
+    khiến đường dẫn dính thêm `"` và cả các cờ phía sau (`... --wait 40`). Cắt phần rác đó,
+    và nếu thư mục vẫn không tồn tại thì lùi về `default_dir` thay vì âm thầm tìm thấy 0 slot.
+    """
+    txt = str(raw or "").strip()
+    if not txt:
+        return default_dir
+    if '"' in txt:
+        txt = txt.split('"', 1)[0] if not txt.startswith('"') else txt.strip('"').split('"', 1)[0]
+    txt = re.split(r"\s+--", txt, maxsplit=1)[0].strip().rstrip("\\/")
+    if not txt:
+        return default_dir
+    cand = Path(txt)
+    try:
+        if cand.is_dir():
+            return cand.resolve()
+    except OSError:
+        pass
+    return default_dir
+
+
 def _configure_stdio_utf8() -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -729,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     project_root = Path(__file__).resolve().parents[3]
-    proxy_dir = Path(args.proxy_dir).resolve() if args.proxy_dir else (project_root / PROXY_DIR_REL)
+    proxy_dir = resolve_proxy_dir_arg(args.proxy_dir, project_root / PROXY_DIR_REL)
     explicit_profiles, cfg_minimize = _load_local_chrome_sync_prefs(project_root)
     minimize = False if args.no_minimize else cfg_minimize
 

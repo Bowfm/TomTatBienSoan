@@ -1,20 +1,15 @@
-"""Phân vai & chính sách theo từng tài khoản Proxy Web (`openai_compat.endpoint_policies`, BUG-123).
+"""Phân vai & chính sách theo từng tài khoản Proxy Web (`openai_compat.endpoint_policies`, BUG-123 / BUG-125 / BUG-141).
 
-Cho phép khai thác song song các tài khoản không chạy được model chính qua HTTP Proxy
+Cho phép khai thác song song các tài khoản chuyên biệt qua HTTP Proxy
 (ví dụ tài khoản Google Workspace for Education `.edu` bị Google chặn `inner[49]=40` bằng
 `BardErrorInfo 1061` đối với `gemini-deeper-analysis`) cùng với cụm tài khoản Google AI Pro:
 - `full` (mặc định): chạy mọi bước, mọi model.
-- `extract_helper` (khuyên dùng cho `.edu`): bỏ qua model chính (`disabled_models`), chỉ nhận
-  `label`, `extract`, `label_extract`, `judge` bằng model dự phòng (vd `gemini-everyday-help` mức `high`),
-  ưu tiên gánh các bước này khi đang rảnh (`prefer_for_allowed_steps=true`) để giữ **100% `abstract`**
-  trên `gemini-deeper-analysis` và tiết kiệm quota Pro.
 - `judge_only` (chuyên chấm G-Eval bằng TK `.edu`): bỏ qua model dùng cờ `40` (`disabled_models`),
   CHỈ nhận bước `judge` và giữ **độc quyền** bước `judge` (`exclusive_for_allowed_steps=true`)
-  để 100% G-Eval chạy riêng trên TK `.edu` và tuyệt đối không đốt quota các tài khoản Pro.
-- `fallback_all`: bỏ qua model chính, nhận mọi bước (kể cả `abstract`) bằng model dự phòng khi các
-  tài khoản Pro đều đang bận để đạt tốc độ tối đa.
+  để 100% G-Eval chạy riêng trên TK `.edu` và bảo vệ quota các tài khoản Pro (chỉ huy động thêm TK Pro
+  chấm bù sau khi xong hết bài chính khi người dùng chủ động bật tùy chọn `allow_pro_judge_backfill`).
 - `custom`: tùy chỉnh tường minh `allowed_steps`, `disabled_models`, `prefer_for_allowed_steps`,
-  `exclusive_for_allowed_steps`.
+  `exclusive_for_allowed_steps` trong `config.local.yaml`.
 """
 from __future__ import annotations
 
@@ -31,37 +26,24 @@ VALID_POLICY_STEPS: tuple[str, ...] = (
 )
 _VALID_POLICY_STEPS_SET: frozenset[str] = frozenset(VALID_POLICY_STEPS)
 
-EXTRACT_HELPER_STEPS: tuple[str, ...] = (
-    "label",
-    "extract",
-    "label_extract",
-    "judge",
-)
-
 JUDGE_ONLY_STEPS: tuple[str, ...] = ("judge",)
 
 VALID_POLICY_ROLES: tuple[str, ...] = (
     "full",
-    "extract_helper",
     "judge_only",
-    "fallback_all",
     "custom",
 )
 _VALID_POLICY_ROLES_SET: frozenset[str] = frozenset(VALID_POLICY_ROLES)
 
 POLICY_ROLE_LABELS: dict[str, str] = {
     "full": "Đầy đủ",
-    "extract_helper": "Phụ Trích chọn",
     "judge_only": "Chuyên Chấm G-Eval",
-    "fallback_all": "Dự phòng toàn phần",
     "custom": "Tùy chỉnh",
 }
 
 POLICY_ROLE_BADGES: dict[str, str] = {
     "full": "",
-    "extract_helper": "🎓 Trích chọn",
     "judge_only": "🎯 Chấm G-Eval",
-    "fallback_all": "⚡ Dự phòng",
     "custom": "⚙️ Tùy chỉnh",
 }
 
@@ -207,20 +189,6 @@ def normalize_endpoint_policy(
             "exclusive_for_allowed_steps": False,
         }
 
-    if raw_role == "extract_helper":
-        steps = explicit_steps if explicit_steps else list(EXTRACT_HELPER_STEPS)
-        disabled = explicit_models if explicit_models else ([pm] if pm else [])
-        prefer = bool(raw.get("prefer_for_allowed_steps")) if has_prefer_key else True
-        exclusive = bool(raw.get("exclusive_for_allowed_steps")) if has_exclusive_key else False
-        return {
-            "role": "extract_helper",
-            "label": label,
-            "allowed_steps": steps,
-            "disabled_models": disabled,
-            "prefer_for_allowed_steps": prefer,
-            "exclusive_for_allowed_steps": exclusive,
-        }
-
     if raw_role == "judge_only":
         steps = explicit_steps if explicit_steps else list(JUDGE_ONLY_STEPS)
         disabled = (
@@ -237,18 +205,6 @@ def normalize_endpoint_policy(
             "disabled_models": disabled,
             "prefer_for_allowed_steps": prefer,
             "exclusive_for_allowed_steps": exclusive,
-        }
-
-    if raw_role == "fallback_all":
-        disabled = explicit_models if explicit_models else ([pm] if pm else [])
-        prefer = bool(raw.get("prefer_for_allowed_steps")) if has_prefer_key else False
-        return {
-            "role": "fallback_all",
-            "label": label,
-            "allowed_steps": [],
-            "disabled_models": disabled,
-            "prefer_for_allowed_steps": prefer,
-            "exclusive_for_allowed_steps": False,
         }
 
     # custom
@@ -328,12 +284,8 @@ def format_policy_summary_vi(policy: dict | None) -> str:
     prefer = bool(policy.get("prefer_for_allowed_steps", False))
     exclusive = bool(policy.get("exclusive_for_allowed_steps", False))
     parts: list[str] = []
-    if role == "extract_helper":
-        parts.append("Phụ Trích chọn (giữ 100% Biên soạn cho TK Pro)")
-    elif role == "judge_only":
-        parts.append("Chuyên Chấm G-Eval (độc quyền bước judge, không tốn quota Pro)")
-    elif role == "fallback_all":
-        parts.append("Dự phòng toàn phần (chạy mọi bước bằng model dự phòng)")
+    if role == "judge_only":
+        parts.append("Chuyên Chấm G-Eval (độc quyền bước judge; chỉ huy động thêm TK Pro chấm bù khi bật tùy chọn)")
     elif role == "full":
         parts.append("Đầy đủ — chạy mọi bước & mọi model")
     else:
@@ -375,12 +327,8 @@ def policy_to_status_fields(policy: dict | None, *, tool40_rejected: bool = Fals
     exclusive = bool(policy.get("exclusive_for_allowed_steps", False)) and bool(steps)
     base_badge = POLICY_ROLE_BADGES.get(role, "")
     if label:
-        if role == "extract_helper":
-            short_badge = f"🎓 {label}"
-        elif role == "judge_only":
+        if role == "judge_only":
             short_badge = f"🎯 {label}"
-        elif role == "fallback_all":
-            short_badge = f"⚡ {label}"
         elif role == "custom":
             short_badge = f"⚙️ {label}"
         else:
@@ -424,42 +372,17 @@ def list_policy_presets_meta(
             "exclusive_for_allowed_steps": False,
         },
         {
-            "role": "extract_helper",
-            "title": "🎓 Phụ Trích chọn (khuyên dùng cho TK Edu)",
-            "badge": "🎓 Trích chọn",
-            "description": (
-                f"Bỏ qua {pm} (0 lỗi 1061/504), ưu tiên gánh Gán nhãn + Trích chọn & Chấm điểm bằng "
-                f"{fb_txt} khi rảnh — giữ 100% Biên soạn trên {pm} và tiết kiệm quota Pro."
-            ),
-            "allowed_steps": list(EXTRACT_HELPER_STEPS),
-            "disabled_models": [pm] if primary_model else [],
-            "prefer_for_allowed_steps": True,
-            "exclusive_for_allowed_steps": False,
-        },
-        {
             "role": "judge_only",
-            "title": "🎯 Chuyên Chấm G-Eval (độc quyền cho TK Edu)",
+            "title": "🎯 Chuyên Chấm G-Eval (độc quyền bước judge)",
             "badge": "🎯 Chấm G-Eval",
             "description": (
-                f"CHỈ chấm G-Eval (judge) bằng {jm} — tuyệt đối không chạy Trích chọn/Biên soạn, "
-                "đồng thời giữ độc quyền bước G-Eval để 0 lượt nào bị tràn sang tốn quota TK Pro."
+                f"CHỈ chấm G-Eval (judge) bằng {jm} — tuyệt đối không chạy Trích chọn/Biên soạn; "
+                f"giữ độc quyền bước judge để bảo vệ quota TK Pro. Chỉ huy động thêm các TK Pro ({pm}) "
+                "chấm bù sau khi xong hết file khi bạn bật tùy chọn 'Cho TK Pro chấm bù G-Eval'."
             ),
             "allowed_steps": list(JUDGE_ONLY_STEPS),
             "disabled_models": judge_disabled,
             "prefer_for_allowed_steps": True,
             "exclusive_for_allowed_steps": True,
-        },
-        {
-            "role": "fallback_all",
-            "title": "⚡ Dự phòng toàn phần (tốc độ tối đa)",
-            "badge": "⚡ Dự phòng",
-            "description": (
-                f"Bỏ qua {pm}, tự động phụ chạy mọi bước (cả Trích chọn lẫn Biên soạn) bằng "
-                f"{fb_txt} khi các tài khoản Pro đều đang bận."
-            ),
-            "allowed_steps": [],
-            "disabled_models": [pm] if primary_model else [],
-            "prefer_for_allowed_steps": False,
-            "exclusive_for_allowed_steps": False,
         },
     ]

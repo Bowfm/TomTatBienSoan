@@ -6,6 +6,7 @@ import { $, api, escapeHtml, setText, showToast, withPreservedScroll } from "./u
 let _selectFileHandler = null;
 let _syncRerunButtonsHandler = null;
 let _stopFileHandler = null;
+let _stopJudgeBatchHandler = null;
 
 export const STEP_SHORT_VI = {
   inspect: "Đọc cấu trúc",
@@ -32,6 +33,10 @@ export function registerStopFileHandler(fn) {
   _stopFileHandler = fn;
 }
 
+export function registerStopJudgeBatchHandler(fn) {
+  _stopJudgeBatchHandler = fn;
+}
+
 export function getEffectiveAllowedWorkers(serverAllowed = null) {
   const srv = Number(serverAllowed || store.ALLOWED_WORKERS || 0);
   if (store.BATCH_ACTIVE) {
@@ -54,8 +59,17 @@ export function syncRunPendingButtonUI() {
   if (!runBtn) return;
   const files = Array.isArray(store.FILES) ? store.FILES : [];
   const batchPending = store.BATCH_PENDING_STEMS instanceof Set ? store.BATCH_PENDING_STEMS : new Set();
-  const isBatchActive = Boolean(store.BATCH_ACTIVE);
-  const isJudgeBatch = isBatchActive && store.BATCH_MODE === "judge";
+  const isJudgeBatch = Boolean(
+    store.JUDGE_BATCH_ACTIVE || (store.BATCH_ACTIVE && store.BATCH_MODE === "judge")
+  );
+  const isPipelineBatch = Boolean(
+    store.PIPELINE_BATCH_ACTIVE || (store.BATCH_ACTIVE && store.BATCH_MODE !== "judge")
+  );
+  const pipePending = isPipelineBatch ? batchPending : new Set();
+  const judgePending =
+    store.JUDGE_PENDING_STEMS instanceof Set && store.JUDGE_PENDING_STEMS.size > 0
+      ? store.JUDGE_PENDING_STEMS
+      : (isJudgeBatch && !isPipelineBatch ? batchPending : new Set());
   let staleCount = 0;
   let unprocCount = 0;
   let needsJudgeCount = 0;
@@ -64,13 +78,14 @@ export function syncRunPendingButtonUI() {
     const stem = String(r.file || "").replace(/\.docx$/i, "");
     if (!stem || isStemBusy(stem)) continue;
     const isStale = isRowStaleAbstract(r);
-    const inBatchQueue = isBatchActive && batchPending.has(stem);
+    const inPipeQueue = isPipelineBatch && pipePending.has(stem);
+    const inJudgeQueue = isJudgeBatch && judgePending.has(stem);
     if (isStale) {
-      if (!inBatchQueue) staleCount += 1;
+      if (!inPipeQueue) staleCount += 1;
     } else if (isRowUnprocessed(r)) {
-      if (!inBatchQueue) unprocCount += 1;
+      if (!inPipeQueue) unprocCount += 1;
     }
-    if (isRowNeedsJudge(r) && !(isJudgeBatch && inBatchQueue)) {
+    if (isRowNeedsJudge(r) && !inJudgeQueue && !inPipeQueue) {
       needsJudgeCount += 1;
     }
   }
@@ -79,13 +94,13 @@ export function syncRunPendingButtonUI() {
     if (needsJudgeCount > 0) {
       judgeBtn.classList.remove("hidden");
       if (isJudgeBatch) {
-        judgeBtn.disabled = Boolean(store.BATCH_STOPPED);
+        judgeBtn.disabled = Boolean(store.JUDGE_BATCH_STOPPED || (store.BATCH_STOPPED && !isPipelineBatch));
         judgeBtn.textContent = `🎯 G-Eval (+${needsJudgeCount})`;
         judgeBtn.title = `Nạp thêm ${needsJudgeCount} bài Đã có nháp vào đợt chấm bù G-Eval đang chạy`;
-      } else if (isBatchActive) {
-        judgeBtn.disabled = true;
+      } else if (isPipelineBatch) {
+        judgeBtn.disabled = false;
         judgeBtn.textContent = `🎯 G-Eval (${needsJudgeCount})`;
-        judgeBtn.title = `Có ${needsJudgeCount} bài Đã có nháp chưa chấm / cần chấm lại G-Eval (đợi batch AI chính chạy xong hoặc bấm Dừng)`;
+        judgeBtn.title = `Chấm bù G-Eval cho ${needsJudgeCount} bài song song lúc TK chuyên chấm rảnh (ưu tiên đợt Chạy AI chính, hoặc tự nối tiếp ngay sau khi xong)`;
       } else {
         judgeBtn.disabled = false;
         judgeBtn.textContent = `🎯 G-Eval (${needsJudgeCount})`;
@@ -98,13 +113,7 @@ export function syncRunPendingButtonUI() {
     }
   }
   const addable = staleCount + unprocCount;
-  if (isBatchActive) {
-    if (isJudgeBatch) {
-      runBtn.disabled = true;
-      runBtn.textContent = "▶ Chạy AI";
-      runBtn.title = "Đang chạy đợt chấm bù G-Eval hàng loạt — đợi xong hoặc bấm Dừng trước khi chạy batch AI chính";
-      return;
-    }
+  if (isPipelineBatch) {
     runBtn.disabled = Boolean(store.BATCH_STOPPED);
     runBtn.textContent = addable > 0 ? `▶ Chạy AI (+${addable})` : "▶ Chạy AI";
     if (staleCount > 0 && unprocCount > 0) {
@@ -120,33 +129,79 @@ export function syncRunPendingButtonUI() {
   }
   runBtn.disabled = false;
   runBtn.textContent = "▶ Chạy AI";
+  const parallelSuffix = isJudgeBatch
+    ? " (chạy song song cùng đợt chấm bù G-Eval và ưu tiên TK chuyên chấm cho bài chính)"
+    : "";
   if (staleCount > 0 && unprocCount > 0) {
-    runBtn.title = `Chạy AI: ưu tiên ${staleCount} file cần biên soạn lại trước, sau đó ${unprocCount} file chưa xử lý/lỗi`;
+    runBtn.title = `Chạy AI: ưu tiên ${staleCount} file cần biên soạn lại trước, sau đó ${unprocCount} file chưa xử lý/lỗi${parallelSuffix}`;
   } else if (staleCount > 0) {
-    runBtn.title = `Chạy AI: chạy lại từ bước Biên soạn cho ${staleCount} file vừa sửa phong cách hoặc Bản trích chọn`;
+    runBtn.title = `Chạy AI: chạy lại từ bước Biên soạn cho ${staleCount} file vừa sửa phong cách hoặc Bản trích chọn${parallelSuffix}`;
   } else if (unprocCount > 0) {
-    runBtn.title = `Chạy AI cho ${unprocCount} file chưa xử lý/lỗi`;
+    runBtn.title = `Chạy AI cho ${unprocCount} file chưa xử lý/lỗi${parallelSuffix}`;
   } else {
-    runBtn.title = "Chạy AI cho các file chưa xử lý và các file cần biên soạn lại";
+    runBtn.title = `Chạy AI cho các file chưa xử lý và các file cần biên soạn lại${parallelSuffix}`;
   }
 }
 
-export function syncRunningProgressBar(batchProgressText = null) {
+export function syncRunningProgressBar(batchProgressText = null, judgeProgressText = null) {
   if (batchProgressText !== null) {
     store.BATCH_PROGRESS_TEXT = batchProgressText || "";
+  }
+  if (judgeProgressText !== null) {
+    store.JUDGE_PROGRESS_TEXT = judgeProgressText || "";
   }
   const box = $("batch-progress");
   const stopBtn = $("btn-stop-batch");
   if (!box) return;
 
   if (store.BATCH_ACTIVE && store.BATCH_PROGRESS_TEXT) {
-    box.textContent = store.BATCH_PROGRESS_TEXT;
+    if (
+      store.JUDGE_PROGRESS_TEXT &&
+      typeof document !== "undefined" &&
+      typeof document.createElement === "function" &&
+      typeof box.replaceChildren === "function"
+    ) {
+      const line1 = document.createElement("div");
+      line1.className = "batch-progress-line";
+      line1.textContent = store.BATCH_PROGRESS_TEXT;
+
+      const line2 = document.createElement("div");
+      line2.className = "batch-progress-line batch-progress-judge-line";
+      const txtSpan = document.createElement("span");
+      txtSpan.className = "batch-progress-judge-text";
+      txtSpan.textContent = store.JUDGE_PROGRESS_TEXT;
+      line2.appendChild(txtSpan);
+
+      const stopJudgeBtn = document.createElement("button");
+      stopJudgeBtn.type = "button";
+      stopJudgeBtn.id = "btn-stop-judge-batch";
+      stopJudgeBtn.className = "btn btn-stop-judge-inline";
+      stopJudgeBtn.disabled = Boolean(store.JUDGE_BATCH_STOPPED);
+      stopJudgeBtn.textContent = store.JUDGE_BATCH_STOPPED ? "⏳ Đang dừng..." : "⏹ Dừng G-Eval";
+      stopJudgeBtn.title = "Dừng riêng đợt chấm bù G-Eval (giữ nguyên đợt Chạy AI chính)";
+      stopJudgeBtn.addEventListener("click", () => {
+        if (_stopJudgeBatchHandler) _stopJudgeBatchHandler();
+      });
+      line2.appendChild(stopJudgeBtn);
+
+      box.replaceChildren(line1, line2);
+    } else {
+      box.textContent = store.JUDGE_PROGRESS_TEXT
+        ? `${store.BATCH_PROGRESS_TEXT}\n${store.JUDGE_PROGRESS_TEXT}`
+        : store.BATCH_PROGRESS_TEXT;
+    }
     box.classList.remove("hidden");
     if (stopBtn) {
+      const allStopping = Boolean(
+        store.BATCH_STOPPED && (!store.JUDGE_BATCH_ACTIVE || store.JUDGE_BATCH_STOPPED)
+      );
       stopBtn.classList.remove("hidden");
-      stopBtn.disabled = Boolean(store.BATCH_STOPPED);
-      stopBtn.textContent = store.BATCH_STOPPED ? "⏳ Đang dừng..." : "⏹ Dừng";
-      stopBtn.title = "Dừng toàn bộ tiến trình AI đang chạy";
+      stopBtn.disabled = allStopping;
+      stopBtn.textContent = allStopping ? "⏳ Đang dừng..." : "⏹ Dừng";
+      stopBtn.title =
+        store.PIPELINE_BATCH_ACTIVE && store.JUDGE_BATCH_ACTIVE
+          ? "Dừng toàn bộ cả đợt Chạy AI lẫn Chấm bù G-Eval"
+          : "Dừng toàn bộ tiến trình AI đang chạy";
     }
     syncRunPendingButtonUI();
     return;
@@ -537,11 +592,26 @@ export async function loadFileList(keepCurrent = true, opts = {}) {
   if (Array.isArray(data.batch_pending_stems)) {
     store.BATCH_PENDING_STEMS = new Set(data.batch_pending_stems);
   }
+  if (Array.isArray(data.judge_pending_stems)) {
+    store.JUDGE_PENDING_STEMS = new Set(data.judge_pending_stems);
+  }
   if (data.batch_active !== undefined) {
     store.BATCH_ACTIVE = Boolean(data.batch_active);
     store.BATCH_MODE = store.BATCH_ACTIVE ? String(data.batch_mode || "pipeline") : "pipeline";
+    store.PIPELINE_BATCH_ACTIVE =
+      data.pipeline_batch_active !== undefined
+        ? Boolean(data.pipeline_batch_active)
+        : Boolean(store.BATCH_ACTIVE && store.BATCH_MODE !== "judge");
+    store.JUDGE_BATCH_ACTIVE =
+      data.judge_batch_active !== undefined
+        ? Boolean(data.judge_batch_active)
+        : Boolean(store.BATCH_ACTIVE && store.BATCH_MODE === "judge");
+    store.JUDGE_BATCH_STOPPED = Boolean(data.judge_batch_stopped && store.JUDGE_BATCH_ACTIVE);
     if (!store.BATCH_ACTIVE) {
       store.BATCH_PENDING_STEMS = new Set();
+      store.JUDGE_PENDING_STEMS = new Set();
+    } else if (!store.JUDGE_BATCH_ACTIVE) {
+      store.JUDGE_PENDING_STEMS = new Set();
     }
   }
   if (Array.isArray(data.proxy_endpoints)) {

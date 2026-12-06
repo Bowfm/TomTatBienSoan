@@ -5466,7 +5466,8 @@ def test_bug_132_excerpt_span_attached_punctuation_join_and_matcher():
     assert "phóng ," not in ext_text
 
     ann = annotated_source_text(data, sel, extract_text=ext_text, excerpts=exc)
-    assert "đại đội địch】1【.】" in ann
+    # BUG-137 (tiến hóa có chủ đích từ BUG-132): dấu chấm đơn lẻ đứng rời sau số chú thích/vế bỏ không bọc thành `【.】`
+    assert "đại đội địch】1." in ann and "【.】" not in ann
     assert "Cờ giải phóng】2【, cơ quan ngôn luận của Trung ương Đảng.】" in ann
 
     # Fast-path (có metadata excerpts)
@@ -5675,6 +5676,650 @@ def test_bug_133_excerpt_terminal_period_preservation_warning_and_quote_footnote
 
     for rel in ("prompts/extract.md", "prompts/label_extract.md"):
         assert "tinh thần chiến đấu suy sụp" in (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+
+
+def test_bug_135_pua_symbol_bullet_excerpt_matching_colon_lead_trimming_and_retry(tmp_path):
+    """BUG-135:
+    1) `_find_verbatim_span_in_unit` & `normalize_excerpts`:
+       - Chấp nhận `excerpts.spans` khi LLM xóa ký tự Private Use Area (`\\uf0b7` bullet font Symbol Word trong
+         `M6107.docx` cùng 14 file khác) thành khoảng trắng (`":  Yêu cầu"`, `";  Quyết định"`) hoặc thay bằng
+         bullet Unicode chuẩn (`•`, `▪`), đồng thời ánh xạ ngược về nguyên văn `u_text[s:e]` chứa đúng `\\uf0b7`
+         (đảm bảo idempotent và `check_extract` 0 lỗi / 0 cảnh báo OCR `nại77`/`2013.79`).
+       - Hàng rào âm tính: vẫn từ chối khi bịa chữ, khi bỏ bullet Unicode thường `•` (không phải PUA),
+         hoặc khi chèn bullet thay thế ở vị trí không có PUA trong `u_text`.
+    2) `trim_extract_selections`:
+       - Bảo vệ ít nhất 1 câu thân bài đi sau câu dẫn kết thúc bằng dấu hai chấm (`:`) ở Pass 1-2,
+         không cắt sạch thân bài của Văn bản 1 để trơ lại câu dẫn `"... Điều 14 ...:"` cụt đuôi.
+       - Nếu bất đắc dĩ Pass 2b-4 buộc phải cắt sạch thân bài sau câu dẫn `:`, tự dọn nốt câu dẫn `:` rỗng.
+    3) `step_extract` & `step_label_and_extract`:
+       - Với dữ liệu `M6107` (AI bỏ `\\uf0b7`), đạt ngay 1 attempt duy nhất (`trimmed_local=False`, `ocr=[]`).
+       - Khi `excerpts` bị từ chối thực sự (do sai chữ không phải PUA) dẫn tới `trimmed_local=True`, pipeline
+         truyền thông báo `exc_warnings` vào `retry_message` để lượt sửa tiếp theo khắc phục.
+    """
+    from tomtat.checks import CheckResult, check_extract
+    from tomtat.config import load_config
+    from tomtat.llm import LLMResult
+    from tomtat.pipeline import step_extract
+    from tomtat.prompts import PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.units import (
+        assemble_extract,
+        compute_budget,
+        ensure_excerpt_terminal_punctuation,
+        find_extract_ocr_glued_noise,
+        normalize_excerpts,
+        normalize_selections,
+        trim_extract_selections,
+    )
+
+    cfg = load_config()
+    doc1_units = [
+        {
+            "id": 1,
+            "para": 1,
+            "text": "\uf0b7 Bồi thường, bồi hoàn thiệt hại do quyết định hành chính, hành vi hành chính trái pháp luật của mình gây ra theo quy định của pháp luật về trách nhiệm bồi thường của Nhà nước.",
+            "words": 36,
+        },
+        {
+            "id": 2,
+            "para": 1,
+            "text": (
+                "3. Quyền, nghĩa vụ, trách nhiệm của người giải quyết khiếu nại Luật khiếu nại năm 2011 sửa đổi, bổ sung năm 2013 "
+                "quy định thành các điều luật riêng quy định về quyền và nghĩa vụ của người giải quyết khiếu nại trong các lần giải quyết "
+                "cũng như quy định về trách nhiệm của người giải quyết khiếu nại trong một số tình huống cụ thể. "
+                "a) Quyền, nghĩa vụ, trách nhiệm của người giải quyết khiếu nại lần đầu:"
+            ),
+            "words": 82,
+        },
+        {
+            "id": 3,
+            "para": 2,
+            "text": "Quyền và nghĩa vụ người giải quyết khiếu nại lần đầu được quy định tại Điều 14 Luật khiếu nại năm 2011 sửa đổi, bổ sung năm 2013, cụ thể như sau:",
+            "words": 32,
+        },
+        {
+            "id": 4,
+            "para": 3,
+            "text": (
+                "- Người giải quyết khiếu nại lần đầu có các quyền sau đây: \uf0b7 Yêu cầu người khiếu nại, cơ quan, tổ chức, cá nhân có liên quan "
+                "cung cấp thông tin, tài liệu, chứng cứ trong thời hạn 07 ngày, kể từ ngày có yêu cầu để làm cơ sở giải quyết khiếu nại; "
+                "\uf0b7 Quyết định áp dụng, hủy bỏ biện pháp khẩn cấp theo quy định tại Điều 35 của Luật khiếu nại77 năm 2011 sửa đổi, bổ sung năm 2013."
+            ),
+            "words": 81,
+        },
+        {
+            "id": 5,
+            "para": 3,
+            "text": (
+                "Theo Điều 35 của Luật khiếu nại năm 2011 sửa đổi, bổ sung năm 2013, trong quá trình giải quyết khiếu nại, "
+                "nếu xét thấy việc thi hành quyết định hành chính bị khiếu nại sẽ gây hậu quả khó khắc phục, thì người giải quyết khiếu nại "
+                "phải ra quyết định tạm đình chỉ việc thi hành quyết định đó."
+            ),
+            "words": 61,
+        },
+        {"id": 6, "para": 3, "text": "Thời hạn tạm đình chỉ không vượt quá thời gian còn lại của thời hạn giải quyết.", "words": 17},
+        {
+            "id": 7,
+            "para": 3,
+            "text": "Quyết định tạm đình chỉ phải được gửi cho người khiếu nại, người bị khiếu nại, người có quyền, nghĩa vụ liên quan và những người có trách nhiệm thi hành khác.",
+            "words": 32,
+        },
+        {"id": 8, "para": 3, "text": "Khi xét thấy lý do của việc tạm đình chỉ không còn thì phải hủy bỏ ngay quyết định tạm đình chỉ đó.", "words": 23},
+    ]
+    doc2_units = [
+        {
+            "id": 1,
+            "para": 1,
+            "text": "b) Quyền, nghĩa vụ của người giải quyết khiếu nại lần hai Quyền, nghĩa vụ của người giải quyết khiếu nại lần hai được quy định tại Điều 15 Luật khiếu nại năm 2011 sửa đổi, bổ sung năm 2013.",
+            "words": 40,
+        },
+        {
+            "id": 2,
+            "para": 1,
+            "text": (
+                "- Người giải quyết khiếu nại lần hai có các quyền sau đây: \uf0b7 Yêu cầu người khiếu nại, người bị khiếu nại, cơ quan, tổ chức, cá nhân có liên quan "
+                "cung cấp thông tin, tài liệu, chứng cứ trong thời hạn 07 ngày, kể từ ngày có yêu cầu để làm cơ sở giải quyết khiếu nại. "
+                "\uf0b7 Quyết định áp dụng, hủy bỏ biện pháp khẩn cấp theo quy định tại Điều 35 của Luật khiếu nại năm 2011 sửa đổi, bổ sung năm 2013.79 "
+                "\uf0b7 Triệu tập cơ quan, tổ chức, cá nhân có liên quan tham gia đối thoại. \uf0b7 Trưng cầu giám định. "
+                "\uf0b7 Tham khảo ý kiến của Hội đồng tư vấn khi xét thấy cần thiết."
+            ),
+            "words": 118,
+        },
+        {
+            "id": 3,
+            "para": 1,
+            "text": (
+                "- Người giải quyết khiếu nại lần hai có các nghĩa vụ sau đây: \uf0b7 Tiếp nhận, thụ lý, lập hồ sơ vụ việc khiếu nại thuộc thẩm quyền giải quyết; "
+                "\uf0b7 Kiểm tra, xác minh nội dung khiếu nại; \uf0b7 Tổ chức đối thoại với người khiếu nại, người bị khiếu nại và cơ quan, tổ chức, cá nhân có liên quan; "
+                "\uf0b7 Ra quyết định giải quyết khiếu nại và công bố quyết định giải quyết khiếu nại; "
+                "\uf0b7 Cung cấp thông tin, tài liệu liên quan đến nội dung khiếu nại khi người khiếu nại, người bị khiếu nại hoặc Tòa án yêu cầu."
+            ),
+            "words": 101,
+        },
+    ]
+    total_w = sum(u["words"] for u in doc1_units) + sum(u["words"] for u in doc2_units)
+    data = {
+        "file": "M99135.docx",
+        "kind": "M",
+        "query": "",
+        "docs": [
+            {"n": 1, "row": 1, "words": sum(u["words"] for u in doc1_units), "units": doc1_units},
+            {"n": 2, "row": 2, "words": sum(u["words"] for u in doc2_units), "units": doc2_units},
+        ],
+        "ai_extract": doc2_units[1]["text"] + "\n" + doc2_units[2]["text"],
+        "ai_abstract": "",
+        "budget": compute_budget(total_w, cfg),
+    }
+
+    # 1. LLM bỏ `\uf0b7` thành dấu cách và thay `\uf0b7` bằng `•` -> khớp nguyên văn về u_text gốc chứa `\uf0b7`
+    raw_sels = [
+        {
+            "doc": 1,
+            "ids": [2, 3, 4, 5],
+            "excerpts": [
+                {"id": 2, "spans": ["3. Quyền, nghĩa vụ, trách nhiệm của người giải quyết khiếu nại", "a) Quyền, nghĩa vụ, trách nhiệm của người giải quyết khiếu nại lần đầu:"]},
+                {"id": 3, "spans": ["Điều 14 Luật khiếu nại năm 2011 sửa đổi, bổ sung năm 2013", ":"]},
+                {
+                    "id": 4,
+                    "spans": [
+                        "- Người giải quyết khiếu nại lần đầu có các quyền sau đây:  Yêu cầu",
+                        "cung cấp thông tin, tài liệu, chứng cứ trong thời hạn 07 ngày, kể từ ngày có yêu cầu",
+                        "; • Quyết định áp dụng, hủy bỏ biện pháp khẩn cấp theo quy định tại Điều 35",
+                        ".",
+                    ],
+                },
+                {
+                    "id": 5,
+                    "spans": [
+                        "Theo Điều 35",
+                        ", nếu xét thấy việc thi hành quyết định hành chính bị khiếu nại sẽ gây hậu quả khó khắc phục, thì người giải quyết khiếu nại phải ra quyết định tạm đình chỉ",
+                        ".",
+                    ],
+                },
+            ],
+        },
+        {
+            "doc": 2,
+            "ids": [1, 2, 3],
+            "excerpts": [
+                {"id": 1, "spans": ["b) Quyền, nghĩa vụ của người giải quyết khiếu nại lần hai", "được quy định tại Điều 15", "."]},
+                {
+                    "id": 2,
+                    "spans": [
+                        "- Người giải quyết khiếu nại lần hai có các quyền sau đây:  Yêu cầu",
+                        "cung cấp thông tin, tài liệu, chứng cứ trong thời hạn 07 ngày",
+                        ".  Quyết định áp dụng, hủy bỏ biện pháp khẩn cấp theo quy định tại Điều 35",
+                        ".",
+                        "• Triệu tập",
+                        "tham gia đối thoại.  Trưng cầu giám định.  Tham khảo ý kiến của Hội đồng tư vấn khi xét thấy cần thiết.",
+                    ],
+                },
+                {
+                    "id": 3,
+                    "spans": [
+                        "- Người giải quyết khiếu nại lần hai có các nghĩa vụ sau đây:  Tiếp nhận, thụ lý, lập hồ sơ",
+                        ";  Kiểm tra, xác minh nội dung khiếu nại;  Tổ chức đối thoại",
+                        ";  Ra quyết định",
+                        "và công bố quyết định giải quyết khiếu nại;  Cung cấp thông tin, tài liệu",
+                        "khi người khiếu nại, người bị khiếu nại hoặc Tòa án yêu cầu.",
+                    ],
+                },
+            ],
+        },
+    ]
+    sel_map, id_err = normalize_selections(data, raw_sels)
+    assert id_err == []
+    exc_map, warns = normalize_excerpts(data, raw_sels)
+    assert warns == [], f"Unexpected excerpt rejection on PUA bullets: {warns}"
+    assert "\uf0b7 Yêu cầu" in exc_map[1][4][0]
+    assert "\uf0b7 Quyết định" in exc_map[1][4][2]
+    assert "\uf0b7 Triệu tập" in exc_map[2][2][4]
+    assert "\uf0b7 Trưng cầu giám định. \uf0b7 Tham khảo" in exc_map[2][2][5]
+
+    # Idempotent: normalize_excerpts lần 2 trên clean spans không phát cảnh báo và ra y hệt
+    exc_map2, warns2 = normalize_excerpts(data, sel_map, excerpts=exc_map)
+    assert warns2 == []
+    assert exc_map2 == exc_map
+
+    exc_map = ensure_excerpt_terminal_punctuation(data, sel_map, excerpts=exc_map)
+    txt, pdw = assemble_extract(data, sel_map, excerpts=exc_map)
+    assert pdw[1] > 80 and pdw[2] > 100
+    assert "nại77" not in txt and "2013.79" not in txt
+    assert find_extract_ocr_glued_noise(data, sel_map, excerpts=exc_map) == []
+    res_fast = CheckResult()
+    check_extract(data, txt, cfg, res_fast, extract_selections=sel_map, extract_excerpts=exc_map)
+    assert not any(i.level in ("error", "warning") for i in res_fast.issues), (
+        f"Expected clean fast-path check_extract: {[(i.level, i.code, i.message) for i in res_fast.issues]}"
+    )
+
+    # 2. Hàng rào âm tính: không khớp lỏng khi bịa chữ, bỏ bullet thường `•`, hoặc đặt `•` ở chỗ không có PUA
+    guard_data = {
+        "file": "S99135g.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{
+            "n": 1,
+            "row": 1,
+            "words": 20,
+            "units": [
+                {"id": 1, "para": 1, "text": "Mục một: \uf0b7 Yêu cầu cung cấp thông tin • Kiểm tra hồ sơ.", "words": 12},
+            ],
+        }],
+        "ai_extract": "",
+        "ai_abstract": "",
+        "budget": compute_budget(20, cfg),
+    }
+    _, w_invent = normalize_excerpts(guard_data, {1: [1]}, excerpts={1: {1: ["Mục một:  Yêu cầu bịa đặt"]}})
+    assert len(w_invent) == 1
+    _, w_normal_bullet = normalize_excerpts(guard_data, {1: [1]}, excerpts={1: {1: ["thông tin  Kiểm tra hồ sơ."]}})
+    assert len(w_normal_bullet) == 1
+    _, w_fake_bullet = normalize_excerpts(guard_data, {1: [1]}, excerpts={1: {1: ["Mục một: • Yêu cầu • cung cấp"]}})
+    assert len(w_fake_bullet) == 1
+
+    # 3. trim_extract_selections bảo vệ thân bài sau câu dẫn kết thúc bằng `:`
+    sel_over = {1: [2, 3, 4, 5], 2: [1, 2, 3]}
+    exc_over = {
+        1: {
+            2: ["3. Quyền, nghĩa vụ, trách nhiệm của người giải quyết khiếu nại", "a) Quyền, nghĩa vụ, trách nhiệm của người giải quyết khiếu nại lần đầu:"],
+            3: ["Quyền và nghĩa vụ người giải quyết khiếu nại lần đầu được quy định tại Điều 14 Luật khiếu nại năm 2011 sửa đổi, bổ sung năm 2013", ":"],
+        },
+        2: {1: ["b) Quyền, nghĩa vụ của người giải quyết khiếu nại lần hai", "."]},
+    }
+    trimmed, changed = trim_extract_selections(
+        data, sel_over, max_words=data["budget"]["extract_max"], target_words=data["budget"]["extract_target_high"], min_words=data["budget"]["extract_min"], excerpts=exc_over
+    )
+    assert changed is True
+    assert 3 in trimmed[1]
+    assert any(uid in trimmed[1] for uid in (4, 5)), f"Colon lead [3] left without any body unit: {trimmed}"
+
+    # 4. Pipeline step_extract:
+    #    (a) Case PUA bullet đạt ngay trong 1 attempt duy nhất, không trimmed_local, không lỗi OCR
+    ws1 = FileWorkspace(tmp_path / "work1", "M99135")
+    st1 = {"file": "M99135.docx", "stem": "M99135", "status": "chua_xu_ly", "flags": []}
+    renderer = PromptRenderer(cfg.prompts_dir)
+    calls_pua = []
+
+    class _ClientPua:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            calls_pua.append(prompt)
+            return LLMResult(
+                text="",
+                data={"selections": raw_sels, "note": "PUA excerpt test"},
+                model="mock-pro",
+                usage={},
+            )
+
+    step_extract(ws1, data, _ClientPua(), renderer, cfg, st1)
+    assert len(calls_pua) == 1
+    assert st1["extract"]["trimmed_local"] is False
+    assert "2013.79" not in st1["extract"]["text"]
+    assert st1["extract"]["per_doc_words"]["1"] > 80
+
+    #    (b) Case excerpt sai chữ thật -> fallback trọn câu gây trimmed_local -> truyền exc_warnings vào retry_message
+    ws2 = FileWorkspace(tmp_path / "work2", "M99135r")
+    st2 = {"file": "M99135r.docx", "stem": "M99135r", "status": "chua_xu_ly", "flags": []}
+    prompts_retry = []
+
+    class _ClientRetry:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            prompts_retry.append(prompt)
+            if len(prompts_retry) == 1:
+                bad_sels = [
+                    {
+                        "doc": 1,
+                        "ids": [2, 3, 4, 5],
+                        "excerpts": [
+                            {"id": 4, "spans": ["Nội dung sai không tồn tại trong câu gốc"]},
+                        ],
+                    },
+                    {"doc": 2, "ids": [1, 2, 3]},
+                ]
+                return LLMResult(text="", data={"selections": bad_sels, "note": "bad"}, model="mock-pro", usage={})
+            return LLMResult(text="", data={"selections": raw_sels, "note": "fixed"}, model="mock-pro", usage={})
+
+    step_extract(ws2, data, _ClientRetry(), renderer, cfg, st2)
+    assert len(prompts_retry) == 2
+    assert "excerpts" in prompts_retry[1] and "bị từ chối" in prompts_retry[1]
+    assert st2["extract"]["trimmed_local"] is False
+    assert st2["extract"]["attempts"] == 2
+
+
+def test_bug_136_footnote_citation_never_misclassified_as_numbered_section_heading():
+    """BUG-136:
+    Chú thích cuối trang đánh số (`1. Viện Ngôn ngữ học: Từ điển tiếng Việt, Nxb. Đà Nẵng, 2004, tr. 501.55 ...`,
+    `2. Hồ Chí Minh: Toàn tập, Sđd, t.15, tr. 471.`, `1. Xem Lê Quang Đạo...`, hoặc dòng ngay sau thanh `____`)
+    KHÔNG bao giờ được nhận nhầm thành đề mục cấu trúc `1.`/`2.` làm `ensure_extract_headings` ép nhét rác
+    vào bản trích chọn (`M6095.docx` cùng 7 file khác); đồng thời giữ nguyên nhận diện đề mục thật như
+    `2. Phải gắn liền công tác tư tưởng với công tác tổ chức, không xem nhẹ mặt nào.` (`M6104`).
+    """
+    from tomtat.config import load_config
+    from tomtat.units import (
+        compute_budget,
+        detect_doc_numbered_sequences,
+        detect_doc_section_headings,
+        ensure_extract_headings,
+    )
+
+    cfg = load_config()
+    units_m6095 = [
+        {"id": 5, "para": 5, "text": "1. Quan niệm về khiếu nại hành chính Thuật ngữ “khiếu nại” trong xã hội được hiểu theo nghĩa rất rộng.", "words": 21},
+        {"id": 6, "para": 5, "text": "Theo Từ điển tiếng Việt, khiếu nại là đề nghị cơ quan có thẩm quyền xét một việc làm.", "words": 19},
+        {"id": 7, "para": 5, "text": "Trong một kết quả nghiên cứu của Thanh tra Nhà nước, thuật ngữ được giải thích là: “việc cá nhân... ____________", "words": 23},
+        {"id": 8, "para": 6, "text": "1. Viện Ngôn ngữ học: Từ điển tiếng Việt, Nxb. Đà Nẵng, 2004, tr. 501.55 quyền, lợi ích chính đáng của họ và đòi bồi thường”1.", "words": 26},
+        {"id": 9, "para": 6, "text": "Khiếu nại hành chính được hiểu là khiếu nại phát sinh trong lĩnh vực quản lý hành chính nhà nước.", "words": 20},
+        {"id": 10, "para": 6, "text": "Khiếu nại hành chính là việc cơ quan, tổ chức, cá nhân đề nghị xem xét lại quyết định hành chính.", "words": 20},
+        {"id": 11, "para": 6, "text": "Bản chất của khiếu nại là sự tranh chấp về quyền và nghĩa vụ giữa chủ thể quản lý với đối tượng chịu sự quản lý.", "words": 26},
+        {"id": 12, "para": 6, "text": "2. Thẩm quyền giải quyết khiếu nại hành chính Năm 2010, Quốc hội đã ban hành Luật tố tụng hành chính2.", "words": 21},
+        {"id": 13, "para": 6, "text": "Sau đó, năm 2011, Quốc hội ban hành Luật khiếu nại.", "words": 11},
+        {"id": 14, "para": 6, "text": "Cơ chế mới mở rộng điều kiện thực hiện quyền khiếu nại, ____________", "words": 14},
+        {"id": 15, "para": 7, "text": "1. Trung tâm Nghiên cứu khoa học - Thông tin Thanh tra: Thông tin khoa học, số 3-2000.", "words": 17},
+        {"id": 16, "para": 7, "text": "2. Xem Hồ Chí Minh: Toàn tập, Sđd, t.15, tr. 471.", "words": 11},
+    ]
+    h_ids, parent_map, desc_map = detect_doc_section_headings(units_m6095)
+    assert h_ids == {5, 12}, f"Expected real headings {{5, 12}}, got {h_ids}"
+    assert 8 not in h_ids and 15 not in h_ids and 16 not in h_ids
+    assert parent_map[10] == [5] and parent_map[11] == [5]
+    assert parent_map[13] == [12]
+    assert 10 in desc_map[5]
+
+    data = {
+        "file": "M99136.docx",
+        "kind": "M",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": sum(u["words"] for u in units_m6095), "units": units_m6095}],
+        "ai_extract": "",
+        "ai_abstract": "",
+        "budget": compute_budget(sum(u["words"] for u in units_m6095), cfg),
+    }
+    # Khi chọn [5, 10, 11], tuyệt đối KHÔNG ép nhét chú thích [8] vào bản trích chọn
+    sel_clean, added = ensure_extract_headings(data, {1: [5, 10, 11]})
+    assert sel_clean == {1: [5, 10, 11]} and added is False
+    # Khi chỉ chọn [10, 11], tự bổ sung đúng đề mục thật [5] chứ không phải chú thích [8]
+    sel_auto, added2 = ensure_extract_headings(data, {1: [10, 11]})
+    assert sel_auto == {1: [5, 10, 11]} and added2 is True
+
+    # Hàng rào âm tính: đề mục thật có chữ 'xem' giữa câu ('không xem nhẹ') vẫn phải được nhận diện đúng
+    units_real = [
+        {"id": 1, "para": 1, "text": "1. Phải giữ vững nguyên tắc lãnh đạo của Đảng trong công tác tuyên huấn.", "words": 15},
+        {"id": 2, "para": 1, "text": "Đây là yêu cầu hàng đầu xuyên suốt các thời kỳ cách mạng.", "words": 13},
+        {"id": 3, "para": 2, "text": "2. Phải gắn liền công tác tư tưởng với công tác tổ chức, không xem nhẹ mặt nào.", "words": 18},
+        {"id": 4, "para": 2, "text": "Hai mặt này hỗ trợ và củng cố lẫn nhau trong thực tiễn.", "words": 13},
+    ]
+    seqs = detect_doc_numbered_sequences(units_real)
+    assert len(seqs) == 1 and [it["uid"] for it in seqs[0]] == [1, 3]
+    h_real, _, _ = detect_doc_section_headings(units_real)
+    assert h_real == {1, 3}
+
+
+def test_bug_137_titlecase_ocr_header_word_boundary_detector_and_no_detached_punct_mark(tmp_path):
+    """BUG-137:
+    1) `is_word_boundary_at` (Python) & `isWordBoundaryAt` / `snapRangeToWordBoundaries` (JS `excerpt.js`):
+       - Đồng bộ toán học 100% nhánh 3b: chấp nhận ranh giới từ giữa chữ thường và từ Title-Case tiếng Việt
+         dính liền (vd. `sự|Chương 2: NGHIÊN CỨU...`, `cụ|Chương 2...`, `mối|Chương 1...`, `la|Chuong 2:`,
+         `ở|Chương 1:`), giúp người dùng bôi đen dừng đúng chữ `"sự"` không kéo sang `"Chương"`, và
+         `normalize_excerpts` + `check_extract` (fast + slow-path) chấp nhận 100% nguyên văn.
+       - Hàng rào âm tính: tuyệt đối không tách học vị/thương hiệu ASCII CamelCase (`ThS`, `iPhone`, `MacBook`,
+         `macOS`, `YouTube`, `JavaScript`, `McCain`) hay lỗi OCR viết hoa 1 chữ giữa âm tiết (`hỢp`, `đỘng`, `sỢ`, `vỊ`).
+    2) `find_ocr_glued_noise` nhóm 7:
+       - Phát hiện tiêu đề đầu trang sách in dạng cấu trúc (`Chương 2: NGHIÊN CỨU NHỮNG VẤN ĐỀ LÝ LUẬN...`,
+         `sựChương 2: ...`, `lập pháp;Chương 1: ĐÁNH GIÁ...`, `răn đe. Chương 1: ĐÁNH GIÁ KHÁI QUÁT NHỮNG VẤN ĐỀ...`)
+         và cụm >= 4 từ IN HOA kết thúc `...`/`…` (`TĂNG CƯỜNG CÔNG TÁC XÂY DỰNG ĐẢNG...`, `NÂNG CAO TÍNH LÝ LUẬN...`)
+         cả khi dính liền từ lẫn sau khoảng trắng/dấu câu; KHÔNG báo nhầm tiêu đề Chương thật không dính chữ và không `...`.
+    3) `ensure_excerpt_terminal_punctuation` & `annotated_source_text` (`_annotate_partial_unit`):
+       - Không móc dấu `.` từ dấu ba chấm `...` của tiêu đề đầu trang bị ngắt câu (`... NGHIÊN CỨU NHỮNG VẤN ĐỀ LÝ LUẬN...`).
+       - Không bọc riêng span thuần dấu câu đứng tách rời sau phần bỏ qua thành `【.】` gây báo lỗi giả cho G-Eval,
+         trong khi `extract.text` vẫn giữ nguyên dấu chấm ghép sát qua `join_excerpt_spans`.
+    4) `step_label_and_extract` tự kích hoạt lượt sửa trích chọn khi phát hiện nhiễu tiêu đề đầu trang nhóm 7,
+       và prompt `prompts/{extract,label_extract,judge}.md` + `SKILL.md` cập nhật đồng bộ (giữ doc-first LCP < 250).
+    """
+    import shutil
+    import subprocess
+    from tomtat.checks import CheckResult, check_extract
+    from tomtat.config import load_config
+    from tomtat.llm import LLMResult
+    from tomtat.pipeline import step_label_and_extract
+    from tomtat.prompts import PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.textutil import find_ocr_glued_noise, is_word_boundary_at
+    from tomtat.units import (
+        annotated_source_text,
+        assemble_extract,
+        compute_budget,
+        ensure_excerpt_terminal_punctuation,
+        find_extract_ocr_glued_noise,
+        normalize_excerpts,
+        normalize_selections,
+    )
+
+    cfg = load_config()
+    u4_text = (
+        "Nhận thức về quan hệ giữa phát triển lực lượng sản xuất và quan hệ sản xuất cũng đã có những đổi mới quan trọng: "
+        "trong Cương lĩnh của Đảng nêu rõ phương hướng: “Phù hợp với sựChương 2: NGHIÊN CỨU NHỮNG VẤN ĐỀ LÝ LUẬN..."
+    )
+    u6_text = (
+        "phát triển của lực lượng sản xuất, thiết lập từng bước quan hệ sản xuất xã hội chủ nghĩa từ thấp đến cao "
+        "với sự đa dạng về hình thức sở hữu”1."
+    )
+    u9_text = (
+        "Đại hội XI, XII đã nhấn mạnh về việc vận dụng quy luật quan hệ sản xuất phù hợp với trình độ lực lượng sản xuất "
+        "trong điều kiện mới, với phương châm đồng thời vừa tiếp tục đẩy mạnh hoàn thiện thể chế kinh tế vừa đổi mới mô hình tăng trưởng4."
+    )
+
+    # 1. Python is_word_boundary_at: positive & negative guards
+    for sample, idx in [
+        (u4_text, u4_text.index("Chương")),
+        ("xác định các tiêu chí cụChương 2: NGHIÊN CỨU NHỮNG VẤN ĐỀ LÝ LUẬN...", len("xác định các tiêu chí cụ")),
+        ("giải quyết tốt 8 mốiChương 1: ĐÁNH GIÁ KHÁI QUÁT NHỮNG VẤN ĐỀ...", len("giải quyết tốt 8 mối")),
+        ("ởChương 1: ĐÁNH GIÁ KHÁI QUÁT NHỮNG VẤN ĐỀ...", 1),
+        ("Cương lĩnh của ĐảngChương 2: NGHIÊN CỨU NHỮNG VẤN ĐỀ...", len("Cương lĩnh của Đảng")),
+        ("tại Việt NamChương 1: ĐÁNH GIÁ KHÁI QUÁT...", len("tại Việt Nam")),
+        ("Từ năm 2011Chương 1: ĐÁNH GIÁ KHÁI QUÁT...", len("Từ năm 2011")),
+        ("laChuong 2: ABC", 2),
+        ("đi đầu trongTĂNG CƯỜNG CÔNG TÁC...", len("đi đầu trong")),
+        ("tháng 5 năm 2021MỘT SỐ VẤN ĐỀ LÝ LUẬN...", len("tháng 5 năm 2021")),
+        ("150đã yêu mến", 3),
+        ("213chúng.", 3),
+    ]:
+        assert is_word_boundary_at(sample, idx) is True, f"Expected boundary at {idx} in {sample!r}"
+
+    for neg_sample, idx in [
+        ("ThS", 2),
+        ("iPhone", 1),
+        ("MacBook", 3),
+        ("macOS", 3),
+        ("JavaScript", 4),
+        ("YouTube", 3),
+        ("McCain", 2),
+        ("PowerPoint", 5),
+        ("#ViệtNam", 5),
+        ("@ViệtNam", 5),
+        ("hỢp", 1),
+        ("đỘng", 1),
+        ("sỢ", 1),
+        ("vỊ", 1),
+        ("quỐc", 2),
+        ("giÁo", 2),
+    ]:
+        assert is_word_boundary_at(neg_sample, idx) is False, f"Unexpected split at {idx} in {neg_sample!r}"
+
+    # 2. Đồng bộ 100% với JS excerpt.js (nếu có node)
+    node_bin = shutil.which("node")
+    if node_bin:
+        excerpt_js = (PROJECT_ROOT / "src/tomtat/web/static/modules/editor/excerpt.js").read_text(encoding="utf-8")
+        slice_js = excerpt_js[
+            excerpt_js.index("const WORD_CHAR_RE"):excerpt_js.index("export function buildRangesHighlightHtml")
+        ]
+        mod_js = tmp_path / "excerpt_137.mjs"
+        mod_js.write_text(
+            slice_js.replace("export ", "")
+            + "\nexport { isWordBoundaryAt, snapRangeToWordBoundaries };\n",
+            encoding="utf-8",
+        )
+        driver = tmp_path / "run_137.mjs"
+        driver.write_text(
+            f"""
+import {{ isWordBoundaryAt, snapRangeToWordBoundaries }} from {mod_js.as_uri()!r};
+const u4 = {u4_text!r};
+const endSu = u4.indexOf("Chương");
+const sn = snapRangeToWordBoundaries(u4, 0, endSu);
+if (!u4.slice(sn.start, sn.end).endsWith("Phù hợp với sự")) {{
+  throw new Error("JS snap stretched: " + u4.slice(sn.start, sn.end));
+}}
+const pos = [
+  ["sựChương 2: ABC", 2],
+  ["cụChương 2: ABC", 2],
+  ["ởChương 1: ABC", 1],
+  ["ĐảngChương 2: ABC", 4],
+  ["NamChương 1: ABC", 3],
+  ["2011Chương 1: ABC", 4],
+  ["laChuong 2: ABC", 2],
+  ["2021MỘT SỐ VẤN ĐỀ...", 4],
+];
+for (const [s, i] of pos) if (!isWordBoundaryAt(s, i)) throw new Error("JS pos failed: " + s);
+const neg = [
+  ["ThS", 2], ["iPhone", 1], ["MacBook", 3], ["macOS", 3], ["JavaScript", 4],
+  ["YouTube", 3], ["McCain", 2], ["PowerPoint", 5], ["#ViệtNam", 5], ["@ViệtNam", 5],
+  ["hỢp", 1], ["đỘng", 1], ["sỢ", 1], ["vỊ", 1], ["quỐc", 2], ["giÁo", 2],
+];
+for (const [s, i] of neg) if (isWordBoundaryAt(s, i)) throw new Error("JS neg failed: " + s);
+""",
+            encoding="utf-8",
+        )
+        proc = subprocess.run([node_bin, str(driver)], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"JS sync failed: {proc.stdout}\n{proc.stderr}"
+
+    # 3. find_ocr_glued_noise nhóm 7 & nhóm 1b + negative guards (chống báo nhầm dải Unicode `À-Ỹ`)
+    assert find_ocr_glued_noise(u4_text)
+    assert find_ocr_glued_noise("từ giai đoạn lập pháp;Chương 1: ĐÁNH GIÁ KHÁI QUÁT NHỮNG VẤN ĐỀ...")
+    assert find_ocr_glued_noise("chế tài xử lý chưa đủ sức răn đe. Chương 1: ĐÁNH GIÁ KHÁI QUÁT NHỮNG VẤN ĐỀ...")
+    assert find_ocr_glued_noise("Từ năm 2011Chương 1: ĐÁNH GIÁ KHÁI QUÁT NHỮNG VẤN ĐỀ...")
+    assert find_ocr_glued_noise("CHƯƠNG 1: ĐÁNH GIÁ KHÁI QUÁT NHỮNG VẤN ĐỀ...")
+    assert find_ocr_glued_noise("tr. 22-23. TĂNG CƯỜNG CÔNG TÁC XÂY DỰNG ĐẢNG TRONG CÔNG AN NHÂN DÂN...")
+    assert find_ocr_glued_noise("đến nay. NÂNG CAO TÍNH LÝ LUẬN, TÍNH CHIẾN ĐẤU, LÀM THẤT BẠI...")
+    assert find_ocr_glued_noise("tháng 5 năm 2021MỘT SỐ VẤN ĐỀ LÝ LUẬN VÀ THỰC TIỄN PHÁT TRIỂN...")
+    assert find_ocr_glued_noise("Hồ Chí Minh 150đã yêu mến nhân dân.")
+    assert find_ocr_glued_noise("chiến thắng 213chúng.")
+    # Negative guards: tiêu đề Chương thật, tiêu đề chữ thường/Title-case có '...', và đơn vị đo đếm -> KHÔNG báo nhầm
+    assert find_ocr_glued_noise("Chương 2: CÔNG TÁC XÂY DỰNG ĐẢNG TRONG CÔNG AN NHÂN DÂN") == []
+    assert find_ocr_glued_noise("Chương 2: Đề tài nghiên cứu những vấn đề lý luận...") == []
+    assert find_ocr_glued_noise("Chương 2: Sự độ ồn và môi trường...") == []
+    assert find_ocr_glued_noise("Đầu tư 50tỷ và 100triệu trong 30phút qua 20năm.") == []
+
+    # 4. normalize_excerpts + ensure_excerpt_terminal_punctuation + annotated_source_text + check_extract (fast + slow)
+    units = [
+        {"id": 1, "para": 1, "text": u4_text, "words": len(u4_text.split())},
+        {"id": 2, "para": 2, "text": "109", "words": 1},
+        {"id": 3, "para": 3, "text": u6_text, "words": len(u6_text.split())},
+        {"id": 4, "para": 3, "text": u9_text, "words": len(u9_text.split())},
+        {
+            "id": 5,
+            "para": 3,
+            "text": "Nhận thức về thể chế hợp tác xã nói chung, nhất là trong nông nghiệp ở nước ta trong 10 năm trở lại đây đã có những đổi mới quan trọng góp phần thúc đẩy kinh tế nông thôn phát triển bền vững và hội nhập sâu rộng với thị trường quốc tế trong bối cảnh mới hiện nay và giai đoạn tiếp theo của quá trình công nghiệp hóa hiện đại hóa đất nước.",
+            "words": 73,
+        },
+        {
+            "id": 6,
+            "para": 3,
+            "text": "Hạn chế lớn về nhận thức thể hiện trong nội dung Văn kiện Đại hội XII là chưa đề cập tới những nhân tố mới trong mỗi yếu tố cấu thành của lực lượng sản xuất và quan hệ sản xuất trong điều kiện Cách mạng công nghiệp lần thứ tư và sự hình thành nền kinh tế số với nhiều thách thức đan xen giữa trong nước và quốc tế thời gian tới.",
+            "words": 73,
+        },
+        {
+            "id": 7,
+            "para": 3,
+            "text": "Chưa nhận thức rõ sự tác động qua lại giữa lực lượng sản xuất và quan hệ sản xuất trong nước trong bối cảnh hội nhập quốc tế với trình độ thường cao hơn cả về lực lượng sản xuất và quan hệ sản xuất so với trong nước nên cần tiếp tục nghiên cứu làm rõ đầy đủ hơn nội hàm lý luận trong thời gian tới cho phù hợp thực tiễn.",
+            "words": 72,
+        },
+    ]
+    total_w = sum(u["words"] for u in units)
+    data = {
+        "file": "S99137.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "ai_extract": "",
+        "ai_abstract": "",
+        "budget": compute_budget(total_w, cfg),
+    }
+    raw_sels = [{
+        "doc": 1,
+        "ids": [1, 3, 4],
+        "excerpts": [
+            {"id": 1, "spans": [u4_text[:u4_text.index("Chương")]]},
+            {"id": 3, "spans": [u6_text[:-2], "."]},
+            {"id": 4, "spans": ["Đại hội XI, XII đã nhấn mạnh về việc vận dụng quy luật quan hệ sản xuất phù hợp với trình độ lực lượng sản xuất trong điều kiện mới", "."]},
+        ],
+    }]
+    sel, id_err = normalize_selections(data, raw_sels)
+    assert id_err == []
+    exc, warns = normalize_excerpts(data, raw_sels)
+    assert warns == []
+    exc = ensure_excerpt_terminal_punctuation(data, sel, excerpts=exc)
+    # Câu [1] bị ngắt trang bởi `... NGHIÊN CỨU...` (kết thúc `...`) -> TUYỆT ĐỐI không tự móc dấu `.` gắn sau chữ `sự`!
+    assert exc[1][1] == [u4_text[:u4_text.index("Chương")]]
+    txt, _ = assemble_extract(data, sel, excerpts=exc)
+    assert "Chương 2" not in txt
+    assert "Phù hợp với sự." not in txt
+    assert "hình thức sở hữu”." in txt
+    assert "trong điều kiện mới." in txt
+    assert find_extract_ocr_glued_noise(data, sel, excerpts=exc) == []
+
+    # annotated_source_text: không còn `【.】` đứng tách rời sau đoạn không chọn hay số chú thích
+    ann = annotated_source_text(data, sel, extract_text=txt, excerpts=exc)
+    assert "【.】" not in ann
+    assert "hình thức sở hữu”】1." in ann
+    assert "trong điều kiện mới】" in ann
+
+    # check_extract pass sạch cả fast-path lẫn slow-path
+    res_fast = CheckResult()
+    check_extract(data, txt, cfg, res_fast, extract_selections=sel, extract_excerpts=exc)
+    assert not any(i.level in ("error", "warning") for i in res_fast.issues), [(i.level, i.code, i.message) for i in res_fast.issues]
+    res_slow = CheckResult()
+    check_extract(data, txt, cfg, res_slow)
+    assert not any(i.level in ("error", "warning") for i in res_slow.issues), [(i.level, i.code, i.message) for i in res_slow.issues]
+
+    # 5. Pipeline auto-repair khi lần 1 dính `sựChương 2: NGHIÊN CỨU...`
+    ws = FileWorkspace(tmp_path / "work", "S99137")
+    st = {"file": "S99137.docx", "stem": "S99137", "status": "chua_xu_ly", "flags": []}
+    renderer = PromptRenderer(cfg.prompts_dir)
+    seen_prompts = []
+
+    class _Client137:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            seen_prompts.append((step, prompt))
+            if step == "label_extract":
+                return LLMResult(
+                    text="",
+                    data={
+                        "label": "khoa học",
+                        "per_doc": [{"doc": 1, "label": "khoa học", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [1, 3, 4]}],
+                        "note": "first noisy",
+                    },
+                    model="mock-pro",
+                    usage={},
+                )
+            return LLMResult(
+                text="",
+                data={"selections": raw_sels, "note": "repaired clean"},
+                model="mock-pro",
+                usage={},
+            )
+
+    step_label_and_extract(ws, data, _Client137(), renderer, cfg, st)
+    assert len(seen_prompts) == 2 and seen_prompts[1][0] == "extract"
+    assert "sựChương 2" in seen_prompts[1][1]
+    assert "Chương 2" not in st["extract"]["text"]
+
+    # 6. Prompt & SKILL contract
+    for rel in ("prompts/extract.md", "prompts/label_extract.md", ".agents/skills/tomtat-batch/SKILL.md"):
+        assert "sựChương 2" in (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+    assert "【...】" in (PROJECT_ROOT / "prompts/judge.md").read_text(encoding="utf-8")
+    assert "dấu chấm kết câu" in (PROJECT_ROOT / "prompts/judge.md").read_text(encoding="utf-8")
+
+
+
 
 
 

@@ -20,6 +20,7 @@ from .provider_service import (
     reset_proxy_model_outage,
     save_provider_config,
     set_proxy_account_policy,
+    set_proxy_pro_judge_backfill,
 )
 from .proxy_account_service import add_proxy_account, list_proxy_slots
 from .proxy_chrome_sync import (
@@ -49,6 +50,7 @@ __all__ = [
     "reset_proxy_model_outage",
     "save_provider_config",
     "set_proxy_account_policy",
+    "set_proxy_pro_judge_backfill",
     "list_proxy_slots",
     "add_proxy_account",
     "find_chrome_executable",

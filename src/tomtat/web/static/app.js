@@ -28,6 +28,7 @@ import {
   registerProxyLockChangedHandler,
   switchLLMProvider,
   syncProxyChromeDbsc,
+  toggleProJudgeBackfill,
 } from "./modules/provider.js";
 import {
   approvedFiles,
@@ -48,6 +49,11 @@ window.addEventListener("DOMContentLoaded", () => {
   $("btn-run-pending").addEventListener("click", runPendingFiles);
   if ($("btn-run-judge-pending")) {
     $("btn-run-judge-pending").addEventListener("click", runPendingJudgeFiles);
+  }
+  if ($("chk-pro-judge-backfill")) {
+    $("chk-pro-judge-backfill").addEventListener("change", (e) => {
+      toggleProJudgeBackfill(Boolean(e.target.checked));
+    });
   }
 
   if ($("btn-clear-all")) {

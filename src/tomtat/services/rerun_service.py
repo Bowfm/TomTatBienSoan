@@ -9,7 +9,13 @@ from .. import STYLES
 from .. import config as _cfg_mod
 from ..checks import resolve_suspicious_status
 from ..config import Config, clamp_workers
-from ..llm import get_configured_models, get_proxy_lock_summary, get_rpd_status, normalize_model_override
+from ..llm import (
+    bind_judge_all_accounts_context,
+    get_configured_models,
+    get_proxy_lock_summary,
+    get_rpd_status,
+    normalize_model_override,
+)
 from ..pipeline import sync_manual_label_metadata
 from ..state import STATUS_ERROR, FileWorkspace
 from ..textutil import count_words, nfc
@@ -387,23 +393,45 @@ def execute_file_rerun(
             "effective_restart": restart,
         }
 
+        def _should_use_all_accounts_judge() -> bool:
+            """BUG-140 / BUG-141: Khi người dùng bật tùy chọn `allow_pro_judge_backfill`, cho phép nút bấm tay
+            'AI: Chấm G-Eval' dùng toàn cụm TK mở (ưu tiên Edu lúc rảnh, ngược lại dùng TK Pro bằng model chính);
+            khi tắt tùy chọn này thì tuyệt đối chỉ dùng tài khoản Chuyên Chấm G-Eval."""
+            if run_state["effective_step"] != "judge" or use_mock:
+                return False
+            if getattr(client, "provider", "") != "openai_compat":
+                return False
+            if not bool((_cfg_mod.get_openai_compat_config(cfg) or {}).get("allow_pro_judge_backfill", False)):
+                return False
+            if not (hasattr(client, "has_exclusive_judge_owner") and client.has_exclusive_judge_owner()):
+                return False
+            if not mgr.has_active_non_judge_work():
+                return True
+            if hasattr(client, "get_step_wait_info"):
+                try:
+                    return client.get_step_wait_info("judge", allow_all_accounts=False) is not None
+                except TypeError:
+                    return client.get_step_wait_info("judge") is not None
+            return False
+
         def _execute(ev: threading.Event) -> tuple[dict, int]:
             eff_step = run_state["effective_step"]
             eff_restart = run_state["effective_restart"]
             max_auto_retries = _parse_int_cfg(cfg, "batch_auto_retries", 3)
-            out = svc.process(
-                docx_path,
-                client,
-                force=True,
-                only_step=eff_step if eff_step != "all" else None,
-                ignore_mismatch=ignore_mismatch,
-                restart=eff_restart,
-                cancel_event=ev,
-                skip_suspicious=not allow_suspicious,
-                allow_suspicious=allow_suspicious,
-                user_note=user_note,
-                model_override=model_override,
-            )
+            with bind_judge_all_accounts_context(_should_use_all_accounts_judge()):
+                out = svc.process(
+                    docx_path,
+                    client,
+                    force=True,
+                    only_step=eff_step if eff_step != "all" else None,
+                    ignore_mismatch=ignore_mismatch,
+                    restart=eff_restart,
+                    cancel_event=ev,
+                    skip_suspicious=not allow_suspicious,
+                    allow_suspicious=allow_suspicious,
+                    user_note=user_note,
+                    model_override=model_override,
+                )
             retry_cd_s = _parse_float_cfg(cfg, "batch_retry_cooldown_s", 15.0)
             eff_retry_cd = retry_cd_s if float(getattr(client, "backoff_max", 0.0) or 0.0) > 0.5 else 0.0
             attempt = 0
@@ -424,19 +452,20 @@ def execute_file_rerun(
                 if eff_retry_cd > 0.0 and ev.wait(timeout=eff_retry_cd):
                     return _on_cancelled()
                 attempt += 1
-                out = svc.process(
-                    docx_path,
-                    client,
-                    force=True,
-                    only_step=eff_step if eff_step != "all" else None,
-                    ignore_mismatch=ignore_mismatch,
-                    restart=False if eff_step in (None, "all") else eff_restart,
-                    cancel_event=ev,
-                    skip_suspicious=not allow_suspicious,
-                    allow_suspicious=allow_suspicious,
-                    user_note=user_note,
-                    model_override=model_override,
-                )
+                with bind_judge_all_accounts_context(_should_use_all_accounts_judge()):
+                    out = svc.process(
+                        docx_path,
+                        client,
+                        force=True,
+                        only_step=eff_step if eff_step != "all" else None,
+                        ignore_mismatch=ignore_mismatch,
+                        restart=False if eff_step in (None, "all") else eff_restart,
+                        cancel_event=ev,
+                        skip_suspicious=not allow_suspicious,
+                        allow_suspicious=allow_suspicious,
+                        user_note=user_note,
+                        model_override=model_override,
+                    )
             if isinstance(out, dict) and out.get("all_models_outage"):
                 if eff_step in (None, "all"):
                     run_state["effective_restart"] = False
@@ -502,6 +531,7 @@ def execute_file_rerun(
         if async_mode:
             was_queued = (job["status"] == "queued")
             queue_pos = mgr.get_queue_position(job["job_id"]) if was_queued else 0
+            queue_reason = str(job.get("lane_queue_reason") or "") if was_queued else ""
             allowed_workers = mgr.get_allowed_workers(requested_concurrency)
             was_outage_paused = bool(was_queued and job.get("outage_waiting"))
             outage_rem_s = (
@@ -526,6 +556,7 @@ def execute_file_rerun(
                 "model_override": model_override or "",
                 "queued": was_queued,
                 "queue_position": queue_pos,
+                "queue_reason": queue_reason,
                 "outage_paused": was_outage_paused,
                 "outage_pause_remaining_s": outage_rem_s,
                 "active_workers": bst.get("active_worker_count", 0),

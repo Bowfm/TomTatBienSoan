@@ -4760,16 +4760,41 @@ def test_bug_121_go_proxy_neon_anti_hang_tool_flag_candidate37_reasoning_1061_fa
 def test_bug_123_extract_helper_prefers_idle_edu_uses_pro_when_busy_and_keeps_abstract_100_percent_on_pro(
     tmp_path: Path,
 ):
-    """BUG-123: Phân vai tài khoản Proxy (`endpoint_policies`):
-    - `extract_helper` (TK Edu): bỏ qua `gemini-deeper-analysis` (0 lượt gọi lỗi 1061/504),
-      ưu tiên gánh `label_extract`/`judge` bằng `gemini-everyday-help` mức `high` khi đang rảnh;
-      khi Edu đang bận, TK Pro lập tức chạy `label_extract` (0s chờ);
-      `abstract` TUYỆT ĐỐI giữ 100% trên TK Pro (`gemini-deeper-analysis`, `medium`) ngay cả khi Edu rảnh.
+    """BUG-123 / BUG-141: Phân vai tài khoản Proxy (`endpoint_policies`):
+    - Policy `custom` với `prefer_for_allowed_steps=True` + `disabled_models` (TK Edu): bỏ qua
+      `gemini-deeper-analysis` (0 lượt gọi lỗi 1061/504), ưu tiên gánh `label_extract`/`judge` bằng
+      `gemini-everyday-help` mức `high` khi đang rảnh; khi Edu đang bận, TK Pro lập tức chạy
+      `label_extract` (0s chờ); `abstract` TUYỆT ĐỐI giữ 100% trên TK Pro (`gemini-deeper-analysis`, `medium`).
     - `model_override="gemini-deeper-analysis"` bỏ qua TK Edu và chạy trên TK Pro.
-    - `fallback_all`: giữ Pro ưu tiên khi rảnh, và khi mọi Pro bận thì Edu phụ chạy cả `abstract` bằng `everyday-help` (`high`)."""
+    - Policy `custom` chỉ chặn `disabled_models` (không giới hạn bước): giữ Pro ưu tiên khi rảnh, và khi
+      mọi Pro bận thì Edu phụ chạy cả `abstract` bằng `everyday-help` (`high`).
+    - BUG-141: `build_policy_for_role` từ chối `extract_helper` / `fallback_all`; đọc YAML cũ (`strict=False`)
+      vẫn hạ cấp an toàn không crash."""
     import threading
     from tomtat.config import Config
-    from tomtat.llm.openai_compat import OpenAICompatClient
+    from tomtat.llm.openai_compat import (
+        OpenAICompatClient,
+        build_policy_for_role,
+        normalize_endpoint_policy,
+    )
+
+    with pytest.raises(ValueError):
+        build_policy_for_role("extract_helper", primary_model="gemini-deeper-analysis")
+    with pytest.raises(ValueError):
+        build_policy_for_role("fallback_all", primary_model="gemini-deeper-analysis")
+    legacy_norm = normalize_endpoint_policy(
+        {
+            "role": "extract_helper",
+            "label": "TK Edu",
+            "allowed_steps": ["label_extract", "judge"],
+            "disabled_models": ["gemini-deeper-analysis"],
+            "prefer_for_allowed_steps": True,
+        },
+        primary_model="gemini-deeper-analysis",
+        strict=False,
+    )
+    assert legacy_norm is not None and legacy_norm["role"] == "custom"
+    assert normalize_endpoint_policy({"role": "fallback_all"}, strict=False) is None
 
     pro1 = "http://127.0.0.1:4981/openai/v1"
     pro2 = "http://127.0.0.1:4982/openai/v1"
@@ -4806,7 +4831,17 @@ def test_bug_123_extract_helper_prefers_idle_edu_uses_pro_when_busy_and_keeps_ab
         (tmp_path / "work").mkdir(exist_ok=True)
         return c
 
-    cli = OpenAICompatClient(_make_cfg({"role": "extract_helper", "label": "TK Edu"}))
+    cli = OpenAICompatClient(
+        _make_cfg(
+            {
+                "role": "custom",
+                "label": "TK Edu",
+                "allowed_steps": ["label", "extract", "label_extract", "judge"],
+                "disabled_models": ["gemini-deeper-analysis"],
+                "prefer_for_allowed_steps": True,
+            }
+        )
+    )
     calls: list[tuple[str, str, str]] = []
     call_lock = threading.Lock()
     edu_busy_entered = threading.Event()
@@ -4899,8 +4934,10 @@ def test_bug_123_extract_helper_prefers_idle_edu_uses_pro_when_busy_and_keeps_ab
     # Tuyệt đối không có bất kỳ lượt gemini-deeper-analysis nào gửi tới Edu
     assert not any(ep == edu5 and m == "gemini-deeper-analysis" for ep, m, _ in calls)
 
-    # 6. Chế độ fallback_all: khi cả 2 Pro đang bận (in_flight=1), Edu phụ chạy cả abstract bằng everyday-help (high)
-    cli_fb = OpenAICompatClient(_make_cfg({"role": "fallback_all"}))
+    # 6. Chế độ custom chỉ chặn model chính (không khóa bước): khi cả 2 Pro đang bận (in_flight=1), Edu phụ chạy cả abstract bằng everyday-help (high)
+    cli_fb = OpenAICompatClient(
+        _make_cfg({"role": "custom", "disabled_models": ["gemini-deeper-analysis"]})
+    )
     fb_calls: list[tuple[str, str, str]] = []
     pro_entered = threading.Barrier(3, timeout=3.0)
     pro_release = threading.Event()
@@ -4971,7 +5008,14 @@ def test_bug_123_no_eligible_endpoint_fails_fast_and_tool40_rejected_never_poiso
                 "backoff_base_s": 0.0,
                 "backoff_max_s": 0.0,
                 "max_retries": 0,
-                "endpoint_policies": {edu5: {"role": "extract_helper"}},
+                "endpoint_policies": {
+                    edu5: {
+                        "role": "custom",
+                        "allowed_steps": ["label", "extract", "label_extract", "judge"],
+                        "disabled_models": ["gemini-deeper-analysis"],
+                        "prefer_for_allowed_steps": True,
+                    }
+                },
             },
         }
     )
@@ -5131,28 +5175,32 @@ def test_bug_123_policy_api_hot_sync_yaml_reset_ui_and_go_cookie_rotation_contra
 
     r_pol = tc.post(
         "/api/provider/proxy-accounts/policy",
-        json={"base_url": edu5, "role": "extract_helper", "label": "TK Edu"},
+        json={"base_url": edu5, "role": "judge_only", "label": "TK Edu"},
     )
     assert r_pol.status_code == 200
     pd = r_pol.get_json()
     assert pd["ok"] is True
-    assert pd["policy"]["role"] == "extract_helper"
+    assert pd["policy"]["role"] == "judge_only"
     assert pd["policy"]["disabled_models"] == ["gemini-deeper-analysis"]
+    assert pd["policy"]["allowed_steps"] == ["judge"]
     assert "abstract" not in pd["policy"]["allowed_steps"]
     assert pd["policy"]["prefer_for_allowed_steps"] is True
-    assert live_cli._endpoints[1].policy_role == "extract_helper"
+    assert pd["policy"]["exclusive_for_allowed_steps"] is True
+    assert live_cli._endpoints[1].policy_role == "judge_only"
     assert live_cli._endpoints[1].policy_label == "TK Edu"
 
-    # Hiện đầy đủ trong /api/provider/status và /api/batch/status
+    # Hiện đầy đủ trong /api/provider/status và /api/batch/status (BUG-141: chỉ còn 2 preset full & judge_only)
     st_p = tc.get("/api/provider/status").get_json()
-    assert st_p["live_endpoints"][1]["policy_role"] == "extract_helper"
-    assert st_p["live_endpoints"][1]["policy_short_badge"] == "🎓 TK Edu"
+    assert st_p["live_endpoints"][1]["policy_role"] == "judge_only"
+    assert st_p["live_endpoints"][1]["policy_short_badge"] == "🎯 TK Edu"
     assert st_p["provider_info"]["helper_endpoint_count"] == 1
-    assert len(st_p["policy_presets"]) == 4
-    assert [p["role"] for p in st_p["policy_presets"]] == ["full", "extract_helper", "judge_only", "fallback_all"]
+    assert st_p["provider_info"]["has_judge_only_endpoint"] is True
+    assert st_p["provider_info"]["allow_pro_judge_backfill"] is False
+    assert len(st_p["policy_presets"]) == 2
+    assert [p["role"] for p in st_p["policy_presets"]] == ["full", "judge_only"]
 
     st_b = tc.get("/api/batch/status").get_json()
-    assert st_b["proxy_endpoints"][1]["policy_role"] == "extract_helper"
+    assert st_b["proxy_endpoints"][1]["policy_role"] == "judge_only"
 
     # Lưu config chung (không gửi endpoint_policies) PHẢI giữ nguyên policy đã cấu hình
     monkeypatch.setattr("tomtat.services.provider_service._is_batch_busy", lambda _m: False)
@@ -5164,9 +5212,11 @@ def test_bug_123_policy_api_hot_sync_yaml_reset_ui_and_go_cookie_rotation_contra
     raw_yaml = yaml.safe_load((tmp_path / "config.local.yaml").read_text(encoding="utf-8"))
     assert edu5 in (raw_yaml.get("openai_compat") or {}).get("endpoint_policies", {})
 
-    # Đặt vai trò không hợp lệ / URL lạ -> 400
+    # Đặt vai trò không hợp lệ (gồm cả 2 vai trò đã bỏ extract_helper/fallback_all) hoặc URL lạ -> 400
     assert tc.post("/api/provider/proxy-accounts/policy", json={"base_url": edu5, "role": "invalid"}).status_code == 400
-    assert tc.post("/api/provider/proxy-accounts/policy", json={"base_url": "http://127.0.0.1:4999/openai/v1", "role": "extract_helper"}).status_code == 400
+    assert tc.post("/api/provider/proxy-accounts/policy", json={"base_url": edu5, "role": "extract_helper"}).status_code == 400
+    assert tc.post("/api/provider/proxy-accounts/policy", json={"base_url": edu5, "role": "fallback_all"}).status_code == 400
+    assert tc.post("/api/provider/proxy-accounts/policy", json={"base_url": "http://127.0.0.1:4999/openai/v1", "role": "judge_only"}).status_code == 400
 
     # Đặt lại về "full" PHẢI xóa sạch khóa cũ khỏi config.local.yaml (không bị _deep_merge giữ zombie)
     r_reset = tc.post("/api/provider/proxy-accounts/policy", json={"base_url": edu5, "role": "full"})
@@ -5184,8 +5234,11 @@ def test_bug_123_policy_api_hot_sync_yaml_reset_ui_and_go_cookie_rotation_contra
     assert "btn-proxy-policy-save" in prov_js
     assert "data-modal-role-url" in prov_js
     assert "proxy-lock-edu-hint" in prov_js
+    assert "extract_helper" not in prov_js
+    assert "fallback_all" not in prov_js
     assert ".proxy-role-badge" in layout_css
     assert ".proxy-policy-section" in layout_css
+    assert ".is-role-fallback_all" not in layout_css
 
     # Hợp đồng Go Proxy (giữ toolFlag40Rejected khi xoay 1PSIDTS cùng tài khoản + phát header X-Gemini-Tool40-Rejected)
     go_root = PROJECT_ROOT / "tools" / "gemini-web-proxy" / "src" / "internal" / "modules"
@@ -6581,6 +6634,56 @@ async function testFinish(tabCount, ok, minimize) {
     assert "/health" in sb_txt and "/health" in ab_txt and '\\"data\\":[' in ab_txt
 
 
+def test_bug_131_bat_proxy_dir_trailing_backslash_does_not_swallow_args(tmp_path):
+    """BUG-131: `"%~dp0"` kết thúc bằng `\\` làm `\\"` thành dấu nháy literal -> Python nhận
+    `--proxy-dir 'D:\\...\\gemini-web-proxy" --wait 40'` và báo "Chưa tìm thấy slot Proxy nào".
+    1. Các .bat KHÔNG được truyền `"%DIR%"` / `"%PROXY_DIR%"` (có `\\` cuối) làm tham số; phải dùng biến `*_ARG` đã cắt `\\`.
+    2. Gọi qua `-c ... main()` (không `-m tomtat.services.proxy_chrome_sync` gây RuntimeWarning runpy).
+    3. Kiểm chứng thực thi cmd.exe: mẫu `set "X_ARG=%X:~0,-1%"` cho argv tách đúng.
+    4. `resolve_proxy_dir_arg` tự sửa chuỗi đã bị dính rác và lùi về mặc định nếu không tồn tại."""
+    import os
+    import subprocess
+    import sys
+    from tomtat.services.proxy_chrome_sync import resolve_proxy_dir_arg
+
+    real_proxy_dir = PROJECT_ROOT / "tools" / "gemini-web-proxy"
+    for name, var in (("start_proxy.bat", "DIR"), ("khoi_dong_all.bat", "PROXY_DIR")):
+        txt = (real_proxy_dir / name).read_bytes().decode("utf-8")
+        assert f'set "{var}_ARG=%{var}:~0,-1%"' in txt
+        assert f'--proxy-dir "%{var}%"' not in txt
+        assert f'--proxy-dir "%{var}_ARG%"' in txt
+        assert "-m tomtat.services.proxy_chrome_sync" not in txt
+        assert "from tomtat.services.proxy_chrome_sync import main" in txt
+
+    # 3. Thực thi thật trên cmd.exe
+    if os.name == "nt":
+        sub = tmp_path / "proxy dir (x)"
+        sub.mkdir()
+        bat = sub / "argv_probe.bat"
+        bat.write_bytes(
+            (
+                "@echo off\r\n"
+                'set "DIR=%~dp0"\r\n'
+                'set "DIR_ARG=%DIR:~0,-1%"\r\n'
+                f'"{sys.executable}" -c "import sys, json; print(json.dumps(sys.argv[1:]))" --proxy-dir "%DIR_ARG%" --wait 40\r\n'
+            ).encode("utf-8")
+        )
+        res = subprocess.run(["cmd.exe", "/c", str(bat)], capture_output=True, text=True, timeout=30)
+        argv = json.loads(res.stdout.strip().splitlines()[-1])
+        assert argv == ["--proxy-dir", str(sub), "--wait", "40"]
+
+    # 4. Bộ chuẩn hóa phòng thủ chiều sâu
+    default_dir = tmp_path / "default"
+    default_dir.mkdir()
+    good = tmp_path / "gemini-web-proxy"
+    good.mkdir()
+    assert resolve_proxy_dir_arg(f'{good}" --wait 40', default_dir) == good.resolve()
+    assert resolve_proxy_dir_arg(f"{good}\\", default_dir) == good.resolve()
+    assert resolve_proxy_dir_arg(f'"{good}"', default_dir) == good.resolve()
+    assert resolve_proxy_dir_arg("", default_dir) == default_dir
+    assert resolve_proxy_dir_arg(str(tmp_path / "missing"), default_dir) == default_dir
+
+
 def test_bug_134_save_provider_config_syncs_primary_model_reasoning_effort_by_model_and_ui_reads_effective_effort(
     tmp_path: Path,
 ):
@@ -6760,6 +6863,180 @@ def test_bug_134_save_provider_config_syncs_primary_model_reasoning_effort_by_mo
     assert "function _resolveEffectiveProxyEffort(" in prov_js
     assert '_resolveEffectiveProxyEffort(oc, "label_extract", oc.model)' in prov_js
     assert '_resolveEffectiveProxyEffort(oc, "abstract", oc.model)' in prov_js
+
+
+def test_bug_140_judge_all_accounts_routing_uses_primary_model_on_pro_and_prefers_edu_when_idle(
+    tmp_path: Path,
+):
+    """BUG-140:
+    Khi chạy trong ngữ cảnh `bind_judge_all_accounts_context(True)` trên cụm có TK `judge_only` (Edu) + cụm Pro:
+    1. Ngữ cảnh mặc định (`False`): giữ nguyên độc quyền `BUG-125` (0 gọi sang Pro).
+    2. Ngữ cảnh toàn cụm (`True`):
+       - Khi cả Edu và Pro đều mở & rảnh: bài lẻ đầu tiên ưu tiên TK Edu (`gemini-everyday-help`, `high`) để tiết kiệm quota Pro;
+         khi Edu đang bận hoặc bị khóa, các TK Pro lập tức chạy song song bằng model chính `gemini-deeper-analysis` (`high`).
+       - Khi 1 TK Pro bị hạ cấp/mất Thinking ở `gemini-deeper-analysis`: tự trượt sang `gemini-everyday-help` (`high`).
+       - `get_step_wait_info("judge", allow_all_accounts=True)`:
+         + Edu khóa tạm vô thời hạn nhưng Pro khỏe -> `None` (sẵn sàng chạy ngay trên Pro).
+         + Edu khóa tạm và MỌI Pro đều tạm nghỉ `missing_reasoning` trên cả 2 model -> `{recoverable: True}`.
+         + Edu khóa tạm và MỌI Pro đều `session_expired` -> `{recoverable: False}`."""
+    import threading
+    from tomtat.config import Config
+    from tomtat.llm import LLMError, bind_judge_all_accounts_context
+    from tomtat.llm.openai_compat import OpenAICompatClient
+    from tomtat.prompts import JUDGE_SCHEMA
+
+    pro1 = "http://127.0.0.1:4981/openai/v1"
+    pro2 = "http://127.0.0.1:4982/openai/v1"
+    edu5 = "http://127.0.0.1:4985/openai/v1"
+
+    (tmp_path / "work").mkdir(exist_ok=True)
+    cfg = Config(
+        {
+            "paths": {"input": "input", "output": "output", "work": "work", "prompts": "prompts"},
+            "llm": {"provider": "openai_compat"},
+            "openai_compat": {
+                "base_url": pro1,
+                "base_urls": [pro1, pro2, edu5],
+                "model": "gemini-deeper-analysis",
+                "fallback_models": ["gemini-everyday-help"],
+                "model_by_step": {"judge": "gemini-everyday-help"},
+                "strict_model": True,
+                "require_reasoning": True,
+                "fallback_on_transient_errors": False,
+                "min_interval_s": 0.0,
+                "jitter_s": [0.0, 0.0],
+                "backoff_base_s": 0.01,
+                "backoff_max_s": 0.02,
+                "max_retries": 0,
+                "max_workers": 3,
+                "reasoning_effort": {"abstract": "high", "judge": "high"},
+                "reasoning_effort_by_model": {
+                    "gemini-deeper-analysis": {"abstract": "high"},
+                    "gemini-everyday-help": {"judge": "high"},
+                },
+                "endpoint_policies": {edu5: {"role": "judge_only", "label": "TK Edu"}},
+            },
+        }
+    )
+    cfg.root = tmp_path
+    cli = OpenAICompatClient(cfg)
+    assert cli.has_exclusive_judge_owner() is True
+    assert cli.models_chain_for_step("judge", allow_all_accounts=False) == ["gemini-everyday-help"]
+    assert cli.models_chain_for_step("judge", allow_all_accounts=True) == [
+        "gemini-deeper-analysis",
+        "gemini-everyday-help",
+    ]
+    assert cli.get_eligible_endpoint_count("judge", allow_all_accounts=False) == 1
+    assert cli.get_eligible_endpoint_count("judge", allow_all_accounts=True) == 3
+
+    calls: list[tuple[str, str, str]] = []
+    call_lock = threading.Lock()
+    edu_hold_entered = threading.Event()
+    edu_hold_release = threading.Event()
+    behavior = {"hold_edu": False, "downgrade_pro_neon": False}
+    judge_json = (
+        '{"extract_ok": true, "extract_issue": "", "issues": [], "summary": "Tốt", '
+        '"relevance": 4.5, "coherence": 4.5, "consistency": 5.0, "fluency": 4.5}'
+    )
+
+    def fake_post(url, *, headers, payload, timeout_s, cancel_ev):
+        ep_u = url.rsplit("/chat/completions", 1)[0]
+        m = str(payload.get("model") or "")
+        eff = str(payload.get("reasoning_effort") or "")
+        with call_lock:
+            calls.append((ep_u, m, eff))
+            do_hold = ep_u == edu5 and behavior["hold_edu"]
+            if do_hold:
+                behavior["hold_edu"] = False
+            do_dg = ep_u in (pro1, pro2) and m == "gemini-deeper-analysis" and behavior["downgrade_pro_neon"]
+        if do_hold:
+            edu_hold_entered.set()
+            edu_hold_release.wait(timeout=3.0)
+        if do_dg:
+            return _FakeResp(
+                200,
+                {
+                    "model": "gemini-fast",
+                    "requested_model": m,
+                    "choices": [{"message": {"content": judge_json, "reasoning_content": "Thought"}}],
+                },
+            )
+        return _FakeResp(
+            200,
+            {
+                "model": m,
+                "requested_model": m,
+                "choices": [{"message": {"content": judge_json, "reasoning_content": "Deep thinking"}}],
+            },
+        )
+
+    cli._http_post = fake_post  # type: ignore[method-assign]
+
+    # 1. Cả Edu và Pro đều mở & rảnh -> bài lẻ đầu tiên trong ngữ cảnh toàn cụm vẫn ưu tiên TK Edu
+    with bind_judge_all_accounts_context(True):
+        r1 = cli.generate_json("judge", "Sys", "J:1", JUDGE_SCHEMA)
+    assert r1.model == "gemini-everyday-help"
+    assert calls[-1] == (edu5, "gemini-everyday-help", "high")
+
+    # 2. Khi Edu đang bận chấm -> bài song song thứ 2 lập tức chạy trên Pro bằng model chính deeper-analysis (high)
+    behavior["hold_edu"] = True
+    res_box: dict[str, object] = {}
+
+    def _run_edu():
+        with bind_judge_all_accounts_context(True):
+            res_box["edu"] = cli.generate_json("judge", "Sys", "J:edu_busy", JUDGE_SCHEMA)
+
+    t_edu = threading.Thread(target=_run_edu, daemon=True)
+    t_edu.start()
+    assert edu_hold_entered.wait(timeout=2.0)
+
+    with bind_judge_all_accounts_context(True):
+        r_pro_par = cli.generate_json("judge", "Sys", "J:pro_parallel", JUDGE_SCHEMA)
+    assert r_pro_par.model == "gemini-deeper-analysis"
+    assert calls[-1][0] in (pro1, pro2)
+    assert calls[-1][1:] == ("gemini-deeper-analysis", "high")
+    edu_hold_release.set()
+    t_edu.join(timeout=3.0)
+    assert res_box["edu"].model == "gemini-everyday-help"
+
+    # 3. Khóa tạm TK Edu vô thời hạn:
+    #    - Mặc định (không bật ngữ cảnh toàn cụm): vẫn fail-fast (bảo toàn BUG-125 trong batch chính)
+    #    - Ngữ cảnh toàn cụm: get_step_wait_info trả None và Pro chạy ngay bằng deeper-analysis (high)
+    cli.lock_account(edu5, note="Edu hạ cấp liên tục")
+    assert cli.get_step_wait_info("judge", allow_all_accounts=False)["recoverable"] is False
+    assert cli.get_step_wait_info("judge", allow_all_accounts=True) is None
+    assert cli.get_eligible_endpoint_count("judge", allow_all_accounts=True) == 2
+    with pytest.raises(LLMError):
+        cli.generate_json("judge", "Sys", "J:strict_blocked", JUDGE_SCHEMA)
+    with bind_judge_all_accounts_context(True):
+        r_pro_locked = cli.generate_json("judge", "Sys", "J:pro_when_edu_locked", JUDGE_SCHEMA)
+    assert r_pro_locked.model == "gemini-deeper-analysis"
+    assert calls[-1][0] in (pro1, pro2) and calls[-1][2] == "high"
+
+    # 4. Khi cả 2 Pro bị hạ cấp ở deeper-analysis -> tự lùi sạch sang everyday-help (high) trên Pro
+    behavior["downgrade_pro_neon"] = True
+    with bind_judge_all_accounts_context(True):
+        r_pro_fb = cli.generate_json("judge", "Sys", "J:pro_fallback", JUDGE_SCHEMA)
+    assert r_pro_fb.model == "gemini-everyday-help"
+    assert calls[-1][0] in (pro1, pro2) and calls[-1][1:] == ("gemini-everyday-help", "high")
+    behavior["downgrade_pro_neon"] = False
+
+    # 5. Khi Edu khóa & cả 2 Pro đều đang missing_reasoning ở cả 2 model -> wait_info báo recoverable=True
+    cli.reset_endpoint_downgrade_cooldowns()
+    cli._missing_reasoning_base_cooldown_s = 60.0
+    for ep_p in (e for e in cli._endpoints if e.base_url in (pro1, pro2)):
+        cli._record_endpoint_missing_reasoning(ep_p, "gemini-deeper-analysis", "0-Thinking")
+        cli._record_endpoint_missing_reasoning(ep_p, "gemini-everyday-help", "0-Thinking")
+    w_rec = cli.get_step_wait_info("judge", allow_all_accounts=True)
+    assert isinstance(w_rec, dict) and w_rec["recoverable"] is True and w_rec["kind"] == "missing_reasoning"
+
+    # 6. Khi Edu khóa & cả 2 Pro đều session_expired -> wait_info báo recoverable=False
+    cli.reset_endpoint_missing_reasoning_cooldowns()
+    for ep_p in (e for e in cli._endpoints if e.base_url in (pro1, pro2)):
+        cli._quarantine_endpoint(ep_p, "session_expired", "Cookie hết hạn")
+    w_hard = cli.get_step_wait_info("judge", allow_all_accounts=True)
+    assert isinstance(w_hard, dict) and w_hard["recoverable"] is False and w_hard["kind"] == "session_expired"
+
 
 
 

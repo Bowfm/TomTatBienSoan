@@ -55,6 +55,10 @@ def api_files():
     batch_pending_stems: list[str] = []
     batch_active: bool = False
     batch_mode: str = "pipeline"
+    pipeline_batch_active: bool = False
+    judge_batch_active: bool = False
+    judge_batch_stopped: bool = False
+    judge_pending_stems: list[str] = []
     outage_pause_remaining_s: int = 0
     outage_pause_reason: str = ""
     proxy_lock_pause_remaining_s: int = 0
@@ -81,6 +85,10 @@ def api_files():
         batch_pending_stems = list(bst.get("batch_pending_stems") or [])
         batch_active = bool(bst.get("active", False))
         batch_mode = str(bst.get("mode") or "pipeline")
+        pipeline_batch_active = bool(bst.get("pipeline_active", False))
+        judge_batch_active = bool(bst.get("judge_active", False))
+        judge_batch_stopped = bool((bst.get("judge_batch") or {}).get("stopped", False))
+        judge_pending_stems = list(bst.get("judge_pending_stems") or [])
         outage_pause_remaining_s = int(bst.get("outage_pause_remaining_s", 0) or 0)
         outage_pause_reason = str(bst.get("outage_pause_reason") or "")
         proxy_lock_pause_remaining_s = int(bst.get("proxy_lock_pause_remaining_s", 0) or 0)
@@ -138,6 +146,10 @@ def api_files():
         "batch_pending_stems": batch_pending_stems,
         "batch_active": batch_active,
         "batch_mode": batch_mode,
+        "pipeline_batch_active": pipeline_batch_active,
+        "judge_batch_active": judge_batch_active,
+        "judge_batch_stopped": judge_batch_stopped,
+        "judge_pending_stems": judge_pending_stems,
         "outage_pause_remaining_s": outage_pause_remaining_s,
         "outage_pause_reason": outage_pause_reason,
         "proxy_lock_pause_remaining_s": proxy_lock_pause_remaining_s,

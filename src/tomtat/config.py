@@ -31,6 +31,7 @@ _DEFAULT_OPENAI_COMPAT: dict = {
     },
     "reasoning_effort_by_model": {},
     "endpoint_policies": {},
+    "allow_pro_judge_backfill": False,
     "timeout_s": 630.0,
     "min_interval_s": 12.0,
     "jitter_s": [0.5, 2.0],
@@ -235,6 +236,7 @@ def get_openai_compat_config(cfg: dict | None) -> dict:
     out["strict_model"] = bool(out.get("strict_model", True))
     out["require_reasoning"] = bool(out.get("require_reasoning", False))
     out["retry_until_draft"] = bool(out.get("retry_until_draft", False))
+    out["allow_pro_judge_backfill"] = bool(out.get("allow_pro_judge_backfill", False))
     out["fallback_on_transient_errors"] = bool(out.get("fallback_on_transient_errors", True))
     out["send_system_as_user"] = bool(out.get("send_system_as_user", False))
     return out

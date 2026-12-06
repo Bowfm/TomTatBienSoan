@@ -9,6 +9,8 @@ from ...config import get_openai_compat_config
 from ..base import (
     check_not_cancelled,
     get_active_cancel_event,
+    is_judge_all_accounts_context,
+    is_judge_backfill_context,
     sleep_with_cancel,
 )
 from .json_repair import _normalize_reasoning_effort, _strip_model_prefix
@@ -192,6 +194,8 @@ class _OpenAIProxyPoolMixin:
             self._model_refusal_storm_streak: dict[str, int] = {}
         if not hasattr(self, "_model_refusal_storm_stems"):
             self._model_refusal_storm_stems: dict[str, set[str]] = {}
+        if not hasattr(self, "_high_priority_judge_waiters"):
+            self._high_priority_judge_waiters: int = 0
 
     def _clear_model_outages_unlocked(self, models: set[str] | None = None) -> list[str]:
         self._ensure_outage_maps_unlocked()
@@ -1354,14 +1358,34 @@ class _OpenAIProxyPoolMixin:
             and norm_step in ep.policy_allowed_steps_set
         }
 
+    @staticmethod
+    def _is_judge_all_accounts_effective(
+        step: str | None,
+        allow_all_accounts: bool | None = None,
+    ) -> bool:
+        if str(step or "").strip().lower() != "judge":
+            return False
+        if allow_all_accounts is not None:
+            return bool(allow_all_accounts)
+        return is_judge_all_accounts_context()
+
+    def has_exclusive_judge_owner(self) -> bool:
+        """Trả True nếu pool hiện hành có ít nhất 1 tài khoản mang quyền độc quyền bước `judge` (`judge_only`)."""
+        with self._pool_lock:
+            return bool(self._step_exclusive_owner_urls_unlocked("judge"))
+
     def _is_endpoint_eligible_for_step_policy_unlocked(
         self,
         ep: _ProxyEndpointState,
         model: str | None = None,
         step: str | None = None,
+        *,
+        allow_all_accounts: bool | None = None,
     ) -> bool:
         if not self._is_endpoint_eligible_for_policy_unlocked(ep, model, step):
             return False
+        if self._is_judge_all_accounts_effective(step, allow_all_accounts):
+            return True
         owners = self._step_exclusive_owner_urls_unlocked(step)
         if owners and ep.base_url not in owners:
             return False
@@ -1380,14 +1404,24 @@ class _OpenAIProxyPoolMixin:
         ep: _ProxyEndpointState,
         model: str | None = None,
         step: str | None = None,
+        *,
+        allow_all_accounts: bool | None = None,
     ) -> bool:
         if ep.manual_locked:
             return True
-        if not self._is_endpoint_eligible_for_step_policy_unlocked(ep, model, step):
+        if not self._is_endpoint_eligible_for_step_policy_unlocked(
+            ep, model, step, allow_all_accounts=allow_all_accounts
+        ):
             return True
         return self._is_endpoint_runtime_disabled_for_model_unlocked(ep, model)
 
-    def has_any_healthy_endpoint(self, model: str | None = None, step: str | None = None) -> bool:
+    def has_any_healthy_endpoint(
+        self,
+        model: str | None = None,
+        step: str | None = None,
+        *,
+        allow_all_accounts: bool | None = None,
+    ) -> bool:
         with self._pool_lock:
             self._sync_manual_locks_unlocked()
             if not self._endpoints:
@@ -1399,7 +1433,9 @@ class _OpenAIProxyPoolMixin:
             unlocked_count = len(unlocked_eps)
             if model is not None:
                 return any(
-                    self._is_endpoint_eligible_for_step_policy_unlocked(ep, model, step)
+                    self._is_endpoint_eligible_for_step_policy_unlocked(
+                        ep, model, step, allow_all_accounts=allow_all_accounts
+                    )
                     and (
                         unlocked_count == 1
                         or not self._is_endpoint_runtime_disabled_for_model_unlocked(ep, model)
@@ -1411,12 +1447,16 @@ class _OpenAIProxyPoolMixin:
             primary_chain = [m for m in [self.model, *self.fallback_models] if m]
             if not primary_chain:
                 return any(
-                    self._is_endpoint_eligible_for_step_policy_unlocked(ep, None, step)
+                    self._is_endpoint_eligible_for_step_policy_unlocked(
+                        ep, None, step, allow_all_accounts=allow_all_accounts
+                    )
                     and (unlocked_count == 1 or not ep.disabled_reason)
                     for ep in unlocked_eps
                 )
             return any(
-                self._is_endpoint_eligible_for_step_policy_unlocked(ep, m, step)
+                self._is_endpoint_eligible_for_step_policy_unlocked(
+                    ep, m, step, allow_all_accounts=allow_all_accounts
+                )
                 and (
                     unlocked_count == 1
                     or not self._is_endpoint_runtime_disabled_for_model_unlocked(ep, m)
@@ -1427,11 +1467,22 @@ class _OpenAIProxyPoolMixin:
                 for ep in unlocked_eps
             )
 
-    def get_eligible_endpoint_count(self, step: str | None = None, now: float | None = None) -> int:
-        """Số tài khoản Proxy đang mở hợp lệ cho `step` (vd trả về `1` khi chỉ có `TK#5` `judge_only`)."""
+    def get_eligible_endpoint_count(
+        self,
+        step: str | None = None,
+        now: float | None = None,
+        *,
+        allow_all_accounts: bool | None = None,
+    ) -> int:
+        """Số tài khoản Proxy đang mở hợp lệ cho `step` (vd trả về `1` khi chỉ có `TK#5` `judge_only`,
+        hoặc toàn bộ số TK mở khi `allow_all_accounts=True` ở pha chấm G-Eval sau batch)."""
         cur_now = time.time() if now is None else float(now)
         norm_step = str(step or "").strip().lower() or None
-        chain = self.models_chain_for_step(norm_step) if norm_step else [m for m in [self.model, *self.fallback_models] if m]
+        chain = (
+            self.models_chain_for_step(norm_step, allow_all_accounts=allow_all_accounts)
+            if norm_step
+            else [m for m in [self.model, *self.fallback_models] if m]
+        )
         with self._pool_lock:
             self._sync_manual_locks_unlocked(now=cur_now)
             unlocked_eps = [ep for ep in self._endpoints if not ep.manual_locked]
@@ -1441,13 +1492,110 @@ class _OpenAIProxyPoolMixin:
                 return sum(
                     1
                     for ep in unlocked_eps
-                    if self._is_endpoint_eligible_for_step_policy_unlocked(ep, None, norm_step)
+                    if self._is_endpoint_eligible_for_step_policy_unlocked(
+                        ep, None, norm_step, allow_all_accounts=allow_all_accounts
+                    )
                 )
             return sum(
                 1
                 for ep in unlocked_eps
-                if any(self._is_endpoint_eligible_for_step_policy_unlocked(ep, m, norm_step) for m in chain)
+                if any(
+                    self._is_endpoint_eligible_for_step_policy_unlocked(
+                        ep, m, norm_step, allow_all_accounts=allow_all_accounts
+                    )
+                    for m in chain
+                )
             )
+
+    def get_judge_lane_capacity(self, now: float | None = None) -> dict:
+        """Trả về năng lực 2 làn tách rời `judge` vs `non_judge` khi có TK `judge_only` độc quyền (BUG-138).
+
+        `disjoint=True` khi có ít nhất 1 tài khoản mang `exclusive_for_allowed_steps=True` cho `judge`
+        và MỌI tài khoản chủ sở hữu `judge` đều chỉ cho phép duy nhất bước `judge`
+        (`policy_allowed_steps_set == {"judge"}`), bảo đảm 2 tập tài khoản hoàn toàn không giao nhau.
+        """
+        cur_now = time.time() if now is None else float(now)
+        judge_chain = self.models_chain_for_step("judge")
+        with self._pool_lock:
+            self._sync_manual_locks_unlocked(now=cur_now)
+            unlocked_eps = [ep for ep in self._endpoints if not ep.manual_locked]
+            owners = self._step_exclusive_owner_urls_unlocked("judge")
+            is_disjoint = bool(owners) and all(
+                ep.policy_allowed_steps_set == {"judge"}
+                for ep in self._endpoints
+                if ep.base_url in owners
+            )
+            if not unlocked_eps:
+                return {
+                    "disjoint": is_disjoint,
+                    "judge_endpoints": 0,
+                    "non_judge_endpoints": 0,
+                    "unlocked_endpoints": 0,
+                }
+            if judge_chain:
+                judge_eps = sum(
+                    1
+                    for ep in unlocked_eps
+                    if any(
+                        self._is_endpoint_eligible_for_step_policy_unlocked(ep, m, "judge")
+                        for m in judge_chain
+                    )
+                )
+            else:
+                judge_eps = sum(
+                    1
+                    for ep in unlocked_eps
+                    if self._is_endpoint_eligible_for_step_policy_unlocked(ep, None, "judge")
+                )
+            non_judge_eps = (
+                sum(
+                    1
+                    for ep in unlocked_eps
+                    if ep.base_url not in owners and ep.policy_allowed_steps_set != {"judge"}
+                )
+                if is_disjoint
+                else len(unlocked_eps)
+            )
+            return {
+                "disjoint": is_disjoint,
+                "judge_endpoints": judge_eps,
+                "non_judge_endpoints": non_judge_eps,
+                "unlocked_endpoints": len(unlocked_eps),
+            }
+
+    def has_busy_or_waiting_judge_endpoint(
+        self,
+        exclude_stems: set[str] | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Trả True nếu đang có bài chính/rerun chờ hoặc chiếm hết tài khoản chấm G-Eval (BUG-139).
+
+        Giúp đợt chấm bù G-Eval song song nhường ưu tiên tuyệt đối trên TK `judge_only` cho bài chính.
+        """
+        cur_now = time.time() if now is None else float(now)
+        excl = set(exclude_stems or ())
+        with self._pool_lock:
+            self._sync_manual_locks_unlocked(now=cur_now)
+            if int(getattr(self, "_high_priority_judge_waiters", 0) or 0) > 0:
+                return True
+            owners = self._step_exclusive_owner_urls_unlocked("judge")
+            target_eps = (
+                [ep for ep in self._endpoints if not ep.manual_locked and ep.base_url in owners]
+                if owners
+                else [
+                    ep
+                    for ep in self._endpoints
+                    if not ep.manual_locked
+                    and self._is_endpoint_eligible_for_step_policy_unlocked(ep, None, "judge")
+                ]
+            )
+            if not target_eps:
+                return False
+            idle_or_ours = any(
+                ep.in_flight == 0 or (excl and ep.active_stem in excl)
+                for ep in target_eps
+            )
+            return not idle_or_ours
 
     def get_step_wait_info(
         self,
@@ -1455,6 +1603,7 @@ class _OpenAIProxyPoolMixin:
         *,
         models: list[str] | None = None,
         now: float | None = None,
+        allow_all_accounts: bool | None = None,
     ) -> dict | None:
         """Kiểm tra xem `step` (vd `'judge'`) có đang bị chặn tạm thời trên MỌI tài khoản hợp lệ không (BUG-128).
 
@@ -1467,7 +1616,12 @@ class _OpenAIProxyPoolMixin:
         """
         cur_wall = time.time() if now is None else float(now)
         norm_step = str(step or "").strip().lower()
-        chain = [str(m).strip() for m in (models or self.models_chain_for_step(norm_step)) if str(m or "").strip()]
+        eff_all = self._is_judge_all_accounts_effective(norm_step, allow_all_accounts)
+        chain = [
+            str(m).strip()
+            for m in (models or self.models_chain_for_step(norm_step, allow_all_accounts=eff_all))
+            if str(m or "").strip()
+        ]
         with self._pool_lock:
             self._sync_manual_locks_unlocked(now=cur_wall)
             if not self._endpoints or not chain:
@@ -1478,7 +1632,7 @@ class _OpenAIProxyPoolMixin:
                     "reason": "Chưa cấu hình tài khoản Proxy hoặc model hợp lệ.",
                 }
             now_m = time.monotonic()
-            owners = self._step_exclusive_owner_urls_unlocked(norm_step)
+            owners = set() if eff_all else self._step_exclusive_owner_urls_unlocked(norm_step)
             step_eps = [
                 (idx, ep)
                 for idx, ep in enumerate(self._endpoints, start=1)
@@ -1490,7 +1644,9 @@ class _OpenAIProxyPoolMixin:
                     "recoverable": False,
                     "kind": "policy_blocked",
                     "label": "",
-                    "reason": self._summarize_disabled_endpoints_error(chain[0], step=norm_step),
+                    "reason": self._summarize_disabled_endpoints_error(
+                        chain[0], step=norm_step, allow_all_accounts=eff_all
+                    ),
                 }
 
             earliest_wait: dict | None = None
@@ -1627,7 +1783,9 @@ class _OpenAIProxyPoolMixin:
                 "recoverable": False,
                 "kind": "unavailable",
                 "label": "",
-                "reason": self._summarize_disabled_endpoints_error(chain[0], step=norm_step),
+                "reason": self._summarize_disabled_endpoints_error(
+                    chain[0], step=norm_step, allow_all_accounts=eff_all
+                ),
             }
 
     def get_endpoints_status(self) -> list[dict]:
@@ -1884,7 +2042,22 @@ class _OpenAIProxyPoolMixin:
     def get_earliest_outage_remaining_s(self, step: str | None = None) -> float:  # noqa: ARG002
         return 0.0
 
-    def models_chain_for_step(self, step: str) -> list[str]:
+    def models_chain_for_step(
+        self,
+        step: str,
+        *,
+        allow_all_accounts: bool | None = None,
+    ) -> list[str]:
+        if self._is_judge_all_accounts_effective(step, allow_all_accounts):
+            # BUG-140: Khi huy động toàn bộ TK mở cho bước `judge`, mỗi TK dùng model chính tốt nhất
+            # của mình (Pro/Ultra: model chính -> fallback; Edu tắt model chính -> tự trượt sang everyday-help).
+            chain: list[str] = []
+            step_primary = self.model_by_step.get(step)
+            step_fbs = self.fallback_models_by_step.get(step, self.fallback_models)
+            for m in (self.model, *self.fallback_models, step_primary, *step_fbs):
+                if m and m not in chain:
+                    chain.append(m)
+            return chain
         primary = self.model_by_step.get(step) or self.model
         fbs = self.fallback_models_by_step.get(step, self.fallback_models)
         chain = [primary]
@@ -2234,6 +2407,9 @@ class _OpenAIProxyPoolMixin:
         acquired_is_ep_probe = False
         acquired_is_dg_probe = False
         acquired_is_mr_probe = False
+        is_judge_call = str(active_step or "").strip().lower() == "judge"
+        is_low_prio_judge = is_judge_call and is_judge_backfill_context()
+        is_high_prio_judge = is_judge_call and not is_low_prio_judge
         while True:
             chosen = None
             chosen_model = ""
@@ -2243,291 +2419,304 @@ class _OpenAIProxyPoolMixin:
             acquired_is_dg_probe = False
             acquired_is_mr_probe = False
             with self._pool_lock:
-                while True:
-                    check_not_cancelled(cancel_ev)
-                    self._sync_manual_locks_unlocked()
-                    n = len(self._endpoints)
-                    unlocked_count = sum(1 for ep in self._endpoints if not ep.manual_locked)
-                    models_to_check = [pin_model] if pin_model is not None else [m for m in candidate_models if m]
-                    if n == 0 or unlocked_count == 0 or not models_to_check:
-                        return None, "", 0.0, False, False, False, False
-                    start = self._rr_cursor % n
-                    ordered = [self._endpoints[(start + i) % n] for i in range(n)]
-                    now = time.monotonic()
+                if is_high_prio_judge:
+                    self._high_priority_judge_waiters = int(getattr(self, "_high_priority_judge_waiters", 0) or 0) + 1
+                try:
+                    while True:
+                        check_not_cancelled(cancel_ev)
+                        if is_low_prio_judge and int(getattr(self, "_high_priority_judge_waiters", 0) or 0) > 0:
+                            self._pool_cond.wait(timeout=0.15)
+                            continue
+                        self._sync_manual_locks_unlocked()
+                        n = len(self._endpoints)
+                        unlocked_count = sum(1 for ep in self._endpoints if not ep.manual_locked)
+                        models_to_check = [pin_model] if pin_model is not None else [m for m in candidate_models if m]
+                        if n == 0 or unlocked_count == 0 or not models_to_check:
+                            return None, "", 0.0, False, False, False, False
+                        start = self._rr_cursor % n
+                        ordered = [self._endpoints[(start + i) % n] for i in range(n)]
+                        now = time.monotonic()
 
-                    eligible_by_model: list[
-                        tuple[
-                            str,
-                            list[_ProxyEndpointState],
-                            list[_ProxyEndpointState],
-                            set[str],
-                            list[_ProxyEndpointState],
-                            set[str],
-                            set[str],
-                        ]
-                    ] = []
-                    for m in models_to_check:
-                        ex = excluded_by_model.get(m) or set()
-                        eligible: list[_ProxyEndpointState] = []
-                        dg_probe_urls: set[str] = set()
-                        mr_probe_urls: set[str] = set()
-                        for ep in ordered:
-                            if ep.manual_locked or ep.base_url in ex or (pin_url is not None and ep.base_url != pin_url):
-                                continue
-                            if not self._is_endpoint_eligible_for_step_policy_unlocked(ep, m, active_step):
-                                continue
-                            if unlocked_count > 1 and self._is_endpoint_runtime_disabled_for_model_unlocked(ep, m):
-                                if pin_model is None and self._is_endpoint_downgrade_probe_ready_unlocked(ep, m, now):
-                                    dg_probe_urls.add(ep.base_url)
-                                elif pin_model is None and self._is_endpoint_missing_reasoning_probe_ready_unlocked(ep, m, now):
-                                    mr_probe_urls.add(ep.base_url)
-                                else:
+                        eligible_by_model: list[
+                            tuple[
+                                str,
+                                list[_ProxyEndpointState],
+                                list[_ProxyEndpointState],
+                                set[str],
+                                list[_ProxyEndpointState],
+                                set[str],
+                                set[str],
+                            ]
+                        ] = []
+                        for m in models_to_check:
+                            ex = excluded_by_model.get(m) or set()
+                            eligible: list[_ProxyEndpointState] = []
+                            dg_probe_urls: set[str] = set()
+                            mr_probe_urls: set[str] = set()
+                            for ep in ordered:
+                                if ep.manual_locked or ep.base_url in ex or (pin_url is not None and ep.base_url != pin_url):
                                     continue
-                            eligible.append(ep)
-                        active_eps: list[_ProxyEndpointState] = []
-                        ep_probe_urls: set[str] = set()
-                        cooling_eps: list[_ProxyEndpointState] = []
-                        for ep in eligible:
-                            skip_ref, is_ep_probe_cand = self._is_endpoint_refusal_skipped_unlocked(ep, m, now)
-                            if skip_ref:
-                                cooling_eps.append(ep)
-                            else:
-                                active_eps.append(ep)
-                                if is_ep_probe_cand:
-                                    ep_probe_urls.add(ep.base_url)
-                        eligible_by_model.append(
-                            (m, eligible, active_eps, ep_probe_urls, cooling_eps, dg_probe_urls, mr_probe_urls)
-                        )
-
-                    any_eligible = False
-                    seen_higher_model_urls: set[str] = set()
-                    probe_candidate_models: set[str] = set()
-                    ep_probe_urls_by_model: dict[str, set[str]] = {}
-                    dg_probe_urls_by_model: dict[str, set[str]] = {}
-                    mr_probe_urls_by_model: dict[str, set[str]] = {}
-                    ready_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
-                    cooldown_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
-                    refusal_fallback_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
-
-                    for m_idx, (m, eligible, active_eps, ep_probe_urls, cooling_eps, dg_probe_urls, mr_probe_urls) in enumerate(eligible_by_model):
-                        if eligible:
-                            any_eligible = True
-                        if ep_probe_urls:
-                            ep_probe_urls_by_model[m] = ep_probe_urls
-                        if dg_probe_urls:
-                            dg_probe_urls_by_model[m] = dg_probe_urls
-                        if mr_probe_urls:
-                            mr_probe_urls_by_model[m] = mr_probe_urls
-                        has_later_eligible = any(
-                            bool(eligible_by_model[j][1])
-                            for j in range(m_idx + 1, len(eligible_by_model))
-                        )
-                        if pin_model is None and has_later_eligible:
-                            skip_outage, is_probe_cand = self._is_model_congestion_skipped_unlocked(m, now)
-                            if skip_outage:
-                                # Model đang trong thời gian hạ nhiệt nghẽn (hoặc đã có 1 luồng đang thăm dò):
-                                # bỏ qua và KHÔNG khóa seen_higher_model_urls để toàn bộ tài khoản chạy thẳng model phụ.
-                                continue
-                            if is_probe_cand:
-                                probe_candidate_models.add(m)
-
-                        if active_eps:
-                            model_eps = active_eps
-                            is_refusal_fallback = False
-                        elif cooling_eps:
-                            has_later_active = (
-                                pin_model is None
-                                and self.fallback_on_transient_errors
-                                and any(
-                                    bool(eligible_by_model[j][2])
-                                    for j in range(m_idx + 1, len(eligible_by_model))
-                                )
-                            )
-                            if has_later_active:
-                                continue
-                            model_eps = cooling_eps
-                            is_refusal_fallback = True
-                        else:
-                            continue
-
-                        # Chỉ lấy các tài khoản KHÔNG thuộc tầng model ưu tiên cao hơn đang hoạt động
-                        tier_eps = (
-                            model_eps
-                            if not seen_higher_model_urls
-                            else [ep for ep in model_eps if ep.base_url not in seen_higher_model_urls]
-                        )
-                        if not is_refusal_fallback:
-                            # Giữ bảo toàn BUG-104 & BUG-106: khi tầng model này vẫn còn tài khoản khỏe,
-                            # không hạ cấp oan các tài khoản chưa bị cách ly vĩnh viễn của model này sang model thấp hơn.
-                            for ep_all in ordered:
-                                if (
-                                    not ep_all.manual_locked
-                                    and self._is_endpoint_eligible_for_step_policy_unlocked(ep_all, m, active_step)
-                                    and (
-                                        unlocked_count == 1
-                                        or not self._is_endpoint_runtime_disabled_for_model_unlocked(ep_all, m)
-                                        or (pin_model is None and (ep_all.base_url in dg_probe_urls or ep_all.base_url in mr_probe_urls))
-                                    )
-                                ):
-                                    seen_higher_model_urls.add(ep_all.base_url)
-                        else:
+                                if not self._is_endpoint_eligible_for_step_policy_unlocked(ep, m, active_step):
+                                    continue
+                                if unlocked_count > 1 and self._is_endpoint_runtime_disabled_for_model_unlocked(ep, m):
+                                    if pin_model is None and self._is_endpoint_downgrade_probe_ready_unlocked(ep, m, now):
+                                        dg_probe_urls.add(ep.base_url)
+                                    elif pin_model is None and self._is_endpoint_missing_reasoning_probe_ready_unlocked(ep, m, now):
+                                        mr_probe_urls.add(ep.base_url)
+                                    else:
+                                        continue
+                                eligible.append(ep)
+                            active_eps: list[_ProxyEndpointState] = []
+                            ep_probe_urls: set[str] = set()
+                            cooling_eps: list[_ProxyEndpointState] = []
                             for ep in eligible:
-                                seen_higher_model_urls.add(ep.base_url)
-                        idle_tier = [ep for ep in tier_eps if ep.in_flight == 0]
-                        if not idle_tier:
-                            continue
-                        if is_refusal_fallback:
-                            refusal_fallback_tiers.append((m, idle_tier))
-                        else:
-                            ready_idle = [ep for ep in idle_tier if ep.rate_limited_until <= now]
-                            if ready_idle:
-                                ready_tiers.append((m, ready_idle))
+                                skip_ref, is_ep_probe_cand = self._is_endpoint_refusal_skipped_unlocked(ep, m, now)
+                                if skip_ref:
+                                    cooling_eps.append(ep)
+                                else:
+                                    active_eps.append(ep)
+                                    if is_ep_probe_cand:
+                                        ep_probe_urls.add(ep.base_url)
+                            eligible_by_model.append(
+                                (m, eligible, active_eps, ep_probe_urls, cooling_eps, dg_probe_urls, mr_probe_urls)
+                            )
+
+                        any_eligible = False
+                        seen_higher_model_urls: set[str] = set()
+                        probe_candidate_models: set[str] = set()
+                        ep_probe_urls_by_model: dict[str, set[str]] = {}
+                        dg_probe_urls_by_model: dict[str, set[str]] = {}
+                        mr_probe_urls_by_model: dict[str, set[str]] = {}
+                        ready_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
+                        cooldown_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
+                        refusal_fallback_tiers: list[tuple[str, list[_ProxyEndpointState]]] = []
+
+                        for m_idx, (m, eligible, active_eps, ep_probe_urls, cooling_eps, dg_probe_urls, mr_probe_urls) in enumerate(eligible_by_model):
+                            if eligible:
+                                any_eligible = True
+                            if ep_probe_urls:
+                                ep_probe_urls_by_model[m] = ep_probe_urls
+                            if dg_probe_urls:
+                                dg_probe_urls_by_model[m] = dg_probe_urls
+                            if mr_probe_urls:
+                                mr_probe_urls_by_model[m] = mr_probe_urls
+                            has_later_eligible = any(
+                                bool(eligible_by_model[j][1])
+                                for j in range(m_idx + 1, len(eligible_by_model))
+                            )
+                            if pin_model is None and has_later_eligible:
+                                skip_outage, is_probe_cand = self._is_model_congestion_skipped_unlocked(m, now)
+                                if skip_outage:
+                                    # Model đang trong thời gian hạ nhiệt nghẽn (hoặc đã có 1 luồng đang thăm dò):
+                                    # bỏ qua và KHÔNG khóa seen_higher_model_urls để toàn bộ tài khoản chạy thẳng model phụ.
+                                    continue
+                                if is_probe_cand:
+                                    probe_candidate_models.add(m)
+
+                            if active_eps:
+                                model_eps = active_eps
+                                is_refusal_fallback = False
+                            elif cooling_eps:
+                                has_later_active = (
+                                    pin_model is None
+                                    and self.fallback_on_transient_errors
+                                    and any(
+                                        bool(eligible_by_model[j][2])
+                                        for j in range(m_idx + 1, len(eligible_by_model))
+                                    )
+                                )
+                                if has_later_active:
+                                    continue
+                                model_eps = cooling_eps
+                                is_refusal_fallback = True
                             else:
-                                cooldown_tiers.append((m, idle_tier))
+                                continue
 
-                    if not any_eligible:
-                        return None, "", 0.0, False, False, False, False
+                            # Chỉ lấy các tài khoản KHÔNG thuộc tầng model ưu tiên cao hơn đang hoạt động
+                            tier_eps = (
+                                model_eps
+                                if not seen_higher_model_urls
+                                else [ep for ep in model_eps if ep.base_url not in seen_higher_model_urls]
+                            )
+                            if not is_refusal_fallback:
+                                # Giữ bảo toàn BUG-104 & BUG-106: khi tầng model này vẫn còn tài khoản khỏe,
+                                # không hạ cấp oan các tài khoản chưa bị cách ly vĩnh viễn của model này sang model thấp hơn.
+                                for ep_all in ordered:
+                                    if (
+                                        not ep_all.manual_locked
+                                        and self._is_endpoint_eligible_for_step_policy_unlocked(ep_all, m, active_step)
+                                        and (
+                                            unlocked_count == 1
+                                            or not self._is_endpoint_runtime_disabled_for_model_unlocked(ep_all, m)
+                                            or (pin_model is None and (ep_all.base_url in dg_probe_urls or ep_all.base_url in mr_probe_urls))
+                                        )
+                                    ):
+                                        seen_higher_model_urls.add(ep_all.base_url)
+                            else:
+                                for ep in eligible:
+                                    seen_higher_model_urls.add(ep.base_url)
+                            idle_tier = [ep for ep in tier_eps if ep.in_flight == 0]
+                            if not idle_tier:
+                                continue
+                            if is_refusal_fallback:
+                                refusal_fallback_tiers.append((m, idle_tier))
+                            else:
+                                ready_idle = [ep for ep in idle_tier if ep.rate_limited_until <= now]
+                                if ready_idle:
+                                    ready_tiers.append((m, ready_idle))
+                                else:
+                                    cooldown_tiers.append((m, idle_tier))
 
-                    picked_pair: tuple[str, list[_ProxyEndpointState]] | None = None
-                    if ready_tiers:
-                        picked_pair = ready_tiers[0]
-                        norm_step = str(active_step or "").strip().lower()
-                        # BUG-123: Khi có tài khoản phụ (vd TK Edu `extract_helper`) đang rảnh & sẵn sàng
-                        # với `prefer_for_allowed_steps=true` cho đúng bước hiện tại, ưu tiên giao bước đó
-                        # cho tài khoản phụ trước để giữ TK Pro rảnh cho `abstract` và tiết kiệm quota model chính.
-                        # Khi tài khoản phụ đang bận (`in_flight > 0`), TK Pro lập tức nhận việc (0s chờ).
-                        if (
-                            norm_step
-                            and pin_url is None
-                            and pin_model is None
-                            and ready_tiers[0][0] not in probe_candidate_models
-                        ):
-                            for tm, teps in ready_tiers:
-                                pref_eps = [
-                                    e
-                                    for e in teps
-                                    if e.policy_prefer_for_allowed_steps
-                                    and norm_step in e.policy_allowed_steps_set
-                                    and (not prefer_other_than or e.base_url != prefer_other_than)
-                                    and e.next_dispatch_ts <= now + 3.0
-                                ]
-                                if pref_eps:
-                                    picked_pair = (tm, pref_eps)
-                                    break
-                        if prefer_other_than and len(ready_tiers) > 1 and picked_pair is ready_tiers[0]:
-                            t0_eps = ready_tiers[0][1]
-                            if all(
-                                e.base_url == prefer_other_than and e.next_dispatch_ts > now + 3.0
-                                for e in t0_eps
+                        if not any_eligible:
+                            return None, "", 0.0, False, False, False, False
+
+                        picked_pair: tuple[str, list[_ProxyEndpointState]] | None = None
+                        if ready_tiers:
+                            picked_pair = ready_tiers[0]
+                            norm_step = str(active_step or "").strip().lower()
+                            # BUG-123: Khi có tài khoản phân vai (vd TK Edu `judge_only` hoặc `custom`) đang rảnh & sẵn sàng
+                            # với `prefer_for_allowed_steps=true` cho đúng bước hiện tại, ưu tiên giao bước đó
+                            # cho tài khoản phân vai trước để giữ TK Pro rảnh cho bài chính và tiết kiệm quota model chính.
+                            # Khi tài khoản phụ đang bận (`in_flight > 0`), TK Pro lập tức nhận việc (0s chờ).
+                            if (
+                                norm_step
+                                and pin_url is None
+                                and pin_model is None
+                                and ready_tiers[0][0] not in probe_candidate_models
                             ):
-                                for tm, teps in ready_tiers[1:]:
-                                    alt_now = [
+                                for tm, teps in ready_tiers:
+                                    pref_eps = [
                                         e
                                         for e in teps
-                                        if e.base_url != prefer_other_than and e.next_dispatch_ts <= now + 3.0
+                                        if e.policy_prefer_for_allowed_steps
+                                        and norm_step in e.policy_allowed_steps_set
+                                        and (not prefer_other_than or e.base_url != prefer_other_than)
+                                        and e.next_dispatch_ts <= now + 3.0
                                     ]
-                                    if alt_now:
-                                        picked_pair = (tm, alt_now)
+                                    if pref_eps:
+                                        picked_pair = (tm, pref_eps)
                                         break
-                    elif cooldown_tiers:
-                        best_ep_global: _ProxyEndpointState | None = None
-                        best_m_global = ""
-                        best_key: tuple[float, int] | None = None
-                        for t_idx, (tm, teps) in enumerate(cooldown_tiers):
-                            for ep in teps:
-                                k = (max(now, ep.next_dispatch_ts), t_idx)
-                                if best_key is None or k < best_key:
-                                    best_key = k
-                                    best_ep_global = ep
-                                    best_m_global = tm
-                        if best_ep_global is not None:
-                            picked_pair = (best_m_global, [best_ep_global])
-                    elif refusal_fallback_tiers:
-                        best_ref_ep: _ProxyEndpointState | None = None
-                        best_ref_m = ""
-                        best_ref_key: tuple[float, int] | None = None
-                        for t_idx, (tm, teps) in enumerate(refusal_fallback_tiers):
-                            for ep in teps:
-                                k = (float(ep.refusal_cooldown_until_by_model.get(tm, 0.0)), t_idx)
-                                if best_ref_key is None or k < best_ref_key:
-                                    best_ref_key = k
-                                    best_ref_ep = ep
-                                    best_ref_m = tm
-                        if best_ref_ep is not None:
-                            picked_pair = (best_ref_m, [best_ref_ep])
+                            if prefer_other_than and len(ready_tiers) > 1 and picked_pair is ready_tiers[0]:
+                                t0_eps = ready_tiers[0][1]
+                                if all(
+                                    e.base_url == prefer_other_than and e.next_dispatch_ts > now + 3.0
+                                    for e in t0_eps
+                                ):
+                                    for tm, teps in ready_tiers[1:]:
+                                        alt_now = [
+                                            e
+                                            for e in teps
+                                            if e.base_url != prefer_other_than and e.next_dispatch_ts <= now + 3.0
+                                        ]
+                                        if alt_now:
+                                            picked_pair = (tm, alt_now)
+                                            break
+                        elif cooldown_tiers:
+                            best_ep_global: _ProxyEndpointState | None = None
+                            best_m_global = ""
+                            best_key: tuple[float, int] | None = None
+                            for t_idx, (tm, teps) in enumerate(cooldown_tiers):
+                                for ep in teps:
+                                    k = (max(now, ep.next_dispatch_ts), t_idx)
+                                    if best_key is None or k < best_key:
+                                        best_key = k
+                                        best_ep_global = ep
+                                        best_m_global = tm
+                            if best_ep_global is not None:
+                                picked_pair = (best_m_global, [best_ep_global])
+                        elif refusal_fallback_tiers:
+                            best_ref_ep: _ProxyEndpointState | None = None
+                            best_ref_m = ""
+                            best_ref_key: tuple[float, int] | None = None
+                            for t_idx, (tm, teps) in enumerate(refusal_fallback_tiers):
+                                for ep in teps:
+                                    k = (float(ep.refusal_cooldown_until_by_model.get(tm, 0.0)), t_idx)
+                                    if best_ref_key is None or k < best_ref_key:
+                                        best_ref_key = k
+                                        best_ref_ep = ep
+                                        best_ref_m = tm
+                            if best_ref_ep is not None:
+                                picked_pair = (best_ref_m, [best_ref_ep])
 
-                    if picked_pair is not None:
-                        chosen_model, pool_pick = picked_pair
-                        ep_probe_set = ep_probe_urls_by_model.get(chosen_model) or set()
-                        dg_probe_set = dg_probe_urls_by_model.get(chosen_model) or set()
-                        mr_probe_set = mr_probe_urls_by_model.get(chosen_model) or set()
-                        if prefer_other_than and len(pool_pick) > 1:
-                            alt_idle = [ep for ep in pool_pick if ep.base_url != prefer_other_than]
-                            if alt_idle:
-                                pool_pick = alt_idle
-                        if prefer_other_than and (ep_probe_set or dg_probe_set or mr_probe_set) and len(pool_pick) > 1:
-                            non_probe = [
-                                ep
-                                for ep in pool_pick
-                                if ep.base_url not in ep_probe_set
-                                and ep.base_url not in dg_probe_set
-                                and ep.base_url not in mr_probe_set
-                            ]
-                            if non_probe:
-                                pool_pick = non_probe
-                        if chosen_model in probe_candidate_models and len(pool_pick) > 1:
-                            clean_for_probe = [
-                                ep
-                                for ep in pool_pick
-                                if not ep.tool40_rejected
-                                and ep.base_url not in dg_probe_set
-                                and ep.base_url not in mr_probe_set
-                                and not any(float(u) > now for u in ep.refusal_cooldown_until_by_model.values())
-                            ]
-                            if not clean_for_probe:
+                        if picked_pair is not None:
+                            chosen_model, pool_pick = picked_pair
+                            ep_probe_set = ep_probe_urls_by_model.get(chosen_model) or set()
+                            dg_probe_set = dg_probe_urls_by_model.get(chosen_model) or set()
+                            mr_probe_set = mr_probe_urls_by_model.get(chosen_model) or set()
+                            if prefer_other_than and len(pool_pick) > 1:
+                                alt_idle = [ep for ep in pool_pick if ep.base_url != prefer_other_than]
+                                if alt_idle:
+                                    pool_pick = alt_idle
+                            if prefer_other_than and (ep_probe_set or dg_probe_set or mr_probe_set) and len(pool_pick) > 1:
+                                non_probe = [
+                                    ep
+                                    for ep in pool_pick
+                                    if ep.base_url not in ep_probe_set
+                                    and ep.base_url not in dg_probe_set
+                                    and ep.base_url not in mr_probe_set
+                                ]
+                                if non_probe:
+                                    pool_pick = non_probe
+                            if chosen_model in probe_candidate_models and len(pool_pick) > 1:
                                 clean_for_probe = [
                                     ep
                                     for ep in pool_pick
-                                    if not any(float(u) > now for u in ep.refusal_cooldown_until_by_model.values())
+                                    if not ep.tool40_rejected
+                                    and ep.base_url not in dg_probe_set
+                                    and ep.base_url not in mr_probe_set
+                                    and not any(float(u) > now for u in ep.refusal_cooldown_until_by_model.values())
                                 ]
-                            if clean_for_probe:
-                                pool_pick = clean_for_probe
-                        chosen = min(pool_pick, key=lambda ep: max(now, ep.next_dispatch_ts))
-                        idx_chosen = self._endpoints.index(chosen)
-                        self._rr_cursor = (idx_chosen + 1) % n
-                        chosen.in_flight += 1
-                        chosen.active_stem = active_stem
-                        chosen.active_step = active_step
-                        chosen.active_model = str(chosen_model or "")
-                        if chosen_model in probe_candidate_models:
-                            self._model_outage_probe_in_flight[chosen_model] = True
-                            acquired_is_probe = True
-                        if chosen.base_url in ep_probe_set:
-                            chosen.refusal_probe_in_flight_by_model[chosen_model] = True
-                            acquired_is_ep_probe = True
-                        if chosen.base_url in dg_probe_set:
-                            chosen.downgrade_probe_in_flight_by_model[chosen_model] = True
-                            acquired_is_dg_probe = True
-                        if chosen.base_url in mr_probe_set:
-                            chosen.missing_reasoning_probe_in_flight_by_model[chosen_model] = True
-                            acquired_is_mr_probe = True
-                        if self.min_interval_s <= 0.0 and (not self.jitter_s or self.jitter_s[1] <= 0.0):
-                            wait_s = 0.0
-                        else:
-                            jitter = random.uniform(self.jitter_s[0], self.jitter_s[1]) if self.jitter_s else 0.0
-                            global_floor = (
-                                self._next_global_dispatch_ts
-                                if (unlocked_count > 1 and self.min_interval_s > 0.0)
-                                else 0.0
-                            )
-                            scheduled = max(now, chosen.next_dispatch_ts, global_floor)
-                            wait_s = max(0.0, scheduled - now)
-                            chosen.next_dispatch_ts = scheduled + self.min_interval_s + jitter
-                            if unlocked_count > 1 and self.min_interval_s > 0.0:
-                                stagger_s = min(4.0, self.min_interval_s / 3.0)
-                                self._next_global_dispatch_ts = scheduled + stagger_s
-                        break
-                    self._pool_cond.wait(timeout=0.15)
+                                if not clean_for_probe:
+                                    clean_for_probe = [
+                                        ep
+                                        for ep in pool_pick
+                                        if not any(float(u) > now for u in ep.refusal_cooldown_until_by_model.values())
+                                    ]
+                                if clean_for_probe:
+                                    pool_pick = clean_for_probe
+                            chosen = min(pool_pick, key=lambda ep: max(now, ep.next_dispatch_ts))
+                            idx_chosen = self._endpoints.index(chosen)
+                            self._rr_cursor = (idx_chosen + 1) % n
+                            chosen.in_flight += 1
+                            chosen.active_stem = active_stem
+                            chosen.active_step = active_step
+                            chosen.active_model = str(chosen_model or "")
+                            if chosen_model in probe_candidate_models:
+                                self._model_outage_probe_in_flight[chosen_model] = True
+                                acquired_is_probe = True
+                            if chosen.base_url in ep_probe_set:
+                                chosen.refusal_probe_in_flight_by_model[chosen_model] = True
+                                acquired_is_ep_probe = True
+                            if chosen.base_url in dg_probe_set:
+                                chosen.downgrade_probe_in_flight_by_model[chosen_model] = True
+                                acquired_is_dg_probe = True
+                            if chosen.base_url in mr_probe_set:
+                                chosen.missing_reasoning_probe_in_flight_by_model[chosen_model] = True
+                                acquired_is_mr_probe = True
+                            if self.min_interval_s <= 0.0 and (not self.jitter_s or self.jitter_s[1] <= 0.0):
+                                wait_s = 0.0
+                            else:
+                                jitter = random.uniform(self.jitter_s[0], self.jitter_s[1]) if self.jitter_s else 0.0
+                                global_floor = (
+                                    self._next_global_dispatch_ts
+                                    if (unlocked_count > 1 and self.min_interval_s > 0.0)
+                                    else 0.0
+                                )
+                                scheduled = max(now, chosen.next_dispatch_ts, global_floor)
+                                wait_s = max(0.0, scheduled - now)
+                                chosen.next_dispatch_ts = scheduled + self.min_interval_s + jitter
+                                if unlocked_count > 1 and self.min_interval_s > 0.0:
+                                    stagger_s = min(4.0, self.min_interval_s / 3.0)
+                                    self._next_global_dispatch_ts = scheduled + stagger_s
+                            break
+                        self._pool_cond.wait(timeout=0.15)
+                finally:
+                    if is_high_prio_judge:
+                        self._high_priority_judge_waiters = max(
+                            0, int(getattr(self, "_high_priority_judge_waiters", 0) or 0) - 1
+                        )
+                        if self._high_priority_judge_waiters == 0:
+                            self._pool_cond.notify_all()
 
             if wait_s > 0.0 and chosen is not None:
                 try:
@@ -2618,7 +2807,13 @@ class _OpenAIProxyPoolMixin:
                 for e in unlocked_eps
             )
 
-    def _summarize_disabled_endpoints_error(self, model: str, step: str | None = None) -> str:
+    def _summarize_disabled_endpoints_error(
+        self,
+        model: str,
+        step: str | None = None,
+        *,
+        allow_all_accounts: bool | None = None,
+    ) -> str:
         with self._pool_lock:
             self._sync_manual_locks_unlocked()
             if self._endpoints and all(ep.manual_locked for ep in self._endpoints):
@@ -2628,7 +2823,10 @@ class _OpenAIProxyPoolMixin:
             disabled = [ep for ep in unlocked if ep.disabled_reason]
             locked_cnt = sum(1 for ep in self._endpoints if ep.manual_locked)
             norm_step = str(step or "").strip().lower()
-            exclusive_owner_urls = self._step_exclusive_owner_urls_unlocked(norm_step)
+            eff_all = self._is_judge_all_accounts_effective(norm_step, allow_all_accounts)
+            exclusive_owner_urls = (
+                set() if eff_all else self._step_exclusive_owner_urls_unlocked(norm_step)
+            )
             exclusive_owners = (
                 [ep for ep in self._endpoints if ep.base_url in exclusive_owner_urls]
                 if exclusive_owner_urls

@@ -170,6 +170,9 @@ def read_file_logs(
 
                 rate_limit_kind = str(d.get("rate_limit_kind") or "") or _infer_rate_limit_kind(act_str, err_low)
                 effort_str = str(d.get("reasoning_effort") or "").strip().lower()
+                gen_cfg = d.get("generation_config") if isinstance(d.get("generation_config"), dict) else {}
+                thinking_lvl = str(d.get("thinking_level") or gen_cfg.get("thinking_level") or "").strip().lower()
+                reasoning_level = effort_str or thinking_lvl
                 reasoning_str = str(d.get("reasoning_text") or "")
                 missing_reasoning = bool(d.get("missing_reasoning", False))
                 missing_reasoning_warning = str(d.get("missing_reasoning_warning") or "")
@@ -202,6 +205,8 @@ def read_file_logs(
                     "model_downgraded": bool(d.get("model_downgraded", False)),
                     "downgrade_warning": d.get("downgrade_warning", ""),
                     "reasoning_effort": effort_str,
+                    "thinking_level": thinking_lvl,
+                    "reasoning_level": reasoning_level,
                     "missing_reasoning": missing_reasoning,
                     "missing_reasoning_warning": missing_reasoning_warning,
                     "model_override": str(d.get("model_override") or ""),

@@ -33,7 +33,8 @@ openai_compat:
     judge: low
     distill_rules: low
   reasoning_effort_by_model: {} # Tùy chọn ghi đè reasoning_effort riêng cho từng model (vd: gemini-everyday-help: {label_extract: high, extract: high, abstract: high})
-  endpoint_policies: {}         # Tùy chọn phân vai theo từng URL Proxy (vd tài khoản .edu: role=extract_helper bỏ model chính, chỉ phụ label_extract/judge bằng fallback để giữ 100% abstract trên TK Pro)
+  endpoint_policies: {}         # Tùy chọn phân vai theo từng URL Proxy (`full` mặc định | `judge_only` chuyên chấm G-Eval cho TK `.edu` | `custom`)
+  allow_pro_judge_backfill: false  # false (mặc định): chỉ dùng TK Chuyên Chấm G-Eval (judge_only) để chấm G-Eval; true: cho phép huy động thêm các TK Pro mở cùng chấm bù G-Eval sau khi chạy xong hết bài chính (và tự chấm bù cuối đợt Chạy AI)
   timeout_s: 630                # Trần đọc HTTP (giây); đặt 630s (dư 30s so với proxy đã nới lên 10 phút và vẫn cao hơn trần 5 phút mặc định của gemini-web-to-api)
   min_interval_s: 12.0          # Giãn nhịp tối thiểu (giây) giữa 2 request để tránh Google Web gắn cờ bot (~5 req/phút)
   jitter_s: [0.5, 2.0]          # Độ trễ ngẫu nhiên (giây) cộng thêm giữa các request

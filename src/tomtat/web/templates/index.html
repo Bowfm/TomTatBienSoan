@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Duyệt Tóm tắt - Biên soạn</title>
-  <link rel="stylesheet" href="/static/app.css?v=20261204a">
+  <link rel="stylesheet" href="/static/app.css?v=20261207a">
 </head>
 
 <body>
@@ -68,6 +68,8 @@
         title="Từ chối kết quả và dừng chạy hàng loạt nếu Proxy trả về 0 ký tự suy luận dù đang yêu cầu độ sâu medium/high">🧠 Bắt buộc Thinking</span>
       <span id="proxy-retry-badge" class="rpd-pill rpd-active {% if not (provider_info or {}).get('retry_until_draft') %}hidden{% endif %}"
         title="Tự động chạy bù nhiều vòng các file gặp lỗi tạm thời cho tới khi TẤT CẢ file đều đạt Đã có nháp">🔁 Chạy đến đủ nháp</span>
+      <span id="proxy-pro-judge-badge" class="rpd-pill rpd-active {% if not ((provider_info or {}).get('allow_pro_judge_backfill') and (provider_info or {}).get('has_judge_only_endpoint')) %}hidden{% endif %}"
+        title="Đang bật: cho phép huy động thêm các tài khoản Pro chấm bù G-Eval sau khi chạy xong hết bài chính (và tự chấm bù cuối đợt Chạy AI)">🎯 Pro chấm bù G-Eval</span>
       <span id="proxy-health-pill" class="rpd-pill rpd-ok">Chưa kiểm tra</span>
       <span id="proxy-model-outages" class="proxy-model-outages hidden"></span>
       <span id="proxy-live-accounts" class="proxy-live-accounts"></span>
@@ -118,6 +120,13 @@
               <option value="2">2 luồng</option>
               <option value="3">3 luồng</option>
             </select>
+          </label>
+        </div>
+        <div id="wrap-pro-judge-backfill" class="pro-judge-opt-row {% if llm_provider != 'openai_compat' or not (provider_info or {}).get('has_judge_only_endpoint') %}hidden{% endif %}">
+          <label class="chk-inline upload-opt" style="margin:0"
+            title="Khi bật: sau khi chạy xong hết bài chính (hoặc lúc rảnh), cho phép huy động thêm các tài khoản Pro mở cùng chấm bù G-Eval bằng model chính (và tự chấm bù cuối đợt Chạy AI). Khi tắt: chỉ dùng tài khoản Chuyên Chấm G-Eval.">
+            <input type="checkbox" id="chk-pro-judge-backfill" {% if (provider_info or {}).get('allow_pro_judge_backfill') %}checked{% endif %}>
+            <span>🎯 Cho TK Pro chấm bù G-Eval (khi xong hết bài)</span>
           </label>
         </div>
         <div class="counts-summary">

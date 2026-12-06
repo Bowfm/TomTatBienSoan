@@ -51,6 +51,14 @@ _ALPHA_WORD_RE = re.compile(r"[A-Za-zÀ-ỹđĐ]+")
 _METRIC_UNIT_ALNUM_TOKENS = frozenset({
     "m2", "m3", "km2", "km3", "cm2", "cm3", "mm2", "mm3", "dm2", "dm3",
 })
+_VI_VOWELS_LOWER = frozenset(
+    "aàáảãạăằắẳẵặâầấẩẫậeèéẻẽẹêềếểễệiìíỉĩị"
+    "oòóỏõọôồốổỗộơờớởỡợuùúủũụưừứửữựyỳýỷỹỵ"
+)
+_OCR_GLUED_TITLE_KEYWORDS = frozenset({
+    "chương", "phần", "mục", "bài", "tiết", "điều", "khoản", "phụ",
+    "chuong", "phan", "muc", "bai", "tiet", "dieu", "khoan", "phu",
+})
 
 
 def _next_all_caps_word(text: str, pos: int) -> str:
@@ -128,12 +136,13 @@ def is_word_boundary_at(text: str, pos: int) -> bool:
                 return True
         return False
 
-    # 3. Chữ thường -> cụm >= 2 chữ IN HOA tiêu đề đầu trang OCR dính liền (vd. tác|KỶ YẾU)
+    # 3. Chữ thường -> chữ HOA dính liền OCR/sách in (BUG-129 & BUG-137)
     if left.islower() and right.isupper():
         u_end = pos
         while u_end < n and text[u_end].isupper():
             u_end += 1
         u_len = u_end - pos
+        # 3a. Cụm >= 2 chữ IN HOA tiêu đề đầu trang (vd. tác|KỶ YẾU, trong|TĂNG CƯỜNG)
         if u_len >= 2 and (u_end == n or not text[u_end].islower()):
             u_part = text[pos:u_end]
             if (
@@ -142,6 +151,44 @@ def is_word_boundary_at(text: str, pos: int) -> bool:
                 or bool(_next_all_caps_word(text, u_end))
             ):
                 return True
+            return False
+        # 3b. Từ Title-Case tiếng Việt dính sau từ chữ thường/Title-Case (vd. sự|Chương 2: NGHIÊN CỨU...,
+        #     cụ|Chương 2..., mối|Chương 1..., Đảng|Chương 2..., Nam|Chương 1...), tuyệt đối giữ nguyên
+        #     học vị/thương hiệu ASCII CamelCase (ThS, iPhone, MacBook, macOS, YouTube, JavaScript, McCain...)
+        #     và lỗi OCR viết hoa 1 chữ giữa âm tiết (hỢp, đỘng, sỢ, vỊ, quỐc, giÁo).
+        if u_len == 1 and u_end < n and text[u_end].islower():
+            a_start = pos - 1
+            while a_start > 0 and text[a_start - 1].islower():
+                a_start -= 1
+            if a_start > 0 and text[a_start - 1].isupper():
+                a_start -= 1
+            if a_start > 0 and (text[a_start - 1].isalnum() or text[a_start - 1] in "@#/"):
+                return False
+            w_end = u_end
+            while w_end < n and text[w_end].islower():
+                w_end += 1
+            if w_end < n and text[w_end].isalnum():
+                return False
+            left_part = text[a_start:pos]
+            title_word = text[pos:w_end]
+            left_low = left_part.lower()
+            if left_low in ("qu", "gi"):
+                return False
+            if not any(c in _VI_VOWELS_LOWER for c in left_low):
+                return False
+            if not any(c.lower() in _VI_VOWELS_LOWER for c in title_word):
+                return False
+            if len(left_part) < 2 and ord(left_part[0]) <= 127:
+                return False
+            has_vi_diacritic = any(ord(c) > 127 for c in left_part) or any(ord(c) > 127 for c in title_word)
+            if has_vi_diacritic:
+                return True
+            if title_word.lower() in _OCR_GLUED_TITLE_KEYWORDS:
+                k = w_end
+                while k < n and text[k] in " \t":
+                    k += 1
+                if k < n and (text[k].isdecimal() or text[k] == ":" or text[k] in "IVXLCDM"):
+                    return True
         return False
 
     return False

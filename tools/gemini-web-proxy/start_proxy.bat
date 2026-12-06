@@ -10,6 +10,7 @@ if /i "%~1"=="--skip-chrome-sync" set "SKIP_CHROME_SYNC=1"
 if /i "%~2"=="--skip-chrome-sync" set "SKIP_CHROME_SYNC=1"
 
 set "DIR=%~dp0"
+set "DIR_ARG=%DIR:~0,-1%"
 for %%I in ("%DIR%..\..") do set "ROOT_DIR=%%~fI"
 set "PY_EXE=%ROOT_DIR%\.venv\Scripts\python.exe"
 set "ENV_FILE=%DIR%proxy.env"
@@ -121,7 +122,7 @@ if "%STARTED_COUNT%"=="0" goto :finish_all
 echo.
 echo === Tu dong dong bo Cookie Chrome DBSC cho cac tai khoan Proxy ===
 set "PYTHONPATH=%ROOT_DIR%\src"
-"%PY_EXE%" -m tomtat.services.proxy_chrome_sync --proxy-dir "%DIR%" --wait 40
+"%PY_EXE%" -c "import sys; from tomtat.services.proxy_chrome_sync import main; sys.exit(main())" --proxy-dir "%DIR_ARG%" --wait 40
 if errorlevel 1 goto :chrome_sync_partial
 set "READY_COUNT=%STARTED_COUNT%"
 goto :finish_all

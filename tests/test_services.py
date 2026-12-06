@@ -551,6 +551,160 @@ def test_api_get_logs_never_marks_actively_running_file_as_stale(tmp_path):
     assert data_old["logs"][0]["error"] == "Quá thời gian chờ hoặc tiến trình cũ đã kết thúc"
 
 
+def test_file_logs_expose_and_render_model_reasoning_level(tmp_path):
+    """Nhật ký gọi AI (backend log_service + UI logs.js) phải trích và hiển thị đúng reasoning level
+    cho cả Proxy Web (`reasoning_effort`) lẫn Google AI Studio (`generation_config.thinking_level`)."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    svc = FileService(cfg)
+    ws = svc.get_workspace("S_REASONING")
+    ws.logs_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Log Proxy Web có reasoning_effort="high"
+    (ws.logs_dir / "001_abstract.json").write_text(
+        json.dumps({
+            "step": "abstract",
+            "attempt": 1,
+            "net_try": 1,
+            "provider": "openai_compat",
+            "model": "gemini-deeper-analysis",
+            "key_label": "Proxy (127.0.0.1:4981)",
+            "reasoning_effort": "high",
+            "reasoning_text": "Phân tích kỹ các luận điểm chính...",
+            "response_text": '{"abstract": "Tóm tắt mẫu."}',
+            "started_at": "2026-12-05T04:01:06",
+            "in_progress": False,
+            "phase": "done",
+            "status": "completed",
+            "duration_s": 24.5,
+        }),
+        encoding="utf-8",
+    )
+    # 2. Log Google AI Studio có generation_config.thinking_level="medium"
+    (ws.logs_dir / "002_extract.json").write_text(
+        json.dumps({
+            "step": "extract",
+            "attempt": 1,
+            "net_try": 1,
+            "model": "gemini-4-hydrogen",
+            "key_label": "Key #1 (...ABCD)",
+            "generation_config": {"thinking_level": "medium", "max_output_tokens": 65536},
+            "response_text": '{"selections": []}',
+            "started_at": "2026-12-05T04:01:30",
+            "in_progress": False,
+            "phase": "done",
+            "status": "completed",
+            "duration_s": 12.1,
+        }),
+        encoding="utf-8",
+    )
+    # 3. Log model nhẹ không đặt thinking_level / reasoning_effort
+    (ws.logs_dir / "003_judge.json").write_text(
+        json.dumps({
+            "step": "judge",
+            "attempt": 1,
+            "net_try": 1,
+            "model": "gemini-3.5-flash-lite",
+            "key_label": "Key #1 (...ABCD)",
+            "generation_config": {"max_output_tokens": 65536},
+            "response_text": '{"average": 4.5}',
+            "started_at": "2026-12-05T04:01:45",
+            "in_progress": False,
+            "phase": "done",
+            "status": "completed",
+            "duration_s": 3.2,
+        }),
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg, mock=True)
+    tc = app.test_client()
+    payload = tc.get("/api/file/S_REASONING/logs").get_json()
+    by_name = {lg["filename"]: lg for lg in payload["logs"]}
+
+    lg_proxy = by_name["001_abstract.json"]
+    assert lg_proxy["reasoning_effort"] == "high"
+    assert lg_proxy["thinking_level"] == ""
+    assert lg_proxy["reasoning_level"] == "high"
+
+    lg_gemini = by_name["002_extract.json"]
+    assert lg_gemini["reasoning_effort"] == ""
+    assert lg_gemini["thinking_level"] == "medium"
+    assert lg_gemini["reasoning_level"] == "medium"
+
+    lg_plain = by_name["003_judge.json"]
+    assert lg_plain["reasoning_effort"] == ""
+    assert lg_plain["thinking_level"] == ""
+    assert lg_plain["reasoning_level"] == ""
+
+    node_exe = shutil.which("node")
+    assert node_exe, "Cần Node.js để kiểm thử ESM buildLogSummaryHtml / buildLogBodyHtml"
+    static_dir = Path(cfg.root) / "src" / "tomtat" / "web" / "static"
+    modules_dir = (static_dir / "modules").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+
+globalThis.document = {{
+  getElementById: () => null,
+  querySelectorAll: () => [],
+  activeElement: null,
+}};
+globalThis.window = {{}};
+
+const {{ buildLogSummaryHtml, buildLogBodyHtml }} = await import("{modules_dir}/modals.js");
+
+const lgProxy = {json.dumps(lg_proxy, ensure_ascii=False)};
+const sumProxy = buildLogSummaryHtml(lgProxy);
+const bodyProxy = buildLogBodyHtml(lgProxy);
+assert.ok(sumProxy.includes("log-badge-reasoning-high"), "Proxy high phải dùng badge high");
+assert.ok(sumProxy.includes("🧠 high"), "Proxy high phải hiển thị nhãn 🧠 high");
+assert.ok(sumProxy.includes("reasoning_effort"), "Tooltip Proxy phải ghi rõ nguồn reasoning_effort");
+assert.ok(bodyProxy.includes("mức high"), "Khối Tóm tắt suy luận phải hiển thị mức high");
+
+const lgGemini = {json.dumps(lg_gemini, ensure_ascii=False)};
+const sumGemini = buildLogSummaryHtml(lgGemini);
+assert.ok(sumGemini.includes("log-badge-reasoning-medium"), "Gemini medium phải dùng badge medium");
+assert.ok(sumGemini.includes("🧠 medium"), "Gemini medium phải hiển thị nhãn 🧠 medium");
+assert.ok(sumGemini.includes("thinking_level"), "Tooltip Gemini phải ghi rõ nguồn thinking_level");
+
+const sumLow = buildLogSummaryHtml({{
+  started_at: "2026-12-05T04:02:00",
+  step: "label",
+  attempt: 1,
+  net_try: 1,
+  model: "gemini-4-hydrogen",
+  generation_config: {{ thinking_level: "low" }},
+  duration_s: 4.0,
+}});
+assert.ok(sumLow.includes("log-badge-reasoning-low"));
+assert.ok(sumLow.includes("🧠 low"));
+
+const lgPlain = {json.dumps(lg_plain, ensure_ascii=False)};
+const sumPlain = buildLogSummaryHtml(lgPlain);
+assert.ok(!sumPlain.includes("log-badge-reasoning"), "Log không có reasoning level thì không hiện badge");
+"""
+    proc = subprocess.run(
+        [node_exe, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"Node test reasoning level thất bại:\n{proc.stderr}\n{proc.stdout}"
+
+
+
 
 
 

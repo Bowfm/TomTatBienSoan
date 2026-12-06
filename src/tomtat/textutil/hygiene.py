@@ -877,18 +877,51 @@ _OCR_DOT_PAGE_RE = re.compile(
 _OCR_PUNCT_DIGIT_RE = re.compile(
     r'(?P<pre>[^\d\s])(?P<p>[”’",;])(?P<d>\d{1,3})(?=\s|$|[.,;:!?])'
 )
+_VI_UPPER_CLASS = (
+    "A-ZÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬĐÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊ"
+    "ÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴ"
+)
+_VI_LOWER_CLASS = (
+    "a-zàáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩị"
+    "òóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ"
+)
+_OCR_DIGIT_LOWER_UNIT_WORDS = frozenset({
+    "tỷ", "tỉ", "triệu", "nghìn", "ngàn", "trăm", "tấn", "tạ", "yến", "mét",
+    "lít", "giờ", "phút", "giây", "ngày", "tháng", "năm", "đồng", "tuổi",
+    "lần", "bộ", "độ", "tầng", "lớp", "mẫu", "sào", "héc", "điểm", "mục",
+})
+# Nhóm 7 (BUG-137): Tiêu đề đầu trang sách in OCR chen vào câu (cả dính chữ lẫn sau dấu cách)
+# Dùng đúng lớp ký tự IN HOA / chữ thường tiếng Việt tường minh (tránh dải `À-Ỹ` chứa lẫn cả chữ thường).
+# 7a: Dạng cấu trúc `Chương/Phần/Mục/Bài/Tiết/Phụ lục + số/La Mã : <>=2 từ IN HOA>` kết thúc bằng `...`/`…`
+#     HOẶC dính liền không khoảng trắng sau chữ thường/chữ số/dấu `,`/`;`/`”`/`’`/`"`/`)`/`]` (`sựChương 2: NGHIÊN CỨU...`)
+_OCR_STRUCT_RUNNING_HEADER_RE = re.compile(
+    rf'(?P<glued>[{_VI_LOWER_CLASS}0-9,;”’")\]]+)?'
+    rf'(?P<hdr>(?:Chương|CHƯƠNG|Phần|PHẦN|Mục|MỤC|Bài|BÀI|Tiết|TIẾT|Phụ[ \t]+lục|PHỤ[ \t]+LỤC)'
+    rf'[ \t]+(?:\d{{1,3}}|[IVXLCDM]{{1,6}})[ \t]*:[ \t]*'
+    rf'[{_VI_UPPER_CLASS}]{{2,}}(?:[ \t,;\-–—/()""“”]+(?:[{_VI_UPPER_CLASS}]{{1,}}|\d{{1,4}})){{1,}}'
+    rf'(?:[ \t]*(?:\.{{3}}|…))?)',
+    re.UNICODE,
+)
+# 7b: Cụm >= 4 từ viết IN HOA hoàn toàn liên tiếp trên cùng 1 dòng kết thúc bằng `...`/`…`
+#     (`TĂNG CƯỜNG CÔNG TÁC XÂY DỰNG ĐẢNG TRONG CÔNG AN NHÂN DÂN...`, `NÂNG CAO TÍNH LÝ LUẬN, ...`)
+_OCR_CAPS_ELLIPSIS_HEADER_RE = re.compile(
+    rf'(?P<hdr>[{_VI_UPPER_CLASS}]{{2,}}(?:[ \t,;\-–—/()""“”]+(?:[{_VI_UPPER_CLASS}]{{1,}}|\d{{1,4}})){{3,}}'
+    rf'[ \t]*(?:\.{{3}}|…))',
+    re.UNICODE,
+)
 
 
 def find_ocr_glued_noise(text: str | None, *, max_items: int = 10) -> list[str]:
     """Phát hiện các cụm nhiễu sách in/OCR độ tin cậy cao trong văn bản trích chọn.
 
-    Gồm 5 nhóm (giữ tỷ lệ báo nhầm ~0% với mã kỹ thuật/tiêu đề đếm số như `Covid19`, `UBTVQH13`, `m2`, `32a`,
+    Gồm 7 nhóm (giữ tỷ lệ báo nhầm ~0% với mã kỹ thuật/tiêu đề đếm số như `Covid19`, `UBTVQH13`, `m2`, `32a`,
     `17ha`, `ThS`, `100.000`, `5 Bước...`, `10 Điều...`, `28 năm...`):
     1. Từ tiếng Việt có dấu (`à-ỹ`, `đĐ`) dính liền 1..4 chữ số ở cuối (`đã69`, `đạo71`, `địch1`, `TUẤN716`),
+       hoặc số trang `2..999` dính liền đầu từ thường tiếng Việt có dấu (`150đã`, `195đấu`, `238một`, `213chúng`),
        loại trừ handle/URL (`@hùng99`, `#việt2025`), mã có `/` hoặc `-` (`số15/2020`, `ngày12/5`),
-       số thập phân (`mức12.5`) và danh từ dẫn số thông dụng (`điều14`, `khoản3`, `năm1953`, `ngày12`, `tháng5`...).
+       số thập phân (`mức12.5`), đơn vị đo/đếm (`50tỷ`, `100triệu`) và danh từ dẫn số thông dụng (`điều14`, `năm1953`...).
     2. Từ kết thúc chữ thường hoặc 1..4 chữ số dính liền cụm IN HOA đầu trang sách in có >= 2 từ IN HOA liên tiếp
-       (`tácKỶ YẾU`, `239KỶ YẾU`).
+       (`tácKỶ YẾU`, `239KỶ YẾU`, `2021MỘT SỐ`).
     3. Dòng chỉ chứa duy nhất 1..4 chữ số trang đứng lẻ (`87`, `117`, `300`; bỏ qua năm 4 chữ số `1800..2199`).
     4. Số trang đứng lẻ `2..999` ngay đầu dòng hoặc ngay sau dấu kết câu trước từ viết Hoa / mục `a)`..`z)`
        (`87 Trải`, `85 Chúng`, `143 b)`, `706 NÂNG`), loại trừ danh từ đếm/tiêu đề (`5 Bước`, `10 Điều`, `200 USD`)
@@ -897,6 +930,9 @@ def find_ocr_glued_noise(text: str | None, *, max_items: int = 10) -> list[str]:
        bảo toàn số ngăn hàng nghìn (`100.000`, `1.000`) và địa chỉ IP/phiên bản (`192.168.1.1`).
     6. Số chú thích/số trang dính sát sau dấu ngoặc kép đóng (`”1`, `”2`, `’1`, `"1`) hoặc sau dấu phẩy/chấm phẩy
        giữa 2 từ thường (`chủ quan,7 luôn`, `công dân;11 giải thích`), bảo toàn số thập phân/liệt kê (`18,5`, `Điều 1,2`).
+    7. Tiêu đề đầu trang sách in OCR chen vào câu (`BUG-137`): dạng cấu trúc `Chương/Phần/Mục/Bài/Tiết/Phụ lục + số/La Mã: <IN HOA>...`
+       (khi dính liền từ trước hoặc kết thúc `...`/`…`) và cụm `>= 4` từ IN HOA hoàn toàn kết thúc `...`/`…`
+       (`TĂNG CƯỜNG CÔNG TÁC XÂY DỰNG ĐẢNG...`, `NÂNG CAO TÍNH LÝ LUẬN...`), bảo toàn đề mục thật không dính và không có `...`.
     """
     s = nfc(text)
     if not s:
@@ -970,6 +1006,61 @@ def find_ocr_glued_noise(text: str | None, *, max_items: int = 10) -> list[str]:
             if pre.islower() and re.match(r"^[ \t]+[a-zà-ỹđ]", tail):
                 _push(f"{p}{d_str}")
 
+    # Nhóm 7 (BUG-137): Tiêu đề đầu trang sách in OCR chen giữa câu (dạng `Chương 2: NGHIÊN CỨU...` hoặc >= 4 từ IN HOA kết thúc `...`)
+    covered_header_spans: list[tuple[int, int]] = []
+    for m in _OCR_STRUCT_RUNNING_HEADER_RE.finditer(s):
+        if len(hits) >= max_items:
+            return hits
+        hdr = m.group("hdr")
+        hdr_start = m.start("hdr")
+        hdr_end = m.end("hdr")
+        # Xác minh 100% các từ chữ cái sau dấu `:` đều viết IN HOA hoàn toàn và có >= 2 từ IN HOA
+        after_colon = hdr.split(":", 1)[1]
+        after_words = _LATIN_WORD_RE.findall(after_colon)
+        if len(after_words) < 2 or not all(w.isupper() for w in after_words):
+            continue
+        if hdr_end < n and s[hdr_end].islower():
+            continue
+        glued_raw = m.group("glued") or ""
+        glued_ch = glued_raw[-1] if glued_raw else ""
+        is_glued = bool(glued_ch and (glued_ch.islower() or glued_ch.isdecimal() or glued_ch in ',;”’")]'))
+        if not is_glued and hdr_start > 0 and s[hdr_start - 1].isalnum():
+            continue
+        if is_glued or hdr.endswith("...") or hdr.endswith("…"):
+            # Lấy trọn từ dính liền phía trước (vd `sựChương 2: NGHIÊN CỨU...`) để thông báo dễ đọc
+            lbl_start = hdr_start
+            if is_glued and glued_ch.isalnum():
+                k = hdr_start - 1
+                while k >= 0 and s[k].isalnum():
+                    k -= 1
+                lbl_start = k + 1
+            elif is_glued:
+                lbl_start = hdr_start - 1
+            covered_header_spans.append((lbl_start, hdr_end))
+            snippet = s[lbl_start:hdr_end].strip()
+            _push(snippet[:64] + ("…" if len(snippet) > 64 else ""))
+
+    for m in _OCR_CAPS_ELLIPSIS_HEADER_RE.finditer(s):
+        if len(hits) >= max_items:
+            return hits
+        if _overlaps_spans(m.start(), m.end(), covered_header_spans):
+            continue
+        if m.start() > 0 and s[m.start() - 1].isupper():
+            continue
+        hdr = m.group("hdr")
+        hdr_words = _LATIN_WORD_RE.findall(hdr)
+        if len(hdr_words) < 4 or not all(w.isupper() for w in hdr_words):
+            continue
+        lbl_start = m.start()
+        if lbl_start > 0 and s[lbl_start - 1].isalnum():
+            k = lbl_start - 1
+            while k >= 0 and s[k].isalnum():
+                k -= 1
+            lbl_start = k + 1
+        covered_header_spans.append((lbl_start, m.end()))
+        snippet = s[lbl_start:m.end()].strip()
+        _push(snippet[:64] + ("…" if len(snippet) > 64 else ""))
+
     i = 0
     while i < n and len(hits) < max_items:
         while i < n and not s[i].isalnum():
@@ -980,6 +1071,8 @@ def find_ocr_glued_noise(text: str | None, *, max_items: int = 10) -> list[str]:
         while i < n and s[i].isalnum():
             i += 1
         end = i
+        if _overlaps_spans(start, end, covered_header_spans):
+            continue
         if start > 0 and s[start - 1] in "@#/":
             continue
         if end < n and s[end] == "@":
@@ -989,7 +1082,7 @@ def find_ocr_glued_noise(text: str | None, *, max_items: int = 10) -> list[str]:
         if not cuts:
             continue
 
-        # Nhóm 1: từ tiếng Việt có dấu + 1..4 chữ số cuối token
+        # Nhóm 1a: từ tiếng Việt có dấu + 1..4 chữ số cuối token
         if len(cuts) == 1:
             cut = cuts[0]
             a_part = s[start:cut]
@@ -1013,6 +1106,24 @@ def find_ocr_glued_noise(text: str | None, *, max_items: int = 10) -> list[str]:
                 if al == "ngày" and 1 <= d_val <= 31:
                     continue
                 if al == "tháng" and 1 <= d_val <= 12:
+                    continue
+                _push(tok)
+                continue
+
+            # Nhóm 1b: số trang 2..999 dính liền đầu từ chữ thường tiếng Việt có dấu (`150đã`, `195đấu`, `238một`, `213chúng`)
+            d_head = s[start:cut]
+            a_tail = s[cut:end]
+            if (
+                d_head.isdecimal()
+                and 1 <= len(d_head) <= 3
+                and 2 <= int(d_head) <= 999
+                and a_tail.isalpha()
+                and len(a_tail) >= 2
+                and a_tail.islower()
+                and any(ord(c) > 127 for c in a_tail)
+                and a_tail not in _OCR_DIGIT_LOWER_UNIT_WORDS
+            ):
+                if start > 0 and s[start - 1] in "/-.":
                     continue
                 _push(tok)
                 continue

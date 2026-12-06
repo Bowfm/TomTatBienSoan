@@ -4,6 +4,7 @@ setlocal
 title TomTatBienSoan - Docker + Proxy + Chrome DBSC + Web App
 
 set "PROXY_DIR=%~dp0"
+set "PROXY_DIR_ARG=%PROXY_DIR:~0,-1%"
 for %%I in ("%PROXY_DIR%..\..") do set "ROOT_DIR=%%~fI"
 set "PY_EXE=%ROOT_DIR%\.venv\Scripts\python.exe"
 set "WEB_URL=http://127.0.0.1:8765"
@@ -44,7 +45,7 @@ echo [1/2] Cac container Proxy dang bat san nhung chua du model (cookie co the d
 if not exist "%PY_EXE%" goto :need_start_proxy
 echo       Dang tu dong mo Chrome profile de lam moi DBSC va day cookie tuoi...
 set "PYTHONPATH=%ROOT_DIR%\src"
-"%PY_EXE%" -m tomtat.services.proxy_chrome_sync --proxy-dir "%PROXY_DIR%" --wait 40
+"%PY_EXE%" -c "import sys; from tomtat.services.proxy_chrome_sync import main; sys.exit(main())" --proxy-dir "%PROXY_DIR_ARG%" --wait 40
 if errorlevel 1 goto :proxy_failed
 goto :after_proxy_ready
 
@@ -52,7 +53,7 @@ goto :after_proxy_ready
 if not exist "%PY_EXE%" goto :after_proxy_ready
 echo [1/2] Ca %CONFIGURED_SLOTS% container Proxy dang chay san. Dang kiem tra do tuoi cookie DBSC...
 set "PYTHONPATH=%ROOT_DIR%\src"
-"%PY_EXE%" -m tomtat.services.proxy_chrome_sync --proxy-dir "%PROXY_DIR%" --if-stale 2700 --wait 25
+"%PY_EXE%" -c "import sys; from tomtat.services.proxy_chrome_sync import main; sys.exit(main())" --proxy-dir "%PROXY_DIR_ARG%" --if-stale 2700 --wait 25
 goto :after_proxy_ready
 
 :after_proxy_ready

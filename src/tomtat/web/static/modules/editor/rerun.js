@@ -413,8 +413,10 @@ export async function rerunStep(step, targetStem = null) {
           delete store.QUEUED_OUTAGE_S[stem];
           const activeW = Number(data.active_workers || store.ALLOWED_WORKERS || 3);
           const allowW = Number(data.allowed_workers || store.ALLOWED_WORKERS || 3);
+          const customQueueReason = String(data.queue_reason || "").trim();
+          const capPrefix = customQueueReason || `Đang chạy đủ ${activeW}/${allowW} luồng AI`;
           showToast(
-            `⏳ Đang chạy đủ ${activeW}/${allowW} luồng AI — '${labelVi}'${modelTag} cho ${stem}.docx đã vào hàng chờ (#${store.QUEUED_POSITIONS[stem]}) và sẽ tự chạy khi 1 luồng hoàn thành.`,
+            `⏳ ${capPrefix} — '${labelVi}'${modelTag} cho ${stem}.docx đã vào hàng chờ (#${store.QUEUED_POSITIONS[stem]}) và sẽ tự chạy khi có luồng rảnh.`,
             "warn"
           );
         }

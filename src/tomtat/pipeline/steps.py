@@ -211,7 +211,8 @@ def _format_ocr_noise_problems(ocr_hits: list[dict], *, multi_doc: bool = False)
         + "). HÃY bỏ đơn vị chỉ chứa số trang đứng lẻ hoặc DÙNG `excerpts` tách `spans` nguyên văn ngay trước và sau phần nhiễu "
         "(vd. `'87 Trải qua ... địch1.'` -> `[\"Trải qua ... địch\", \".\"]`; `'đã69 họp'` -> `[\"... đã\", \"họp ...\"]`; "
         "`'Cờ giải phóng2, cơ quan...'` -> `[\"... Cờ giải phóng\", \", cơ quan...\"]`; `'2013.79'` -> `[\"... 2013.\"]`; "
-        "`'công tácKỶ YẾU...'` -> `[\"... công tác\"]` — hệ thống tự ghép dính dấu câu kết/ngắt nên không bị thừa khoảng trắng) mà vẫn giữ trọn ý chính."
+        "`'công tácKỶ YẾU...'` -> `[\"... công tác\"]`; `'Phù hợp với sựChương 2: NGHIÊN CỨU...'` -> `[\"... Phù hợp với sự\"]` "
+        "— hệ thống tự ghép dính dấu câu kết/ngắt nên không bị thừa khoảng trắng) mà vẫn giữ trọn ý chính."
     ]
 
 def step_label_and_extract(
@@ -306,7 +307,7 @@ def step_label_and_extract(
     # 2. Xử lý phần trích chọn (y hệt step_extract, hỗ trợ chọn trọn câu hoặc lọc phần ý chính `excerpts`)
     raw_sels = out.get("selections") or []
     sel_map, id_errors = normalize_selections(units_data, raw_sels)
-    exc_map, _exc_warnings = normalize_excerpts(units_data, raw_sels)
+    exc_map, exc_warnings = normalize_excerpts(units_data, raw_sels)
     exc_map = ensure_excerpt_terminal_punctuation(units_data, sel_map, excerpts=exc_map)
     sel_map, _headings_added = ensure_extract_headings(units_data, sel_map)
     text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
@@ -396,6 +397,13 @@ def step_label_and_extract(
             f"Điểm ROUGE-2 ước lượng hiện chỉ đạt {r2_est:.2f}% (< ngưỡng {r2_min:.2f}%). "
             "Hãy chọn thêm các câu luận đề, sự kiện cốt lõi."
         )
+    exc_trim_problem = bool(trimmed_local and exc_warnings)
+    if exc_warnings and (repair_problems or exc_trim_problem):
+        sample_warns = "; ".join(exc_warnings[:3])
+        repair_problems.append(
+            f"Một số `excerpts` bị từ chối do không khớp nguyên văn 100% với đơn vị gốc ({sample_warns}), "
+            "khiến hệ thống phải lùi về giữ trọn câu gốc. Hãy chép chính xác từng ký tự nguyên văn (hoặc tách thành các span nhỏ quanh ký tự đặc biệt/nhiễu OCR)."
+        )
 
     need_extract_repair = bool(
         max_attempts >= 2
@@ -407,6 +415,7 @@ def step_label_and_extract(
             or (r2_est < r2_min and n_ext < budget["extract_target_low"])
             or bool(gap_problems)
             or bool(ocr_problems)
+            or exc_trim_problem
         )
     )
     if need_extract_repair:
@@ -424,8 +433,9 @@ def step_label_and_extract(
             initial_retry_message=repair_msg,
             user_note=clean_note,
         )
-        # Nếu chỉ chạy sửa vì đứt thứ tự mục đánh số hoặc dính nhiễu OCR mà lượt sửa không cải thiện (hoặc làm hỏng ngưỡng cứng), giữ bản tốt hơn
-        if (gap_problems or ocr_problems) and n_ext >= budget["extract_min"] and n_ext <= budget["extract_max"] and text.strip() and not id_errors:
+        # Nếu chỉ chạy sửa vì đứt thứ tự mục đánh số, dính nhiễu OCR hoặc bị cắt tỉa do từ chối excerpt
+        # mà lượt sửa không cải thiện (hoặc làm hỏng ngưỡng cứng), giữ bản tốt hơn
+        if (gap_problems or ocr_problems or exc_trim_problem) and n_ext >= budget["extract_min"] and n_ext <= budget["extract_max"] and text.strip() and not id_errors:
             new_ext = st.get("extract") or {}
             new_w = int(new_ext.get("words") or 0)
             new_sel = new_ext.get("selections") or {}
@@ -440,7 +450,8 @@ def step_label_and_extract(
             if (
                 not new_in_hard
                 or len(new_gaps) > old_severe_gaps
-                or (not gap_problems and len(new_ocr) >= len(ocr_noise))
+                or (ocr_problems and not gap_problems and not exc_trim_problem and len(new_ocr) >= len(ocr_noise))
+                or (exc_trim_problem and not gap_problems and not ocr_problems and bool(new_ext.get("trimmed_local")))
             ):
                 st["extract"] = prev_ext_snapshot
                 ws.save_state(st)
@@ -484,7 +495,7 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         )
         raw_sels = res.data.get("selections") or []
         sel_map, id_errors = normalize_selections(units_data, raw_sels)
-        exc_map, _exc_warnings = normalize_excerpts(units_data, raw_sels)
+        exc_map, exc_warnings = normalize_excerpts(units_data, raw_sels)
         exc_map = ensure_excerpt_terminal_punctuation(units_data, sel_map, excerpts=exc_map)
         sel_map, _headings_added = ensure_extract_headings(units_data, sel_map)
         text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
@@ -544,11 +555,13 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             and r2_est >= r2_min
             and not id_errors
         )
+        exc_trim_problem = bool(trimmed_local and exc_warnings)
         dist = (
             abs(ratio - ext_cfg["target"])
             + (0 if in_hard else 10)
             + (2.0 * len(gap_problems))
             + (1.0 * len(ocr_noise))
+            + (0.5 if exc_trim_problem else 0.0)
             - (r2_est / 1000.0)
         )
         if dist < best_dist:
@@ -556,7 +569,8 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             best_dist = dist
             best_missing_reasoning = bool(getattr(res, "missing_reasoning", False))
 
-        # Chỉ thử lại khi vi phạm ngưỡng CỨNG, đứt thứ tự đề mục đánh số nghiêm trọng hoặc còn dính nhiễu OCR gắn liền từ
+        # Chỉ thử lại khi vi phạm ngưỡng CỨNG, đứt thứ tự đề mục đánh số nghiêm trọng, dính nhiễu OCR gắn liền từ,
+        # hoặc bị cắt tỉa cục bộ do excerpts bị từ chối không khớp nguyên văn
         problems = list(id_errors) + list(gap_problems) + list(ocr_problems)
         if r2_est < r2_min:
             problems.append(
@@ -581,6 +595,12 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             missing_docs = [d["n"] for d in units_data["docs"] if not sel_map.get(d["n"])]
             if missing_docs:
                 problems.append(f"Chưa chọn câu nào cho văn bản số {missing_docs}; mỗi văn bản phải có đại diện.")
+        if exc_warnings and (problems or exc_trim_problem):
+            sample_warns = "; ".join(exc_warnings[:3])
+            problems.append(
+                f"Một số `excerpts` bị từ chối do không khớp nguyên văn 100% với đơn vị gốc ({sample_warns}), "
+                "khiến hệ thống phải lùi về giữ trọn câu gốc. Hãy chép chính xác từng ký tự nguyên văn (hoặc tách thành các span nhỏ quanh ký tự đặc biệt/nhiễu OCR)."
+            )
 
         if not problems:
             break

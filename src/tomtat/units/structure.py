@@ -38,6 +38,38 @@ _KEYWORD_LEVEL_MAP = {
 _SUB_BULLET_RE = re.compile(r"^\s*[-–—•·+▪▫●○◆◇■□►▸*]\s*\S")
 _DECO_STARTER_CHARS = frozenset("*#▪▫●○◆◇■□►▸»«✓✔➤➜➢")
 _ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+_FOOTNOTE_NUM_PREFIX_RE = re.compile(r"^\d{1,2}(?:\s*,\s*\d{1,2})*\.\s*(?:\S|$)")
+_FOOTNOTE_BAR_TRAIL_RE = re.compile(r"_{3,}\s*$")
+_FOOTNOTE_CITATION_SIGNAL_RE = re.compile(
+    r"(?:\b(?:Sđd|Tlđd)\b|"
+    r"\bNxb\.?\s+[A-ZÀ-ỸĐ]|"
+    r"(?:,\s*|\s+)tr\.\s*\d+|"
+    r",\s*t\.\s*(?:\d+|[IVXLCDM]+)\b)",
+    re.IGNORECASE,
+)
+_FOOTNOTE_XEM_PREFIX_RE = re.compile(r"^\d{1,2}(?:\s*,\s*\d{1,2})*\.\s+Xem\s+[A-ZÀ-ỸĐ]")
+_FOOTNOTE_BIBLIO_COLON_RE = re.compile(
+    r"^\d{1,2}(?:\s*,\s*\d{1,2})*\.\s+[^:]{2,70}:\s+.{2,120},\s*(?:số\s+\d+|năm\s+\d{4}|\d{4}\s*[,.])",
+    re.IGNORECASE,
+)
+
+
+def _is_footnote_citation_unit(text: str, prev_text: str = "") -> bool:
+    """Nhận diện đơn vị chú thích cuối trang đánh số (`1. Viện Ngôn ngữ học..., Nxb. ..., tr. 501`,
+    `2. Hồ Chí Minh: Toàn tập, Sđd, t.15, tr. 471`, `1. Xem ...`, hoặc đứng ngay sau thanh `____`)
+    để tuyệt đối không nhận nhầm thành đề mục đánh số (`1.`, `2.`) trong `detect_doc_section_headings`."""
+    t = _strip_leading_decorative(text)
+    if not t or not _FOOTNOTE_NUM_PREFIX_RE.match(t):
+        return False
+    if prev_text and _FOOTNOTE_BAR_TRAIL_RE.search(prev_text):
+        return True
+    if _FOOTNOTE_CITATION_SIGNAL_RE.search(t):
+        return True
+    if _FOOTNOTE_XEM_PREFIX_RE.match(t):
+        return True
+    if _FOOTNOTE_BIBLIO_COLON_RE.match(t):
+        return True
+    return False
 
 
 def _strip_leading_decorative(text: str) -> str:
@@ -166,12 +198,17 @@ def _compute_standalone_headings_and_toc(
     """Nhận diện đề mục ngắn độc lập (1 đoạn = 1 câu, <= 25 từ, không kết thúc bằng '.') và tập chỉ số TOC phẳng."""
     para_counts = Counter(u.get("para") for u in units)
     raw_info: list[tuple[str, int] | None] = []
-    for u in units:
+    for idx, u in enumerate(units):
         if para_counts[u.get("para")] != 1:
             raw_info.append(None)
             continue
-        w = int(u.get("words") or count_words(u.get("text") or ""))
-        raw_info.append(_classify_heading_unit(u.get("text") or "", w))
+        txt = u.get("text") or ""
+        prev_txt = (units[idx - 1].get("text") or "") if idx > 0 else ""
+        if _is_footnote_citation_unit(txt, prev_txt):
+            raw_info.append(None)
+            continue
+        w = int(u.get("words") or count_words(txt))
+        raw_info.append(_classify_heading_unit(txt, w))
 
     # Loại trừ khối mục lục/liệt kê phẳng (>= 3 dòng đề mục cùng họ đứng liền nhau không có nội dung xen giữa)
     toc_indices: set[int] = set()
@@ -210,12 +247,20 @@ def detect_doc_numbered_sequences(units: list[dict]) -> list[list[dict]]:
     raw_standalone, toc_indices = _compute_standalone_headings_and_toc(units)
     n = len(units)
 
-    # Phân tích marker đánh số cho từng đơn vị (bỏ qua khối TOC phẳng)
+    # Phân tích marker đánh số cho từng đơn vị (bỏ qua khối TOC phẳng và chú thích cuối trang)
     parsed: list[dict | None] = [None] * n
+    prev_was_footnote = False
     for idx, u in enumerate(units):
-        if idx in toc_indices:
-            continue
         txt = u.get("text") or ""
+        prev_txt = (units[idx - 1].get("text") or "") if idx > 0 else ""
+        is_fn = _is_footnote_citation_unit(txt, prev_txt) or (
+            prev_was_footnote
+            and units[idx - 1].get("para") == u.get("para")
+            and bool(_FOOTNOTE_NUM_PREFIX_RE.match(_strip_leading_decorative(txt)))
+        )
+        prev_was_footnote = is_fn
+        if idx in toc_indices or is_fn:
+            continue
         w = int(u.get("words") or count_words(txt))
         mk = _parse_numbered_item_marker(txt, w)
         if mk is None:

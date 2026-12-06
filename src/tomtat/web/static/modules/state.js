@@ -41,7 +41,12 @@ export const store = {
   BATCH_MODE: "pipeline", // "pipeline" | "judge"
   BATCH_STOPPED: false,
   BATCH_PENDING_STEMS: new Set(), // các stem đang nằm trong hàng đợi _batch_pending của batch đang chạy
+  PIPELINE_BATCH_ACTIVE: false, // làn Chạy AI chính đang chạy
+  JUDGE_BATCH_ACTIVE: false, // làn Chấm bù G-Eval đang chạy (có thể song song cùng Chạy AI)
+  JUDGE_BATCH_STOPPED: false,
+  JUDGE_PENDING_STEMS: new Set(), // các stem đang chờ trong làn Chấm bù G-Eval
   BATCH_PROGRESS_TEXT: "",
+  JUDGE_PROGRESS_TEXT: "", // dòng tiến độ thứ 2 khi cả 2 làn cùng chạy
   CUSTOM_EDITED: false,
   SORT_ORDER: "desc", // Mặc định: file ở cuối sẽ lên đầu, file đầu sẽ về cuối
 };

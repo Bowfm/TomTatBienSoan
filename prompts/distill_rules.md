@@ -44,6 +44,7 @@ Dựa trên các ca thực tế mà người duyệt đã sửa nhãn và chốt
 1. **Quy tắc phân loại nhãn (`label_rules`)** — tối đa **10** quy tắc (mỗi quy tắc 1 câu ngắn, cụ thể):
    - Tập trung vào các ranh giới thực sự hay bị nhầm giữa 5 phong cách (`sinh hoạt hằng ngày`, `hành chính - công vụ`, `khoa học`, `báo chí - công luận`, `chính luận`).
    - Nêu rõ dấu hiệu nhận biết -> chốt phong cách nào (ví dụ: *"Bài chia sẻ mẹo/kinh nghiệm cá nhân không mang tính tường thuật sự kiện mới -> gán `sinh hoạt hằng ngày`, không gán `báo chí - công luận`"*).
+   - **KHÔNG viết quy tắc quá rộng đè lên phong cách thứ ba** (đặc biệt: khi phân biệt `sinh hoạt hằng ngày` / `báo chí - công luận` với `chính luận`, tuyệt đối không gom chung *"bài bàn luận hệ thống về khái niệm chính trị - xã hội / lý thuyết / mô hình thể chế"* vào `chính luận` mà quên loại trừ công trình nghiên cứu/giáo trình thuộc **`khoa học`**; và không kéo sách/tài liệu lịch sử, lịch sử quân sự hay hồi ký xuất bản nhiều thập kỷ sau sự kiện vào `báo chí - công luận` vốn đòi hỏi **tính thời sự**).
    - Không bịa quy tắc nếu dữ liệu chưa đủ căn cứ.
 2. **Quy tắc biên soạn chung (`abstract_rules`)** — tối đa **8** quy tắc:
    - Rút ra từ xu hướng người duyệt thường sửa (cách cô đọng câu chữ, cách gom nhóm chi tiết liệt kê, giữ thuật ngữ/số liệu gốc, cách giữ văn phong tự nhiên không khô cứng).

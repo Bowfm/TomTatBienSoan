@@ -218,6 +218,33 @@
   font-weight: 700;
 }
 
+.log-badge-reasoning {
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+}
+
+.log-badge-reasoning-high {
+  background: #eef2ff;
+  color: #3730a3;
+  border-color: #a5b4fc;
+}
+
+.log-badge-reasoning-medium {
+  background: #e0f2fe;
+  color: #075985;
+  border-color: #7dd3fc;
+}
+
+.log-badge-reasoning-low {
+  background: #f1f5f9;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+
 .ver-modal-toolbar {
   display: flex;
   flex-wrap: wrap;

@@ -21,6 +21,8 @@ _QUOTA_FILE_LOCK = threading.Lock()
 
 _CANCEL_TLS = threading.local()
 _MODEL_OVERRIDE_TLS = threading.local()
+_JUDGE_BACKFILL_TLS = threading.local()
+_JUDGE_ALL_ACCOUNTS_TLS = threading.local()
 
 
 
@@ -96,6 +98,7 @@ def get_provider_summary(cfg: dict) -> dict:
             "strict_model": bool(oc["strict_model"]),
             "require_reasoning": bool(oc.get("require_reasoning", False)),
             "retry_until_draft": bool(oc.get("retry_until_draft", False)),
+            "allow_pro_judge_backfill": bool(oc.get("allow_pro_judge_backfill", False)),
             "fallback_on_transient_errors": bool(oc.get("fallback_on_transient_errors", True)),
             "model_outage_threshold": int(oc.get("model_outage_threshold", 0)),
             "model_outage_cooldown_s": float(oc.get("model_outage_cooldown_s", 600.0)),
@@ -108,6 +111,12 @@ def get_provider_summary(cfg: dict) -> dict:
             "reasoning_effort": dict(oc.get("reasoning_effort") or {}),
             "reasoning_effort_by_model": dict(oc.get("reasoning_effort_by_model") or {}),
             "endpoint_policies": dict(oc.get("endpoint_policies") or {}),
+            "has_judge_only_endpoint": any(
+                isinstance((oc.get("endpoint_policies") or {}).get(u), dict)
+                and bool((oc.get("endpoint_policies") or {})[u].get("exclusive_for_allowed_steps"))
+                and set((oc.get("endpoint_policies") or {})[u].get("allowed_steps") or ()) == {"judge"}
+                for u in urls
+            ),
             "helper_endpoint_count": sum(
                 1
                 for u in urls
@@ -223,6 +232,39 @@ def bind_model_override(model: str | None):
         yield
     finally:
         _MODEL_OVERRIDE_TLS.model = prev
+
+
+def is_judge_backfill_context() -> bool:
+    """Trả True nếu luồng hiện tại đang chạy chấm bù G-Eval nền (nhường ưu tiên TK chuyên chấm cho bài chính)."""
+    return bool(getattr(_JUDGE_BACKFILL_TLS, "active", False))
+
+
+@contextlib.contextmanager
+def bind_judge_backfill_context(active: bool = True):
+    """Đánh dấu luồng hiện tại thuộc đợt chấm bù G-Eval nền (BUG-139)."""
+    prev = bool(getattr(_JUDGE_BACKFILL_TLS, "active", False))
+    _JUDGE_BACKFILL_TLS.active = bool(active)
+    try:
+        yield
+    finally:
+        _JUDGE_BACKFILL_TLS.active = prev
+
+
+def is_judge_all_accounts_context() -> bool:
+    """Trả True nếu luồng hiện tại cho phép huy động toàn bộ TK Proxy mở (Pro/Ultra + Edu) cho bước `judge`
+    và mỗi TK dùng model chính tốt nhất của mình (BUG-140)."""
+    return bool(getattr(_JUDGE_ALL_ACCOUNTS_TLS, "active", False))
+
+
+@contextlib.contextmanager
+def bind_judge_all_accounts_context(active: bool = True):
+    """Bật/tắt chế độ chấm G-Eval trên toàn bộ tài khoản mở cho luồng hiện tại (BUG-140)."""
+    prev = bool(getattr(_JUDGE_ALL_ACCOUNTS_TLS, "active", False))
+    _JUDGE_ALL_ACCOUNTS_TLS.active = bool(active)
+    try:
+        yield
+    finally:
+        _JUDGE_ALL_ACCOUNTS_TLS.active = prev
 
 
 def sleep_with_cancel(seconds: float, cancel_event: threading.Event | None = None) -> None:

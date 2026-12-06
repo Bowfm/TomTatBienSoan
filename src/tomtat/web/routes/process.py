@@ -84,7 +84,16 @@ def api_batch_events():
 
 @bp.post("/api/batch/stop")
 def api_batch_stop():
+    payload = request.get_json(silent=True) or {}
+    if str(payload.get("mode") or "").strip().lower() == "judge":
+        return jsonify(_batch_mgr().stop_judge())
     return jsonify(_batch_mgr().stop())
+
+
+@bp.post("/api/batch/judge-stop")
+def api_batch_judge_stop():
+    """Dừng riêng đợt chấm bù G-Eval mà không ngắt đợt Chạy AI chính hay các lượt rerun khác (BUG-139)."""
+    return jsonify(_batch_mgr().stop_judge())
 
 
 @bp.post("/api/process-batch")

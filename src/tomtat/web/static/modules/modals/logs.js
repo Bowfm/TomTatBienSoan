@@ -150,6 +150,38 @@ function formatRunningLogLabels(lg) {
   };
 }
 
+function resolveLogReasoningLevel(lg) {
+  return String(
+    lg?.reasoning_level ||
+    lg?.reasoning_effort ||
+    lg?.thinking_level ||
+    lg?.generation_config?.thinking_level ||
+    ""
+  )
+    .trim()
+    .toLowerCase();
+}
+
+function buildReasoningLevelBadge(lg) {
+  const level = resolveLogReasoningLevel(lg);
+  if (!level) return "";
+  let toneCls = "";
+  if (level === "high" || level === "xhigh") {
+    toneCls = " log-badge-reasoning-high";
+  } else if (level === "medium") {
+    toneCls = " log-badge-reasoning-medium";
+  } else if (level === "low" || level === "minimal") {
+    toneCls = " log-badge-reasoning-low";
+  }
+  const sourceField = lg?.reasoning_effort
+    ? "reasoning_effort"
+    : (lg?.thinking_level || lg?.generation_config?.thinking_level)
+      ? "thinking_level"
+      : "reasoning";
+  const title = `Mức suy luận (${sourceField}): ${level}`;
+  return ` <span class="badge log-badge-reasoning${toneCls}" title="${escapeHtml(title)}">🧠 ${escapeHtml(level)}</span>`;
+}
+
 export function buildLogSummaryHtml(lg) {
   const u = lg.usage || {};
   const tok = u.total_tokens
@@ -241,11 +273,12 @@ export function buildLogSummaryHtml(lg) {
   const overrideBadge = lg.model_override
     ? ' <span class="badge log-badge-locked-model" title="Model khóa cứng theo lựa chọn của người duyệt">🔒 chọn tay</span>'
     : "";
+  const reasoningBadge = buildReasoningLevelBadge(lg);
 
   return `
     <strong>[${escapeHtml(lg.started_at)}]</strong>
     Bước: <strong>${escapeHtml(stepVi)}</strong> (${tryDesc})
-    · Model: <strong style="color:#1d4ed8">${escapeHtml(lg.model)}</strong>${overrideBadge}${keyBadge}
+    · Model: <strong style="color:#1d4ed8">${escapeHtml(lg.model)}</strong>${overrideBadge}${reasoningBadge}${keyBadge}
     · Thời gian: ${durHtml}
     ${tok ? `· ${escapeHtml(tok)}` : ""} — ${stBadge}
   `;
@@ -274,10 +307,11 @@ export function buildLogBodyHtml(lg) {
       ? `<div style="margin-bottom:6px;padding:6px 9px;border-radius:5px;background:#fff7ed;border:1px solid #fb923c;color:#9a3412;font-size:12px">🧠⚠️ ${escapeHtml(lg.missing_reasoning_warning || "Proxy trả về 0 ký tự suy luận dù đang bật độ sâu medium/high (nghi Google Web tự tắt pha Thinking).")}</div>`
       : "";
 
+  const reasoningLevel = resolveLogReasoningLevel(lg);
   const reasoningBlock =
     !lg.in_progress && lg.reasoning_text
       ? `<details open style="margin-bottom:8px">
-           <summary style="cursor:pointer;font-size:12px;color:#6d28d9;font-weight:600">🧠 Tóm tắt suy luận (${lg.reasoning_text.length} ký tự)</summary>
+           <summary style="cursor:pointer;font-size:12px;color:#6d28d9;font-weight:600">🧠 Tóm tắt suy luận (${lg.reasoning_text.length} ký tự${reasoningLevel ? ` · mức ${escapeHtml(reasoningLevel)}` : ""})</summary>
            <pre class="ref-pre" style="max-height:180px;overflow-y:auto;background:#faf5ff;border:1px solid #ddd6fe;margin-top:4px;font-size:12px;color:#4c1d95">${escapeHtml(lg.reasoning_text)}</pre>
          </details>`
       : "";
@@ -600,6 +634,8 @@ function renderLogsItems(data) {
     const sig = [
       lg.in_progress ? "1" : "0",
       lg.phase || "",
+      lg.model || "",
+      resolveLogReasoningLevel(lg),
       lg.background ? "1" : "0",
       lg.stream ? "1" : "0",
       lg.stream_phase || "",

@@ -44,6 +44,9 @@ _EXCERPT_HEADING_PREFIX_RE = re.compile(
 )
 _EXCERPT_BULLET_PREFIX_RE = re.compile(r"^[-–—+•·▪▫●○◆◇■□►▸*\uf0b7]\s*")
 _TRAILING_FOOTNOTE_BAR_RE = re.compile(r"\s*_{3,}.*$")
+_PUA_CHAR_RE = re.compile(r"[\ue000-\uf8ff]")
+_PUA_BULLET_ALT_RE = re.compile(r"[•·▪▫●○◆◇■□►▸]")
+_PUA_BULLET_ALT_SPLIT_RE = re.compile(r"\s*[•·▪▫●○◆◇■□►▸]+\s*")
 
 
 def join_excerpt_spans(spans: list[str] | tuple[str, ...]) -> str:
@@ -227,6 +230,107 @@ def inspect_docx(path: str | Path, cfg: dict) -> UnitsData:
         "filename_mismatch": mismatch,
     }
 
+def _strip_pua_with_map(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Loại bỏ ký tự Private Use Area (vd. bullet font Symbol `\\uf0b7`) và gộp khoảng trắng liền kề thành 1 dấu cách,
+    đồng thời lưu bảng ánh xạ `(orig_start, orig_end)` của từng ký tự đầu ra trên chuỗi `text` gốc."""
+    chars: list[str] = []
+    pos_map: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace() or ("\ue000" <= ch <= "\uf8ff"):
+            g_start = i
+            while i < n and (text[i].isspace() or ("\ue000" <= text[i] <= "\uf8ff")):
+                i += 1
+            if chars and i < n:
+                chars.append(" ")
+                pos_map.append((g_start, i))
+            continue
+        chars.append(ch)
+        pos_map.append((i, i + 1))
+        i += 1
+    return "".join(chars), pos_map
+
+
+def _matches_pua_bullet_alt(orig_slice: str, span: str) -> bool:
+    """Xác minh mọi ký tự bullet Unicode thay thế (`•`, `·`, `▪`...) trong `span` đều rơi đúng vào vị trí
+    ký tự PUA (`\\ue000`–`\\uf8ff`) của `orig_slice`, không bịa/lệch bất kỳ chữ, số hay dấu câu nào."""
+    parts = _PUA_BULLET_ALT_SPLIT_RE.split(span)
+    lead_bullet = bool(_PUA_BULLET_ALT_RE.match(span))
+    trail_bullet = bool(_PUA_BULLET_ALT_RE.search(span[-1])) if span else False
+    body_parts = [p for p in parts if p]
+    if not body_parts:
+        return False
+    pua_gap = r"\s*[\ue000-\uf8ff]+(?:\s*[\ue000-\uf8ff]+)*\s*"
+    space_or_pua = r"(?:\s+|\s*[\ue000-\uf8ff]+(?:\s*[\ue000-\uf8ff]+)*\s*)"
+
+    def _encode_part(part: str) -> str:
+        toks = part.split()
+        return space_or_pua.join(re.escape(t) for t in toks)
+
+    pattern = pua_gap.join(_encode_part(p) for p in body_parts)
+    if lead_bullet:
+        pattern = pua_gap + pattern
+    if trail_bullet:
+        pattern = pattern + pua_gap
+    return bool(re.fullmatch(pattern, orig_slice))
+
+
+def _find_pua_tolerant_span_in_unit(u_text: str, span: str, start_pos: int = 0) -> tuple[int, int] | None:
+    """Khớp chịu lỗi duy nhất đối với ký tự Private Use Area (vd. bullet font Symbol `\\uf0b7` của Word) bị LLM
+    bỏ thành khoảng trắng hoặc thay bằng ký tự bullet Unicode (`•`, `·`, `▪`...) trong `excerpts.spans`.
+
+    Trả về khoảng `(orig_start, orig_end)` trên `u_text` gốc (bao gồm nguyên văn ký tự PUA trong `u_text`).
+    Tuyệt đối KHÔNG khớp lỏng trên đoạn không chứa PUA hoặc lệch bất kỳ chữ cái, chữ số, dấu câu thật nào.
+    """
+    if not u_text or not span or not _PUA_CHAR_RE.search(u_text):
+        return None
+    stripped_u, pos_map = _strip_pua_with_map(u_text)
+    if not stripped_u:
+        return None
+
+    def _search(needle: str, *, expand_lead_pua: bool = False, verify_alt_span: str | None = None) -> tuple[int, int] | None:
+        if not needle:
+            return None
+        s_len = len(stripped_u)
+        n_len = len(needle)
+        c_from = 0
+        while c_from <= s_len - n_len:
+            c_idx = stripped_u.find(needle, c_from)
+            if c_idx < 0:
+                return None
+            orig_s = pos_map[c_idx][0]
+            orig_e = pos_map[c_idx + n_len - 1][1]
+            if expand_lead_pua and orig_s > start_pos:
+                k = orig_s
+                while k > start_pos and u_text[k - 1].isspace():
+                    k -= 1
+                pua_k = k
+                while pua_k > start_pos and ("\ue000" <= u_text[pua_k - 1] <= "\uf8ff"):
+                    pua_k -= 1
+                if pua_k < k:
+                    orig_s = pua_k
+            if orig_s >= start_pos and is_word_boundary_match(u_text, orig_s, orig_e):
+                orig_slice = u_text[orig_s:orig_e]
+                if _PUA_CHAR_RE.search(orig_slice) and _strip_pua_with_map(orig_slice)[0] == needle:
+                    if verify_alt_span is None or _matches_pua_bullet_alt(orig_slice, verify_alt_span):
+                        return (orig_s, orig_e)
+            c_from = c_idx + 1
+        return None
+
+    hit = _search(span)
+    if hit is not None:
+        return hit
+
+    if _PUA_BULLET_ALT_RE.search(span):
+        alt_needle = _PUA_BULLET_ALT_SPLIT_RE.sub(" ", span).strip()
+        if alt_needle:
+            lead_alt = bool(_PUA_BULLET_ALT_RE.match(span))
+            return _search(alt_needle, expand_lead_pua=lead_alt, verify_alt_span=span)
+    return None
+
+
 def _find_verbatim_span_in_unit(u_text: str, span: str, start_pos: int = 0) -> tuple[int, int] | None:
     """Tìm vị trí xuất hiện nguyên văn đúng ranh giới từ của `span` trong `u_text` kể từ `start_pos`."""
     if not span or not u_text:
@@ -237,11 +341,13 @@ def _find_verbatim_span_in_unit(u_text: str, span: str, start_pos: int = 0) -> t
     while search_from <= u_len - sp_len:
         idx = u_text.find(span, search_from)
         if idx < 0:
-            return None
+            break
         end = idx + sp_len
         if is_word_boundary_match(u_text, idx, end):
             return (idx, end)
         search_from = idx + 1
+    if _PUA_CHAR_RE.search(u_text):
+        return _find_pua_tolerant_span_in_unit(u_text, span, max(0, start_pos))
     return None
 
 def normalize_selections(data: dict, selections) -> tuple[dict[int, list[int]], list[str]]:
@@ -427,7 +533,7 @@ def ensure_excerpt_terminal_punctuation(
                 continue
             u_text = units_map.get(uid, "")
             orig_clean = _TRAILING_FOOTNOTE_BAR_RE.sub("", u_text).strip()
-            if not orig_clean or orig_clean[-1] not in ".!?":
+            if not orig_clean or orig_clean[-1] not in ".!?" or orig_clean.endswith(".."):
                 updated.setdefault(dn, {})[uid] = spans
                 continue
             term = orig_clean[-1]
@@ -705,7 +811,12 @@ def source_text_for_label(data: dict, max_words_per_doc: int = 1200) -> str:
     return "\n\n".join(parts)
 
 def _annotate_partial_unit(u_text: str, spans: list[str]) -> str:
-    """Đánh dấu riêng từng đoạn ý chính được chọn bên trong một đơn vị bằng cặp dấu `【...】`."""
+    """Đánh dấu riêng từng đoạn ý chính được chọn bên trong một đơn vị bằng cặp dấu `【...】`.
+
+    Các span thuần dấu câu kết/ngắt (vd. `"."`, `"!"`, `"?"`, `","`, `";"`, `"”"`) đứng tách rời sau phần
+    không được chọn (dùng để `join_excerpt_spans` nối sát cuối câu trích chọn) sẽ KHÔNG được bọc riêng
+    thành `【.】` trơ trọi trên bản hiển thị gửi cho LLM biên soạn / G-Eval (`BUG-137`).
+    """
     u_norm = norm(u_text)
     if not u_norm or not spans:
         return u_text
@@ -716,9 +827,14 @@ def _annotate_partial_unit(u_text: str, spans: list[str]) -> str:
         if found is None:
             return f"{EXTRACT_MARK_OPEN}{u_text}{EXTRACT_MARK_CLOSE}"
         s_i, e_i = found
+        piece = u_norm[s_i:e_i]
+        is_detached_punct = s_i > cur and len(piece) <= 4 and not any(ch.isalnum() for ch in piece)
         if s_i > cur:
             out.append(u_norm[cur:s_i])
-        out.append(f"{EXTRACT_MARK_OPEN}{u_norm[s_i:e_i]}{EXTRACT_MARK_CLOSE}")
+        if is_detached_punct:
+            out.append(piece)
+        else:
+            out.append(f"{EXTRACT_MARK_OPEN}{piece}{EXTRACT_MARK_CLOSE}")
         cur = e_i
     if cur < len(u_norm):
         out.append(u_norm[cur:])

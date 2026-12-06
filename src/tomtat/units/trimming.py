@@ -49,14 +49,48 @@ def trim_extract_selections(
     doc_seq_opening_leads: dict[int, set[int]] = {}
     doc_standalone_seq_bodies: dict[int, dict[int, set[int]]] = {}
     doc_standalone_init_has_body: dict[int, set[int]] = {}
+    doc_colon_lead_bodies: dict[int, dict[int, set[int]]] = {}
+    doc_colon_init_has_body: dict[int, set[int]] = {}
 
     for d in data.get("docs") or []:
         dn = d["n"]
         units = d.get("units") or []
         chosen_init = set(sel.get(dn) or [])
+        doc_exc_init = exc_map.get(dn) or {}
         _, _, h_desc = detect_doc_section_headings(units)
         if h_desc:
             doc_heading_descendants[dn] = h_desc
+        # Nhận diện câu dẫn kết thúc bằng dấu hai chấm (`:`) có thân bài đi liền sau (tránh cắt cụt chỉ còn câu dẫn `:`)
+        sorted_chosen = sorted(chosen_init)
+        if len(sorted_chosen) >= 2:
+            u_text_map = {
+                int(u["id"]): (
+                    join_excerpt_spans(doc_exc_init[int(u["id"])])
+                    if int(u["id"]) in doc_exc_init
+                    else str(u.get("text") or "")
+                ).strip()
+                for u in units
+            }
+            c_bodies: dict[int, set[int]] = {}
+            c_has_body: set[int] = set()
+            for pos_i, cid in enumerate(sorted_chosen[:-1]):
+                if not u_text_map.get(cid, "").endswith(":"):
+                    continue
+                bset: set[int] = set()
+                for nxt_id in sorted_chosen[pos_i + 1:]:
+                    if h_desc and nxt_id in h_desc:
+                        break
+                    nxt_t = u_text_map.get(nxt_id, "")
+                    if nxt_t.endswith(":"):
+                        break
+                    bset.add(nxt_id)
+                if bset:
+                    c_bodies[cid] = bset
+                    c_has_body.add(cid)
+            if c_bodies:
+                doc_colon_lead_bodies[dn] = c_bodies
+            if c_has_body:
+                doc_colon_init_has_body[dn] = c_has_body
         seqs = detect_doc_numbered_sequences(units)
         if seqs:
             leads: set[int] = set()
@@ -154,12 +188,19 @@ def trim_extract_selections(
     def _is_last_body_of_standalone_seq(dn: int, uid: int) -> bool:
         sa_map = doc_standalone_seq_bodies.get(dn)
         ids_set = active.get(dn)
-        if not sa_map or not ids_set:
+        if not ids_set:
             return False
-        for h_uid, bset in sa_map.items():
-            if h_uid in ids_set and uid in bset:
-                if len(bset & ids_set) <= 1:
-                    return True
+        if sa_map:
+            for h_uid, bset in sa_map.items():
+                if h_uid in ids_set and uid in bset:
+                    if len(bset & ids_set) <= 1:
+                        return True
+        c_map = doc_colon_lead_bodies.get(dn)
+        if c_map:
+            for c_uid, bset in c_map.items():
+                if c_uid in ids_set and uid in bset:
+                    if len(bset & ids_set) <= 1:
+                        return True
         return False
 
     def _try_drop_pass(
@@ -264,7 +305,7 @@ def trim_extract_selections(
             stop_at=max_words,
         )
 
-    # Dọn tiêu đề độc lập rỗng (ban đầu có câu thân bài nhưng bị cắt sạch hết thân bài ở Pass 2b–4)
+    # Dọn tiêu đề độc lập rỗng và câu dẫn kết thúc bằng `:` bị cụt thân bài (khi Pass 2b–4 buộc phải cắt sạch thân bài)
     if changed:
         for dn, sa_has in doc_standalone_init_has_body.items():
             ids_set = active.get(dn)
@@ -276,6 +317,17 @@ def trim_extract_selections(
                     w = unit_words.get((dn, h_uid), 0)
                     if len(ids_set) > 1 and (min_words <= 0 or est_words - w >= min_words):
                         ids_set.remove(h_uid)
+                        est_words -= w
+        for dn, c_has in doc_colon_init_has_body.items():
+            ids_set = active.get(dn)
+            c_map = doc_colon_lead_bodies.get(dn) or {}
+            if not ids_set:
+                continue
+            for c_uid in sorted(c_has):
+                if c_uid in ids_set and not (c_map.get(c_uid, set()) & ids_set):
+                    w = unit_words.get((dn, c_uid), 0)
+                    if len(ids_set) > 1 and (min_words <= 0 or est_words - w >= min_words):
+                        ids_set.remove(c_uid)
                         est_words -= w
 
     trimmed = {dn: sorted(ids) for dn, ids in active.items() if ids}

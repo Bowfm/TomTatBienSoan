@@ -20,6 +20,35 @@ const METRIC_UNIT_ALNUM_TOKENS = new Set([
   "dm2",
   "dm3",
 ]);
+const VI_VOWELS_LOWER = new Set(
+  "aàáảãạăằắẳẵặâầấẩẫậeèéẻẽẹêềếểễệiìíỉĩịoòóỏõọôồốổỗộơờớởỡợuùúủũụưừứửữựyỳýỷỹỵ"
+);
+const OCR_GLUED_TITLE_KEYWORDS = new Set([
+  "chương",
+  "phần",
+  "mục",
+  "bài",
+  "tiết",
+  "điều",
+  "khoản",
+  "phụ",
+  "chuong",
+  "phan",
+  "muc",
+  "bai",
+  "tiet",
+  "dieu",
+  "khoan",
+  "phu",
+]);
+
+function hasViVowel(str) {
+  const low = String(str || "").toLowerCase();
+  for (let i = 0; i < low.length; i++) {
+    if (VI_VOWELS_LOWER.has(low[i])) return true;
+  }
+  return false;
+}
 
 export function countWordsRough(text) {
   return String(text || "")
@@ -206,14 +235,43 @@ export function isWordBoundaryAt(text, pos) {
     return false;
   }
 
-  // 3. Chữ thường -> cụm >= 2 chữ IN HOA tiêu đề đầu trang OCR dính liền (vd. tác|KỶ YẾU)
+  // 3. Chữ thường -> chữ HOA dính liền OCR/sách in (đồng bộ 100% với Python textutil/core.py - BUG-129 & BUG-137)
   if (isLower(left) && isUpper(right)) {
     let uEnd = pos;
     while (uEnd < n && isUpper(text[uEnd])) uEnd++;
     const uLen = uEnd - pos;
+    // 3a. Cụm >= 2 chữ IN HOA tiêu đề đầu trang (vd. tác|KỶ YẾU, trong|TĂNG CƯỜNG)
     if (uLen >= 2 && (uEnd === n || !isLower(text[uEnd]))) {
       const uPart = text.slice(pos, uEnd);
       if (uLen >= 3 || hasNonAscii(uPart) || nextTokenIsAllCaps(text, uEnd)) return true;
+      return false;
+    }
+    // 3b. Từ Title-Case tiếng Việt dính sau từ chữ thường/Title-Case (vd. sự|Chương 2: NGHIÊN CỨU...,
+    //     cụ|Chương 2..., Đảng|Chương 2..., Nam|Chương 1...)
+    if (uLen === 1 && uEnd < n && isLower(text[uEnd])) {
+      let aStart = pos - 1;
+      while (aStart > 0 && isLower(text[aStart - 1])) aStart--;
+      if (aStart > 0 && isUpper(text[aStart - 1])) aStart--;
+      if (aStart > 0 && (isWordChar(text[aStart - 1]) || text[aStart - 1] === "@" || text[aStart - 1] === "#" || text[aStart - 1] === "/")) {
+        return false;
+      }
+      let wEnd = uEnd;
+      while (wEnd < n && isLower(text[wEnd])) wEnd++;
+      if (wEnd < n && isWordChar(text[wEnd])) return false;
+      const leftPart = text.slice(aStart, pos);
+      const titleWord = text.slice(pos, wEnd);
+      const leftLow = leftPart.toLowerCase();
+      if (leftLow === "qu" || leftLow === "gi") return false;
+      if (!hasViVowel(leftLow) || !hasViVowel(titleWord)) return false;
+      if (leftPart.length < 2 && leftPart.charCodeAt(0) <= 127) return false;
+      if (hasNonAscii(leftPart) || hasNonAscii(titleWord)) return true;
+      if (OCR_GLUED_TITLE_KEYWORDS.has(titleWord.toLowerCase())) {
+        let k = wEnd;
+        while (k < n && (text[k] === " " || text[k] === "\t")) k++;
+        if (k < n && (isDecimal(text[k]) || text[k] === ":" || "IVXLCDM".includes(text[k]))) {
+          return true;
+        }
+      }
     }
     return false;
   }

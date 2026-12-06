@@ -39,6 +39,7 @@ _PROXY_FLAT_KEYS = (
     "strict_model",
     "require_reasoning",
     "retry_until_draft",
+    "allow_pro_judge_backfill",
     "fallback_on_transient_errors",
     "model_outage_threshold",
     "model_outage_cooldown_s",
@@ -210,6 +211,7 @@ def get_provider_status(
             "strict_model": bool(oc["strict_model"]),
             "require_reasoning": bool(oc.get("require_reasoning", False)),
             "retry_until_draft": bool(oc.get("retry_until_draft", False)),
+            "allow_pro_judge_backfill": bool(oc.get("allow_pro_judge_backfill", False)),
             "fallback_on_transient_errors": bool(oc.get("fallback_on_transient_errors", True)),
             "model_outage_threshold": int(oc.get("model_outage_threshold", 0)),
             "model_outage_cooldown_s": float(oc.get("model_outage_cooldown_s", 600.0)),
@@ -304,6 +306,7 @@ def _validate_openai_compat_patch(cfg: Config, oc_merged: dict) -> tuple[dict | 
         "strict_model",
         "require_reasoning",
         "retry_until_draft",
+        "allow_pro_judge_backfill",
         "fallback_on_transient_errors",
         "use_response_format",
         "send_system_as_user",
@@ -635,6 +638,46 @@ def unlock_proxy_account(
     }, 200
 
 
+def set_proxy_pro_judge_backfill(
+    cfg: Config,
+    payload: dict,
+    *,
+    batch_mgr=None,
+    live_client_fn: Callable = get_live_client_if_any,
+) -> tuple[dict, int]:
+    """Bật/tắt nóng tùy chọn cho phép các tài khoản Pro chấm bù G-Eval sau khi chạy xong hết bài chính (`BUG-141`).
+
+    Lưu bền vững vào `config.local.yaml` (`openai_compat.allow_pro_judge_backfill`) và đồng bộ ngay
+    vào `BatchManager` kể cả khi đang chạy AI hoặc đang chấm bù G-Eval.
+    """
+    cfg.reload()
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Dữ liệu yêu cầu không hợp lệ."}, 400
+    if "enabled" in payload:
+        enabled = bool(payload.get("enabled"))
+    elif "allow_pro_judge_backfill" in payload:
+        enabled = bool(payload.get("allow_pro_judge_backfill"))
+    else:
+        return {"ok": False, "error": "Thiếu tham số boolean 'enabled' (hoặc 'allow_pro_judge_backfill')."}, 400
+
+    _cfg_mod.save_local_config_override(
+        cfg.root,
+        {"openai_compat": {"allow_pro_judge_backfill": enabled}},
+    )
+    cfg.reload()
+    if batch_mgr is not None and hasattr(batch_mgr, "notify_proxy_locks_changed"):
+        batch_mgr.notify_proxy_locks_changed()
+
+    live_client = live_client_fn(cfg) if _cfg_mod.get_llm_provider(cfg) == "openai_compat" else None
+    return {
+        "ok": True,
+        "allow_pro_judge_backfill": enabled,
+        "provider_info": get_provider_summary(cfg),
+        "live_endpoints": build_proxy_endpoints_snapshot(cfg, live_client=live_client),
+        "model_outages": build_proxy_model_outages_snapshot(cfg, live_client=live_client),
+    }, 200
+
+
 def reset_proxy_model_outage(
     cfg: Config,
     payload: dict | None = None,
@@ -709,7 +752,7 @@ def set_proxy_account_policy(
     batch_mgr=None,
     live_client_fn: Callable = get_live_client_if_any,
 ) -> tuple[dict, int]:
-    """Đặt vai trò / chính sách phân phối (`full`, `extract_helper`, `judge_only`, `fallback_all`, `custom`) cho 1 tài khoản Proxy.
+    """Đặt vai trò / chính sách phân phối (`full`, `judge_only`, `custom`) cho 1 tài khoản Proxy.
 
     Lưu bền vững vào `config.local.yaml` (`openai_compat.endpoint_policies`) và đồng bộ nóng vào pool RAM
     ngay cả khi batch đang chạy AI (lượt gọi đang chạy dở vẫn hoàn tất bình thường).
@@ -823,5 +866,45 @@ def set_proxy_account_policy(
         "pool_scaling": scaling,
         "allowed_workers": allowed_workers,
         "live_endpoints": live_endpoints,
+        "model_outages": build_proxy_model_outages_snapshot(cfg, live_client=live_client),
+    }, 200
+
+
+def set_proxy_pro_judge_backfill(
+    cfg: Config,
+    payload: dict,
+    *,
+    batch_mgr=None,
+    live_client_fn: Callable = get_live_client_if_any,
+) -> tuple[dict, int]:
+    """Bật/tắt nóng tùy chọn cho phép các tài khoản Pro chấm bù G-Eval sau khi chạy xong hết bài chính (`BUG-141`).
+
+    Lưu bền vững vào `config.local.yaml` (`openai_compat.allow_pro_judge_backfill`) và đồng bộ ngay
+    vào `BatchManager` kể cả khi đang chạy AI hoặc đang chấm bù G-Eval.
+    """
+    cfg.reload()
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Dữ liệu yêu cầu không hợp lệ."}, 400
+    if "enabled" in payload:
+        enabled = bool(payload.get("enabled"))
+    elif "allow_pro_judge_backfill" in payload:
+        enabled = bool(payload.get("allow_pro_judge_backfill"))
+    else:
+        return {"ok": False, "error": "Thiếu tham số boolean 'enabled' (hoặc 'allow_pro_judge_backfill')."}, 400
+
+    _cfg_mod.save_local_config_override(
+        cfg.root,
+        {"openai_compat": {"allow_pro_judge_backfill": enabled}},
+    )
+    cfg.reload()
+    if batch_mgr is not None and hasattr(batch_mgr, "notify_proxy_locks_changed"):
+        batch_mgr.notify_proxy_locks_changed()
+
+    live_client = live_client_fn(cfg) if _cfg_mod.get_llm_provider(cfg) == "openai_compat" else None
+    return {
+        "ok": True,
+        "allow_pro_judge_backfill": enabled,
+        "provider_info": get_provider_summary(cfg),
+        "live_endpoints": build_proxy_endpoints_snapshot(cfg, live_client=live_client),
         "model_outages": build_proxy_model_outages_snapshot(cfg, live_client=live_client),
     }, 200

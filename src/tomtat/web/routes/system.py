@@ -20,6 +20,7 @@ from ...services.provider_service import (
     reset_proxy_model_outage,
     save_provider_config,
     set_proxy_account_policy,
+    set_proxy_pro_judge_backfill,
     unlock_proxy_account,
 )
 from ...proxy_sync import PROXY_DIR_REL
@@ -328,9 +329,22 @@ def api_proxy_account_unlock():
 
 @bp.post("/api/provider/proxy-accounts/policy")
 def api_proxy_account_policy():
-    """Đặt vai trò phân phối (`full`, `extract_helper`, `fallback_all`, `custom`) cho 1 tài khoản Proxy (đồng bộ nóng khi batch đang chạy)."""
+    """Đặt vai trò phân phối (`full`, `judge_only`, `custom`) cho 1 tài khoản Proxy (đồng bộ nóng khi batch đang chạy)."""
     payload = request.get_json(silent=True) or {}
     resp, code = set_proxy_account_policy(
+        _cfg(),
+        payload,
+        batch_mgr=current_app.config.get("TOMTAT_BATCH_MGR"),
+        live_client_fn=get_live_client_if_any,
+    )
+    return jsonify(resp), code
+
+
+@bp.post("/api/provider/proxy-judge-pro-backfill")
+def api_proxy_pro_judge_backfill():
+    """Bật/tắt nóng tùy chọn cho phép các tài khoản Pro chấm bù G-Eval sau khi chạy xong hết bài chính."""
+    payload = request.get_json(silent=True) or {}
+    resp, code = set_proxy_pro_judge_backfill(
         _cfg(),
         payload,
         batch_mgr=current_app.config.get("TOMTAT_BATCH_MGR"),

@@ -49,7 +49,6 @@ from .locks import (
     unlock_proxy_accounts_on_disk,
 )
 from .policies import (
-    EXTRACT_HELPER_STEPS,
     JUDGE_ONLY_STEPS,
     POLICY_ROLE_BADGES,
     POLICY_ROLE_LABELS,
@@ -76,7 +75,6 @@ __all__ = [
     "OpenAICompatClient",
     "probe_openai_compat",
     "_ProxyEndpointState",
-    "EXTRACT_HELPER_STEPS",
     "JUDGE_ONLY_STEPS",
     "POLICY_ROLE_BADGES",
     "POLICY_ROLE_LABELS",

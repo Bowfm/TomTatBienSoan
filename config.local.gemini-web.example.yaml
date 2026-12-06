@@ -70,12 +70,12 @@ openai_compat:
   #     label_extract: high
   #     extract: high
   #     abstract: high
-  # Tùy chọn phân vai riêng cho từng tài khoản Proxy (ví dụ TK #5 là tài khoản Google Workspace .edu
-  # không chạy được gemini-deeper-analysis qua Proxy -> cho gánh riêng label_extract/judge bằng
-  # gemini-everyday-help mức high để tăng tốc ~28% và giữ 100% abstract trên các tài khoản Pro):
+  # Tùy chọn phân vai riêng cho từng tài khoản Proxy (chỉ gồm 2 vai trò chính: `full` và `judge_only`;
+  # ví dụ TK #5 là tài khoản Google Workspace .edu chuyên chấm G-Eval bằng `gemini-everyday-help` mức `high`):
+  # allow_pro_judge_backfill: false   # bật true nếu muốn huy động thêm các TK Pro chấm bù G-Eval sau khi chạy xong hết bài chính
   # endpoint_policies:
   #   "http://127.0.0.1:4985/openai/v1":
-  #     role: judge_only              # full | extract_helper | judge_only | fallback_all | custom
+  #     role: judge_only              # full | judge_only | custom
   #     label: "TK Edu"
   #     disabled_models:
   #       - "gemini-deeper-analysis"

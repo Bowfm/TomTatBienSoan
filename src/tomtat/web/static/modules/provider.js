@@ -557,9 +557,7 @@ function _policyBadgeOf(ep) {
   const badge = String(ep?.policy_short_badge || "").trim();
   if (badge) return badge;
   const role = String(ep?.policy_role || "full").trim().toLowerCase();
-  if (role === "extract_helper") return "🎓 Trích chọn";
   if (role === "judge_only") return "🎯 Chấm G-Eval";
-  if (role === "fallback_all") return "⚡ Dự phòng";
   if (role === "custom") return "⚙️ Tùy chỉnh";
   return "";
 }
@@ -573,9 +571,83 @@ function _policyTipSuffix(ep) {
     parts.push(`Nhãn: ${ep.policy_label}`);
   }
   if (ep?.tool40_rejected && role === "full") {
-    parts.push("Phát hiện lỗi 1061 (TK .edu/Workspace) — khuyên đổi vai trò sang Phụ Trích chọn");
+    parts.push("Phát hiện lỗi 1061 (TK .edu/Workspace) — khuyên đổi vai trò sang Chuyên Chấm G-Eval");
   }
   return parts.length ? ` · ${parts.join(" · ")}` : "";
+}
+
+function _hasJudgeOnlyEndpoint(info = null, endpoints = null) {
+  if (info && typeof info.has_judge_only_endpoint === "boolean") {
+    return info.has_judge_only_endpoint;
+  }
+  const eps = Array.isArray(endpoints) ? endpoints : (store.PROXY_ENDPOINTS || []);
+  return eps.some((ep) => {
+    if (!ep) return false;
+    const role = String(ep.policy_role || "").trim().toLowerCase();
+    if (role === "judge_only") return true;
+    const steps = Array.isArray(ep.policy_allowed_steps) ? ep.policy_allowed_steps : [];
+    return Boolean(ep.policy_exclusive_for_allowed_steps) && steps.length === 1 && steps[0] === "judge";
+  });
+}
+
+export function syncProJudgeBackfillUI(provInfo = null, endpoints = null) {
+  const isProxy = store.LLM_PROVIDER === "openai_compat";
+  const info = provInfo || store.PROVIDER_INFO || {};
+  const hasJudgeOnly = isProxy && _hasJudgeOnlyEndpoint(info, endpoints);
+  const enabled = Boolean(info.allow_pro_judge_backfill);
+
+  const badge = $("proxy-pro-judge-badge");
+  if (badge) {
+    badge.classList.toggle("hidden", !(hasJudgeOnly && enabled));
+  }
+  const wrap = $("wrap-pro-judge-backfill");
+  if (wrap) {
+    wrap.classList.toggle("hidden", !hasJudgeOnly);
+  }
+  const chkSidebar = $("chk-pro-judge-backfill");
+  if (chkSidebar && !chkSidebar.disabled) {
+    chkSidebar.checked = enabled;
+  }
+  const chkModal = $("chk-proxy-pro-judge-backfill");
+  if (chkModal && !chkModal.disabled) {
+    chkModal.checked = enabled;
+  }
+}
+
+export async function toggleProJudgeBackfill(enabled) {
+  const target = Boolean(enabled);
+  const chkSidebar = $("chk-pro-judge-backfill");
+  if (chkSidebar) chkSidebar.disabled = true;
+  try {
+    const res = await api("/api/provider/proxy-judge-pro-backfill", {
+      method: "POST",
+      body: JSON.stringify({ enabled: target }),
+    });
+    if (res.provider_info) {
+      store.PROVIDER_INFO = res.provider_info;
+    }
+    if (Array.isArray(res.live_endpoints)) {
+      store.PROXY_ENDPOINTS = res.live_endpoints;
+    }
+    if (Array.isArray(res.model_outages)) {
+      store.PROXY_MODEL_OUTAGES = res.model_outages;
+    }
+    if (chkSidebar) chkSidebar.disabled = false;
+    syncProJudgeBackfillUI(store.PROVIDER_INFO, store.PROXY_ENDPOINTS);
+    showToast(
+      target
+        ? "✓ Đã bật: cho phép TK Pro tham gia chấm bù G-Eval sau khi chạy xong hết bài chính."
+        : "✓ Đã tắt: chỉ dùng tài khoản Chuyên Chấm G-Eval để chấm G-Eval (không dùng TK Pro)."
+    );
+    return res;
+  } catch (err) {
+    if (chkSidebar) {
+      chkSidebar.disabled = false;
+      chkSidebar.checked = !target;
+    }
+    showToast(`Không thể lưu tùy chọn chấm bù G-Eval bằng TK Pro: ${err.message}`, "error");
+    return null;
+  }
 }
 
 async function _handleSaveProxyAccountPolicy(baseUrl, role, label = "", tag = "") {
@@ -591,13 +663,9 @@ async function _handleSaveProxyAccountPolicy(baseUrl, role, label = "", tag = ""
   _applyProxyLockMutationResponse(res);
   const lbl = tag || _hostOfUrl(baseUrl);
   const roleNameVi =
-    role === "extract_helper"
-      ? "🎓 Phụ Trích chọn (100% Biên soạn giữ cho TK Pro)"
-      : role === "judge_only"
-        ? "🎯 Chuyên Chấm G-Eval (độc quyền bước judge, 0 quota TK Pro)"
-        : role === "fallback_all"
-          ? "⚡ Dự phòng toàn phần (chạy mọi bước bằng model dự phòng)"
-          : "Đầy đủ (mọi bước & model chính)";
+    role === "judge_only"
+      ? "🎯 Chuyên Chấm G-Eval (độc quyền bước judge, bảo vệ quota TK Pro)"
+      : "Đầy đủ (mọi bước & model chính)";
   showToast(`✓ Đã cập nhật vai trò ${lbl}: ${roleNameVi}.`);
   if (res.warning) {
     showToast(res.warning, "warn");
@@ -798,10 +866,12 @@ export function syncProviderBarUI(provider, provInfo = null, probe = null) {
     if (retryBadge) {
       retryBadge.classList.toggle("hidden", !info.retry_until_draft);
     }
+    syncProJudgeBackfillUI(info, store.PROXY_ENDPOINTS);
     _renderProxyHealthPill(probe || store.PROXY_PROBE);
     renderProxyModelOutages(store.PROXY_MODEL_OUTAGES);
     renderProxyLiveAccounts(store.PROXY_ENDPOINTS);
   } else {
+    syncProJudgeBackfillUI(null, []);
     renderProxyModelOutages([]);
     _stopCountdownTimer();
   }
@@ -1078,9 +1148,7 @@ function _ensureProxyLockModalDom() {
           <div class="proxy-policy-controls">
             <select id="sel-proxy-lock-role" class="proxy-policy-select">
               <option value="full">Đầy đủ (mặc định — mọi bước &amp; model chính)</option>
-              <option value="extract_helper">🎓 Phụ Trích chọn (khuyên cho TK Edu — giữ 100% Biên soạn cho TK Pro)</option>
-              <option value="judge_only">🎯 Chuyên Chấm G-Eval (độc quyền TK Edu — 0 quota TK Pro)</option>
-              <option value="fallback_all">⚡ Dự phòng toàn phần (bỏ model chính — phụ mọi bước bằng dự phòng)</option>
+              <option value="judge_only">🎯 Chuyên Chấm G-Eval (độc quyền bước judge — bảo vệ quota TK Pro)</option>
             </select>
           </div>
           <div class="proxy-policy-label-row">
@@ -1213,7 +1281,7 @@ export function openProxyLockModal(baseUrl) {
   if (eduHint) {
     if (ep.tool40_rejected && curRole === "full") {
       eduHint.innerHTML =
-        "🎓 <strong>Phát hiện lỗi 1061 (thường gặp ở TK .edu / Workspace):</strong> tài khoản này không chạy được <code>gemini-deeper-analysis</code> qua HTTP Proxy. Khuyên chọn vai trò <strong>Phụ Trích chọn</strong> bên dưới để chạy song song không lỗi, tiết kiệm ~22% quota Pro và giữ 100% Biên soạn trên 4 Neon.";
+        "🎓 <strong>Phát hiện lỗi 1061 (thường gặp ở TK .edu / Workspace):</strong> tài khoản này không chạy được <code>gemini-deeper-analysis</code> qua HTTP Proxy. Khuyên chọn vai trò <strong>🎯 Chuyên Chấm G-Eval</strong> bên dưới để tách riêng chấm điểm G-Eval, không ảnh hưởng cụm TK Pro.";
       eduHint.classList.remove("hidden");
     } else {
       eduHint.classList.add("hidden");
@@ -1231,12 +1299,8 @@ export function openProxyLockModal(baseUrl) {
     const pm = store.PROVIDER_INFO?.primary_model || "model chính";
     const fbs = store.PROVIDER_INFO?.fallback_models || [];
     const fb = fbs[0] || "model dự phòng";
-    if (rv === "extract_helper") {
-      polDesc.textContent = `Bỏ qua ${pm}, ưu tiên gánh Gán nhãn + Trích chọn & Chấm điểm bằng ${fb} khi rảnh. Giữ 100% Biên soạn trên các TK Pro.`;
-    } else if (rv === "judge_only") {
-      polDesc.textContent = `CHỈ chấm G-Eval (judge) và giữ độc quyền bước này (không tràn sang TK Pro kể cả khi đang bận/khóa tạm); tuyệt đối không chạy Trích chọn hay Biên soạn.`;
-    } else if (rv === "fallback_all") {
-      polDesc.textContent = `Bỏ qua ${pm}, phụ chạy mọi bước (cả Trích chọn & Biên soạn) bằng ${fb} khi các TK Pro đang bận (tốc độ tối đa).`;
+    if (rv === "judge_only") {
+      polDesc.textContent = `CHỈ chấm G-Eval (judge) bằng ${fb} — tuyệt đối không chạy Trích chọn hay Biên soạn và giữ độc quyền bước judge để bảo vệ quota TK Pro. Chỉ huy động thêm các TK Pro (${pm}) chấm bù sau khi xong hết bài khi bạn bật tùy chọn 'Cho TK Pro chấm bù G-Eval'.`;
     } else if (rv === "custom") {
       polDesc.textContent = ep.policy_summary_vi || "Đang dùng cấu hình tùy chỉnh trong config.local.yaml.";
     } else {
@@ -1252,7 +1316,7 @@ export function openProxyLockModal(baseUrl) {
       opt.textContent = "⚙️ Tùy chỉnh (config.local.yaml)";
       selRole.appendChild(opt);
     }
-    selRole.value = ["full", "extract_helper", "judge_only", "fallback_all", "custom"].includes(curRole) ? curRole : "full";
+    selRole.value = ["full", "judge_only", "custom"].includes(curRole) ? curRole : "full";
     selRole.onchange = updateRoleDesc;
   }
   if (inpPolLabel) {
@@ -1568,13 +1632,11 @@ function _renderProxyModalAccountsList() {
       const roleBadgeHtml = rowBadge
         ? ` <span class="proxy-role-badge is-role-${escapeHtml(rowRole)}" title="${escapeHtml(ep.policy_summary_vi || rowBadge)}">${escapeHtml(rowBadge)}</span>`
         : (ep.tool40_rejected
-          ? ` <span class="proxy-role-badge is-role-edu-warn" title="Phát hiện lỗi 1061 (TK .edu/Workspace) — khuyên đổi vai trò sang Phụ Trích chọn">🎓 Lỗi 1061</span>`
+          ? ` <span class="proxy-role-badge is-role-edu-warn" title="Phát hiện lỗi 1061 (TK .edu/Workspace) — khuyên đổi vai trò sang Chuyên Chấm G-Eval">🎓 Lỗi 1061</span>`
           : "");
       const roleSelectHtml = `<select class="proxy-acc-role-select" data-modal-role-url="${uAttr}" data-modal-role-tag="${escapeHtml(tag)}" data-modal-role-label="${escapeHtml(ep.policy_label || "")}" title="Chọn vai trò phân phối cho ${escapeHtml(tag)} (áp dụng ngay, không cần dừng batch)">
         <option value="full"${rowRole === "full" ? " selected" : ""}>Đầy đủ</option>
-        <option value="extract_helper"${rowRole === "extract_helper" ? " selected" : ""}>🎓 Phụ Trích chọn</option>
         <option value="judge_only"${rowRole === "judge_only" ? " selected" : ""}>🎯 Chấm G-Eval</option>
-        <option value="fallback_all"${rowRole === "fallback_all" ? " selected" : ""}>⚡ Dự phòng</option>
         ${rowRole === "custom" ? '<option value="custom" selected>⚙️ Tùy chỉnh</option>' : ""}
       </select>`;
       const resetCooldownBtn = hasDowngradeCooldown
@@ -1756,6 +1818,10 @@ function _ensureProxyModalDom() {
             <span><strong>🔁 Tự chạy lại file lỗi đến khi tất cả có nháp</strong> (<code>retry_until_draft</code>): tự động chạy bù nhiều vòng cho các file gặp lỗi tạm thời (treo stream, timeout, phản hồi rỗng, lỗi JSON...) tới khi mọi file đều đạt trạng thái <em>Đã có nháp</em> — chỉ dừng khi bạn bấm ⏹ Dừng hoặc toàn bộ tài khoản hết phiên/Thinking</span>
           </label>
           <label class="chk-inline">
+            <input id="chk-proxy-pro-judge-backfill" type="checkbox">
+            <span><strong>🎯 Cho TK Pro chấm bù G-Eval</strong> (<code>allow_pro_judge_backfill</code>): khi có tài khoản <em>Chuyên Chấm G-Eval</em>, cho phép huy động thêm các tài khoản Pro mở cùng chấm bù G-Eval bằng model chính sau khi chạy xong hết bài chính (và tự chấm bù cuối đợt <em>▶ Chạy AI</em>). Nếu tắt, chỉ dùng tài khoản Chuyên Chấm G-Eval để chấm.</span>
+          </label>
+          <label class="chk-inline">
             <input id="chk-proxy-response-format" type="checkbox" checked>
             <span>Gửi <code>response_format</code> (JSON Schema chuẩn OpenAI — <em>khuyên tắt với <code>gemini-web-to-api</code> để tránh proxy tự gọi lượt 2 gây lỗi <code>context deadline exceeded</code> 300s; ứng dụng vẫn tự chèn schema &amp; kiểm tra JSON cục bộ</em>)</span>
           </label>
@@ -1903,9 +1969,7 @@ function _ensureProxyAddModalDom() {
             <span>Vai trò phân phối</span>
             <select id="sel-proxy-add-role">
               <option value="full">Đầy đủ (mặc định — TK Pro)</option>
-              <option value="judge_only">🎯 Chuyên Chấm G-Eval (độc quyền TK Edu)</option>
-              <option value="extract_helper">🎓 Phụ Trích chọn (TK Edu)</option>
-              <option value="fallback_all">⚡ Dự phòng toàn phần</option>
+              <option value="judge_only">🎯 Chuyên Chấm G-Eval (TK Edu)</option>
             </select>
           </label>
           <label class="proxy-field">
@@ -1985,7 +2049,7 @@ export async function openProxyAddAccountModal(onAdded = null) {
     const isExisting = Boolean(slotObj && slotObj.has_cookie);
     if (selAddRole) {
       const preRole = String(slotObj?.policy_role || "full").trim().toLowerCase();
-      selAddRole.value = ["full", "judge_only", "extract_helper", "fallback_all"].includes(preRole) ? preRole : "full";
+      selAddRole.value = ["full", "judge_only"].includes(preRole) ? preRole : "full";
     }
     if (inpAddLabel) {
       inpAddLabel.value = String(slotObj?.policy_label || "");
@@ -2179,6 +2243,7 @@ export async function openProxyConfigModal(onAfterSave = null) {
       if ($("chk-proxy-strict-model")) $("chk-proxy-strict-model").checked = oc.strict_model !== false;
       if ($("chk-proxy-require-reasoning")) $("chk-proxy-require-reasoning").checked = Boolean(oc.require_reasoning);
       if ($("chk-proxy-retry-until-draft")) $("chk-proxy-retry-until-draft").checked = Boolean(oc.retry_until_draft);
+      if ($("chk-proxy-pro-judge-backfill")) $("chk-proxy-pro-judge-backfill").checked = Boolean(oc.allow_pro_judge_backfill);
       if ($("chk-proxy-response-format")) $("chk-proxy-response-format").checked = oc.use_response_format !== false;
       if ($("chk-proxy-sys-as-user")) $("chk-proxy-sys-as-user").checked = Boolean(oc.send_system_as_user);
       const effLe = _resolveEffectiveProxyEffort(oc, "label_extract", oc.model);
@@ -2325,6 +2390,7 @@ export async function openProxyConfigModal(onAfterSave = null) {
           strict_model: Boolean($("chk-proxy-strict-model")?.checked),
           require_reasoning: Boolean($("chk-proxy-require-reasoning")?.checked),
           retry_until_draft: Boolean($("chk-proxy-retry-until-draft")?.checked),
+          allow_pro_judge_backfill: Boolean($("chk-proxy-pro-judge-backfill")?.checked),
           use_response_format: Boolean($("chk-proxy-response-format")?.checked),
           send_system_as_user: Boolean($("chk-proxy-sys-as-user")?.checked),
           reasoning_effort: {
