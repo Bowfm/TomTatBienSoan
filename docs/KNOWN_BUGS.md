@@ -152,6 +152,7 @@
 | BUG-145 | 2026-12-07 | `src/tomtat/llm/{base.py,openai_compat/client.py}`, `src/tomtat/pipeline/orchestrator.py`, `src/tomtat/services/{batch_service,rerun_service}.py` | Chạy lại đơn lẻ 1 file (`all` / `from_extract` / `from_abstract`) khi TK Edu đang cooldown từ chối (dù đã bật `allow_pro_judge_backfill`) vẫn bị ép bước `judge` vào TK Edu và bỏ qua G-Eval, bắt người dùng bấm tay `+1 G-Eval` — mở đánh giá động `allow_all_accounts` cho mọi bước rerun có `step_judge` (chốt boolean ngoài `_pool_lock`) + failover ngay sang TK Pro khi TK Edu vừa kích cooldown từ chối | `tests/regressions/test_services_web.py::test_bug_145_single_file_rerun_auto_uses_pro_for_judge_when_edu_in_refusal_cooldown` |
 | BUG-146 | 2026-12-07 | `src/tomtat/{proxy_sync,config}.py`, `src/tomtat/llm/{base,openai_compat/{pool,client}}.py`, `src/tomtat/services/{provider,proxy_account}_service.py`, `tools/gemini-web-proxy/{start_proxy,khoi_dong_all}.bat`, `config*.yaml` | Xóa hoàn toàn `use_response_format`, mặc định an toàn `send_system_as_user: true` & tự phát hiện hash `src/` để build lại Docker image Proxy chống bão từ chối 0-Thinking trên máy khác | `tests/regressions/test_llm_openai_compat.py::test_bug_146_remove_response_format_default_send_system_as_user_and_auto_rebuild_proxy_image` |
 | BUG-147 | 2026-12-07 | `src/tomtat/pipeline/{steps,orchestrator}.py`, `src/tomtat/services/batch_service.py` | Khi chạy lại `abstract` (`rewrite_once_if_below` trong `step_judge` hoặc `only_step="abstract"`/`"extract_abstract"`) nhưng chưa chấm lại được G-Eval (do lỗi/timeout/cooldown/dừng tài khoản G-Eval), hệ thống vẫn giữ điểm G-Eval cũ hoặc vứt bỏ bản biên soạn mới hợp lệ và không đưa vào danh sách chấm bù G-Eval — giữ bản biên soạn mới hợp lệ, xóa `st["judge"] = None` + cờ điểm cũ và tự đưa vào hàng đợi chấm bù G-Eval | `tests/regressions/test_services_web.py::test_bug_147_abstract_rewrite_without_rejudge_clears_old_judge_and_enqueues_backfill` |
+| BUG-148 | 2026-12-07 | `prompts/{label,label_extract,distill_rules}.md`, `.agents/skills/tomtat-batch/SKILL.md` | Nhầm 3 ranh giới phong cách chức năng trong lô văn bản sức khỏe/đời sống: bài phỏng vấn báo chí `PV:` (`S102203`) bị gán nhầm `khoa học` thay vì `báo chí - công luận`; bài phổ cập kiến thức sinh học/kỹ thuật chuyên môn dùng giọng khẩu ngữ hoặc ngôi thứ nhất (`S101960`, `S102111`) bị gán nhầm `sinh hoạt hằng ngày` thay vì `khoa học`; chuỗi tin nhắn lan truyền `Copy fb` thiếu thuật ngữ/cơ chế khoa học (`S102297`) bị gán nhầm `khoa học` thay vì `sinh hoạt hằng ngày` — bổ sung quy tắc phân biệt rõ vào prompts, SKILL và sổ tay tự học | `tests/regressions/test_pipeline_checks.py::test_bug_148_style_classification_rules_for_pv_interview_colloquial_science_and_chain_posts` |
 
 ---
 
@@ -2357,6 +2358,36 @@
   - **Chấm bù hàng loạt không đếm nhầm bài chưa re-judge**: `BatchManager._run_judge_all._process_judge_one` khi nhận kết quả `st["judge"] is None` kèm `judge_skipped_reason` KHÔNG hoàn tác `prev_judge_snap` và KHÔNG thêm vào `_judge_completed_stems` (xếp lại hàng đợi nếu có `step_wait`/`defer_to_pro_after_pipeline`, hoặc ghi `_judge_single_skip`).
 - **Test hồi quy**:
   - `tests/regressions/test_services_web.py::test_bug_147_abstract_rewrite_without_rejudge_clears_old_judge_and_enqueues_backfill`
+
+### BUG-148: Gán nhầm phong cách chức năng ở 3 ranh giới `PV:` phỏng vấn báo chí, phổ cập khoa học/kỹ thuật giọng khẩu ngữ và chuỗi tin nhắn lan truyền (`Copy fb`)
+- **Ngày**: 2026-12-07
+- **File / Symbol**: `prompts/label.md`, `prompts/label_extract.md`, `prompts/distill_rules.md`, `.agents/skills/tomtat-batch/SKILL.md` (và `work/learned_memory.json` mục `distilled_rules.label_rules`)
+- **Triệu chứng**: Khi rà soát 65 file chưa duyệt trong lô văn bản sức khỏe/đời sống ngày 2026-12-07, phát hiện 4 file bị AI gán sai phong cách chức năng:
+  1. `S102203`: bài phỏng vấn báo chí trực tiếp `PV:` hỏi – `PGS Trần Hồng Côn:` trả lời (9 lượt hỏi đáp, `Nguồn: eva.vn`) làm rõ tin đồn dư luận về nước đun sôi để nguội bị gán `khoa học` thay vì `báo chí - công luận` (và biên soạn dùng bullet trái chuẩn báo chí).
+  2. `S101960` (cơ chế tiết `HGH`, giấc ngủ sâu `NREM`, `melatonin`, `circadian rhythm` ở trẻ em) và `S102111` (Lương y Tạ Minh giải thích cơ chế vật lý – sinh lý và hướng dẫn kỹ thuật dùng máy massage theo 5 mục) bị gán `sinh hoạt hằng ngày` thay vì `khoa học` chỉ vì dùng giọng khẩu ngữ mạng xã hội/ngôi thứ nhất/viết tắt (`kg`, `BN`).
+  3. `S102297` (chuỗi tin nhắn lan truyền `Copy fb` kể chuyện truyền miệng về Jane trong bữa tiệc nướng, nguồn ẩn danh `"một bác sĩ nói..."`, kêu gọi `"gửi cho 10 người để cứu 1 người"`, thiếu thuật ngữ/cơ chế khoa học) bị gán `khoa học` thay vì `sinh hoạt hằng ngày`.
+- **Nguyên nhân gốc**:
+  1. Mục `khoa học vs báo chí - công luận` trong `label.md` và `label_extract.md` chưa khóa rõ thể loại **phỏng vấn báo chí trực tiếp (`PV:` / phóng viên hỏi – chuyên gia trả lời đăng báo)** thuộc `báo chí - công luận` (tách bạch với bài phổ cập kiến thức trên báo mạng không gắn sự kiện thời sự/ca bệnh cụ thể/phỏng vấn `PV` vẫn thuộc `khoa học`).
+  2. Chưa có mục riêng phân biệt 2 chiều **`khoa học vs sinh hoạt hằng ngày`** cho văn bản mạng xã hội về sức khỏe/kỹ thuật (phổ cập kiến thức có hệ thống viết bằng giọng khẩu ngữ/ngôi thứ nhất → `khoa học` vs chuỗi tin nhắn lan truyền `Copy fb` / mẹo truyền miệng nguồn ẩn danh → `sinh hoạt hằng ngày`).
+- **Bất biến cần bảo vệ (DO NOT break)**:
+  - `prompts/label.md`, `prompts/label_extract.md`, `prompts/distill_rules.md` và `.agents/skills/tomtat-batch/SKILL.md` PHẢI giữ đủ 3 quy tắc phân biệt: (1) phỏng vấn báo chí `PV:` → `báo chí - công luận` (phân biệt với phổ cập sức khỏe báo mạng không sự kiện/ca bệnh/PV → `khoa học`); (2) phổ cập kiến thức/hướng dẫn cơ chế – kỹ thuật có hệ thống dù viết giọng khẩu ngữ/ngôi thứ nhất/viết tắt → `khoa học`; (3) chuỗi tin nhắn lan truyền `Copy fb` / chuyện truyền miệng nguồn ẩn danh thiếu thuật ngữ & cơ chế khoa học → `sinh hoạt hằng ngày`.
+  - Không làm hỏng bất biến `doc-first` (`LCP < 250`) của `label.md` và `label_extract.md`.
+- **Test hồi quy**:
+  - `tests/regressions/test_pipeline_checks.py::test_bug_148_style_classification_rules_for_pv_interview_colloquial_science_and_chain_posts`
+
+
+### BUG-149: `khoi_dong_all.bat` / `start_proxy.bat` báo `[LOI] Khong build duoc image Docker gemini-web-to-api:10m.` im lặng không in nguyên nhân & lỗi Go template `.Config.Labels` khi image cũ có `Labels: null`
+- **Ngày**: 2026-12-07
+- **File / Symbol**: `src/tomtat/proxy_sync.py` (`_find_docker_executable`, `_default_proxy_docker_runner`, `_parse_docker_image_inspect_output`, `inspect_proxy_docker_image_status`, `ensure_proxy_docker_image_built`), `src/tomtat/services/proxy_account_service.py` (`add_proxy_account`), `tools/gemini-web-proxy/{start_proxy.bat,khoi_dong_all.bat}`
+- **Triệu chứng**: Sau khi cập nhật `BUG-146`, chạy `tools\gemini-web-proxy\khoi_dong_all.bat` trên máy khác nhảy thẳng ra `[LOI] Khong build duoc image Docker gemini-web-to-api:10m.` mà không in dòng chẩn đoán hay log `docker build` nào; đồng thời trên Docker Engine thật, lệnh `docker image inspect -f '{{.Id}}|{{index .Config.Labels "tomtat.proxy.src_sha256"}}'` lỗi `template parsing error: map has no entry for key "Labels"` trên mọi image cũ có `"Labels": null`.
+- **Nguyên nhân gốc**:
+  1. `proxy_sync.py` và `proxy_account_service.py` dùng Go template `{{index .Config.Labels "tomtat.proxy.src_sha256"}}` để đọc nhãn — Docker báo lỗi template (`rc=1`) khi `.Config.Labels` là `null`.
+  2. `inspect_proxy_docker_image_status` thoát sớm khi thiếu `src/Dockerfile` (để `image_exists=False` không kiểm tra Docker), và `ensure_proxy_docker_image_built` có 2 nhánh trả `1` im lặng (`not has_dockerfile` và `not docker_reachable` do timeout `8s` quá ngắn) không in bất kỳ thông báo chẩn đoán nào.
+- **Bất biến cần bảo vệ (DO NOT break)**:
+  - **Đọc nhãn Docker bằng JSON chuẩn**: `inspect_proxy_docker_image_status` và `add_proxy_account` PHẢI gọi `docker image inspect <image>` (KHÔNG dùng Go template `-f` lên `.Config.Labels`) và phân tích JSON qua `_parse_docker_image_inspect_output` để an toàn tuyệt đối khi `"Labels": null`.
+  - **Không bao giờ thoát mã lỗi `1` im lặng**: `inspect_proxy_docker_image_status` luôn kiểm tra Docker image kể cả khi thiếu `Dockerfile` (timeout `25s` kèm thử lại 1 lần nếu nghẽn pipe); `ensure_proxy_docker_image_built` PHẢI in chẩn đoán có `flush=True` ở mọi nhánh lỗi/cảnh báo (và cho phép dùng tạm image đã có sẵn kèm `[CANH BAO]` nếu thiếu `Dockerfile`); `start_proxy.bat` & `khoi_dong_all.bat` gọi Python kèm `-u`.
+- **Test hồi quy**:
+  - `tests/regressions/test_llm_openai_compat.py::test_bug_149_docker_image_inspect_json_null_labels_missing_dockerfile_and_clear_diagnostics`
 ---
 
 ## Mẫu Ghi Lỗi Mới (Copy khi fix bug mới)

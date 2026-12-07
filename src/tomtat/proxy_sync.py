@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -292,14 +294,25 @@ def compute_proxy_src_fingerprint(src_dir: Path | str) -> str:
     return h.hexdigest()[:16]
 
 
-def _default_proxy_docker_runner(args: list[str], *, timeout_s: float = 10.0) -> tuple[int, str, str]:
+def _find_docker_executable() -> str | None:
     docker_exe = shutil.which("docker")
+    if docker_exe:
+        return docker_exe
+    candidates = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Docker" / "Docker" / "resources" / "bin" / "docker.exe",
+        Path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"),
+        Path(os.environ.get("LocalAppData", "")) / "Programs" / "Docker" / "Docker" / "resources" / "bin" / "docker.exe",
+    ]
+    for cand in candidates:
+        if str(cand) and cand.is_file():
+            return str(cand)
+    return None
+
+
+def _default_proxy_docker_runner(args: list[str], *, timeout_s: float = 25.0) -> tuple[int, str, str]:
+    docker_exe = _find_docker_executable()
     if not docker_exe:
-        fallback = Path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe")
-        if fallback.is_file():
-            docker_exe = str(fallback)
-    if not docker_exe:
-        return -1, "", "docker not found"
+        return -1, "", "docker executable not found"
     try:
         res = subprocess.run(
             [docker_exe, *args],
@@ -324,8 +337,39 @@ def _is_docker_daemon_unreachable(stderr: str) -> bool:
             "pipe/docker",
             "is the docker daemon running",
             "docker desktop linux engine",
+            "timed out",
         )
     )
+
+
+def _parse_docker_image_inspect_output(raw_stdout: str) -> tuple[str, str]:
+    """Phân tích đầu ra `docker image inspect` (ưu tiên JSON chuẩn; dự phòng dạng `Id|Label` cho test/mock cũ)."""
+    text = (raw_stdout or "").strip()
+    if not text:
+        return "", ""
+    try:
+        parsed = json.loads(text)
+        item = parsed[0] if isinstance(parsed, list) and parsed else (parsed if isinstance(parsed, dict) else {})
+        if isinstance(item, dict):
+            image_id = str(item.get("Id") or "").strip()
+            cfg = item.get("Config")
+            labels = cfg.get("Labels") if isinstance(cfg, dict) else None
+            raw_lbl = str(labels.get(PROXY_SRC_HASH_LABEL) or "").strip() if isinstance(labels, dict) else ""
+            if raw_lbl == "<no value>":
+                raw_lbl = ""
+            return image_id, raw_lbl
+    except (ValueError, TypeError):
+        pass
+
+    first_line = text.splitlines()[0].strip()
+    if "|" in first_line:
+        parts = first_line.split("|", 1)
+        image_id = parts[0].strip()
+        raw_lbl = parts[1].strip()
+        if raw_lbl == "<no value>":
+            raw_lbl = ""
+        return image_id, raw_lbl
+    return first_line, ""
 
 
 def inspect_proxy_docker_image_status(
@@ -334,16 +378,23 @@ def inspect_proxy_docker_image_status(
     image_name: str = PROXY_IMAGE_NAME,
     docker_runner: Callable[..., tuple[int, str, str]] | None = None,
 ) -> dict:
-    """Kiểm tra image Docker Proxy và các container đang chạy có còn khớp mã nguồn `src/` hay đã cũ (BUG-146)."""
+    """Kiểm tra image Docker Proxy và các container đang chạy có còn khớp mã nguồn `src/` hay đã cũ (BUG-146 / BUG-149).
+
+    Luôn dùng `docker image inspect <image>` trả JSON chuẩn (tránh lỗi Go template `map has no entry for key "Labels"`
+    khi image chưa có nhãn), và luôn kiểm tra image kể cả khi thiếu `src/Dockerfile`.
+    """
     pdir = _clean_proxy_dir_arg(proxy_dir)
     src_dir = pdir / "src"
     has_dockerfile = (src_dir / "Dockerfile").is_file()
     src_hash = compute_proxy_src_fingerprint(src_dir) if has_dockerfile else ""
 
     res = {
+        "proxy_dir": str(pdir),
+        "src_dir": str(src_dir),
         "src_hash": src_hash,
         "has_dockerfile": has_dockerfile,
         "docker_reachable": True,
+        "docker_error": "",
         "image_exists": False,
         "image_id": "",
         "image_hash": "",
@@ -352,39 +403,40 @@ def inspect_proxy_docker_image_status(
         "needs_rebuild": False,
         "needs_recreate": False,
     }
-    if not src_hash:
-        return res
 
     runner = docker_runner or _default_proxy_docker_runner
-    fmt = '{{.Id}}|{{index .Config.Labels "' + PROXY_SRC_HASH_LABEL + '"}}'
-    rc_img, out_img, err_img = runner(["image", "inspect", "-f", fmt, image_name], timeout_s=8.0)
+    rc_img, out_img, err_img = runner(["image", "inspect", image_name], timeout_s=25.0)
+    if (rc_img == -1 or (rc_img != 0 and _is_docker_daemon_unreachable(err_img))) and docker_runner is None:
+        # Thử lại 1 lần nếu Docker Desktop trên Windows vừa bật xong bị trễ pipe tạm thời
+        time.sleep(2.0)
+        rc_img, out_img, err_img = runner(["image", "inspect", image_name], timeout_s=25.0)
+
     if rc_img == -1 or (rc_img != 0 and _is_docker_daemon_unreachable(err_img)):
         res["docker_reachable"] = False
+        res["docker_error"] = (err_img or f"docker image inspect failed (rc={rc_img})").strip()
         return res
 
     if rc_img == 0:
-        line = (out_img or "").strip().splitlines()[0] if (out_img or "").strip() else ""
-        parts = line.split("|", 1)
-        image_id = parts[0].strip() if parts else ""
-        raw_lbl = parts[1].strip() if len(parts) > 1 else ""
-        if raw_lbl == "<no value>":
-            raw_lbl = ""
+        image_id, raw_lbl = _parse_docker_image_inspect_output(out_img)
         res["image_exists"] = True
         res["image_id"] = image_id
         res["image_hash"] = raw_lbl
-        res["image_outdated"] = raw_lbl != src_hash
+        res["image_outdated"] = bool(src_hash) and (raw_lbl != src_hash)
     else:
         res["image_exists"] = False
-        res["image_outdated"] = True
+        res["image_outdated"] = bool(src_hash)
 
     res["needs_rebuild"] = bool(res["image_outdated"])
 
+    if not src_hash:
+        return res
+
     # Kiểm tra container đang chạy có đang bám vào image ID cũ hơn image hiện tại không
-    rc_ps, out_ps, _err_ps = runner(["ps", "-q", "--filter", "name=gemini-web-to-api"], timeout_s=8.0)
+    rc_ps, out_ps, _err_ps = runner(["ps", "-q", "--filter", "name=gemini-web-to-api"], timeout_s=15.0)
     cids = [ln.strip() for ln in (out_ps or "").splitlines() if ln.strip()] if rc_ps == 0 else []
     stale: list[str] = []
     if cids:
-        rc_cin, out_cin, _err_cin = runner(["inspect", "-f", "{{.Name}}|{{.Image}}", *cids], timeout_s=8.0)
+        rc_cin, out_cin, _err_cin = runner(["inspect", "-f", "{{.Name}}|{{.Image}}", *cids], timeout_s=15.0)
         if rc_cin == 0:
             for ln in (out_cin or "").splitlines():
                 ln = ln.strip()
@@ -408,7 +460,7 @@ def cli_print_src_hash(argv: list[str] | None = None) -> int:
     pdir = _clean_proxy_dir_arg(ns.proxy_dir)
     h = compute_proxy_src_fingerprint(pdir / "src")
     if h:
-        print(h)
+        print(h, flush=True)
     return 0
 
 
@@ -430,16 +482,30 @@ def ensure_proxy_docker_image_built(
     docker_runner: Callable[..., tuple[int, str, str]] | None = None,
     build_runner: Callable[[list[str]], int] | None = None,
 ) -> int:
-    """Đảm bảo image Docker Proxy tồn tại và khớp mã băm nguồn `tools/gemini-web-proxy/src` (BUG-146).
+    """Đảm bảo image Docker Proxy tồn tại và khớp mã băm nguồn `tools/gemini-web-proxy/src` (BUG-146 / BUG-149).
 
-    Trả về 0 nếu image đã khớp hoặc build mới thành công; trả về mã lỗi != 0 nếu build thất bại.
+    Trả về 0 nếu image đã khớp hoặc build mới thành công; luôn in lý do chi tiết trước khi trả mã lỗi != 0.
     """
     pdir = _clean_proxy_dir_arg(proxy_dir)
     src_dir = pdir / "src"
     st = inspect_proxy_docker_image_status(pdir, image_name=image_name, docker_runner=docker_runner)
-    if not st["has_dockerfile"]:
-        return 0 if st["image_exists"] else 1
     if not st["docker_reachable"]:
+        err_detail = st.get("docker_error") or "khong ket noi duoc Docker daemon"
+        print(f"[LOI] Khong kiem tra duoc image Docker {image_name}: {err_detail}", flush=True)
+        return 1
+    if not st["has_dockerfile"]:
+        if st["image_exists"]:
+            print(
+                f"[CANH BAO] Khong tim thay Dockerfile tai '{src_dir / 'Dockerfile'}'. "
+                f"Se dung tam image Docker co san {image_name}.",
+                flush=True,
+            )
+            return 0
+        print(
+            f"[LOI] Khong tim thay Dockerfile tai '{src_dir / 'Dockerfile'}' "
+            f"va chua co san image Docker {image_name}.",
+            flush=True,
+        )
         return 1
     if not st["needs_rebuild"]:
         return 0
@@ -449,11 +515,12 @@ def ensure_proxy_docker_image_built(
         old_lbl = st["image_hash"] or "ban cu (chua gan nhan)"
         print(
             f"[CAP NHAT PROXY] Phat hien ma nguon Go Proxy thay doi "
-            f"(image: {old_lbl} -> src: {src_hash})."
+            f"(image: {old_lbl} -> src: {src_hash}).",
+            flush=True,
         )
-        print(f"Dang tu dong build lai image Docker {image_name} tu {src_dir} ...")
+        print(f"Dang tu dong build lai image Docker {image_name} tu {src_dir} ...", flush=True)
     else:
-        print(f"Chua thay image {image_name}, dang build tu {src_dir} ...")
+        print(f"Chua thay image {image_name}, dang build tu {src_dir} ...", flush=True)
 
     cmd = ["build"]
     if src_hash:
@@ -461,18 +528,18 @@ def ensure_proxy_docker_image_built(
     cmd.extend(["-t", image_name, str(src_dir)])
 
     if build_runner is not None:
-        return int(build_runner(cmd))
+        rc = int(build_runner(cmd))
+    else:
+        docker_exe = _find_docker_executable()
+        if not docker_exe:
+            print("[LOI] Khong tim thay lenh docker.", flush=True)
+            return 1
+        res = subprocess.run([docker_exe, *cmd])
+        rc = int(res.returncode)
 
-    docker_exe = shutil.which("docker")
-    if not docker_exe:
-        fallback = Path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe")
-        if fallback.is_file():
-            docker_exe = str(fallback)
-    if not docker_exe:
-        print("[LOI] Khong tim thay lenh docker.")
-        return 1
-    res = subprocess.run([docker_exe, *cmd])
-    return int(res.returncode)
+    if rc != 0:
+        print(f"[LOI] Lenh 'docker build' that bai (ma loi {rc}).", flush=True)
+    return rc
 
 
 def cli_ensure_image_built(argv: list[str] | None = None) -> int:

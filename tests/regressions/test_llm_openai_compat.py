@@ -7253,6 +7253,137 @@ def test_bug_146_remove_response_format_default_send_system_as_user_and_auto_reb
     assert ":need_rebuild_proxy" in all_bat
 
 
+def test_bug_149_docker_image_inspect_json_null_labels_missing_dockerfile_and_clear_diagnostics(
+    tmp_path: Path, capsys
+):
+    """BUG-149:
+    1. `inspect_proxy_docker_image_status` & `add_proxy_account` PHẢI gọi `docker image inspect <image>`
+       (JSON chuẩn, KHÔNG dùng Go template `-f {{index .Config.Labels ...}}` bị lỗi `map has no entry for key "Labels"`
+       khi image cũ có `"Labels": null`).
+    2. Khi thiếu `src/Dockerfile`: vẫn phải kiểm tra Docker image — nếu image đã có sẵn thì in `[CANH BAO]` và trả `0`
+       (không chặn khởi động im lặng); nếu chưa có image thì in rõ đường dẫn thiếu `Dockerfile` rồi trả `1`.
+    3. Khi Docker không phản hồi/quá hạn (`docker_reachable=False`): tuyệt đối KHÔNG trả `1` im lặng,
+       phải in rõ `[LOI] Khong kiem tra duoc image Docker ...: <chi_tiet>`."""
+    import shutil
+    from tomtat.config import load_config
+    from tomtat.proxy_sync import (
+        PROXY_IMAGE_NAME,
+        PROXY_SRC_HASH_LABEL,
+        compute_proxy_src_fingerprint,
+        ensure_proxy_docker_image_built,
+        inspect_proxy_docker_image_status,
+    )
+    from tomtat.services.proxy_account_service import add_proxy_account
+
+    pdir = tmp_path / "proxy_b149"
+    src_dir = pdir / "src"
+    src_dir.mkdir(parents=True)
+    (src_dir / "Dockerfile").write_text("FROM alpine\n", encoding="utf-8")
+    src_hash = compute_proxy_src_fingerprint(src_dir)
+
+    # 1. Image cũ có `"Labels": null` (JSON thật từ Docker Engine) -> phải nhận diện image_exists=True, không dùng -f
+    seen_cmds: list[list[str]] = []
+
+    def dk_null_labels(args, *, timeout_s=25.0):
+        seen_cmds.append(list(args))
+        if args[:2] == ["image", "inspect"]:
+            assert "-f" not in args, "Không được dùng Go template -f trên .Config.Labels dễ lỗi khi Labels=null"
+            return 0, json.dumps([{"Id": "sha256:oldnull", "Config": {"Labels": None}}]), ""
+        if args[:2] == ["ps", "-q"]:
+            return 0, "", ""
+        return 0, "", ""
+
+    st_null = inspect_proxy_docker_image_status(pdir, docker_runner=dk_null_labels)
+    assert st_null["image_exists"] is True
+    assert st_null["image_id"] == "sha256:oldnull"
+    assert st_null["image_hash"] == ""
+    assert st_null["image_outdated"] is True
+    assert st_null["needs_rebuild"] is True
+
+    # 2. Image mới có nhãn khớp -> needs_rebuild=False
+    def dk_labeled_ok(args, *, timeout_s=25.0):
+        if args[:2] == ["image", "inspect"]:
+            return 0, json.dumps([{"Id": "sha256:newok", "Config": {"Labels": {PROXY_SRC_HASH_LABEL: src_hash}}}]), ""
+        if args[:2] == ["ps", "-q"]:
+            return 0, "", ""
+        return 0, "", ""
+
+    st_ok = inspect_proxy_docker_image_status(pdir, docker_runner=dk_labeled_ok)
+    assert st_ok["image_exists"] is True and st_ok["image_hash"] == src_hash and st_ok["needs_rebuild"] is False
+
+    # 3. Thiếu src/Dockerfile nhưng image đã tồn tại -> in [CANH BAO] và trả 0 (không chặn im lặng)
+    no_df_dir = tmp_path / "proxy_no_df"
+    no_df_dir.mkdir()
+    capsys.readouterr()
+    rc_fallback = ensure_proxy_docker_image_built(no_df_dir, docker_runner=dk_null_labels)
+    out_fb = capsys.readouterr().out
+    assert rc_fallback == 0
+    assert "[CANH BAO]" in out_fb and "Dockerfile" in out_fb
+
+    # Thiếu src/Dockerfile và chưa có image -> in rõ đường dẫn [LOI] và trả 1
+    def dk_no_image(args, *, timeout_s=25.0):
+        if args[:2] == ["image", "inspect"]:
+            return 1, "", "Error: No such image: gemini-web-to-api:10m"
+        return 0, "", ""
+
+    capsys.readouterr()
+    rc_missing = ensure_proxy_docker_image_built(no_df_dir, docker_runner=dk_no_image)
+    out_ms = capsys.readouterr().out
+    assert rc_missing == 1
+    assert "[LOI]" in out_ms and "Dockerfile" in out_ms
+
+    # 4. Docker quá hạn / không kết nối được -> in rõ lý do lỗi (tuyệt đối không im lặng)
+    def dk_timeout(args, *, timeout_s=25.0):
+        return -1, "", "Command timed out after 25.0 seconds"
+
+    capsys.readouterr()
+    rc_to = ensure_proxy_docker_image_built(pdir, docker_runner=dk_timeout)
+    out_to = capsys.readouterr().out
+    assert rc_to == 1
+    assert "[LOI]" in out_to and "timed out" in out_to
+
+    # 5. add_proxy_account cũng không dùng -f trên .Config.Labels và xử lý sạch JSON Labels: null
+    add_ws = tmp_path / "add_ws_149"
+    (add_ws / "tools" / "gemini-web-proxy" / "src").mkdir(parents=True)
+    shutil.copy2(PROJECT_ROOT / "config.yaml", add_ws / "config.yaml")
+    (add_ws / "tools" / "gemini-web-proxy" / "proxy.env.example").write_text("GEMINI_COOKIES=\n", encoding="utf-8")
+    (add_ws / "tools" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM alpine\n", encoding="utf-8")
+    add_hash = compute_proxy_src_fingerprint(add_ws / "tools" / "gemini-web-proxy" / "src")
+    add_cfg = load_config(root=add_ws)
+
+    add_cmds: list[list[str]] = []
+
+    def fake_add_dk(args, *, timeout_s=30.0):
+        add_cmds.append(list(args))
+        if args[0] == "info":
+            return 0, "27.0.0", ""
+        if args[:2] == ["image", "inspect"]:
+            assert "-f" not in args
+            return 0, json.dumps([{"Id": "sha256:oldnull", "Config": {"Labels": None}}]), ""
+        if args[0] == "build":
+            return 0, "built", ""
+        if args[0] == "run":
+            return 0, "cid_1", ""
+        if args[0] == "inspect":
+            return 0, "true", ""
+        return 0, "", ""
+
+    body_add, code_add = add_proxy_account(
+        add_cfg,
+        {"slot": 1, "cookies": "SID=s1; __Secure-1PSID=psid_149; __Secure-1PSIDTS=ts_149", "probe": False},
+        docker_runner=fake_add_dk,
+        port_prober=lambda p: {"online": True, "reachable": True, "status_code": 200, "models": ["gemini-deeper-analysis"], "models_count": 1, "latency_ms": 10, "error": ""},
+        reset_client_fn=lambda: None,
+        sleep_fn=lambda _s: None,
+    )
+    assert code_add == 200 and body_add["ok"] is True
+    assert any(c and c[0] == "build" and f"{PROXY_SRC_HASH_LABEL}={add_hash}" in c for c in add_cmds)
+
+    # 6. start_proxy.bat và khoi_dong_all.bat truyền -u (unbuffered) để không nuốt dòng chẩn đoán
+    assert '"%PY_EXE%" -u -c' in (PROJECT_ROOT / "tools" / "gemini-web-proxy" / "start_proxy.bat").read_text(encoding="ascii")
+    assert '"%PY_EXE%" -u -c' in (PROJECT_ROOT / "tools" / "gemini-web-proxy" / "khoi_dong_all.bat").read_text(encoding="ascii")
+
+
 
 
 

@@ -42,6 +42,7 @@ from ..proxy_sync import (
     PROXY_ENV_EXAMPLE_NAME,
     PROXY_IMAGE_NAME,
     PROXY_SRC_HASH_LABEL,
+    _parse_docker_image_inspect_output,
     compute_proxy_src_fingerprint,
     find_proxy_env_cookie_leaks,
 )
@@ -568,25 +569,17 @@ def add_proxy_account(
     if not dk_running:
         return {"ok": False, "error": dk_err}, 503
 
-    # 6. Đảm bảo image Docker tồn tại và khớp mã nguồn tools/gemini-web-proxy/src hiện tại (BUG-146)
+    # 6. Đảm bảo image Docker tồn tại và khớp mã nguồn tools/gemini-web-proxy/src hiện tại (BUG-146 / BUG-149)
     src_dir = proxy_dir / "src"
     has_src_dockerfile = (src_dir / "Dockerfile").is_file()
     src_hash = compute_proxy_src_fingerprint(src_dir) if has_src_dockerfile else ""
     need_build = False
-    if has_src_dockerfile and src_hash:
-        lbl_fmt = '{{index .Config.Labels "' + PROXY_SRC_HASH_LABEL + '"}}'
-        rc_img, out_img, _err_img = runner(
-            ["image", "inspect", "-f", lbl_fmt, PROXY_IMAGE_NAME],
-            timeout_s=12.0,
-        )
-        cur_lbl = (out_img or "").strip()
-        if cur_lbl == "<no value>":
-            cur_lbl = ""
-        if rc_img != 0 or cur_lbl != src_hash:
-            need_build = True
-    else:
-        rc_img, _out_img, _err_img = runner(["image", "inspect", PROXY_IMAGE_NAME], timeout_s=12.0)
-        if rc_img != 0:
+    rc_img, out_img, _err_img = runner(["image", "inspect", PROXY_IMAGE_NAME], timeout_s=25.0)
+    if rc_img != 0:
+        need_build = True
+    elif has_src_dockerfile and src_hash:
+        _img_id, cur_lbl = _parse_docker_image_inspect_output(out_img)
+        if cur_lbl != src_hash:
             need_build = True
 
     if need_build:

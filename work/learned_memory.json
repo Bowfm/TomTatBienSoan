@@ -1,6 +1,6 @@
 {
   "total_approved_learned": 1661,
-  "updated_at": "2026-12-07T17:35:15",
+  "updated_at": "2026-12-07T18:17:56",
   "label_corrections": [
     {
       "stem": "S102423",
@@ -46814,10 +46814,12 @@
       "Bài báo tường thuật vụ việc, hồ sơ nhân vật hoặc điểm tin có tính thời sự với mốc ngày tháng, địa điểm, chức danh cụ thể và dẫn nguồn báo chí thì gán báo chí - công luận, không gán chính luận (không áp dụng cho sách/tài liệu nghiên cứu lịch sử, lịch sử quân sự, tiểu sử lãnh đạo thuộc khoa học hay hồi ức kỷ niệm cá nhân đời thường thuộc sinh hoạt hằng ngày).",
       "Bài đưa tin nóng hoặc bình luận nhanh gắn với một sự kiện thời sự cụ thể vừa diễn ra (qua đời, bầu cử, kỷ luật, tranh luận, điều trần), kể cả khi đặt tiêu đề giật tít khẩu ngữ, thì gán báo chí - công luận, không gán sinh hoạt hằng ngày.",
       "Bài giải thích luật lệ, cơ chế vận hành (như quy định bầu cử) hoặc hướng dẫn kiến thức chuyên môn, kỹ năng quản trị, marketing theo lối phân tích logic, hỏi - đáp thì gán khoa học, không gán sinh hoạt hằng ngày.",
-      "Bài chia sẻ phương pháp làm việc, tài liệu chuyên môn hoặc tư duy quản lý dù mở đầu bằng lời dẫn thân mật và dùng emoji trên mạng xã hội vẫn căn cứ nội dung cốt lõi để gán khoa học.",
+      "Bài phổ cập kiến thức chuyên môn (y học, sinh học, dinh dưỡng, chăm sóc trẻ, phương pháp làm việc, hướng dẫn cơ chế - kỹ thuật thiết bị như HGH/NREM/nhịp sinh học hay máy massage) dù mở đầu hoặc diễn đạt bằng giọng khẩu ngữ thân mật, xưng hô cá nhân ('tôi', 'mình', 'các mẹ'), chen câu đùa, emoji hay viết tắt ('kg', 'BN') trên mạng xã hội vẫn căn cứ nội dung cốt lõi để gán khoa học, không gán sinh hoạt hằng ngày.",
       "Bài bình luận thời sự quốc tế bám sát diễn biến, số liệu và động thái cụ thể của nguyên thủ, chính phủ nước ngoài thì gán báo chí - công luận, phân biệt với bài xã luận/phản biện chiến lược vĩ mô mang giọng thuyết phục thuộc chính luận (và công trình nghiên cứu lý thuyết học thuật thuộc khoa học).",
       "Bài kể trải nghiệm cá nhân, chuyện công sở, khởi nghiệp nhỏ lẻ hoặc câu chuyện dân sinh theo lời kể đời thường, không theo cấu trúc bản tin thì gán sinh hoạt hằng ngày, không gán báo chí - công luận.",
-      "Phân biệt khoa học và chính luận theo mục đích cốt lõi và giọng văn (không dựa máy móc vào đề tài chính trị hay hình thức sách in/chú thích Nxb., Sđd, tr.): giải thích khái niệm, mô hình, cơ chế, thuật ngữ chuyên ngành và phân tích khách quan, trung tính -> gán khoa học; tuyên truyền/khẳng định đường lối, xây dựng Đảng, chống suy thoái hoặc thế lực thù địch với ngôn từ trang trọng, giàu biểu cảm, tác động thuyết phục (dù trích từ sách in có chú thích Văn kiện, Sđd, tr.) -> gán chính luận."
+      "Phân biệt khoa học và chính luận theo mục đích cốt lõi và giọng văn (không dựa máy móc vào đề tài chính trị hay hình thức sách in/chú thích Nxb., Sđd, tr.): giải thích khái niệm, mô hình, cơ chế, thuật ngữ chuyên ngành và phân tích khách quan, trung tính -> gán khoa học; tuyên truyền/khẳng định đường lối, xây dựng Đảng, chống suy thoái hoặc thế lực thù địch với ngôn từ trang trọng, giàu biểu cảm, tác động thuyết phục (dù trích từ sách in có chú thích Văn kiện, Sđd, tr.) -> gán chính luận.",
+      "Bài phỏng vấn báo chí trực tiếp dạng phóng viên (PV:) hỏi - chuyên gia trả lời đăng trên báo (kể cả khi giải đáp kiến thức y học/khoa học trước tin đồn dư luận) thì gán báo chí - công luận, không gán khoa học; ngược lại, bài phổ cập kiến thức sức khỏe đăng trên báo mạng nhưng không gắn sự kiện thời sự, ca bệnh cụ thể hay hình thức phỏng vấn PV thì vẫn gán khoa học.",
+      "Bài chia sẻ mạng xã hội dạng chuỗi tin nhắn lan truyền (Copy fb, kêu gọi gửi tiếp cho 10 người), kể chuyện truyền miệng hoặc mẹo dân gian đời thường thiếu thuật ngữ/cơ chế khoa học và chỉ dẫn nguồn ẩn danh ('một bác sĩ nói...') dù nói về chủ đề sức khỏe/bệnh tật vẫn gán sinh hoạt hằng ngày, không gán khoa học."
     ],
     "abstract_rules": [
       "Duy trì tỉ lệ độ dài B/T thực tế trong khoảng 61% đến 68% (luôn bảo đảm không vượt quá 70%), cô đọng bằng cách ghép các câu cùng ý nhưng giữ trọn thuật ngữ, tên riêng, ngày tháng và số liệu gốc kèm dấu phẩy thập phân.",
@@ -46854,6 +46856,6 @@
     "model_used": "gemini-deeper-analysis",
     "source_approved_count": 893,
     "source_corrections_count": 115,
-    "updated_at": "2026-11-29T04:42:13"
+    "updated_at": "2026-12-07T18:17:56"
   }
 }

@@ -78,7 +78,7 @@ goto :fail
 :env_ok
 if not exist "%PY_EXE%" goto :check_image_fallback
 set "PYTHONPATH=%ROOT_DIR%\src"
-"%PY_EXE%" -c "import sys; from tomtat.proxy_sync import cli_ensure_image_built; sys.exit(cli_ensure_image_built())" --proxy-dir "%DIR_ARG%"
+"%PY_EXE%" -u -c "import sys; from tomtat.proxy_sync import cli_ensure_image_built; sys.exit(cli_ensure_image_built())" --proxy-dir "%DIR_ARG%"
 if errorlevel 1 goto :build_failed
 goto :image_ok
 

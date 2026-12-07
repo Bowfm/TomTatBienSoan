@@ -6319,6 +6319,97 @@ for (const [s, i] of neg) if (isWordBoundaryAt(s, i)) throw new Error("JS neg fa
     assert "dấu chấm kết câu" in (PROJECT_ROOT / "prompts/judge.md").read_text(encoding="utf-8")
 
 
+def test_bug_148_style_classification_rules_for_pv_interview_colloquial_science_and_chain_posts():
+    """BUG-148:
+    Khóa 3 ranh giới phân loại phong cách dễ nhầm phát hiện khi review lô sức khỏe/đời sống:
+    1) Bài phỏng vấn báo chí trực tiếp (`PV:` hỏi – chuyên gia trả lời đăng báo, kể cả giải đáp kiến thức
+       y tế/khoa học như S102203) -> `báo chí - công luận`; tách bạch với bài phổ cập kiến thức trên báo
+       mạng không gắn sự kiện thời sự / ca bệnh cụ thể / phỏng vấn PV -> `khoa học`.
+    2) Bài phổ cập kiến thức y học/sinh học/dinh dưỡng/kỹ thuật chuyên môn có hệ thống (như HGH/NREM/
+       circadian rhythm ở S101960, cơ chế & kỹ thuật máy massage ở S102111) dù viết giọng khẩu ngữ mạng
+       xã hội, xưng hô cá nhân hay viết tắt (`kg`, `BN`) -> vẫn gán `khoa học`, không gán `sinh hoạt hằng ngày`.
+    3) Chuỗi tin nhắn lan truyền (`Copy fb`, kêu gọi gửi cho 10 người) hoặc mẹo/chuyện truyền miệng nguồn
+       ẩn danh ("một bác sĩ nói..."), thiếu thuật ngữ & cơ chế khoa học (như S102297) -> `sinh hoạt hằng ngày`.
+    4) Bảo toàn bất biến doc-first (`LCP < 250`) cho cả `prompts/label.md` và `prompts/label_extract.md`.
+    """
+    from tomtat.prompts import PromptRenderer
+
+    required_label_phrases = (
+        "PV:",
+        "phỏng vấn báo chí",
+        "khoa học vs sinh hoạt hằng ngày",
+        "HGH",
+        "NREM",
+        "circadian rhythm",
+        "máy massage",
+        "Copy fb",
+        "gửi cho 10 người",
+        "một bác sĩ nói",
+    )
+    for rel in ("prompts/label.md", "prompts/label_extract.md"):
+        txt = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+        for phrase in required_label_phrases:
+            assert phrase in txt, f"{rel} thiếu quy tắc phân biệt phong cách BUG-148 ('{phrase}')"
+
+    distill_txt = (PROJECT_ROOT / "prompts/distill_rules.md").read_text(encoding="utf-8")
+    for phrase in ("PV:", "báo chí - công luận", "Copy fb", "sinh hoạt hằng ngày", "giọng khẩu ngữ"):
+        assert phrase in distill_txt, f"prompts/distill_rules.md thiếu guard BUG-148 ('{phrase}')"
+
+    skill_txt = (PROJECT_ROOT / ".agents/skills/tomtat-batch/SKILL.md").read_text(encoding="utf-8")
+    for phrase in ("PV:", "HGH", "máy massage", "Copy fb", "gửi tiếp cho 10 người"):
+        assert phrase in skill_txt, f".agents/skills/tomtat-batch/SKILL.md thiếu quy tắc BUG-148 ('{phrase}')"
+
+    # Kiểm tra bất biến doc-first (LCP < 250) khi render label.md và label_extract.md
+    renderer = PromptRenderer(PROJECT_ROOT / "prompts")
+    docs_mock = [{"n": 1, "words": 120}]
+    budget_mock = {
+        "total_words": 120,
+        "extract_min": 12,
+        "extract_max": 60,
+        "extract_target_low": 24,
+        "extract_target_high": 54,
+        "extract_target_mid": 40,
+        "target_low_pct": 20,
+        "target_high_pct": 45,
+        "target_mid_pct": 33,
+    }
+
+    def _lcp_len(a: str, b: str) -> int:
+        n = 0
+        for ca, cb in zip(a, b):
+            if ca != cb:
+                break
+            n += 1
+        return n
+
+    doc_a = "Bài phỏng vấn PV với Phó Giáo sư về nước đun sôi để nguội đăng trên báo mạng."
+    doc_b = "Bài phổ cập cơ chế tiết hormone tăng trưởng HGH trong giấc ngủ sâu NREM của trẻ em."
+    lb_a = renderer.render("label.md", docs=docs_mock, source_text=doc_a, learned_label_memory="", user_note="")
+    lb_b = renderer.render("label.md", docs=docs_mock, source_text=doc_b, learned_label_memory="", user_note="")
+    assert _lcp_len(lb_a, lb_b) < 250
+
+    le_a = renderer.render(
+        "label_extract.md",
+        docs=docs_mock,
+        units_listing=f"[1] {doc_a}",
+        query="",
+        budget=budget_mock,
+        learned_label_memory="",
+        user_note="",
+    )
+    le_b = renderer.render(
+        "label_extract.md",
+        docs=docs_mock,
+        units_listing=f"[1] {doc_b}",
+        query="",
+        budget=budget_mock,
+        learned_label_memory="",
+        user_note="",
+    )
+    assert _lcp_len(le_a, le_b) < 250
+
+
+
 
 
 

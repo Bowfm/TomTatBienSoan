@@ -33,7 +33,7 @@ if "%CONFIGURED_SLOTS%"=="0" goto :need_start_proxy
 if "%ALL_CONTAINERS_UP%"=="0" goto :need_start_proxy
 if not exist "%PY_EXE%" goto :after_image_refresh_check
 set "PYTHONPATH=%ROOT_DIR%\src"
-"%PY_EXE%" -c "import sys; from tomtat.proxy_sync import cli_check_refresh; sys.exit(cli_check_refresh())" --proxy-dir "%PROXY_DIR_ARG%"
+"%PY_EXE%" -u -c "import sys; from tomtat.proxy_sync import cli_check_refresh; sys.exit(cli_check_refresh())" --proxy-dir "%PROXY_DIR_ARG%"
 if errorlevel 1 goto :need_rebuild_proxy
 :after_image_refresh_check
 if "%ALL_MODELS_READY%"=="0" goto :containers_up_sync_chrome
