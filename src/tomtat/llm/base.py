@@ -107,7 +107,6 @@ def get_provider_summary(cfg: dict) -> dict:
             "max_workers": int(oc["max_workers"]),
             "timeout_s": float(oc["timeout_s"]),
             "deadline_breaker_threshold": int(oc.get("deadline_breaker_threshold", 0)),
-            "use_response_format": bool(oc["use_response_format"]),
             "send_system_as_user": bool(oc["send_system_as_user"]),
             "reasoning_effort": dict(oc.get("reasoning_effort") or {}),
             "reasoning_effort_by_model": dict(oc.get("reasoning_effort_by_model") or {}),
@@ -253,15 +252,27 @@ def bind_judge_backfill_context(active: bool = True):
 
 def is_judge_all_accounts_context() -> bool:
     """Trả True nếu luồng hiện tại cho phép huy động toàn bộ TK Proxy mở (Pro/Ultra + Edu) cho bước `judge`
-    và mỗi TK dùng model chính tốt nhất của mình (BUG-140)."""
-    return bool(getattr(_JUDGE_ALL_ACCOUNTS_TLS, "active", False))
+    và mỗi TK dùng model chính tốt nhất của mình (BUG-140 / BUG-145)."""
+    val = getattr(_JUDGE_ALL_ACCOUNTS_TLS, "active", False)
+    if callable(val):
+        if getattr(_JUDGE_ALL_ACCOUNTS_TLS, "evaluating", False):
+            return False
+        _JUDGE_ALL_ACCOUNTS_TLS.evaluating = True
+        try:
+            return bool(val())
+        except Exception:
+            return False
+        finally:
+            _JUDGE_ALL_ACCOUNTS_TLS.evaluating = False
+    return bool(val)
 
 
 @contextlib.contextmanager
-def bind_judge_all_accounts_context(active: bool = True):
-    """Bật/tắt chế độ chấm G-Eval trên toàn bộ tài khoản mở cho luồng hiện tại (BUG-140)."""
-    prev = bool(getattr(_JUDGE_ALL_ACCOUNTS_TLS, "active", False))
-    _JUDGE_ALL_ACCOUNTS_TLS.active = bool(active)
+def bind_judge_all_accounts_context(active: object = True):
+    """Bật/tắt (hoặc gắn hàm đánh giá động tại thời điểm vào bước `judge`) chế độ chấm G-Eval trên toàn bộ
+    tài khoản mở cho luồng hiện tại (BUG-140 / BUG-145)."""
+    prev = getattr(_JUDGE_ALL_ACCOUNTS_TLS, "active", False)
+    _JUDGE_ALL_ACCOUNTS_TLS.active = active if callable(active) else bool(active)
     try:
         yield
     finally:

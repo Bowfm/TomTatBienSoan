@@ -76,6 +76,13 @@ echo [LOI] Khong tim thay file cau hinh: %ENV_FILE%
 goto :fail
 
 :env_ok
+if not exist "%PY_EXE%" goto :check_image_fallback
+set "PYTHONPATH=%ROOT_DIR%\src"
+"%PY_EXE%" -c "import sys; from tomtat.proxy_sync import cli_ensure_image_built; sys.exit(cli_ensure_image_built())" --proxy-dir "%DIR_ARG%"
+if errorlevel 1 goto :build_failed
+goto :image_ok
+
+:check_image_fallback
 docker image inspect "%IMAGE_NAME%" >nul 2>&1
 if not errorlevel 1 goto :image_ok
 
@@ -138,7 +145,7 @@ echo.
 if "%ANY_FAILED%"=="0" goto :all_ok
 if "%READY_COUNT%"=="0" goto :fail
 echo [CANH BAO] %READY_COUNT% tai khoan Proxy da san sang, nhung co tai khoan bi loi o tren.
-echo            Hay kiem tra lai cookie hoac bam Tai lai (↻) tien ich trong chrome://extensions.
+echo            Hay kiem tra lai cookie hoac bam Tai lai (Reload) tien ich trong chrome://extensions.
 if "%NO_PAUSE%"=="0" pause
 exit /b 1
 

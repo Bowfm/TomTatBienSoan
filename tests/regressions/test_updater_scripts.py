@@ -1206,3 +1206,161 @@ def test_bug_108_push_helper_check_staged_allows_deleting_forbidden_paths_but_bl
     ok_cookie, bad_cookie = helper.check_staged(repo)
     assert ok_cookie is False
     assert any(p == "tools/gemini-web-proxy/proxy.env" for p, _ in bad_cookie)
+
+
+def test_bug_144_batch_scripts_crlf_ascii_gitattributes_and_updater_normalization(tmp_path: Path, monkeypatch):
+    """BUG-144: Ngăn lỗi cmd.exe cắt mất 2 ký tự đầu mỗi dòng ('cp', 'tlocal', 'et', 'ho'...)
+    khi chạy khoi_dong_all.bat -> start_proxy.bat sau khi cập nhật từ GitHub ZIP:
+    1. Toàn bộ .bat/.cmd trong repo phải thuần ASCII (không còn ký tự đa byte như '↻'), không BOM, chỉ dùng CRLF.
+    2. .gitattributes ép `*.bat text eol=crlf` & `*.cmd text eol=crlf` để `git archive` (GitHub ZIP) xuất CRLF,
+       và được khai báo trong day_cap_nhat.bat + dong_goi_chia_se.bat.
+    3. updater.run_update_detailed (ZIP và Git) cùng cap_nhat.bat phải chuẩn hóa .bat/.cmd về CRLF không BOM
+       (không làm đổi xuống dòng file .py).
+    4. verify_guard.check_batch_scripts() phải phát hiện đủ mọi vi phạm (non-ASCII, LF, BOM, thiếu .gitattributes)."""
+    import subprocess
+    from tomtat.updater import _normalize_windows_batch_bytes, run_update_detailed
+
+    # 1. Hợp đồng tĩnh trên toàn bộ .bat/.cmd và .gitattributes của repo thật
+    skip_dirs = {".git", ".venv", "work", "input", "output", "__pycache__", "node_modules"}
+    bat_files = [
+        p
+        for p in sorted(PROJECT_ROOT.rglob("*"))
+        if p.is_file()
+        and p.suffix.lower() in {".bat", ".cmd"}
+        and not any(part in skip_dirs for part in p.relative_to(PROJECT_ROOT).parts)
+    ]
+    assert bat_files, "Phải tìm thấy các file .bat của dự án"
+    for bf in bat_files:
+        raw = bf.read_bytes()
+        rel = bf.relative_to(PROJECT_ROOT).as_posix()
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"{rel} không được chứa UTF-8 BOM"
+        crlf = raw.count(b"\r\n")
+        assert raw.count(b"\n") == crlf and raw.count(b"\r") == crlf, f"{rel} phải dùng hoàn toàn CRLF"
+        assert all(b < 128 for b in raw), f"{rel} phải thuần ASCII để tránh lỗi lệch byte cmd.exe với chcp 65001"
+
+    start_proxy_txt = (PROJECT_ROOT / "tools" / "gemini-web-proxy" / "start_proxy.bat").read_text(encoding="ascii")
+    assert "(Reload)" in start_proxy_txt
+    assert "\u21bb" not in start_proxy_txt
+
+    ga_path = PROJECT_ROOT / ".gitattributes"
+    assert ga_path.is_file()
+    ga_txt = ga_path.read_text(encoding="utf-8")
+    assert re.search(r"^\*\.bat\s+.*\beol=crlf\b", ga_txt, re.MULTILINE)
+    assert re.search(r"^\*\.cmd\s+.*\beol=crlf\b", ga_txt, re.MULTILINE)
+    assert ".gitattributes" in (PROJECT_ROOT / "day_cap_nhat.bat").read_text(encoding="ascii")
+    assert ".gitattributes" in (PROJECT_ROOT / "dong_goi_chia_se.bat").read_text(encoding="ascii")
+    cap_txt = (PROJECT_ROOT / "cap_nhat.bat").read_text(encoding="ascii")
+    assert "TrimStart([char]0xFEFF)" in cap_txt and "[char]13 + [char]10" in cap_txt
+
+    # 2. Kiểm tra git archive xuất CRLF khi repo có .gitattributes thật
+    arch_repo = tmp_path / "arch_repo"
+    arch_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(arch_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(arch_repo), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(arch_repo), check=True)
+    (arch_repo / ".gitattributes").write_bytes(ga_path.read_bytes())
+    (arch_repo / "sample.bat").write_bytes(b"@echo off\r\nchcp 65001 >nul\r\necho OK\r\n")
+    subprocess.run(["git", "add", "."], cwd=str(arch_repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(arch_repo), check=True, capture_output=True)
+    arch_bytes = subprocess.run(
+        ["git", "archive", "--format=zip", "HEAD"],
+        cwd=str(arch_repo),
+        capture_output=True,
+        check=True,
+    ).stdout
+    with zipfile.ZipFile(io.BytesIO(arch_bytes)) as zf:
+        bat_in_zip = zf.read("sample.bat")
+    assert bat_in_zip == b"@echo off\r\nchcp 65001 >nul\r\necho OK\r\n"
+
+    # 3. updater ZIP normalization: ép LF + BOM trong ZIP thành CRLF không BOM, giữ nguyên .py,
+    #    và tự sửa file .bat bị LF sẵn trên đĩa
+    assert _normalize_windows_batch_bytes(b"\xef\xbb\xbf@echo off\necho a\recho b\r\n") == b"@echo off\r\necho a\r\necho b\r\n"
+
+    zip_ws = tmp_path / "zip_crlf_ws"
+    (zip_ws / "tools" / "gemini-web-proxy").mkdir(parents=True)
+    (zip_ws / ".github_repo_url").write_text("https://github.com/Bowfm/TomTatBienSoan.git", encoding="utf-8")
+    # Giả lập máy chị người dùng đã có sẵn start_proxy.bat bị LF trên đĩa từ lần cập nhật cũ
+    (zip_ws / "tools" / "gemini-web-proxy" / "start_proxy.bat").write_bytes(b"@echo off\nchcp 65001 >nul\necho OK\n")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.comment = b"3333333333333333333333333333333333333333"
+        zf.writestr("TomTatBienSoan-main/tools/gemini-web-proxy/start_proxy.bat", b"\xef\xbb\xbf@echo off\nchcp 65001 >nul\necho OK\n")
+        zf.writestr("TomTatBienSoan-main/khoi_dong.bat", b"@echo off\necho run\n")
+        zf.writestr("TomTatBienSoan-main/src/sample.py", b"x = 1\ny = 2\n")
+    zip_data = buf.getvalue()
+
+    class FakeZipResp:
+        def __init__(self, data: bytes):
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=30, context=None: FakeZipResp(zip_data))
+
+    res_zip = run_update_detailed(zip_ws)
+    assert res_zip["ok"] is True
+    assert (zip_ws / "tools" / "gemini-web-proxy" / "start_proxy.bat").read_bytes() == b"@echo off\r\nchcp 65001 >nul\r\necho OK\r\n"
+    assert (zip_ws / "khoi_dong.bat").read_bytes() == b"@echo off\r\necho run\r\n"
+    assert (zip_ws / "src" / "sample.py").read_bytes() == b"x = 1\ny = 2\n"
+
+    # Nhánh Git đã up-to-date cũng phải tự sửa file .bat bị LF (vd. máy clone với core.autocrlf=false)
+    git_ws = tmp_path / "git_crlf_ws"
+    (git_ws / ".git").mkdir(parents=True)
+    (git_ws / "tools" / "gemini-web-proxy").mkdir(parents=True)
+    (git_ws / "tools" / "gemini-web-proxy" / "start_proxy.bat").write_bytes(b"@echo off\necho git_lf\n")
+    monkeypatch.setattr("tomtat.updater.get_current_commit", lambda root=None: "aaaa111122223333")
+    monkeypatch.setattr("tomtat.updater.get_remote_commit", lambda root=None: "aaaa111122223333")
+    res_git = run_update_detailed(git_ws)
+    assert res_git["ok"] is True and res_git["method"] == "git"
+    assert (git_ws / "tools" / "gemini-web-proxy" / "start_proxy.bat").read_bytes() == b"@echo off\r\necho git_lf\r\n"
+
+    # 4. Chạy thật cmd.exe để chứng minh điều kiện gây lỗi gốc (LF + '↻' + chcp 65001) bị hỏng,
+    #    còn bản đã sửa (thuần ASCII) an toàn tuyệt đối kể cả khi bị ép LF
+    broken_bat = tmp_path / "broken_lf_utf8.bat"
+    broken_bat.write_bytes(
+        "@echo off\nchcp 65001 >nul\nsetlocal\necho Tai lai (\u21bb)\necho OK_DONE\n".encode("utf-8")
+    )
+    r_broken = subprocess.run(["cmd.exe", "/c", str(broken_bat)], capture_output=True)
+    assert b"is not recognized" in r_broken.stderr
+
+    fixed_lf_bat = tmp_path / "fixed_lf_ascii.bat"
+    fixed_lf_bat.write_bytes(
+        b"@echo off\nchcp 65001 >nul\nsetlocal\necho Tai lai (Reload)\necho OK_DONE\n"
+    )
+    r_fixed = subprocess.run(["cmd.exe", "/c", str(fixed_lf_bat)], capture_output=True)
+    assert r_fixed.returncode == 0
+    assert r_fixed.stderr == b""
+    assert b"OK_DONE" in r_fixed.stdout
+
+    # 5. verify_guard.check_batch_scripts() bắt đủ mọi vi phạm
+    vg_path = PROJECT_ROOT / ".agents" / "verify_guard.py"
+    spec = importlib.util.spec_from_file_location("verify_guard_bug144", vg_path)
+    assert spec is not None and spec.loader is not None
+    vg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vg)
+
+    assert vg.check_batch_scripts() == []
+
+    fake_root = tmp_path / "vg_bad"
+    fake_root.mkdir()
+    (fake_root / "lf.bat").write_bytes(b"@echo off\necho lf\n")
+    (fake_root / "bom.bat").write_bytes(b"\xef\xbb\xbf@echo off\r\necho bom\r\n")
+    (fake_root / "utf8.bat").write_bytes("@echo off\r\necho Tai lai (\u21bb)\r\n".encode("utf-8"))
+    orig_root = vg.ROOT
+    try:
+        vg.ROOT = fake_root
+        errs = vg.check_batch_scripts()
+        assert any("lf.bat" in e and "CRLF" in e for e in errs)
+        assert any("bom.bat" in e and "BOM" in e for e in errs)
+        assert any("utf8.bat" in e and "non-ASCII" in e for e in errs)
+        assert any(".gitattributes" in e for e in errs)
+    finally:
+        vg.ROOT = orig_root

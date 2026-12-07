@@ -288,6 +288,51 @@ def get_remote_commit(root_dir: Path | str | None = None) -> str:
     return ""
 
 
+_WINDOWS_BATCH_SUFFIXES = (".bat", ".cmd")
+
+
+def _normalize_windows_batch_bytes(data: bytes) -> bytes:
+    """Chuẩn hóa script Windows (.bat/.cmd): bỏ UTF-8 BOM và ép xuống dòng CRLF (BUG-144)."""
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", b"\r\n")
+
+
+def _normalize_extracted_file_bytes(norm_rel: str, data: bytes) -> bytes:
+    """Chuẩn hóa nội dung file tải từ ZIP trước khi ghi xuống đĩa."""
+    if norm_rel.lower().endswith(_WINDOWS_BATCH_SUFFIXES):
+        return _normalize_windows_batch_bytes(data)
+    return data
+
+
+def _repair_workspace_batch_line_endings(root: Path) -> int:
+    """Tự sửa file `.bat`/`.cmd` trong workspace bị lưu LF hoặc dính BOM (vd. do git core.autocrlf=false)."""
+    repaired = 0
+    skip_dirs = PROTECTED_ENTRIES | {".git", "__pycache__", "node_modules"}
+    for cur_root, dirs, files in os.walk(root):
+        rel_parts = Path(cur_root).relative_to(root).parts
+        if rel_parts and rel_parts[0] in skip_dirs:
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for fname in files:
+            if not fname.lower().endswith(_WINDOWS_BATCH_SUFFIXES):
+                continue
+            fpath = Path(cur_root) / fname
+            try:
+                raw = fpath.read_bytes()
+            except OSError:
+                continue
+            fixed = _normalize_windows_batch_bytes(raw)
+            if fixed != raw:
+                try:
+                    fpath.write_bytes(fixed)
+                    repaired += 1
+                except OSError:
+                    pass
+    return repaired
+
+
 def _is_python_runtime_file(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/")
     name = norm.rsplit("/", 1)[-1]
@@ -551,6 +596,7 @@ def run_update_detailed(root_dir: Path | str | None = None) -> dict:
                 or (v_commit and v_commit[:7].lower() == remote_sha[:7].lower())
             ):
                 cur_disp = current_sha[:7] if current_sha else v_commit[:7]
+                _repair_workspace_batch_line_endings(root)
                 proxy_res = ensure_proxy_setup(root)
                 extra_proxy = (
                     f" (đã chuẩn bị tools/gemini-web-proxy: {proxy_res['created_files']} mới, {proxy_res['updated_files']} di trú)"
@@ -608,6 +654,7 @@ def run_update_detailed(root_dir: Path | str | None = None) -> dict:
 
                     if need_pip:
                         _update_pip(root)
+                    _repair_workspace_batch_line_endings(root)
                     proxy_res = ensure_proxy_setup(root)
                     extra_proxy = (
                         f"\nĐã chuẩn bị tools/gemini-web-proxy ({proxy_res['created_files']} mới, {proxy_res['updated_files']} di trú)."
@@ -754,7 +801,7 @@ def run_update_detailed(root_dir: Path | str | None = None) -> dict:
             else:
                 new_manifest.add(norm_rel)
                 with zf.open(member) as src_f:
-                    new_bytes = src_f.read()
+                    new_bytes = _normalize_extracted_file_bytes(norm_rel, src_f.read())
                 old_bytes = dest_path.read_bytes() if dest_path.exists() else None
                 if old_bytes != new_bytes:
                     dest_path.parent.mkdir(parents=True, exist_ok=True)

@@ -136,6 +136,7 @@ for %%P in (
     config.yaml
     version.json
     .env.example
+    .gitattributes
     .gitignore
     .github_repo_url
     requirements.txt

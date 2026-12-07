@@ -394,10 +394,13 @@ def execute_file_rerun(
         }
 
         def _should_use_all_accounts_judge() -> bool:
-            """BUG-140 / BUG-141: Khi người dùng bật tùy chọn `allow_pro_judge_backfill`, cho phép nút bấm tay
-            'AI: Chấm G-Eval' dùng toàn cụm TK mở (ưu tiên Edu lúc rảnh, ngược lại dùng TK Pro bằng model chính);
-            khi tắt tùy chọn này thì tuyệt đối chỉ dùng tài khoản Chuyên Chấm G-Eval."""
-            if run_state["effective_step"] != "judge" or use_mock:
+            """BUG-140 / BUG-141 / BUG-143 / BUG-145: Khi người dùng bật tùy chọn `allow_pro_judge_backfill`,
+            cho phép bước G-Eval của mọi thao tác chạy lại đơn lẻ (`judge`, `all`, `from_extract`, `from_abstract`)
+            huy động toàn cụm TK mở (ưu tiên TK Edu lúc khỏe & rảnh; tự động chuyển sang TK Pro bằng model chính
+            khi TK Edu đang cooldown từ chối/mất Thinking/hạ cấp/khóa tạm/bận, hoặc khi hệ thống rảnh / có TK Pro dư rảnh).
+            Khi tắt tùy chọn này thì tuyệt đối chỉ dùng tài khoản Chuyên Chấm G-Eval."""
+            eff_step_now = run_state["effective_step"]
+            if use_mock or eff_step_now not in (None, "all", "from_extract", "from_abstract", "judge"):
                 return False
             if getattr(client, "provider", "") != "openai_compat":
                 return False
@@ -405,7 +408,9 @@ def execute_file_rerun(
                 return False
             if not (hasattr(client, "has_exclusive_judge_owner") and client.has_exclusive_judge_owner()):
                 return False
-            if not mgr.has_active_non_judge_work():
+            if not mgr.has_active_non_judge_work(exclude_stem=stem) or mgr.has_idle_pro_surplus(
+                client=client, exclude_stem=stem
+            ):
                 return True
             if hasattr(client, "get_step_wait_info"):
                 try:
@@ -418,7 +423,9 @@ def execute_file_rerun(
             eff_step = run_state["effective_step"]
             eff_restart = run_state["effective_restart"]
             max_auto_retries = _parse_int_cfg(cfg, "batch_auto_retries", 3)
-            with bind_judge_all_accounts_context(_should_use_all_accounts_judge()):
+            # BUG-145: Truyền hàm đánh giá động để chốt đúng trạng thái TK Edu & checkbox
+            # ngay tại thời điểm vào bước `step_judge` (sau khi Trích chọn / Biên soạn hoàn tất).
+            with bind_judge_all_accounts_context(_should_use_all_accounts_judge):
                 out = svc.process(
                     docx_path,
                     client,
@@ -452,7 +459,7 @@ def execute_file_rerun(
                 if eff_retry_cd > 0.0 and ev.wait(timeout=eff_retry_cd):
                     return _on_cancelled()
                 attempt += 1
-                with bind_judge_all_accounts_context(_should_use_all_accounts_judge()):
+                with bind_judge_all_accounts_context(_should_use_all_accounts_judge):
                     out = svc.process(
                         docx_path,
                         client,

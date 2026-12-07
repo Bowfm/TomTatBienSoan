@@ -80,15 +80,16 @@ def test_bug_078_pytest_isolated_from_repo_config_local_yaml(tmp_path: Path):
 
 
 def test_bug_079_proxy_context_deadline_steps_down_effort_and_disables_response_format(tmp_path: Path):
-    """BUG-079 (cập nhật chủ đích bởi BUG-081): Khi proxy trả HTTP 500 `context deadline exceeded`
+    """BUG-079 (cập nhật chủ đích bởi BUG-081 & BUG-146): Khi proxy trả HTTP 500 `context deadline exceeded`
     (hoặc `gemini stream stalled`), OpenAICompatClient phải nhận diện đúng lỗi quá hạn, GIỮ NGUYÊN
-    `reasoning_effort` để bảo toàn chất lượng (BUG-081, không hạ xuống `low`), tắt `response_format`
-    phía proxy (chèn schema JSON gọn cuối prompt) và ghi log đầy đủ không kẹt `in_progress`."""
+    `reasoning_effort` để bảo toàn chất lượng (BUG-081, không hạ xuống `low`), không bao giờ gửi
+    `response_format` lên proxy (BUG-146: luôn chèn schema JSON gọn cuối prompt ngay từ lượt 1)
+    và ghi log đầy đủ không kẹt `in_progress`."""
     cfg = _make_proxy_cfg(
         tmp_path,
         model="gemini-deeper-analysis",
-        use_response_format=True,
         max_retries=2,
+        max_deadline_retries=2,
         reasoning_effort={"abstract": "high"},
         timeout_s=630.0,
     )
@@ -117,19 +118,14 @@ def test_bug_079_proxy_context_deadline_steps_down_effort_and_disables_response_
 
     assert res.data["abstract"] == "Bản biên soạn thành công."
     assert len(captured) == 3
-    # Lượt 1: dùng nguyên cấu hình high + response_format
-    assert captured[0]["reasoning_effort"] == "high"
-    assert captured[0]["response_format"]["type"] == "json_schema"
-    # Lượt 2: GIỮ NGUYÊN high (BUG-081), bỏ response_format phía proxy và chèn schema gọn cuối prompt
-    assert captured[1]["reasoning_effort"] == "high"
-    assert "response_format" not in captured[1]
-    user_msg_2 = captured[1]["messages"][-1]["content"]
-    assert user_msg_2.startswith("Văn bản gốc mẫu")
-    assert "ĐỊNH DẠNG ĐẦU RA JSON" in user_msg_2
-    assert '"abstract"' in user_msg_2
-    # Lượt 3: vẫn GIỮ NGUYÊN high và thành công
-    assert captured[2]["reasoning_effort"] == "high"
-    assert "response_format" not in captured[2]
+    # Cả 3 lượt: GIỮ NGUYÊN high (BUG-081), tuyệt đối không gửi response_format (BUG-146) và luôn chèn schema gọn cuối prompt
+    for idx in range(3):
+        assert captured[idx]["reasoning_effort"] == "high"
+        assert "response_format" not in captured[idx]
+        user_msg = captured[idx]["messages"][-1]["content"]
+        assert user_msg.startswith("Văn bản gốc mẫu")
+        assert "ĐỊNH DẠNG ĐẦU RA JSON" in user_msg
+        assert '"abstract"' in user_msg
 
     logs = sorted(log_dir.glob("*.json"))
     assert len(logs) == 3
@@ -141,7 +137,6 @@ def test_bug_079_proxy_context_deadline_steps_down_effort_and_disables_response_
     assert rec1["timeout_s"] == 630.0
     assert rec1["reasoning_effort"] == "high"
     assert "context deadline exceeded" in rec1["error"]
-    assert "tắt response_format" in rec1["error"]
     assert "→" not in rec1["error"]
     assert rec2["in_progress"] is False
     assert rec2["action"] == "retry_deadline_exceeded"
@@ -149,19 +144,18 @@ def test_bug_079_proxy_context_deadline_steps_down_effort_and_disables_response_
     assert "→" not in rec2["error"]
     assert rec3["status"] == "completed"
     assert rec3["reasoning_effort"] == "high"
-    assert rec3["use_response_format"] is False
 
 
 def test_bug_079_client_read_timeout_does_not_crash_with_nameerror_and_retries_cleanly(tmp_path: Path):
-    """BUG-079 (cập nhật chủ đích bởi BUG-081): Khi client gặp `requests.ReadTimeout`, `requests.ConnectTimeout`
+    """BUG-079 (cập nhật chủ đích bởi BUG-081 & BUG-146): Khi client gặp `requests.ReadTimeout`, `requests.ConnectTimeout`
     hoặc ngoại lệ timeout tổng quát, tuyệt đối không được văng `NameError: name '_status_of' is not defined`
-    hay để log kẹt `in_progress=True`; phải đóng log sạch, giữ nguyên `reasoning_effort`, tắt
+    hay để log kẹt `in_progress=True`; phải đóng log sạch, giữ nguyên `reasoning_effort`, không gửi
     `response_format` phía proxy và thử lại thành công."""
     cfg = _make_proxy_cfg(
         tmp_path,
         model="gemini-deeper-analysis",
-        use_response_format=True,
         max_retries=2,
+        max_deadline_retries=2,
         reasoning_effort={"abstract": "medium"},
         timeout_s=630.0,
     )
@@ -247,10 +241,10 @@ def test_bug_079_inline_schema_when_response_format_disabled_and_timeout_headroo
 
     ex_path = repo_root / "config.local.gemini-web.example.yaml"
     ex_data = yaml.safe_load(ex_path.read_text(encoding="utf-8"))
-    assert ex_data["openai_compat"]["use_response_format"] is False
+    assert "use_response_format" not in ex_data["openai_compat"]
     assert float(ex_data["openai_compat"]["timeout_s"]) >= 630.0
 
-    cfg = _make_proxy_cfg(tmp_path, use_response_format=False, reasoning_effort={"abstract": "medium"})
+    cfg = _make_proxy_cfg(tmp_path, reasoning_effort={"abstract": "medium"})
     client = OpenAICompatClient(cfg)
     payload = client._build_payload(
         model="gemini-deeper-analysis",
@@ -291,7 +285,6 @@ def test_bug_080_detects_gemini_web_canned_refusal_steps_down_effort_and_retries
     cfg = _make_proxy_cfg(
         tmp_path,
         model="gemini-deeper-analysis",
-        use_response_format=True,
         max_retries=2,
         reasoning_effort={"abstract": "medium"},
     )
@@ -340,8 +333,8 @@ def test_bug_080_detects_gemini_web_canned_refusal_steps_down_effort_and_retries
     assert res.data["abstract"] == "Bản tóm tắt trung lập sau khi thử lại."
     assert len(captured) == 2
     assert captured[0]["reasoning_effort"] == "medium"
-    assert captured[0]["response_format"]["type"] == "json_schema"
-    # Lượt 2: GIỮ NGUYÊN medium (BUG-081), tắt response_format và dùng khung biên tập trung lập
+    assert "response_format" not in captured[0]
+    # Lượt 2: GIỮ NGUYÊN medium (BUG-081), không gửi response_format và dùng khung biên tập trung lập
     assert captured[1]["reasoning_effort"] == "medium"
     assert "response_format" not in captured[1]
     retry_user_msg = captured[1]["messages"][-1]["content"]
@@ -7036,6 +7029,229 @@ def test_bug_140_judge_all_accounts_routing_uses_primary_model_on_pro_and_prefer
         cli._quarantine_endpoint(ep_p, "session_expired", "Cookie hết hạn")
     w_hard = cli.get_step_wait_info("judge", allow_all_accounts=True)
     assert isinstance(w_hard, dict) and w_hard["recoverable"] is False and w_hard["kind"] == "session_expired"
+
+
+def test_bug_146_remove_response_format_default_send_system_as_user_and_auto_rebuild_proxy_image(tmp_path: Path):
+    """BUG-146:
+    1. Xóa hoàn toàn tùy chọn `use_response_format` cho gọn (cả YAML, config, API, OpenAICompatClient và Web UI);
+       kể cả khi máy cũ còn `use_response_format: true` trong `config.local.yaml`, client tuyệt đối KHÔNG gửi
+       `response_format` (tránh Go Proxy chèn câu 'running behind a bridge to Gemini web' gây từ chối 0-Thinking)
+       và luôn chèn chỉ dẫn JSON Schema tiếng Việt gọn ở cuối prompt.
+    2. Đặt mặc định `send_system_as_user: true` (doc-first, không vỏ `System: ... User: ...`) ở `config.yaml`,
+       `_DEFAULT_OPENAI_COMPAT` và `provider.js` (kèm cảnh báo `#proxy-sys-as-user-warn` nếu bị tắt).
+    3. Tự động phát hiện thay đổi mã nguồn `tools/gemini-web-proxy/src` qua dấu vân tay SHA-256 + nhãn Docker
+       `tomtat.proxy.src_sha256`, tự động build lại `gemini-web-to-api:10m` và tạo lại container trong
+       `proxy_sync.py`, `proxy_account_service.py`, `start_proxy.bat` và `khoi_dong_all.bat`."""
+    import shutil
+    import yaml
+    from tomtat.config import get_openai_compat_config, load_config, save_local_config_override
+    from tomtat.proxy_sync import (
+        PROXY_IMAGE_NAME,
+        PROXY_SRC_HASH_LABEL,
+        compute_proxy_src_fingerprint,
+        ensure_proxy_docker_image_built,
+        inspect_proxy_docker_image_status,
+    )
+    from tomtat.services.proxy_account_service import add_proxy_account
+    from tomtat.web import create_app
+
+    # 1. Hợp đồng YAML, config & loại bỏ hoàn toàn use_response_format + mặc định send_system_as_user=True
+    oc_def = get_openai_compat_config({})
+    assert "use_response_format" not in oc_def
+    assert oc_def["send_system_as_user"] is True
+
+    base_yaml = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    ex_yaml = yaml.safe_load((PROJECT_ROOT / "config.local.gemini-web.example.yaml").read_text(encoding="utf-8"))
+    assert "use_response_format" not in base_yaml["openai_compat"]
+    assert "use_response_format" not in ex_yaml["openai_compat"]
+    assert base_yaml["openai_compat"]["send_system_as_user"] is True
+    assert ex_yaml["openai_compat"]["send_system_as_user"] is True
+
+    # Máy cũ có sẵn config.local.yaml chứa use_response_format: true -> bị bỏ qua hoàn toàn và bị dọn khi lưu lại
+    legacy_ws = tmp_path / "legacy_ws"
+    (legacy_ws / "input").mkdir(parents=True)
+    (legacy_ws / "output").mkdir(parents=True)
+    (legacy_ws / "work").mkdir(parents=True)
+    shutil.copy2(PROJECT_ROOT / "config.yaml", legacy_ws / "config.yaml")
+    (legacy_ws / "config.local.yaml").write_text(
+        "llm:\n  provider: openai_compat\nopenai_compat:\n"
+        "  base_url: http://127.0.0.1:4981/openai/v1\n"
+        "  model: gemini-deeper-analysis\n"
+        "  use_response_format: true\n",
+        encoding="utf-8",
+    )
+    legacy_cfg = load_config(root=legacy_ws)
+    oc_legacy = get_openai_compat_config(legacy_cfg)
+    assert "use_response_format" not in oc_legacy
+    assert oc_legacy["send_system_as_user"] is True
+
+    legacy_cli = OpenAICompatClient(legacy_cfg)
+    payload = legacy_cli._build_payload(
+        model="gemini-deeper-analysis",
+        step="abstract",
+        system="Nguyên tắc hệ thống.",
+        prompt="Nội dung bài gốc.",
+        schema=ABSTRACT_SCHEMA,
+    )
+    assert "response_format" not in payload
+    assert len(payload["messages"]) == 1 and payload["messages"][0]["role"] == "user"
+    assert "ĐỊNH DẠNG ĐẦU RA JSON" in payload["messages"][0]["content"]
+    assert "NGUYÊN TẮC HỆ THỐNG:" in payload["messages"][0]["content"]
+
+    # Lưu cấu hình qua save_local_config_override / API -> tự dọn sạch khóa cũ use_response_format
+    save_local_config_override(legacy_ws, {"openai_compat": {"min_interval_s": 12.0}})
+    saved_local = yaml.safe_load((legacy_ws / "config.local.yaml").read_text(encoding="utf-8"))
+    assert "use_response_format" not in saved_local["openai_compat"]
+
+    app = create_app(legacy_cfg, mock=True)
+    tc = app.test_client()
+    r_st = tc.get("/api/provider/status").get_json()
+    assert "use_response_format" not in r_st["openai_compat"]
+    assert "use_response_format" not in r_st["provider_info"]
+    assert r_st["openai_compat"]["send_system_as_user"] is True
+
+    # 2. Hợp đồng giao diện provider.js: không còn chk-proxy-response-format, mặc định bật chk-proxy-sys-as-user + cảnh báo
+    provider_js = (
+        PROJECT_ROOT / "src" / "tomtat" / "web" / "static" / "modules" / "provider.js"
+    ).read_text(encoding="utf-8")
+    assert "chk-proxy-response-format" not in provider_js
+    assert 'id="chk-proxy-sys-as-user" type="checkbox" checked' in provider_js
+    assert 'id="proxy-sys-as-user-warn"' in provider_js
+
+    # 3. Dấu vân tay nguồn Go Proxy: ổn định giữa CRLF/LF, bỏ qua .git/.cookies/tmp, đổi khi sửa mã Go
+    pdir = tmp_path / "proxy_dir"
+    src_dir = pdir / "src"
+    (src_dir / "internal").mkdir(parents=True)
+    (src_dir / "Dockerfile").write_bytes(b"FROM alpine\r\nCOPY . .\r\n")
+    (src_dir / "internal" / "main.go").write_bytes(b"package main\r\nfunc main() {}\r\n")
+    h1 = compute_proxy_src_fingerprint(src_dir)
+    assert len(h1) == 16
+
+    # Đổi CRLF -> LF + thêm thư mục rác bị bỏ qua -> mã băm KHÔNG đổi
+    (src_dir / "Dockerfile").write_bytes(b"FROM alpine\nCOPY . .\n")
+    (src_dir / "internal" / "main.go").write_bytes(b"package main\nfunc main() {}\n")
+    (src_dir / ".git").mkdir()
+    (src_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (src_dir / "tmp").mkdir()
+    (src_dir / "tmp" / "scratch.log").write_text("temp\n", encoding="utf-8")
+    assert compute_proxy_src_fingerprint(src_dir) == h1
+
+    # Sửa mã Go -> mã băm ĐỔI ngay
+    (src_dir / "internal" / "main.go").write_bytes(b"package main\nfunc main() { println(40) }\n")
+    h2 = compute_proxy_src_fingerprint(src_dir)
+    assert h2 != h1 and len(h2) == 16
+
+    # 4. inspect_proxy_docker_image_status & ensure_proxy_docker_image_built
+    # 4a. Image cũ không có nhãn (máy cài trước BUG-121) -> phải báo needs_rebuild & needs_recreate + build kèm --label
+    def dk_old_unlabeled(args, *, timeout_s=10.0):
+        if args[:2] == ["image", "inspect"]:
+            return 0, "sha256:old111|\n", ""
+        if args[:2] == ["ps", "-q"]:
+            return 0, "cid_1\n", ""
+        if args[0] == "inspect":
+            return 0, "/gemini-web-to-api|sha256:old111\n", ""
+        return 0, "", ""
+
+    st_old = inspect_proxy_docker_image_status(pdir, docker_runner=dk_old_unlabeled)
+    assert st_old["image_exists"] is True
+    assert st_old["image_outdated"] is True
+    assert st_old["needs_rebuild"] is True
+    assert st_old["needs_recreate"] is True
+    assert st_old["stale_containers"] == ["gemini-web-to-api"]
+
+    built_cmds: list[list[str]] = []
+    rc_bld = ensure_proxy_docker_image_built(
+        pdir,
+        docker_runner=dk_old_unlabeled,
+        build_runner=lambda cmd: (built_cmds.append(list(cmd)) or 0),
+    )
+    assert rc_bld == 0 and len(built_cmds) == 1
+    assert "--label" in built_cmds[0]
+    assert f"{PROXY_SRC_HASH_LABEL}={h2}" in built_cmds[0]
+    assert PROXY_IMAGE_NAME in built_cmds[0]
+
+    # 4b. Image đã khớp nhãn nhưng container đang chạy bám image ID cũ -> không cần rebuild nhưng needs_recreate=True
+    def dk_stale_container(args, *, timeout_s=10.0):
+        if args[:2] == ["image", "inspect"]:
+            return 0, f"sha256:new222|{h2}\n", ""
+        if args[:2] == ["ps", "-q"]:
+            return 0, "cid_1\n", ""
+        if args[0] == "inspect":
+            return 0, "/gemini-web-to-api|sha256:old111\n", ""
+        return 0, "", ""
+
+    st_stale = inspect_proxy_docker_image_status(pdir, docker_runner=dk_stale_container)
+    assert st_stale["needs_rebuild"] is False
+    assert st_stale["needs_recreate"] is True
+    assert st_stale["stale_containers"] == ["gemini-web-to-api"]
+    built_cmds.clear()
+    assert ensure_proxy_docker_image_built(
+        pdir,
+        docker_runner=dk_stale_container,
+        build_runner=lambda cmd: (built_cmds.append(list(cmd)) or 0),
+    ) == 0
+    assert built_cmds == [], "Image đã khớp nhãn không được build lại thừa"
+
+    # 4c. Image & container đều khớp hoàn toàn -> needs_rebuild=False, needs_recreate=False
+    def dk_fresh(args, *, timeout_s=10.0):
+        if args[:2] == ["image", "inspect"]:
+            return 0, f"sha256:new222|{h2}\n", ""
+        if args[:2] == ["ps", "-q"]:
+            return 0, "cid_1\n", ""
+        if args[0] == "inspect":
+            return 0, "/gemini-web-to-api|sha256:new222\n", ""
+        return 0, "", ""
+
+    st_fresh = inspect_proxy_docker_image_status(pdir, docker_runner=dk_fresh)
+    assert st_fresh["needs_rebuild"] is False
+    assert st_fresh["needs_recreate"] is False
+    assert st_fresh["stale_containers"] == []
+
+    # 5. add_proxy_account tự build lại image khi src/Dockerfile tồn tại và nhãn image đã cũ
+    add_ws = tmp_path / "add_ws"
+    (add_ws / "tools" / "gemini-web-proxy" / "src").mkdir(parents=True)
+    shutil.copy2(PROJECT_ROOT / "config.yaml", add_ws / "config.yaml")
+    (add_ws / "tools" / "gemini-web-proxy" / "proxy.env.example").write_text("GEMINI_COOKIES=\n", encoding="utf-8")
+    (add_ws / "tools" / "gemini-web-proxy" / "src" / "Dockerfile").write_text("FROM alpine\n", encoding="utf-8")
+    add_hash = compute_proxy_src_fingerprint(add_ws / "tools" / "gemini-web-proxy" / "src")
+    add_cfg = load_config(root=add_ws)
+
+    add_docker_calls: list[list[str]] = []
+
+    def fake_add_docker(args, *, timeout_s=30.0):
+        add_docker_calls.append(list(args))
+        if args[0] == "info":
+            return 0, "27.0.0", ""
+        if args[:2] == ["image", "inspect"]:
+            return 0, "", ""  # image cũ chưa có nhãn
+        if args[0] == "build":
+            return 0, "built", ""
+        if args[0] == "run":
+            return 0, "cid_1", ""
+        if args[0] == "inspect":
+            return 0, "true", ""
+        return 0, "", ""
+
+    body_add, code_add = add_proxy_account(
+        add_cfg,
+        {"slot": 1, "cookies": "SID=s1; __Secure-1PSID=psid_146; __Secure-1PSIDTS=ts_146", "probe": False},
+        docker_runner=fake_add_docker,
+        port_prober=lambda p: {"online": True, "reachable": True, "status_code": 200, "models": ["gemini-deeper-analysis"], "models_count": 1, "latency_ms": 10, "error": ""},
+        reset_client_fn=lambda: None,
+        sleep_fn=lambda _s: None,
+    )
+    assert code_add == 200 and body_add["ok"] is True
+    build_calls = [c for c in add_docker_calls if c and c[0] == "build"]
+    assert len(build_calls) == 1
+    assert f"{PROXY_SRC_HASH_LABEL}={add_hash}" in build_calls[0]
+
+    # 6. Hợp đồng script start_proxy.bat & khoi_dong_all.bat (tự kiểm tra/build lại, thuần ASCII & CRLF)
+    start_bat = (PROJECT_ROOT / "tools" / "gemini-web-proxy" / "start_proxy.bat").read_text(encoding="ascii")
+    all_bat = (PROJECT_ROOT / "tools" / "gemini-web-proxy" / "khoi_dong_all.bat").read_text(encoding="ascii")
+    assert "cli_ensure_image_built" in start_bat
+    assert "cli_check_refresh" in all_bat
+    assert ":need_rebuild_proxy" in all_bat
+
 
 
 

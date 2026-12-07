@@ -31,8 +31,19 @@ for /f "delims=" %%c in ('curl.exe -s --max-time 2 -o NUL -w "%%{http_code}" "%W
 
 if "%CONFIGURED_SLOTS%"=="0" goto :need_start_proxy
 if "%ALL_CONTAINERS_UP%"=="0" goto :need_start_proxy
+if not exist "%PY_EXE%" goto :after_image_refresh_check
+set "PYTHONPATH=%ROOT_DIR%\src"
+"%PY_EXE%" -c "import sys; from tomtat.proxy_sync import cli_check_refresh; sys.exit(cli_check_refresh())" --proxy-dir "%PROXY_DIR_ARG%"
+if errorlevel 1 goto :need_rebuild_proxy
+:after_image_refresh_check
 if "%ALL_MODELS_READY%"=="0" goto :containers_up_sync_chrome
 goto :containers_and_models_ready
+
+:need_rebuild_proxy
+echo [1/2] Phat hien ma nguon Docker Proxy da cap nhat. Dang tu dong build lai image va khoi dong lai container...
+call "%PROXY_DIR%start_proxy.bat" --no-pause
+if errorlevel 1 goto :proxy_failed
+goto :after_proxy_ready
 
 :need_start_proxy
 echo [1/2] Dang khoi dong Docker Desktop, cac container Proxy va tu dong dong bo Chrome DBSC...

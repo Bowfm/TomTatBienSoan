@@ -48,10 +48,9 @@ openai_compat:
   backoff_base_s: 3.0           # Thời gian nghỉ cơ sở khi thử lại (giây)
   backoff_max_s: 15.0           # Trần nghỉ tối đa khi thử lại (giây)
   max_workers: 1                # Trần luồng song song an toàn cho proxy 1 tài khoản Google (tránh CAPTCHA / block phiên)
-  use_response_format: true     # true: gửi response_format (json_schema) chuẩn OpenAI; false: chèn schema JSON gọn ở cuối prompt & kiểm tra cục bộ (khuyên dùng false với gemini-web-to-api để tránh proxy gọi ngầm lượt sửa thứ 2 làm chạm trần 300s context deadline exceeded)
   strict_model: true            # true: báo lỗi nếu bị Google Web hạ cấp model âm thầm (vd Pro -> Flash); false: chỉ ghi cảnh báo trong log
   require_reasoning: false      # true: từ chối kết quả & dừng hàng loạt nếu Proxy trả về 0 ký tự suy luận (reasoning_text trống) dù đang đặt reasoning_effort là medium/high; false: vẫn nhận kết quả nhưng gắn cảnh báo rõ trong log & trên file
-  send_system_as_user: false    # false: gửi role="system" + role="user" chuẩn; true: gộp system vào cuối user prompt
+  send_system_as_user: true     # true (khuyên bật với gemini-web-to-api): gộp system vào cuối user prompt theo bố cục doc-first, tránh tiền tố giả "System: ... User: ..." kích hoạt bộ lọc từ chối; false: gửi role="system" + role="user" chuẩn (ứng dụng luôn tự chèn chỉ dẫn JSON Schema gọn ở cuối prompt & kiểm tra cục bộ, không gửi response_format)
   temperature: null             # null = không gửi trường temperature (để mặc định phía server)
   max_tokens: null              # null = không gửi trường max_tokens (để mặc định phía server)
 

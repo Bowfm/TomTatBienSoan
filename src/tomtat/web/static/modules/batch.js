@@ -574,13 +574,14 @@ export async function handleBatchStatus(st) {
       const jbDone = Number(jb.done_count || 0) + Number(jb.err_count || 0);
       const jbTotal = Number(jb.total || 0);
       const jbPauseS = Number(jb.pause_remaining_s || 0);
-      const jbLabel = jb.auto_triggered ? "Chấm G-Eval song song" : "Chấm bù G-Eval song song";
+      const jbBaseLabel = jb.auto_triggered ? "Chấm G-Eval song song" : "Chấm bù G-Eval song song";
+      const jbLabel = jb.all_accounts ? `${jbBaseLabel} (gồm TK Pro rảnh)` : jbBaseLabel;
       if (jbPauseS > 0 && jbRunning.length === 0) {
         const reason = jb.pause_reason || `${jbLabel} tạm nghỉ chờ ${jb.pause_label || "Proxy"}`;
         dualJudgeLine = `⏸🎯 ${reason} (còn ${formatPauseVi(jbPauseS)} · ${jbDone}/${jbTotal} xong)`;
       } else if (jb.waiting_state === "waiting_pipeline_done" && jbRunning.length === 0) {
         const pCnt = Number(jb.pending_count || Math.max(0, jbTotal - jbDone));
-        dualJudgeLine = `⏳🎯 Chờ sau Chạy AI: Chấm bù G-Eval (${jbDone}/${jbTotal} xong · ${pCnt} bài chờ)`;
+        dualJudgeLine = `⏳🎯 Chờ TK Pro rảnh/xong bài: Chấm bù G-Eval (${jbDone}/${jbTotal} xong · ${pCnt} bài chờ)`;
       } else if (jb.waiting_state === "waiting_next_draft" && jbRunning.length === 0) {
         dualJudgeLine = `🎯 ${jbLabel} (${jbDone}/${jbTotal} xong) — Chờ bài nháp tiếp theo...`;
       } else if (jb.waiting_state === "yielding_to_pipeline" && jbRunning.length === 0) {

@@ -253,6 +253,48 @@ def check_proxy_templates() -> list[str]:
     return errors
 
 
+def check_batch_scripts() -> list[str]:
+    """Ensure all Windows .bat/.cmd scripts are pure ASCII, BOM-free, CRLF, and guarded by .gitattributes (BUG-144)."""
+    errors: list[str] = []
+    skip_dirs = {".git", ".venv", "work", "input", "output", "__pycache__", "node_modules"}
+
+    for path in sorted(ROOT.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in {".bat", ".cmd"}:
+            continue
+        rel_parts = path.relative_to(ROOT).parts
+        if any(part in skip_dirs for part in rel_parts):
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        raw = path.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            errors.append(f"Batch script {rel} MUST NOT have UTF-8 BOM")
+        crlf_count = raw.count(b"\r\n")
+        if raw.count(b"\n") != crlf_count or raw.count(b"\r") != crlf_count:
+            errors.append(f"Batch script {rel} MUST use CRLF (\\r\\n) line endings only")
+        for lineno, line in enumerate(raw.splitlines(), start=1):
+            if any(b >= 128 for b in line):
+                preview = line.decode("utf-8", errors="replace").strip()[:80]
+                errors.append(
+                    f"Batch script {rel}:{lineno} contains non-ASCII byte (breaks cmd.exe with chcp 65001/LF): {preview}"
+                )
+                break
+
+    ga_path = ROOT / ".gitattributes"
+    if not ga_path.is_file():
+        errors.append("Missing .gitattributes enforcing '*.bat text eol=crlf'")
+    else:
+        ga_txt = ga_path.read_text(encoding="utf-8-sig", errors="replace")
+        has_bat_crlf = any(
+            re.match(r"^\s*\*\.bat\s+.*\beol=crlf\b", ln) for ln in ga_txt.splitlines()
+        )
+        if not has_bat_crlf:
+            errors.append(".gitattributes missing required rule '*.bat text eol=crlf'")
+
+    return errors
+
+
 def main() -> int:
     errors = []
     errors.extend(check_guard_files())
@@ -260,6 +302,7 @@ def main() -> int:
     errors.extend(check_config())
     errors.extend(check_frontend_js())
     errors.extend(check_proxy_templates())
+    errors.extend(check_batch_scripts())
     if errors:
         print("REGRESSION GUARD CHECK FAILED:")
         for e in errors:

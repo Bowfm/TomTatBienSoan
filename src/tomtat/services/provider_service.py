@@ -47,7 +47,6 @@ _PROXY_FLAT_KEYS = (
     "max_workers",
     "timeout_s",
     "deadline_breaker_threshold",
-    "use_response_format",
     "send_system_as_user",
     "reasoning_effort",
     "reasoning_effort_by_model",
@@ -219,7 +218,6 @@ def get_provider_status(
             "max_workers": int(oc["max_workers"]),
             "timeout_s": float(oc["timeout_s"]),
             "deadline_breaker_threshold": int(oc.get("deadline_breaker_threshold", 0)),
-            "use_response_format": bool(oc["use_response_format"]),
             "send_system_as_user": bool(oc["send_system_as_user"]),
             "reasoning_effort": dict(oc.get("reasoning_effort") or {}),
             "reasoning_effort_by_model": dict(oc.get("reasoning_effort_by_model") or {}),
@@ -308,7 +306,6 @@ def _validate_openai_compat_patch(cfg: Config, oc_merged: dict) -> tuple[dict | 
         "retry_until_draft",
         "allow_pro_judge_backfill",
         "fallback_on_transient_errors",
-        "use_response_format",
         "send_system_as_user",
     ):
         if bkey in oc_merged:

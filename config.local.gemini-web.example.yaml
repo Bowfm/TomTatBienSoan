@@ -46,10 +46,8 @@ openai_compat:
   min_interval_s: 12.0
   jitter_s: [0.5, 2.0]
   timeout_s: 630
-  # Tắt response_format phía proxy để tránh gemini-web-to-api gọi ngầm lượt sửa JSON thứ 2
-  # trong cùng ngữ cảnh 5 phút (300s) dễ gây "context deadline exceeded"; TomTatBienSoan tự
-  # chèn chỉ dẫn JSON Schema tiếng Việt gọn ở cuối prompt và kiểm tra/sửa JSON cục bộ.
-  use_response_format: false
+  # TomTatBienSoan luôn tự chèn chỉ dẫn JSON Schema tiếng Việt gọn ở cuối prompt & kiểm tra/sửa JSON cục bộ
+  # (không gửi response_format lên proxy để tránh tiền tố bridge gây từ chối 0-Thinking và tránh proxy gọi ngầm lượt 2 gây timeout).
   # Gộp nguyên tắc hệ thống (system.md) xuống sau văn bản gốc trong 1 tin nhắn user duy nhất
   # (tránh tiền tố giả "System: ... User: ..." ở đầu prompt dễ kích hoạt bộ lọc an toàn của Gemini Web).
   send_system_as_user: true

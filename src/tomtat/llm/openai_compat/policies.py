@@ -285,7 +285,9 @@ def format_policy_summary_vi(policy: dict | None) -> str:
     exclusive = bool(policy.get("exclusive_for_allowed_steps", False))
     parts: list[str] = []
     if role == "judge_only":
-        parts.append("Chuyên Chấm G-Eval (độc quyền bước judge; chỉ huy động thêm TK Pro chấm bù khi bật tùy chọn)")
+        parts.append(
+            "Chuyên Chấm G-Eval (độc quyền bước judge; chỉ huy động thêm TK Pro rảnh/xong bài khi bật tùy chọn)"
+        )
     elif role == "full":
         parts.append("Đầy đủ — chạy mọi bước & mọi model")
     else:
@@ -378,7 +380,7 @@ def list_policy_presets_meta(
             "description": (
                 f"CHỈ chấm G-Eval (judge) bằng {jm} — tuyệt đối không chạy Trích chọn/Biên soạn; "
                 f"giữ độc quyền bước judge để bảo vệ quota TK Pro. Chỉ huy động thêm các TK Pro ({pm}) "
-                "chấm bù sau khi xong hết file khi bạn bật tùy chọn 'Cho TK Pro chấm bù G-Eval'."
+                "đang dư rảnh ở khúc cuối hoặc sau khi xong hết file khi bạn bật tùy chọn 'Cho TK Pro chấm bù G-Eval'."
             ),
             "allowed_steps": list(JUDGE_ONLY_STEPS),
             "disabled_models": judge_disabled,

@@ -209,7 +209,8 @@ def test_openai_compat_client_success_payload_and_logging(tmp_path: Path):
     assert req_call["headers"]["Authorization"] == "Bearer secret-token-999"
     assert req_call["payload"]["model"] == "gemini-4-neon"
     assert req_call["payload"]["reasoning_effort"] == "medium"
-    assert req_call["payload"]["response_format"]["type"] == "json_schema"
+    assert "response_format" not in req_call["payload"]
+    assert "ĐỊNH DẠNG ĐẦU RA JSON" in req_call["payload"]["messages"][-1]["content"]
     assert req_call["payload"]["stream"] is False
     assert "temperature" not in req_call["payload"]
     assert "max_tokens" not in req_call["payload"]

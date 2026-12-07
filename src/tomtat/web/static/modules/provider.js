@@ -636,7 +636,7 @@ export async function toggleProJudgeBackfill(enabled) {
     syncProJudgeBackfillUI(store.PROVIDER_INFO, store.PROXY_ENDPOINTS);
     showToast(
       target
-        ? "✓ Đã bật: cho phép TK Pro tham gia chấm bù G-Eval sau khi chạy xong hết bài chính."
+        ? "✓ Đã bật: cho phép TK Pro dư rảnh ở khúc cuối và sau khi xong hết bài tham gia chấm bù G-Eval."
         : "✓ Đã tắt: chỉ dùng tài khoản Chuyên Chấm G-Eval để chấm G-Eval (không dùng TK Pro)."
     );
     return res;
@@ -1300,7 +1300,7 @@ export function openProxyLockModal(baseUrl) {
     const fbs = store.PROVIDER_INFO?.fallback_models || [];
     const fb = fbs[0] || "model dự phòng";
     if (rv === "judge_only") {
-      polDesc.textContent = `CHỈ chấm G-Eval (judge) bằng ${fb} — tuyệt đối không chạy Trích chọn hay Biên soạn và giữ độc quyền bước judge để bảo vệ quota TK Pro. Chỉ huy động thêm các TK Pro (${pm}) chấm bù sau khi xong hết bài khi bạn bật tùy chọn 'Cho TK Pro chấm bù G-Eval'.`;
+      polDesc.textContent = `CHỈ chấm G-Eval (judge) bằng ${fb} — tuyệt đối không chạy Trích chọn hay Biên soạn và giữ độc quyền bước judge để bảo vệ quota TK Pro. Chỉ huy động thêm các TK Pro (${pm}) đang dư rảnh ở khúc cuối hoặc sau khi xong hết bài khi bạn bật tùy chọn 'Cho TK Pro chấm bù G-Eval'.`;
     } else if (rv === "custom") {
       polDesc.textContent = ep.policy_summary_vi || "Đang dùng cấu hình tùy chỉnh trong config.local.yaml.";
     } else {
@@ -1819,16 +1819,15 @@ function _ensureProxyModalDom() {
           </label>
           <label class="chk-inline">
             <input id="chk-proxy-pro-judge-backfill" type="checkbox">
-            <span><strong>🎯 Cho TK Pro chấm bù G-Eval</strong> (<code>allow_pro_judge_backfill</code>): khi có tài khoản <em>Chuyên Chấm G-Eval</em>, cho phép huy động thêm các tài khoản Pro mở cùng chấm bù G-Eval bằng model chính sau khi chạy xong hết bài chính (và tự chấm bù cuối đợt <em>▶ Chạy AI</em>). Nếu tắt, chỉ dùng tài khoản Chuyên Chấm G-Eval để chấm.</span>
+            <span><strong>🎯 Cho TK Pro chấm bù G-Eval (khi rảnh/xong bài)</strong> (<code>allow_pro_judge_backfill</code>): khi có tài khoản <em>Chuyên Chấm G-Eval</em>, cho phép huy động thêm đúng số tài khoản Pro đang dư rảnh ở khúc cuối đợt <em>▶ Chạy AI</em> hoặc sau khi chạy xong hết bài chính cùng chấm bù G-Eval bằng model chính (khi thêm bài mới/chạy lại chỉ thu hồi đúng số TK Pro cần dùng). Nếu tắt, chỉ dùng tài khoản Chuyên Chấm G-Eval để chấm.</span>
           </label>
           <label class="chk-inline">
-            <input id="chk-proxy-response-format" type="checkbox" checked>
-            <span>Gửi <code>response_format</code> (JSON Schema chuẩn OpenAI — <em>khuyên tắt với <code>gemini-web-to-api</code> để tránh proxy tự gọi lượt 2 gây lỗi <code>context deadline exceeded</code> 300s; ứng dụng vẫn tự chèn schema &amp; kiểm tra JSON cục bộ</em>)</span>
+            <input id="chk-proxy-sys-as-user" type="checkbox" checked>
+            <span><strong>Gộp System Prompt vào cuối User Prompt</strong> (<em>khuyên luôn bật với <code>gemini-web-to-api</code> để tránh tiền tố giả <code>System: ... User: ...</code> dễ kích hoạt bộ lọc từ chối 0-Thinking của Gemini Web</em>)</span>
           </label>
-          <label class="chk-inline">
-            <input id="chk-proxy-sys-as-user" type="checkbox">
-            <span>Gộp System Prompt vào cuối User Prompt (tùy chọn nếu model bỏ qua role system)</span>
-          </label>
+          <div id="proxy-sys-as-user-warn" class="hint hidden" style="margin:-2px 0 6px 24px;color:#b45309;font-weight:600">
+            ⚠️ Đang tắt Gộp System Prompt: khi dùng <code>gemini-web-to-api</code>, Go Proxy sẽ chèn tiền tố giả <code>System: ... User: ...</code> dễ làm Gemini Web từ chối 0-Thinking hàng loạt. Hãy tích bật lại rồi bấm <strong>💾 Lưu cấu hình</strong>.
+          </div>
         </div>
         <p class="hint" style="margin:10px 0 0">
           Cấu hình được lưu vào <code>config.local.yaml</code> (không bị ghi đè khi cập nhật mã nguồn, không ảnh hưởng <code>config.yaml</code> và <code>api_keys.txt</code>). Trạng thái khóa tạm tài khoản lưu riêng tại <code>work/proxy_locked_accounts.json</code> và thay đổi trực tiếp ngay cả khi đang chạy AI.
@@ -1847,6 +1846,13 @@ function _ensureProxyModalDom() {
   const close = () => modal.classList.add("hidden");
   $("btn-close-proxy-modal").addEventListener("click", close);
   $("proxy-modal-close-bg").addEventListener("click", close);
+  const chkSysAsUser = $("chk-proxy-sys-as-user");
+  if (chkSysAsUser) {
+    chkSysAsUser.addEventListener("change", () => {
+      const warnEl = $("proxy-sys-as-user-warn");
+      if (warnEl) warnEl.classList.toggle("hidden", Boolean(chkSysAsUser.checked));
+    });
+  }
   return modal;
 }
 
@@ -2244,8 +2250,9 @@ export async function openProxyConfigModal(onAfterSave = null) {
       if ($("chk-proxy-require-reasoning")) $("chk-proxy-require-reasoning").checked = Boolean(oc.require_reasoning);
       if ($("chk-proxy-retry-until-draft")) $("chk-proxy-retry-until-draft").checked = Boolean(oc.retry_until_draft);
       if ($("chk-proxy-pro-judge-backfill")) $("chk-proxy-pro-judge-backfill").checked = Boolean(oc.allow_pro_judge_backfill);
-      if ($("chk-proxy-response-format")) $("chk-proxy-response-format").checked = oc.use_response_format !== false;
-      if ($("chk-proxy-sys-as-user")) $("chk-proxy-sys-as-user").checked = Boolean(oc.send_system_as_user);
+      const sysAsUserOn = oc.send_system_as_user !== false;
+      if ($("chk-proxy-sys-as-user")) $("chk-proxy-sys-as-user").checked = sysAsUserOn;
+      if ($("proxy-sys-as-user-warn")) $("proxy-sys-as-user-warn").classList.toggle("hidden", sysAsUserOn);
       const effLe = _resolveEffectiveProxyEffort(oc, "label_extract", oc.model);
       const effAbs = _resolveEffectiveProxyEffort(oc, "abstract", oc.model);
       if ($("sel-proxy-effort-le")) $("sel-proxy-effort-le").value = effLe;
@@ -2391,7 +2398,6 @@ export async function openProxyConfigModal(onAfterSave = null) {
           require_reasoning: Boolean($("chk-proxy-require-reasoning")?.checked),
           retry_until_draft: Boolean($("chk-proxy-retry-until-draft")?.checked),
           allow_pro_judge_backfill: Boolean($("chk-proxy-pro-judge-backfill")?.checked),
-          use_response_format: Boolean($("chk-proxy-response-format")?.checked),
           send_system_as_user: Boolean($("chk-proxy-sys-as-user")?.checked),
           reasoning_effort: {
             label_extract: $("sel-proxy-effort-le")?.value || "medium",

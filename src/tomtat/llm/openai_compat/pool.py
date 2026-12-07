@@ -134,7 +134,6 @@ class _OpenAIProxyPoolMixin:
         self.max_deadline_retries: int = int(oc.get("max_deadline_retries", 1))
         self.backoff_base: float = float(oc["backoff_base_s"])
         self.backoff_max: float = float(oc["backoff_max_s"])
-        self.use_response_format: bool = bool(oc["use_response_format"])
         self.strict_model: bool = bool(oc["strict_model"])
         self.require_reasoning: bool = bool(oc.get("require_reasoning", False))
         self.fallback_on_transient_errors: bool = bool(oc.get("fallback_on_transient_errors", True))
@@ -1515,7 +1514,7 @@ class _OpenAIProxyPoolMixin:
         (`policy_allowed_steps_set == {"judge"}`), bảo đảm 2 tập tài khoản hoàn toàn không giao nhau.
         """
         cur_now = time.time() if now is None else float(now)
-        judge_chain = self.models_chain_for_step("judge")
+        judge_chain = self.models_chain_for_step("judge", allow_all_accounts=False)
         with self._pool_lock:
             self._sync_manual_locks_unlocked(now=cur_now)
             unlocked_eps = [ep for ep in self._endpoints if not ep.manual_locked]
@@ -1537,7 +1536,9 @@ class _OpenAIProxyPoolMixin:
                     1
                     for ep in unlocked_eps
                     if any(
-                        self._is_endpoint_eligible_for_step_policy_unlocked(ep, m, "judge")
+                        self._is_endpoint_eligible_for_step_policy_unlocked(
+                            ep, m, "judge", allow_all_accounts=False
+                        )
                         for m in judge_chain
                     )
                 )

@@ -49,9 +49,11 @@ from .stale import (
     sync_manual_label_metadata,
 )
 from .steps import (
+    JUDGE_REWRITE_REJECTED_PREFIX,
     JUDGE_REWRITE_STOPPED_FLAG,
     JUDGE_STOPPED_FLAG,
     _generate_abstract_loop,
+    _strip_judge_flags,
     finalize_status,
     step_abstract,
     step_extract,
@@ -183,20 +185,14 @@ def _clear_judge_skip_flags(st: dict) -> None:
         f for f in (st.get("flags") or [])
         if not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
         and not str(f).startswith("Đã dừng thủ công trong lúc tự sửa lại theo góp ý G-Eval")
+        and not str(f).startswith(JUDGE_REWRITE_REJECTED_PREFIX)
     ]
 
 def _clear_judge_state(st: dict) -> None:
     """Xóa điểm G-Eval cũ cùng các cờ G-Eval cũ khi bản trích chọn/biên soạn vừa thay đổi."""
     st["judge"] = None
     _clear_stale(st, "judge")
-    st["flags"] = [
-        f for f in (st.get("flags") or [])
-        if not str(f).startswith("Điểm G-Eval tự chấm (")
-        and not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
-        and not str(f).startswith("Đã dừng thủ công trong lúc tự sửa lại theo góp ý G-Eval")
-        and not str(f).startswith("Độ nhất quán G-Eval (")
-        and not str(f).startswith("G-Eval phát hiện Bản trích chọn")
-    ]
+    _strip_judge_flags(st)
 
 class _LinkedCancelEvent:
     """Sự kiện hủy kết hợp: bật khi người dùng bấm Dừng (parent) hoặc luồng anh em thất bại (local)."""
@@ -427,13 +423,26 @@ def _run_judge_if_eligible(
         # tránh tiêu tốn RPD của model chính mà người dùng khóa cho bước trích chọn/biên soạn.
         with bind_model_override(None):
             step_judge(ws, units_data, client, renderer, cfg, st)
+        if st.get("judge") is None:
+            # BUG-147: Tự sửa lại bản biên soạn vòng 2 thành công nhưng lượt chấm lại G-Eval bị lỗi ->
+            # đã xóa điểm cũ và giữ bản mới để tự động vào danh sách chấm bù G-Eval.
+            skip_flag = next(
+                (str(f) for f in (st.get("flags") or []) if str(f).startswith("Bỏ qua bước tự chấm G-Eval")),
+                "Bỏ qua bước tự chấm G-Eval sau khi tự sửa lại bản biên soạn.",
+            )
+            return False, skip_flag
         return True, None
     except LLMCancelledError:
         if JUDGE_REWRITE_STOPPED_FLAG in (st.get("flags") or []) and st.get("judge"):
             return True, JUDGE_REWRITE_STOPPED_FLAG
-        _add_flag(st, JUDGE_STOPPED_FLAG)
-        ws.save_state(st)
-        return False, JUDGE_STOPPED_FLAG
+        existing_skip = next(
+            (str(f) for f in (st.get("flags") or []) if str(f).startswith("Bỏ qua bước tự chấm G-Eval")),
+            None,
+        )
+        if not existing_skip:
+            _add_flag(st, JUDGE_STOPPED_FLAG)
+            ws.save_state(st)
+        return False, existing_skip or JUDGE_STOPPED_FLAG
     except LLMError as judge_exc:
         reason = f"Bỏ qua bước tự chấm G-Eval ({judge_exc})."
         _add_flag(st, reason)
@@ -633,6 +642,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     st["current_step"] = "abstract"
                     ws.save_state(st)
                     step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    _clear_judge_state(st)
                     _mark_stale_after(st, "abstract", reason="Bản trích chọn và Bản biên soạn vừa được AI tạo lại")
                 elif only_step == "from_extract":
                     # Ghi đè an toàn từng bước: chỉ cập nhật state khi bước hoàn tất,
@@ -722,6 +732,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     ws.save_state(st)
                     step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     mutated_by_ai = True
+                    _clear_judge_state(st)
                     _mark_stale_after(st, "abstract", reason="Bản biên soạn vừa được AI viết lại")
                 elif only_step == "judge":
                     check_not_cancelled(eff_cancel)
@@ -730,6 +741,15 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     step_judge(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
                     mutated_by_ai = True
                     _mark_stale_after(st, "judge")
+                    if st.get("judge") is None:
+                        judge_skipped_reason = next(
+                            (
+                                str(f)
+                                for f in (st.get("flags") or [])
+                                if str(f).startswith("Bỏ qua bước tự chấm G-Eval")
+                            ),
+                            "Bỏ qua bước tự chấm G-Eval sau khi tự sửa lại bản biên soạn.",
+                        )
                 else:
                     _mark_stale_after(st, only_step)
                 if (st.get("extract") or {}).get("text") and (st.get("abstract") or {}).get("text"):
@@ -746,7 +766,10 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 res_out: dict = {"skipped": False, "state": st}
                 if judge_skipped_reason:
                     res_out["judge_skipped_reason"] = judge_skipped_reason
-                    if judge_skipped_reason in (JUDGE_STOPPED_FLAG, JUDGE_REWRITE_STOPPED_FLAG):
+                    if (
+                        judge_skipped_reason in (JUDGE_STOPPED_FLAG, JUDGE_REWRITE_STOPPED_FLAG)
+                        or "(đã dừng thủ công)" in judge_skipped_reason
+                    ):
                         res_out["judge_cancelled"] = True
                 if only_step in ("label", "label_extract"):
                     res_out.update({
@@ -1099,7 +1122,10 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 res_full["judge_deferred"] = True
             if judge_skipped_reason:
                 res_full["judge_skipped_reason"] = judge_skipped_reason
-                if judge_skipped_reason in (JUDGE_STOPPED_FLAG, JUDGE_REWRITE_STOPPED_FLAG):
+                if (
+                    judge_skipped_reason in (JUDGE_STOPPED_FLAG, JUDGE_REWRITE_STOPPED_FLAG)
+                    or "(đã dừng thủ công)" in judge_skipped_reason
+                ):
                     res_full["judge_cancelled"] = True
             return res_full
     except LLMCancelledError:
@@ -1108,9 +1134,18 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         st["error_message"] = None
         if interrupted_step == "judge":
             if JUDGE_REWRITE_STOPPED_FLAG not in (st.get("flags") or []):
-                if not had_prev_judge and not st.get("judge"):
+                has_skip_flag = any(
+                    str(f).startswith("Bỏ qua bước tự chấm G-Eval")
+                    for f in (st.get("flags") or [])
+                )
+                if not had_prev_judge and not st.get("judge") and not has_skip_flag:
                     _add_flag(st, JUDGE_STOPPED_FLAG)
-        if not mutated_by_ai and not had_local_edits and prev_status in (STATUS_APPROVED, STATUS_EXPORTED):
+        if (
+            not mutated_by_ai
+            and not had_local_edits
+            and not ws.differs_from_latest_version(st)
+            and prev_status in (STATUS_APPROVED, STATUS_EXPORTED)
+        ):
             st["status"] = prev_status
         elif (st.get("extract") or {}).get("text") and (st.get("abstract") or {}).get("text"):
             u_cur = ws.load_units()

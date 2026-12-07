@@ -257,6 +257,7 @@ class BatchManager:
         self._slot_cv = threading.Condition(self.lock)
         self._pipeline_active: bool = False
         self._pipeline_run_seq: int = 0
+        self._pipeline_auto_started_judge: bool = False
         self._pipeline_last_finished_summary: dict | None = None
         self.stop_requested = False
         self.total = 0
@@ -436,26 +437,99 @@ class BatchManager:
         now: float | None = None,
         *,
         include_pipeline: bool = True,
+        exclude_stem: str | None = None,
     ) -> bool:
         """Trả True nếu đang có đợt Chạy AI chính (`pipeline`) hoặc lượt rerun ngoài-judge đang chạy/chờ sẵn."""
         if include_pipeline and self._pipeline_active:
             return True
         if any(
-            str(stp or "").strip().lower() not in ("judge", "inspect")
-            for stp in self.rerun_stems.values()
+            st_k != exclude_stem and str(stp or "").strip().lower() not in ("judge", "inspect")
+            for st_k, stp in self.rerun_stems.items()
         ):
             return True
         cur_now = time.time() if now is None else float(now)
         for j in self._queued_reruns:
+            if exclude_stem and j.get("stem") == exclude_stem:
+                continue
             if j.get("outage_waiting") and float(j.get("outage_until") or 0.0) > cur_now:
                 continue
             if self._rerun_lane_key(j.get("step"), j.get("llm_step")) == "non_judge":
                 return True
         return False
 
-    def has_active_non_judge_work(self) -> bool:
+    def has_active_non_judge_work(self, *, exclude_stem: str | None = None) -> bool:
         with self.lock:
-            return self._has_active_non_judge_work_unlocked()
+            return self._has_active_non_judge_work_unlocked(exclude_stem=exclude_stem)
+
+    def _count_non_judge_demand_unlocked(
+        self,
+        now: float | None = None,
+        *,
+        include_pipeline: bool = True,
+        exclude_running_stem: str | None = None,
+        exclude_stem: str | None = None,
+    ) -> int:
+        """Đếm tổng nhu cầu tài khoản Pro (ngoài-judge) hiện có: bài chính đang chạy/chờ/chờ retry
+        và các lượt rerun ngoài-judge đang chạy hoặc sẵn sàng chạy (BUG-143)."""
+        demand = 0
+        if include_pipeline and self._pipeline_active:
+            run_n = len(self.running_stems)
+            if exclude_running_stem and exclude_running_stem in self.running_stems:
+                run_n -= 1
+            demand += max(0, run_n) + len(self._batch_pending) + len(self._pending_retry_stems)
+        demand += sum(
+            1
+            for st_k, stp in self.rerun_stems.items()
+            if st_k != exclude_stem and str(stp or "").strip().lower() not in ("judge", "inspect")
+        )
+        cur_now = time.time() if now is None else float(now)
+        for j in self._queued_reruns:
+            if exclude_stem and j.get("stem") == exclude_stem:
+                continue
+            if j.get("outage_waiting") and float(j.get("outage_until") or 0.0) > cur_now:
+                continue
+            if self._rerun_lane_key(j.get("step"), j.get("llm_step")) == "non_judge":
+                demand += 1
+        return demand
+
+    def _get_idle_pro_surplus_unlocked(
+        self,
+        client: object | None = None,
+        now: float | None = None,
+        *,
+        include_pipeline: bool = True,
+        exclude_running_stem: str | None = None,
+        exclude_stem: str | None = None,
+    ) -> int:
+        """Tính số tài khoản Pro (ngoài-judge) thực sự đang dư rảnh có thể phụ chấm G-Eval (BUG-143).
+
+        Công thức co giãn theo tỷ lệ: `max(0, non_judge_endpoints - remaining_non_judge_demand)`.
+        Luôn bằng 0 khi người dùng tắt `allow_pro_judge_backfill` hoặc pool không có TK `judge_only` độc quyền.
+        """
+        if self._judge_use_mock or self._batch_use_mock or not self._is_pro_judge_backfill_enabled():
+            return 0
+        is_disj, info = self._is_disjoint_judge_only_pool_unlocked(client=client, now=now)
+        if not is_disj or not isinstance(info, dict):
+            return 0
+        nj_eps = max(0, int(info.get("non_judge_endpoints") or 0))
+        if nj_eps <= 0:
+            return 0
+        demand = self._count_non_judge_demand_unlocked(
+            now=now,
+            include_pipeline=include_pipeline,
+            exclude_running_stem=exclude_running_stem,
+            exclude_stem=exclude_stem,
+        )
+        return max(0, nj_eps - demand)
+
+    def has_idle_pro_surplus(
+        self,
+        client: object | None = None,
+        *,
+        exclude_stem: str | None = None,
+    ) -> bool:
+        with self.lock:
+            return self._get_idle_pro_surplus_unlocked(client=client, exclude_stem=exclude_stem) > 0
 
     def _is_disjoint_judge_only_pool_unlocked(
         self,
@@ -484,15 +558,21 @@ class BatchManager:
         *,
         include_pipeline: bool = True,
     ) -> bool:
-        """Trả True khi làn Chấm bù G-Eval được phép huy động toàn bộ TK mở (Pro/Ultra + Edu, BUG-140 / BUG-141):
-        người dùng bật `allow_pro_judge_backfill=true`, pool có TK `judge_only` độc quyền VÀ hiện không có
-        bài chính (`pipeline` / rerun ngoài-judge) đang chạy/chờ."""
+        """Trả True khi làn Chấm bù G-Eval được phép huy động các TK Pro mở (cùng TK Edu, BUG-140 / BUG-141 / BUG-143):
+        người dùng bật `allow_pro_judge_backfill=true`, pool có TK `judge_only` độc quyền VÀ
+        (không còn bài chính đang chạy/chờ HOẶC đang có ít nhất 1 TK Pro dư rảnh ở khúc cuối)."""
         if self._judge_use_mock or not self._is_pro_judge_backfill_enabled():
             return False
-        if self._has_active_non_judge_work_unlocked(now=now, include_pipeline=include_pipeline):
-            return False
         is_disjoint, _ = self._is_disjoint_judge_only_pool_unlocked(client=client, now=now)
-        return is_disjoint
+        if not is_disjoint:
+            return False
+        if not self._has_active_non_judge_work_unlocked(now=now, include_pipeline=include_pipeline):
+            return True
+        return self._get_idle_pro_surplus_unlocked(
+            client=client,
+            now=now,
+            include_pipeline=include_pipeline,
+        ) > 0
 
     def _get_judge_batch_lane_caps_unlocked(
         self,
@@ -501,14 +581,19 @@ class BatchManager:
         now: float | None = None,
     ) -> dict | None:
         """Tính năng lực 2 làn tách rời `judge` vs `non_judge` khi làn chấm bù G-Eval đang hoạt động
-        trên pool `openai_compat` có tài khoản `judge_only` độc quyền (BUG-138, BUG-139, BUG-140, BUG-141).
+        trên pool `openai_compat` có tài khoản `judge_only` độc quyền (BUG-138..BUG-143).
 
         - Khi tắt `allow_pro_judge_backfill` (mặc định): luôn giữ tách 2 làn để chấm bù G-Eval chỉ chạy
-          trên các TK `judge_only` (không đụng TK Pro).
+          trên các TK `judge_only` (tuyệt đối không đụng TK Pro kể cả khi rảnh).
         - Khi bật `allow_pro_judge_backfill` và hệ thống đã xong hết bài chính (rảnh): trả `None`
           để làn chấm bù mở rộng chạy song song trên toàn bộ TK mở (Pro/Ultra + Edu).
-        - Khi bật `allow_pro_judge_backfill` nhưng đang có bài chính và TK chuyên chấm bị khóa (`j_eps == 0`):
-          trả `None` để bài chính dùng trọn TK Pro, còn làn chấm bù xếp chờ sau bài chính."""
+        - Khi bật `allow_pro_judge_backfill` và đang có bài chính: tính số TK Pro dư rảnh
+          `surplus = max(0, non_judge_endpoints - demand)`.
+          + Nếu `surplus > 0`: luôn giữ trước `reserved_nj = min(allowed, nj_eps, demand)` slot cho bài chính,
+            và cho phép làn `judge` mượn tối đa `surplus` TK Pro rảnh cộng thêm TK Edu sẵn sàng
+            (`judge_cap = max(0, min(allowed - reserved_nj, eff_edu_eps + surplus))`).
+          + Nếu `surplus == 0` và `j_eps == 0`: trả `None` để bài chính dùng trọn TK Pro,
+            còn làn chấm bù chờ tới khi có TK Pro rảnh hoặc xong hết bài."""
         if not self._judge_active or self._judge_use_mock:
             return None
         pro_backfill_on = self._is_pro_judge_backfill_enabled()
@@ -519,8 +604,38 @@ class BatchManager:
             return None
         j_eps = max(0, int(info.get("judge_endpoints") or 0))
         nj_eps = max(0, int(info.get("non_judge_endpoints") or 0))
-        if pro_backfill_on and j_eps <= 0:
+        demand = self._count_non_judge_demand_unlocked(now=now)
+        surplus = (
+            max(0, nj_eps - demand)
+            if (pro_backfill_on and not self._batch_use_mock and nj_eps > 0)
+            else 0
+        )
+        if pro_backfill_on and j_eps <= 0 and surplus <= 0:
             return None
+        eff_edu_eps = j_eps
+        if surplus > 0 and j_eps > 0:
+            cli_chk = client or self._judge_client or self._active_batch_client
+            if cli_chk is None and _cfg_mod.get_llm_provider(self.cfg) == "openai_compat":
+                cli_chk = get_live_client_if_any(self.cfg)
+            if cli_chk is not None and hasattr(cli_chk, "get_step_wait_info"):
+                try:
+                    edu_wait = cli_chk.get_step_wait_info("judge", allow_all_accounts=False, now=now)
+                except TypeError:
+                    try:
+                        edu_wait = cli_chk.get_step_wait_info("judge", now=now)
+                    except Exception:
+                        edu_wait = None
+                except Exception:
+                    edu_wait = None
+                if edu_wait is not None:
+                    eff_edu_eps = 0
+        if surplus > 0:
+            reserved_nj = min(allowed, nj_eps, demand)
+            eff_j_eps = eff_edu_eps + surplus
+            judge_cap = max(0, min(allowed - reserved_nj, eff_j_eps))
+        else:
+            eff_j_eps = j_eps
+            judge_cap = min(allowed, j_eps) if j_eps > 0 else 0
         active_judge_reruns = sum(
             1 for stp in self.rerun_stems.values() if self._is_judge_rerun_step(stp)
         )
@@ -534,10 +649,13 @@ class BatchManager:
         return {
             "judge_endpoints": j_eps,
             "non_judge_endpoints": nj_eps,
-            "judge_cap": min(allowed, j_eps) if j_eps > 0 else 0,
+            "surplus_pro_endpoints": surplus,
+            "effective_judge_endpoints": eff_j_eps,
+            "judge_cap": judge_cap,
             "non_judge_cap": min(allowed, nj_eps) if nj_eps > 0 else 0,
             "active_judge": active_judge,
             "active_non_judge": active_non_judge,
+            "allow_all_accounts": bool(surplus > 0),
         }
 
     def _has_blocking_ready_rerun_for_judge_lane_unlocked(
@@ -576,11 +694,16 @@ class BatchManager:
         if lane_caps is None:
             return total_ok, None, ""
         if self._is_judge_rerun_step(step):
-            if lane_caps["judge_endpoints"] >= 1:
+            eff_j_eps = int(lane_caps.get("effective_judge_endpoints", lane_caps["judge_endpoints"]) or 0)
+            if eff_j_eps >= 1:
                 if lane_caps["active_judge"] >= lane_caps["judge_cap"]:
+                    j_lbl = (
+                        "tài khoản chấm G-Eval (gồm TK Pro rảnh)"
+                        if lane_caps.get("allow_all_accounts")
+                        else "tài khoản chuyên chấm G-Eval"
+                    )
                     reason = (
-                        f"Đang chạy đủ {lane_caps['active_judge']}/{lane_caps['judge_cap']} "
-                        "tài khoản chuyên chấm G-Eval"
+                        f"Đang chạy đủ {lane_caps['active_judge']}/{lane_caps['judge_cap']} {j_lbl}"
                         if total_ok
                         else ""
                     )
@@ -756,7 +879,9 @@ class BatchManager:
                     self._judge_pause_reason = ""
                     self._judge_pause_label = ""
                     self._judge_pause_until_vi = ""
-                    if self._judge_waiting_state == "cooldown_pause":
+                    if self._judge_waiting_state == "cooldown_pause" or (
+                        allow_all_j and self._judge_waiting_state == "waiting_pipeline_done"
+                    ):
                         self._judge_waiting_state = ""
                 elif j_wait.get("recoverable"):
                     self._judge_pause_until = float(j_wait.get("unlock_at_epoch") or 0.0)
@@ -1062,14 +1187,126 @@ class BatchManager:
             return False
         return int(info.get("non_judge_endpoints") or 0) >= 1
 
+    def _start_auto_tail_pro_judge_unlocked(
+        self,
+        client: object | None,
+        *,
+        exclude_running_stem: str | None = None,
+    ) -> list[str]:
+        """Tự động khởi chạy làn `🎯 Chấm bù G-Eval` ngay ở khúc cuối đợt `▶ Chạy AI` khi đã bật
+        `allow_pro_judge_backfill=true` và có ít nhất 1 TK Pro đang dư rảnh (`surplus >= 1`),
+        kể cả khi TK chuyên chấm G-Eval đang bị khóa hoặc tạm nghỉ (BUG-143).
+
+        Gọi trong `with self._slot_cv:`; trả về danh sách stems cần spawn thread `_run_judge_all` sau khi nhả lock.
+        """
+        if not self._pipeline_active or self.stop_requested or self._batch_use_mock:
+            return []
+        if self._judge_active or self._judge_stop_requested:
+            return []
+        if self._judge_suppressed_for_pipeline_seq == self._pipeline_run_seq:
+            return []
+        if not bool((self.cfg.get("judge") or {}).get("enabled", False)):
+            return []
+        if not self._is_pro_judge_backfill_enabled():
+            return []
+        surplus = self._get_idle_pro_surplus_unlocked(
+            client=client,
+            exclude_running_stem=exclude_running_stem,
+        )
+        if surplus <= 0:
+            return []
+        jw_all: dict | None = None
+        if client is not None and hasattr(client, "get_step_wait_info"):
+            try:
+                jw_all = client.get_step_wait_info("judge", allow_all_accounts=True)
+            except TypeError:
+                jw_all = client.get_step_wait_info("judge")
+        if jw_all is not None and not jw_all.get("recoverable"):
+            return []
+
+        files_map = self._files_resolver(self.cfg)
+        active_pipe_running = (
+            self.running_stems - {exclude_running_stem}
+            if exclude_running_stem
+            else set(self.running_stems)
+        )
+        eligible: list[str] = []
+        for s_cand in sorted(files_map.keys(), reverse=True):
+            if (
+                s_cand in active_pipe_running
+                or s_cand in self._batch_pending
+                or s_cand in self._pending_retry_stems
+                or s_cand in self.rerun_stems
+                or self._is_stem_queued_unlocked(s_cand)
+            ):
+                continue
+            blocked_c, _ = self._is_stem_suspicious_blocked(s_cand, files_map)
+            if blocked_c:
+                continue
+            if not self._is_stem_eligible_for_judge_backfill(s_cand, files_map):
+                continue
+            eligible.append(s_cand)
+        if not eligible:
+            return []
+
+        self._judge_active = True
+        self._judge_run_seq += 1
+        self._judge_stop_requested = False
+        self._judge_use_mock = False
+        self._judge_auto_triggered = True
+        self._judge_follow_pipeline = True
+        self._judge_all_accounts_active = True
+        self._pipeline_auto_started_judge = True
+        self._judge_stopped_reason = ""
+        if jw_all is not None and jw_all.get("recoverable"):
+            self._judge_pause_until = float(jw_all.get("unlock_at_epoch") or 0.0)
+            self._judge_pause_label = str(jw_all.get("label") or "Proxy")
+            self._judge_pause_until_vi = str(jw_all.get("unlock_at_vi") or "")
+            self._judge_pause_reason = _format_judge_wait_reason_vi(jw_all)
+            self._judge_waiting_state = "cooldown_pause"
+        else:
+            self._judge_pause_until = 0.0
+            self._judge_pause_label = ""
+            self._judge_pause_until_vi = ""
+            self._judge_pause_reason = ""
+            self._judge_waiting_state = ""
+        self._judge_stems = list(eligible)
+        self._judge_total = len(eligible)
+        self._judge_done_count = 0
+        self._judge_err_count = 0
+        self._judge_running_stems = set()
+        self._judge_pending = deque(eligible)
+        self._judge_cancelled_by_user.clear()
+        self._judge_completed_stems = []
+        self._judge_cancelled_stems = []
+        self._judge_errors = {}
+        scaling_j = get_pool_scaling(self.cfg)
+        full_cap_j = max(1, int(scaling_j.get("max_workers") or 1))
+        req_conc_j = (
+            max(1, min(int(self._batch_requested_concurrency), full_cap_j))
+            if self._batch_requested_concurrency
+            else full_cap_j
+        )
+        self._judge_requested_concurrency = req_conc_j
+        from ..llm.base import _effective_semaphore_limit
+        BaseClient.ensure_concurrency_limit(
+            _effective_semaphore_limit(self.cfg, scaling_j, requested_workers=req_conc_j)
+        )
+        self._judge_executor = ThreadPoolExecutor(
+            max_workers=max(1, req_conc_j),
+            thread_name_prefix="tomtat_judge_batch",
+        )
+        return list(eligible)
+
     def _start_auto_parallel_judge_unlocked(
         self,
         stem: str,
         client: object | None,
     ) -> list[str]:
-        """Tự động khởi chạy làn `🎯 Chấm G-Eval` song song trên TK `judge_only` ngay khi bài nháp đầu tiên xong (BUG-142).
+        """Tự động khởi chạy làn `🎯 Chấm G-Eval` song song trên TK `judge_only` ngay khi bài nháp đầu tiên xong (BUG-142),
+        hoặc tự khởi chạy sớm trên các TK Pro dư rảnh ở khúc cuối khi bật `allow_pro_judge_backfill` (BUG-143).
 
-        Gọi trong `with self._slot_cv:`; trả về `[stem]` nếu cần spawn thread `_run_judge_all` ngay sau khi nhả lock.
+        Gọi trong `with self._slot_cv:`; trả về danh sách stems nếu cần spawn thread `_run_judge_all` ngay sau khi nhả lock.
         """
         if not self._pipeline_active or self.stop_requested:
             return []
@@ -1080,8 +1317,10 @@ class BatchManager:
         if not bool((self.cfg.get("judge") or {}).get("enabled", False)):
             return []
         is_disj, info = self._is_disjoint_judge_only_pool_unlocked(client=client)
-        if not is_disj or not isinstance(info, dict) or int(info.get("judge_endpoints") or 0) <= 0:
+        if not is_disj or not isinstance(info, dict):
             return []
+        if int(info.get("judge_endpoints") or 0) <= 0:
+            return self._start_auto_tail_pro_judge_unlocked(client, exclude_running_stem=stem)
 
         jw_edu: dict | None = None
         if client is not None and hasattr(client, "get_step_wait_info"):
@@ -1089,8 +1328,12 @@ class BatchManager:
                 jw_edu = client.get_step_wait_info("judge", allow_all_accounts=False)
             except TypeError:
                 jw_edu = client.get_step_wait_info("judge")
-        if jw_edu is not None and not jw_edu.get("recoverable"):
-            return []
+        if jw_edu is not None:
+            tail_stems = self._start_auto_tail_pro_judge_unlocked(client, exclude_running_stem=stem)
+            if tail_stems:
+                return tail_stems
+            if not jw_edu.get("recoverable"):
+                return []
 
         self._judge_active = True
         self._judge_run_seq += 1
@@ -1288,12 +1531,14 @@ class BatchManager:
                     has_non_judge_now = self._has_active_non_judge_work_unlocked()
                     live_cli_pre = self._active_batch_client or _get_live_cli(self.cfg)
                     is_disjoint_pool = False
+                    lane_pre: dict | None = None
                     if live_cli_pre is not None and hasattr(live_cli_pre, "get_judge_lane_capacity"):
                         try:
                             lane_pre = live_cli_pre.get_judge_lane_capacity()
                             if isinstance(lane_pre, dict):
                                 is_disjoint_pool = bool(lane_pre.get("disjoint"))
                         except Exception:
+                            lane_pre = None
                             is_disjoint_pool = False
                     elif live_cli_pre is None:
                         oc_pre = _cfg_mod.get_openai_compat_config(self.cfg)
@@ -1311,15 +1556,25 @@ class BatchManager:
                         if is_disjoint_pool:
                             unlocked_set_pre = set(proxy_lock_sum.get("unlocked_urls") or ())
                             open_ex_pre = [u for u in ex_owners_pre if u in unlocked_set_pre]
+                            ex_owners_set_pre = set(ex_owners_pre)
+                            open_nj_pre = [
+                                u for u in unlocked_set_pre if u in urls_pre and u not in ex_owners_set_pre
+                            ]
+                            demand_pre = self._count_non_judge_demand_unlocked()
+                            surplus_pre_no_cli = (
+                                max(0, len(open_nj_pre) - demand_pre)
+                                if (pro_backfill_on and not self._batch_use_mock)
+                                else 0
+                            )
                             if pro_backfill_on:
-                                if has_non_judge_now:
-                                    if open_ex_pre:
-                                        is_disjoint_lane = True
-                                        judge_eligible_ep_n = len(open_ex_pre)
-                                    else:
-                                        waiting_for_pro_after_pipeline = True
-                                else:
+                                if not has_non_judge_now:
                                     start_all_accounts = True
+                                elif open_ex_pre or surplus_pre_no_cli > 0:
+                                    is_disjoint_lane = True
+                                    start_all_accounts = bool(surplus_pre_no_cli > 0)
+                                    judge_eligible_ep_n = len(open_ex_pre) + surplus_pre_no_cli
+                                else:
+                                    waiting_for_pro_after_pipeline = True
                             else:
                                 if open_ex_pre:
                                     is_disjoint_lane = True
@@ -1363,7 +1618,14 @@ class BatchManager:
                                         }
 
                     if live_cli_pre is not None:
-                        allow_all_pre = bool(is_disjoint_pool and pro_backfill_on and not has_non_judge_now)
+                        surplus_pre = (
+                            self._get_idle_pro_surplus_unlocked(client=live_cli_pre)
+                            if (is_disjoint_pool and pro_backfill_on)
+                            else 0
+                        )
+                        allow_all_pre = bool(
+                            is_disjoint_pool and pro_backfill_on and (not has_non_judge_now or surplus_pre > 0)
+                        )
                         start_all_accounts = allow_all_pre
                         if hasattr(live_cli_pre, "get_step_wait_info"):
                             if is_disjoint_pool and not pro_backfill_on:
@@ -1398,6 +1660,8 @@ class BatchManager:
                                     }
                                 if allow_all_pre:
                                     judge_wait_at_start = jw_all
+                                    if has_non_judge_now:
+                                        is_disjoint_lane = True
                                 elif is_disjoint_pool:
                                     try:
                                         jw_edu = live_cli_pre.get_step_wait_info("judge", allow_all_accounts=False)
@@ -1406,8 +1670,8 @@ class BatchManager:
                                     if jw_edu is None:
                                         is_disjoint_lane = True
                                     else:
-                                        # TK chuyên chấm đang khóa/tạm nghỉ trong lúc bài chính đang chạy,
-                                        # nhưng các TK Pro vẫn khả dụng -> xếp chờ để toàn cụm Pro chấm ngay khi xong.
+                                        # TK chuyên chấm đang khóa/tạm nghỉ trong lúc bài chính chiếm trọn cụm Pro,
+                                        # nhưng các TK Pro vẫn khả dụng -> xếp chờ để tự mở khi có TK Pro rảnh/xong bài.
                                         is_disjoint_lane = False
                                         waiting_for_pro_after_pipeline = True
                                 else:
@@ -1415,7 +1679,16 @@ class BatchManager:
                         elif is_disjoint_pool and (not pro_backfill_on or has_non_judge_now):
                             is_disjoint_lane = True
 
-                        if hasattr(live_cli_pre, "get_eligible_endpoint_count"):
+                        if has_non_judge_now and surplus_pre > 0 and isinstance(lane_pre, dict):
+                            j_ep_edu_pre = max(0, int(lane_pre.get("judge_endpoints") or 0))
+                            if j_ep_edu_pre > 0 and hasattr(live_cli_pre, "get_step_wait_info"):
+                                try:
+                                    if live_cli_pre.get_step_wait_info("judge", allow_all_accounts=False) is not None:
+                                        j_ep_edu_pre = 0
+                                except Exception:
+                                    pass
+                            judge_eligible_ep_n = j_ep_edu_pre + surplus_pre
+                        elif hasattr(live_cli_pre, "get_eligible_endpoint_count"):
                             try:
                                 eff_all_cnt = bool(pro_backfill_on and (allow_all_pre or waiting_for_pro_after_pipeline))
                                 judge_eligible_ep_n = int(
@@ -1530,17 +1803,23 @@ class BatchManager:
                 ),
             }
         if pipeline_running_now and is_disjoint_lane:
+            conc_msg = (
+                f"🎯 Đã bật chấm bù G-Eval song song cho {len(runnable_stems)} bài "
+                "(tận dụng các TK Pro đang rảnh, ưu tiên đợt Chạy AI chính)."
+                if start_all_accounts
+                else (
+                    f"🎯 Đã bật chấm bù G-Eval song song cho {len(runnable_stems)} bài "
+                    "(tranh thủ lúc TK chuyên chấm rảnh, ưu tiên đợt Chạy AI chính)."
+                )
+            )
             return {
                 "ok": True,
                 "mode": "judge",
                 "concurrency": eff_concurrency,
-                "all_accounts": False,
+                "all_accounts": bool(start_all_accounts),
                 "concurrent_with_pipeline": True,
                 "queued_after_pipeline": False,
-                "message": (
-                    f"🎯 Đã bật chấm bù G-Eval song song cho {len(runnable_stems)} bài "
-                    "(tranh thủ lúc TK chuyên chấm rảnh, ưu tiên đợt Chạy AI chính)."
-                ),
+                "message": conc_msg,
             }
         if pipeline_running_now or waiting_for_pro_after_pipeline:
             wait_note = (
@@ -1783,6 +2062,7 @@ class BatchManager:
 
             self._pipeline_active = True
             self._pipeline_run_seq += 1
+            self._pipeline_auto_started_judge = False
             self.stop_requested = False
             self._batch_use_mock = bool(use_mock)
             self._proxy_lock_stopped_reason = ""
@@ -2300,7 +2580,9 @@ class BatchManager:
         # Điều phối từng file qua pool dùng chung: luôn nhường lượt cho các file đang chờ từ 5 nút AI
         # và tuyệt đối không vượt tổng số luồng cho phép (running_stems + judge_running_stems + rerun_stems <= allowed_workers).
         in_flight: set[Future] = set()
+        last_tail_judge_scan_key: tuple | None = None
         while True:
+            tail_spawn_stems: list[str] = []
             done_futs = {f for f in in_flight if f.done()}
             if done_futs:
                 for f in done_futs:
@@ -2539,7 +2821,33 @@ class BatchManager:
                             defer_judge_now,
                         )
                         in_flight.add(fut)
-                self._slot_cv.wait(timeout=0.05)
+                    if (
+                        not self.stop_requested
+                        and not use_mock
+                        and not self._batch_pending
+                        and not self._pending_retry_stems
+                        and not self._judge_active
+                        and in_flight
+                    ):
+                        tail_key = (
+                            len(self.running_stems),
+                            self._proxy_lock_change_seq,
+                            len(self.rerun_stems),
+                            len(self._queued_reruns),
+                        )
+                        if tail_key != last_tail_judge_scan_key:
+                            last_tail_judge_scan_key = tail_key
+                            tail_spawn_stems = self._start_auto_tail_pro_judge_unlocked(client)
+                if not tail_spawn_stems:
+                    self._slot_cv.wait(timeout=0.05)
+
+            if tail_spawn_stems:
+                threading.Thread(
+                    target=self._run_judge_all,
+                    args=(tail_spawn_stems, False),
+                    daemon=True,
+                    name="tomtat_judge_dispatcher",
+                ).start()
 
         for f in list(in_flight):
             try:
@@ -2599,9 +2907,14 @@ class BatchManager:
                         if s_cand not in self._judge_stems:
                             self._judge_stems.append(s_cand)
                     self._judge_total = len(self._judge_stems)
-                    auto_judge_count = len(self._judge_pending) + len(self._judge_running_stems)
-                    if auto_judge_count > 0:
+                    if self._pipeline_auto_started_judge:
+                        auto_started_judge = True
                         auto_judge_handoff = True
+                        auto_judge_count = len(self._judge_stems)
+                    else:
+                        auto_judge_count = len(self._judge_pending) + len(self._judge_running_stems)
+                        if auto_judge_count > 0:
+                            auto_judge_handoff = True
                 elif not self._judge_active and eligible_end:
                     jw_auto: dict | None = None
                     if hasattr(client, "get_step_wait_info"):
@@ -2678,6 +2991,7 @@ class BatchManager:
             }
             self._last_finished_mode = "pipeline"
             self._judge_follow_pipeline = False
+            self._pipeline_auto_started_judge = False
             self._pipeline_active = False
             self._batch_use_mock = False
             self._active_batch_client = None
@@ -2828,6 +3142,48 @@ class BatchManager:
                             res["_judge_hard_stop"] = step_wait
                     else:
                         res["_judge_single_skip"] = j_err_txt
+                elif (
+                    isinstance(res, dict)
+                    and not res.get("cancelled")
+                    and not (cancel_ev.is_set() or self._judge_stop_requested)
+                    and (res.get("state") or {}).get("judge") is None
+                    and res.get("judge_skipped_reason")
+                ):
+                    # BUG-147: Trong bước chấm G-Eval có bật `rewrite_once_if_below`, bản biên soạn vòng 2
+                    # đã tự sửa thành công & xóa điểm G-Eval cũ (`judge=None`), nhưng lượt chấm lại vòng 2
+                    # bị lỗi (từ chối/cooldown/quá hạn). Giữ nguyên bản biên soạn mới (KHÔNG hoàn tác
+                    # prev_judge_snap) và KHÔNG ghi nhận là đã chấm xong trong `_judge_completed_stems`.
+                    j_skip_txt = str(res.get("judge_skipped_reason") or "")
+                    step_wait = None
+                    if hasattr(client, "get_step_wait_info"):
+                        try:
+                            step_wait = client.get_step_wait_info("judge", allow_all_accounts=allow_all_accounts)
+                        except TypeError:
+                            step_wait = client.get_step_wait_info("judge")
+                    defer_to_pro_after_pipeline = False
+                    if (
+                        not allow_all_accounts
+                        and self._is_pro_judge_backfill_enabled()
+                        and isinstance(step_wait, dict)
+                        and hasattr(client, "has_exclusive_judge_owner")
+                        and bool(client.has_exclusive_judge_owner())
+                        and hasattr(client, "get_step_wait_info")
+                    ):
+                        try:
+                            sw_all = client.get_step_wait_info("judge", allow_all_accounts=True)
+                        except TypeError:
+                            sw_all = None
+                        if sw_all is None or (isinstance(sw_all, dict) and sw_all.get("recoverable")):
+                            defer_to_pro_after_pipeline = True
+                    if defer_to_pro_after_pipeline:
+                        res["_judge_requeue_wait_pipeline"] = True
+                    elif isinstance(step_wait, dict):
+                        if step_wait.get("recoverable"):
+                            res["_judge_requeue_wait"] = step_wait
+                        else:
+                            res["_judge_hard_stop"] = step_wait
+                    else:
+                        res["_judge_single_skip"] = j_skip_txt
             except Exception as e:
                 exc_caught = e
             finally:
@@ -2846,7 +3202,10 @@ class BatchManager:
                         self._judge_pause_label = ""
                         self._judge_pause_until_vi = ""
                         self._judge_pause_reason = ""
-                        if self._has_active_non_judge_work_unlocked():
+                        if (
+                            self._has_active_non_judge_work_unlocked()
+                            and self._get_idle_pro_surplus_unlocked(client=client) <= 0
+                        ):
                             self._judge_waiting_state = "waiting_pipeline_done"
                     elif isinstance(res, dict) and isinstance(res.get("_judge_requeue_wait"), dict):
                         requeue_wait = res["_judge_requeue_wait"]
@@ -2933,7 +3292,10 @@ class BatchManager:
                         and client.has_exclusive_judge_owner()
                     )
                     pro_backfill_now = self._is_pro_judge_backfill_enabled()
-                    allow_all_now = bool(is_disjoint_pool and pro_backfill_now and not has_non_judge)
+                    idle_pro_surplus = self._get_idle_pro_surplus_unlocked(client=client, now=now_dispatch)
+                    allow_all_now = bool(
+                        is_disjoint_pool and pro_backfill_now and (not has_non_judge or idle_pro_surplus > 0)
+                    )
                     self._judge_all_accounts_active = allow_all_now
                     if getattr(client, "provider", "") == "openai_compat" and not self._judge_stop_requested:
                         lock_info = (
@@ -3046,7 +3408,15 @@ class BatchManager:
                         continue
 
                     if lane_caps is not None:
-                        judge_slot_limit = lane_caps["judge_cap"] if lane_caps["judge_endpoints"] >= 1 else allowed
+                        eff_j_eps = int(
+                            lane_caps.get("effective_judge_endpoints", lane_caps["judge_endpoints"]) or 0
+                        )
+                        judge_slot_limit = lane_caps["judge_cap"] if eff_j_eps >= 1 else allowed
+                        if judge_slot_limit <= 0 and (self._pipeline_active or has_non_judge):
+                            if not self._judge_running_stems:
+                                self._judge_waiting_state = "waiting_pipeline_done"
+                            self._slot_cv.wait(timeout=0.15)
+                            continue
                     else:
                         judge_slot_limit = allowed
                         if hasattr(client, "get_eligible_endpoint_count"):
@@ -3063,8 +3433,9 @@ class BatchManager:
                             if j_ep_n >= 1:
                                 judge_slot_limit = min(judge_slot_limit, j_ep_n)
 
-                    # BUG-139: Khi chạy song song trên TK judge_only tách rời, ưu tiên tuyệt đối cho bài chính/rerun:
-                    # chỉ thả bài chấm bù tiếp theo khi TK chuyên chấm đang rảnh & không có bài chính đang chờ chấm.
+                    # BUG-139 / BUG-143: Khi chỉ chạy song song trên TK judge_only (chưa mượn TK Pro rảnh),
+                    # ưu tiên tuyệt đối cho bài chính/rerun trên TK chuyên chấm. Khi đã mở rộng sang TK Pro dư rảnh
+                    # (`allow_all_now=True`), không chặn các TK Pro rảnh chỉ vì TK Edu đang bận.
                     active_non_judge_reruns = sum(
                         1
                         for stp in self.rerun_stems.values()
@@ -3072,6 +3443,7 @@ class BatchManager:
                     )
                     if (
                         lane_caps is not None
+                        and not allow_all_now
                         and (self._pipeline_active or active_non_judge_reruns > 0)
                         and hasattr(client, "has_busy_or_waiting_judge_endpoint")
                         and client.has_busy_or_waiting_judge_endpoint(

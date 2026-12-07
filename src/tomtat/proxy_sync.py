@@ -7,10 +7,14 @@ Nguồn chân lý duy nhất dùng chung cho:
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
+from typing import Callable
 
 PROXY_DIR_REL = "tools/gemini-web-proxy"
 PROXY_TEMPLATE_REL = PROXY_DIR_REL  # tương thích ngược
@@ -18,6 +22,8 @@ PROXY_LEGACY_WORK_REL = "work/gemini-web-proxy"
 PROXY_WORK_REL = PROXY_LEGACY_WORK_REL  # tương thích ngược
 PROXY_ENV_EXAMPLE_NAME = "proxy.env.example"
 PROXY_SYNC_STATE_FILE = ".template_sync_state.json"
+PROXY_IMAGE_NAME = "gemini-web-to-api:10m"
+PROXY_SRC_HASH_LABEL = "tomtat.proxy.src_sha256"
 
 PROXY_ENV_FILE_RE = re.compile(r"^proxy\d*\.env$", re.IGNORECASE)
 PROXY_COOKIES_DIR_RE = re.compile(r"^cookies\d*$", re.IGNORECASE)
@@ -239,3 +245,239 @@ def sync_gemini_web_proxy(
     """Wrapper tương thích ngược: chuẩn bị `tools/gemini-web-proxy/` và di trú dữ liệu cũ (nếu có)."""
     _ = force_update_code
     return ensure_proxy_setup(root_dir)
+
+
+def _clean_proxy_dir_arg(raw: str | os.PathLike) -> Path:
+    """Làm sạch đường dẫn `--proxy-dir` nhận từ Windows `.bat` (phòng trường hợp dính dấu ngoặc kép/dấu cách)."""
+    txt = str(raw or "").strip().strip('"').strip()
+    if txt and not txt.endswith(":\\") and not txt.endswith(":/"):
+        txt = txt.rstrip("\\/")
+    return Path(txt) if txt else Path.cwd()
+
+
+def compute_proxy_src_fingerprint(src_dir: Path | str) -> str:
+    """Tính dấu vân tay SHA-256 (16 ký tự hex) của toàn bộ mã nguồn `tools/gemini-web-proxy/src/`.
+
+    Bất biến: chuẩn hóa CRLF -> LF với file văn bản/mã nguồn để tránh build lại giả giữa các máy,
+    bỏ qua các thư mục tạm/cấm (`.git`, `.cookies`, `tmp`, `__pycache__`, `.pytest_cache`, `node_modules`).
+    """
+    base = Path(src_dir)
+    if not base.is_dir():
+        return ""
+    skip_dirs = set(PROXY_SKIPPED_DIR_NAMES) | {"node_modules"}
+    entries: list[tuple[str, Path]] = []
+    for cur_root, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in skip_dirs)
+        rel_dir = Path(cur_root).relative_to(base)
+        for fname in sorted(files):
+            fpath = Path(cur_root) / fname
+            rel_posix = (rel_dir / fname).as_posix()
+            if rel_posix.startswith("./"):
+                rel_posix = rel_posix[2:]
+            entries.append((rel_posix, fpath))
+    if not entries:
+        return ""
+    entries.sort(key=lambda item: item[0])
+    h = hashlib.sha256()
+    for rel_posix, fpath in entries:
+        try:
+            raw = fpath.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" not in raw:
+            raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        h.update(f"F:{rel_posix}\n{len(raw)}\n".encode("utf-8"))
+        h.update(raw)
+        h.update(b"\n")
+    return h.hexdigest()[:16]
+
+
+def _default_proxy_docker_runner(args: list[str], *, timeout_s: float = 10.0) -> tuple[int, str, str]:
+    docker_exe = shutil.which("docker")
+    if not docker_exe:
+        fallback = Path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe")
+        if fallback.is_file():
+            docker_exe = str(fallback)
+    if not docker_exe:
+        return -1, "", "docker not found"
+    try:
+        res = subprocess.run(
+            [docker_exe, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+        return res.returncode, res.stdout or "", res.stderr or ""
+    except Exception as exc:  # noqa: BLE001
+        return -1, "", str(exc)
+
+
+def _is_docker_daemon_unreachable(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "cannot connect to the docker daemon",
+            "error during connect",
+            "pipe/docker",
+            "is the docker daemon running",
+            "docker desktop linux engine",
+        )
+    )
+
+
+def inspect_proxy_docker_image_status(
+    proxy_dir: Path | str,
+    *,
+    image_name: str = PROXY_IMAGE_NAME,
+    docker_runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> dict:
+    """Kiểm tra image Docker Proxy và các container đang chạy có còn khớp mã nguồn `src/` hay đã cũ (BUG-146)."""
+    pdir = _clean_proxy_dir_arg(proxy_dir)
+    src_dir = pdir / "src"
+    has_dockerfile = (src_dir / "Dockerfile").is_file()
+    src_hash = compute_proxy_src_fingerprint(src_dir) if has_dockerfile else ""
+
+    res = {
+        "src_hash": src_hash,
+        "has_dockerfile": has_dockerfile,
+        "docker_reachable": True,
+        "image_exists": False,
+        "image_id": "",
+        "image_hash": "",
+        "image_outdated": False,
+        "stale_containers": [],
+        "needs_rebuild": False,
+        "needs_recreate": False,
+    }
+    if not src_hash:
+        return res
+
+    runner = docker_runner or _default_proxy_docker_runner
+    fmt = '{{.Id}}|{{index .Config.Labels "' + PROXY_SRC_HASH_LABEL + '"}}'
+    rc_img, out_img, err_img = runner(["image", "inspect", "-f", fmt, image_name], timeout_s=8.0)
+    if rc_img == -1 or (rc_img != 0 and _is_docker_daemon_unreachable(err_img)):
+        res["docker_reachable"] = False
+        return res
+
+    if rc_img == 0:
+        line = (out_img or "").strip().splitlines()[0] if (out_img or "").strip() else ""
+        parts = line.split("|", 1)
+        image_id = parts[0].strip() if parts else ""
+        raw_lbl = parts[1].strip() if len(parts) > 1 else ""
+        if raw_lbl == "<no value>":
+            raw_lbl = ""
+        res["image_exists"] = True
+        res["image_id"] = image_id
+        res["image_hash"] = raw_lbl
+        res["image_outdated"] = raw_lbl != src_hash
+    else:
+        res["image_exists"] = False
+        res["image_outdated"] = True
+
+    res["needs_rebuild"] = bool(res["image_outdated"])
+
+    # Kiểm tra container đang chạy có đang bám vào image ID cũ hơn image hiện tại không
+    rc_ps, out_ps, _err_ps = runner(["ps", "-q", "--filter", "name=gemini-web-to-api"], timeout_s=8.0)
+    cids = [ln.strip() for ln in (out_ps or "").splitlines() if ln.strip()] if rc_ps == 0 else []
+    stale: list[str] = []
+    if cids:
+        rc_cin, out_cin, _err_cin = runner(["inspect", "-f", "{{.Name}}|{{.Image}}", *cids], timeout_s=8.0)
+        if rc_cin == 0:
+            for ln in (out_cin or "").splitlines():
+                ln = ln.strip()
+                if not ln or "|" not in ln:
+                    continue
+                cname, cimg = ln.split("|", 1)
+                cname = cname.strip().lstrip("/")
+                cimg = cimg.strip()
+                if res["image_outdated"] or (res["image_id"] and cimg and cimg != res["image_id"]):
+                    stale.append(cname)
+    res["stale_containers"] = stale
+    res["needs_recreate"] = bool(res["needs_rebuild"] or stale)
+    return res
+
+
+def cli_print_src_hash(argv: list[str] | None = None) -> int:
+    """In mã băm 16 ký tự của `tools/gemini-web-proxy/src` cho `start_proxy.bat`."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--proxy-dir", default=".")
+    ns, _ = parser.parse_known_args(argv)
+    pdir = _clean_proxy_dir_arg(ns.proxy_dir)
+    h = compute_proxy_src_fingerprint(pdir / "src")
+    if h:
+        print(h)
+    return 0
+
+
+def cli_check_refresh(argv: list[str] | None = None) -> int:
+    """Trả mã thoát 1 nếu image Docker Proxy hoặc container đang chạy đã cũ so với `src/`, 0 nếu đã khớp."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--proxy-dir", default=".")
+    ns, _ = parser.parse_known_args(argv)
+    st = inspect_proxy_docker_image_status(_clean_proxy_dir_arg(ns.proxy_dir))
+    if not st["docker_reachable"]:
+        return 0
+    return 1 if st["needs_recreate"] else 0
+
+
+def ensure_proxy_docker_image_built(
+    proxy_dir: Path | str,
+    *,
+    image_name: str = PROXY_IMAGE_NAME,
+    docker_runner: Callable[..., tuple[int, str, str]] | None = None,
+    build_runner: Callable[[list[str]], int] | None = None,
+) -> int:
+    """Đảm bảo image Docker Proxy tồn tại và khớp mã băm nguồn `tools/gemini-web-proxy/src` (BUG-146).
+
+    Trả về 0 nếu image đã khớp hoặc build mới thành công; trả về mã lỗi != 0 nếu build thất bại.
+    """
+    pdir = _clean_proxy_dir_arg(proxy_dir)
+    src_dir = pdir / "src"
+    st = inspect_proxy_docker_image_status(pdir, image_name=image_name, docker_runner=docker_runner)
+    if not st["has_dockerfile"]:
+        return 0 if st["image_exists"] else 1
+    if not st["docker_reachable"]:
+        return 1
+    if not st["needs_rebuild"]:
+        return 0
+
+    src_hash = st["src_hash"]
+    if st["image_exists"]:
+        old_lbl = st["image_hash"] or "ban cu (chua gan nhan)"
+        print(
+            f"[CAP NHAT PROXY] Phat hien ma nguon Go Proxy thay doi "
+            f"(image: {old_lbl} -> src: {src_hash})."
+        )
+        print(f"Dang tu dong build lai image Docker {image_name} tu {src_dir} ...")
+    else:
+        print(f"Chua thay image {image_name}, dang build tu {src_dir} ...")
+
+    cmd = ["build"]
+    if src_hash:
+        cmd.extend(["--label", f"{PROXY_SRC_HASH_LABEL}={src_hash}"])
+    cmd.extend(["-t", image_name, str(src_dir)])
+
+    if build_runner is not None:
+        return int(build_runner(cmd))
+
+    docker_exe = shutil.which("docker")
+    if not docker_exe:
+        fallback = Path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe")
+        if fallback.is_file():
+            docker_exe = str(fallback)
+    if not docker_exe:
+        print("[LOI] Khong tim thay lenh docker.")
+        return 1
+    res = subprocess.run([docker_exe, *cmd])
+    return int(res.returncode)
+
+
+def cli_ensure_image_built(argv: list[str] | None = None) -> int:
+    """Entry CLI cho `start_proxy.bat`: tự build/build lại image nếu thiếu hoặc `src/` đổi."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--proxy-dir", default=".")
+    ns, _ = parser.parse_known_args(argv)
+    return ensure_proxy_docker_image_built(_clean_proxy_dir_arg(ns.proxy_dir))

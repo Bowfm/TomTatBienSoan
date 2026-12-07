@@ -40,6 +40,9 @@ from ..proxy_sync import (
     PROXY_COOKIE_TOKEN_LEAK_RE,
     PROXY_DIR_REL,
     PROXY_ENV_EXAMPLE_NAME,
+    PROXY_IMAGE_NAME,
+    PROXY_SRC_HASH_LABEL,
+    compute_proxy_src_fingerprint,
     find_proxy_env_cookie_leaks,
 )
 from .client_service import reset_cached_client
@@ -47,7 +50,6 @@ from .provider_service import _is_batch_busy, build_proxy_endpoints_snapshot
 
 PROXY_BASE_PORT = 4981
 PROXY_MAX_SLOTS = MAX_PROXY_WORKERS  # 8 (:4981..:4988)
-PROXY_IMAGE_NAME = "gemini-web-to-api:10m"
 
 _FALLBACK_ENV_TEMPLATE = (
     "GEMINI_COOKIES=\n"
@@ -566,19 +568,38 @@ def add_proxy_account(
     if not dk_running:
         return {"ok": False, "error": dk_err}, 503
 
-    # 6. Đảm bảo image Docker tồn tại (tự build nếu máy mới chưa từng chạy start_proxy.bat)
-    rc_img, _out_img, _err_img = runner(["image", "inspect", PROXY_IMAGE_NAME], timeout_s=12.0)
-    if rc_img != 0:
-        src_dir = proxy_dir / "src"
-        if not (src_dir / "Dockerfile").is_file():
+    # 6. Đảm bảo image Docker tồn tại và khớp mã nguồn tools/gemini-web-proxy/src hiện tại (BUG-146)
+    src_dir = proxy_dir / "src"
+    has_src_dockerfile = (src_dir / "Dockerfile").is_file()
+    src_hash = compute_proxy_src_fingerprint(src_dir) if has_src_dockerfile else ""
+    need_build = False
+    if has_src_dockerfile and src_hash:
+        lbl_fmt = '{{index .Config.Labels "' + PROXY_SRC_HASH_LABEL + '"}}'
+        rc_img, out_img, _err_img = runner(
+            ["image", "inspect", "-f", lbl_fmt, PROXY_IMAGE_NAME],
+            timeout_s=12.0,
+        )
+        cur_lbl = (out_img or "").strip()
+        if cur_lbl == "<no value>":
+            cur_lbl = ""
+        if rc_img != 0 or cur_lbl != src_hash:
+            need_build = True
+    else:
+        rc_img, _out_img, _err_img = runner(["image", "inspect", PROXY_IMAGE_NAME], timeout_s=12.0)
+        if rc_img != 0:
+            need_build = True
+
+    if need_build:
+        if not has_src_dockerfile:
             return {
                 "ok": False,
                 "error": f"Chưa có image Docker '{PROXY_IMAGE_NAME}' và không tìm thấy '{PROXY_DIR_REL}/src/Dockerfile'.",
             }, 500
-        rc_bld, _out_bld, err_bld = runner(
-            ["build", "-t", PROXY_IMAGE_NAME, str(src_dir)],
-            timeout_s=300.0,
-        )
+        build_cmd = ["build"]
+        if src_hash:
+            build_cmd.extend(["--label", f"{PROXY_SRC_HASH_LABEL}={src_hash}"])
+        build_cmd.extend(["-t", PROXY_IMAGE_NAME, str(src_dir)])
+        rc_bld, _out_bld, err_bld = runner(build_cmd, timeout_s=300.0)
         if rc_bld != 0:
             return {
                 "ok": False,

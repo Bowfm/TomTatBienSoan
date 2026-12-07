@@ -1,0 +1,5 @@
+# Dam bao cac script Windows (.bat/.cmd) luon dung CRLF (\r\n) khi git clone/pull
+# va khi GitHub dong goi archive ZIP (archive/refs/heads/main.zip).
+# Tranh loi cmd.exe lech byte / cat dau lenh khi file .bat dung LF (BUG-144).
+*.bat text eol=crlf
+*.cmd text eol=crlf

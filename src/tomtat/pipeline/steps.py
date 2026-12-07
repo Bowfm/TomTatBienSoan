@@ -12,7 +12,14 @@ from ..checks import (
     run_checks,
     sync_suspicious_state,
 )
-from ..llm import BaseClient, LLMCancelledError, LLMError, check_not_cancelled
+from ..llm import (
+    BaseClient,
+    LLMCancelledError,
+    LLMError,
+    bind_judge_all_accounts_context,
+    check_not_cancelled,
+    is_judge_all_accounts_context,
+)
 from ..memory import format_label_memory, format_style_memory
 from ..models import AbstractStep, ExtractStep, FileState, JudgeStep, LabelStep, UnitsData
 from ..prompts import (
@@ -870,17 +877,23 @@ JUDGE_STOPPED_FLAG = "Bỏ qua bước tự chấm G-Eval (đã dừng thủ cô
 JUDGE_REWRITE_STOPPED_FLAG = (
     "Đã dừng thủ công trong lúc tự sửa lại theo góp ý G-Eval (giữ bản nháp vòng 1)."
 )
+JUDGE_REWRITE_REJECTED_PREFIX = "Bản tự sửa lại theo góp ý G-Eval bị loại"
 
 
-def _sync_judge_flags(st: FileState, min_avg: float, min_cons: float) -> None:
+def _strip_judge_flags(st: FileState) -> None:
     st["flags"] = [
-        f for f in st.get("flags", [])
+        f for f in (st.get("flags") or [])
         if not str(f).startswith("Điểm G-Eval tự chấm (")
         and not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
         and not str(f).startswith("Đã dừng thủ công trong lúc tự sửa lại theo góp ý G-Eval")
+        and not str(f).startswith(JUDGE_REWRITE_REJECTED_PREFIX)
         and not str(f).startswith("Độ nhất quán G-Eval (")
         and not str(f).startswith("G-Eval phát hiện Bản trích chọn")
     ]
+
+
+def _sync_judge_flags(st: FileState, min_avg: float, min_cons: float) -> None:
+    _strip_judge_flags(st)
     j = st.get("judge") or {}
     if float(j.get("average", 5.0)) < min_avg:
         _add_flag(st, f"Điểm G-Eval tự chấm ({j.get('average')}) thấp hơn ngưỡng {min_avg}.")
@@ -924,15 +937,19 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         merged_source=merged_source,
         user_note=nfc(str(user_note or "")).strip(),
     )
-    res = client.generate_json(
-        "judge",
-        renderer.system(),
-        prompt,
-        JUDGE_SCHEMA,
-        log_dir=ws.logs_dir,
-        attempt=1,
-        context={"data": units_data},
-    )
+    # BUG-145: Chốt trạng thái động `allow_all_accounts` ngay trước MỖI lượt gọi `judge`
+    # (cả vòng 1 lẫn vòng 2 sau tự sửa, và hoàn toàn ngoài mọi `_pool_lock`) để không đảo thứ tự lock
+    # mà vẫn phản ánh tức thì nếu TK Edu vừa rơi vào cooldown giữa chừng.
+    with bind_judge_all_accounts_context(is_judge_all_accounts_context()):
+        res = client.generate_json(
+            "judge",
+            renderer.system(),
+            prompt,
+            JUDGE_SCHEMA,
+            log_dir=ws.logs_dir,
+            attempt=1,
+            context={"data": units_data},
+        )
     # BUG-128: Phòng thủ chiều sâu — tuyệt đối không lưu điểm G-Eval mất Thinking
     # (và không kích hoạt rewrite_once_if_below trên kết quả 0-Thinking).
     if getattr(res, "missing_reasoning", False):
@@ -970,6 +987,7 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         or scores[2] < min_cons
         or (extract_ok is False)
     )
+    rewrite_rejected_note: str | None = None
     if allow_rewrite and j_cfg.get("rewrite_once_if_below", False) and needs_auto_rewrite:
         old_ext = copy.deepcopy(st["extract"])
         old_abs = copy.deepcopy(st["abstract"])
@@ -977,6 +995,7 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         old_judge = copy.deepcopy(st["judge"])
         old_n_err = int((old_chk or {}).get("n_errors", 0))
         fb = list(issues) or [f"Điểm G-Eval trung bình {avg} < {min_avg}: {st['judge']['summary']}"]
+        rewritten_ready = False
         try:
             if extract_ok is False:
                 ext_repair_cfg = copy.deepcopy(cfg)
@@ -1019,12 +1038,18 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                 max_attempts=1,
             )
             new_chk = st.get("checks") or {}
-            if int(new_chk.get("n_errors", 0)) > old_n_err:
+            new_n_err = int(new_chk.get("n_errors", 0))
+            if new_n_err > old_n_err:
                 st["extract"] = old_ext
                 st["abstract"] = old_abs
                 st["checks"] = old_chk
                 st["judge"] = old_judge
+                rewrite_rejected_note = (
+                    f"{JUDGE_REWRITE_REJECTED_PREFIX} do còn {new_n_err} lỗi cơ học "
+                    "(giữ nguyên bản nháp vòng 1 và điểm G-Eval cũ)."
+                )
             else:
+                rewritten_ready = True
                 step_judge(ws, units_data, client, renderer, cfg, st, allow_rewrite=False)
                 if _judge_quality_rank(st["judge"]) < _judge_quality_rank(old_judge):
                     st["extract"] = old_ext
@@ -1038,8 +1063,21 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                     ws.save_state(st)
                     return
         except LLMCancelledError:
-            # BUG-128: Dừng giữa lúc tự sửa lại vòng 2 -> hoàn tác sạch về bản nháp vòng 1
-            # + giữ nguyên điểm & góp ý G-Eval vòng 1 + gắn cờ giải thích rõ ràng.
+            # BUG-128 / BUG-147:
+            # - Nếu dừng trước khi bản sửa vòng 2 hoàn tất: hoàn tác sạch về bản nháp vòng 1 + giữ điểm vòng 1.
+            # - Nếu bản sửa vòng 2 đã hoàn tất & đạt kiểm tra cơ học (`rewritten_ready=True`) và chỉ bị dừng
+            #   ở lượt chấm lại G-Eval vòng 2: giữ bản biên soạn mới, xóa điểm G-Eval cũ để tự vào chấm bù G-Eval.
+            if rewritten_ready:
+                st["judge"] = None
+                _strip_judge_flags(st)
+                _add_flag(
+                    st,
+                    "Bỏ qua bước tự chấm G-Eval sau khi tự sửa lại bản biên soạn (đã dừng thủ công) "
+                    "— đã xóa điểm cũ để chờ chấm bù G-Eval.",
+                )
+                _clear_stale(st, "judge")
+                ws.save_state(st)
+                raise
             st["extract"] = old_ext
             st["abstract"] = old_abs
             st["checks"] = old_chk
@@ -1049,13 +1087,30 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             _clear_stale(st, "judge")
             ws.save_state(st)
             raise
-        except LLMError:
+        except LLMError as rejudge_exc:
+            if rewritten_ready:
+                # BUG-147: Bản biên soạn tự sửa vòng 2 đã hoàn tất & đạt kiểm tra cơ học
+                # nhưng lượt chấm lại G-Eval gặp lỗi (tài khoản chấm G-Eval lỗi/từ chối/quá hạn/cooldown).
+                # Giữ bản biên soạn mới, xóa `st["judge"] = None` cùng các cờ điểm cũ để không hiển thị
+                # nhầm điểm G-Eval cũ và tự động đưa bài vào danh sách chấm bù G-Eval.
+                st["judge"] = None
+                _strip_judge_flags(st)
+                _add_flag(
+                    st,
+                    f"Bỏ qua bước tự chấm G-Eval sau khi tự sửa lại bản biên soạn ({rejudge_exc}) "
+                    "— đã xóa điểm cũ để chờ chấm bù G-Eval.",
+                )
+                _clear_stale(st, "judge")
+                ws.save_state(st)
+                return
             st["extract"] = old_ext
             st["abstract"] = old_abs
             st["checks"] = old_chk
             st["judge"] = old_judge
 
     _sync_judge_flags(st, min_avg, min_cons)
+    if rewrite_rejected_note:
+        _add_flag(st, rewrite_rejected_note)
     _clear_stale(st, "judge")
     ws.save_state(st)
 

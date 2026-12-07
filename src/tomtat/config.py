@@ -45,10 +45,9 @@ _DEFAULT_OPENAI_COMPAT: dict = {
     "backoff_base_s": 3.0,
     "backoff_max_s": 15.0,
     "max_workers": 1,
-    "use_response_format": True,
     "strict_model": True,
     "require_reasoning": False,
-    "send_system_as_user": False,
+    "send_system_as_user": True,
     "temperature": None,
     "max_tokens": None,
 }
@@ -232,13 +231,13 @@ def get_openai_compat_config(cfg: dict | None) -> dict:
     else:
         out["jitter_s"] = [0.5, 2.0]
 
-    out["use_response_format"] = bool(out.get("use_response_format", True))
+    out.pop("use_response_format", None)
     out["strict_model"] = bool(out.get("strict_model", True))
     out["require_reasoning"] = bool(out.get("require_reasoning", False))
     out["retry_until_draft"] = bool(out.get("retry_until_draft", False))
     out["allow_pro_judge_backfill"] = bool(out.get("allow_pro_judge_backfill", False))
     out["fallback_on_transient_errors"] = bool(out.get("fallback_on_transient_errors", True))
-    out["send_system_as_user"] = bool(out.get("send_system_as_user", False))
+    out["send_system_as_user"] = bool(out.get("send_system_as_user", True))
     return out
 
 
@@ -268,6 +267,9 @@ def save_local_config_override(root: str | os.PathLike, patch: dict) -> Path:
                 oc_merged_sec["endpoint_policies"] = dict(new_pols)
             else:
                 oc_merged_sec.pop("endpoint_policies", None)
+    # BUG-146: Dọn bỏ khóa cũ use_response_format khỏi config.local.yaml khi lưu cấu hình
+    if isinstance(merged.get("openai_compat"), dict):
+        merged["openai_compat"].pop("use_response_format", None)
     body = yaml.safe_dump(
         merged,
         allow_unicode=True,

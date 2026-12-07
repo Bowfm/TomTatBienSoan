@@ -19,9 +19,11 @@ from ..base import (
     _is_connection_error,
     _is_timeout_error,
     _status_of,
+    bind_judge_all_accounts_context,
     check_not_cancelled,
     get_active_cancel_event,
     get_active_model_override,
+    is_judge_all_accounts_context,
     normalize_model_override,
     sleep_with_cancel,
     write_log,
@@ -97,14 +99,15 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
         schema: dict | None,
         repair_hint: str = "",
         reasoning_effort: str | None = None,
-        use_response_format: bool | None = None,
     ) -> dict:
         sys_txt = (system or "").strip()
         user_txt = (prompt or "").strip()
-        eff_use_rf = self.use_response_format if use_response_format is None else bool(use_response_format)
+        # BUG-146: Luôn tự chèn chỉ dẫn JSON Schema tiếng Việt gọn ở cuối prompt & kiểm tra cục bộ,
+        # tuyệt đối không gửi `response_format` lên proxy (tránh tiền tố bridge gây từ chối 0-Thinking
+        # và tránh proxy gọi ngầm lượt sửa thứ 2 gây quá hạn context deadline exceeded).
         schema_block = (
             _format_inline_schema_instruction(schema)
-            if (not eff_use_rf and isinstance(schema, dict) and schema)
+            if (isinstance(schema, dict) and schema)
             else ""
         )
 
@@ -141,14 +144,6 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
         )
         if effort:
             payload["reasoning_effort"] = effort
-        if eff_use_rf and isinstance(schema, dict) and schema:
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": f"tomtat_{step}",
-                    "schema": schema,
-                },
-            }
         if self.temperature is not None:
             payload["temperature"] = float(self.temperature)
         if self.max_tokens is not None:
@@ -229,6 +224,42 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
         context: dict | None = None,  # noqa: ARG002
         model_override: str | None = None,
     ) -> LLMResult:
+        if str(step or "").strip().lower() == "judge":
+            # BUG-145: Chốt giá trị boolean 1 lần ngoài `_pool_lock` nếu caller gắn hàm đánh giá động
+            with bind_judge_all_accounts_context(is_judge_all_accounts_context()):
+                return self._generate_json_impl(
+                    step,
+                    system,
+                    prompt,
+                    schema,
+                    log_dir=log_dir,
+                    attempt=attempt,
+                    context=context,
+                    model_override=model_override,
+                )
+        return self._generate_json_impl(
+            step,
+            system,
+            prompt,
+            schema,
+            log_dir=log_dir,
+            attempt=attempt,
+            context=context,
+            model_override=model_override,
+        )
+
+    def _generate_json_impl(
+        self,
+        step: str,
+        system: str,
+        prompt: str,
+        schema: dict,
+        *,
+        log_dir: Path | None = None,
+        attempt: int = 0,
+        context: dict | None = None,  # noqa: ARG002
+        model_override: str | None = None,
+    ) -> LLMResult:
         self.sync_config()
         cancel_ev = get_active_cancel_event()
         check_not_cancelled(cancel_ev)
@@ -274,8 +305,7 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
             repair_hint = ""
             cur_model = active_models[0]
             cur_effort = self._reasoning_effort_for_step(step, cur_model)
-            cur_use_rf = self.use_response_format
-            deadline_without_rf_hits = 0
+            deadline_hits = 0
             saw_deadline_this_model = False
             max_attempts = 1 + self.max_retries
             pin_url: str | None = None
@@ -339,7 +369,6 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                     "key_label": initial_key_label,
                     "timeout_s": self.timeout_s,
                     **({"reasoning_effort": wait_effort} if wait_effort else {}),
-                    "use_response_format": bool(cur_use_rf),
                     "started_at": datetime.now().isoformat(timespec="seconds"),
                     "started_epoch": round(t_start, 3),
                     "in_progress": True,
@@ -438,7 +467,6 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                         schema=schema,
                         repair_hint=repair_hint,
                         reasoning_effort=cur_effort,
-                        use_response_format=cur_use_rf,
                     )
                     t_call = time.time()
                     try:
@@ -578,11 +606,8 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                         stopped_deadline_early = False
                         if is_deadline:
                             saw_deadline_this_model = True
-                            if not cur_use_rf:
-                                deadline_without_rf_hits += 1
-                            can_retry_deadline = cur_use_rf or (
-                                deadline_without_rf_hits <= self.max_deadline_retries
-                            )
+                            deadline_hits += 1
+                            can_retry_deadline = deadline_hits <= self.max_deadline_retries
                             will_retry = m_try < max_attempts and can_retry_deadline
                             stopped_deadline_early = (m_try < max_attempts) and (not can_retry_deadline)
                         else:
@@ -661,10 +686,7 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                             if self.min_interval_s > 0.0 and self.backoff_max >= 5.0:
                                 stall_cd = min(self.backoff_max, max(15.0, self.min_interval_s))
                                 self._apply_endpoint_cooldown(cur_ep_obj, stall_cd, rate_limited=False)
-                            adapt_parts: list[str] = []
-                            if will_retry and cur_use_rf:
-                                adapt_parts.append("tắt response_format phía proxy")
-                            adapt_note = f" (thử lại sẽ {', '.join(adapt_parts)})" if adapt_parts else ""
+                            adapt_note = ""
                             if outage_fallback_note:
                                 adapt_note = outage_fallback_note
                             elif stopped_deadline_early:
@@ -707,8 +729,6 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                         )
                         write_log(log_dir, record, secrets, log_path=log_path)
                         if will_retry:
-                            if is_deadline:
-                                cur_use_rf = False
                             pin_url = None
                             pin_model = None
                             prefer_other_than = cur_ep_url
@@ -897,6 +917,7 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                         if is_refusal:
                             is_zero_think_refusal = not (reasoning_text or "").strip()
                             was_ep_probe = ep_probe_held is not None
+                            ep_cd_active = False
                             ep_cooldown_note = ""
                             if is_zero_think_refusal and cur_ep_obj is not None:
                                 ep_cd_active, ep_streak, ep_cd_rem = self._record_endpoint_zero_think_refusal(
@@ -921,6 +942,13 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                             other_ep_exists = self._has_candidate_endpoint(
                                 exclude_urls=(excluded_by_model.get(cur_model) or set()) | {cur_ep_url},
                                 for_model=cur_model,
+                                for_step=step,
+                            ) or self._has_candidate_for_models(
+                                active_models,
+                                {
+                                    **excluded_by_model,
+                                    cur_model: (excluded_by_model.get(cur_model) or set()) | {cur_ep_url},
+                                },
                                 for_step=step,
                             )
                             ep_probe_failover = bool(was_ep_probe and is_zero_think_refusal and other_ep_exists)
@@ -949,14 +977,11 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                                     will_retry = False
                                     should_failover_model_outage = True
                                     outage_fallback_note = _format_outage_note(c_rem, c_streak, was_probe)
-                            adapt_parts = []
-                            if will_retry and cur_use_rf:
-                                adapt_parts.append("tắt response_format phía proxy")
-                            adapt_note = f" (thử lại sẽ {', '.join(adapt_parts)})" if adapt_parts else ""
+                            adapt_note = ""
                             if outage_fallback_note:
                                 adapt_note = outage_fallback_note
                             elif ep_cooldown_note:
-                                adapt_note = f"{ep_cooldown_note}{adapt_note}"
+                                adapt_note = ep_cooldown_note
                             prior_deadline_note = (
                                 " (trước đó đã gặp quá thời gian chờ phía proxy)"
                                 if (not will_retry and not should_failover_model_outage and saw_deadline_this_model)
@@ -987,7 +1012,6 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                             )
                             write_log(log_dir, record, secrets, log_path=log_path)
                             if will_retry:
-                                cur_use_rf = False
                                 pin_url = None
                                 pin_model = None
                                 prefer_other_than = cur_ep_url
@@ -1025,7 +1049,11 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                                 if refusal_backoff > 0:
                                     sleep_with_cancel(refusal_backoff, cancel_ev)
                                 continue
-                            if is_zero_think_refusal and is_isolated_tool40_ep and not should_failover_endpoint:
+                            if (
+                                is_zero_think_refusal
+                                and (is_isolated_tool40_ep or ep_cd_active)
+                                and not should_failover_endpoint
+                            ):
                                 excluded_by_model.setdefault(cur_model, set()).add(cur_ep_url)
                                 if self._has_candidate_for_models(active_models, excluded_by_model, for_step=step):
                                     should_failover_endpoint = True
@@ -1245,11 +1273,8 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                         timeout_cd = max(30.0, self.min_interval_s)
                         self._apply_endpoint_cooldown(cur_ep_obj, timeout_cd, rate_limited=False)
                     saw_deadline_this_model = True
-                    if not cur_use_rf:
-                        deadline_without_rf_hits += 1
-                    can_retry_deadline = cur_use_rf or (
-                        deadline_without_rf_hits <= self.max_deadline_retries
-                    )
+                    deadline_hits += 1
+                    can_retry_deadline = deadline_hits <= self.max_deadline_retries
                     will_retry = m_try < max_attempts and can_retry_deadline
                     stopped_deadline_early = (m_try < max_attempts) and (not can_retry_deadline)
                     outage_fallback_note = ""
@@ -1277,10 +1302,7 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                             stopped_deadline_early = False
                             should_failover_model_outage = True
                             outage_fallback_note = _format_outage_note(c_rem, c_streak, was_probe)
-                    adapt_parts = []
-                    if will_retry and cur_use_rf:
-                        adapt_parts.append("tắt response_format phía proxy")
-                    adapt_note = f" (thử lại sẽ {', '.join(adapt_parts)})" if adapt_parts else ""
+                    adapt_note = ""
                     if outage_fallback_note:
                         adapt_note = outage_fallback_note
                     elif stopped_deadline_early:
@@ -1302,7 +1324,6 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                     )
                     write_log(log_dir, record, secrets, log_path=log_path)
                     if will_retry:
-                        cur_use_rf = False
                         pin_url = None
                         pin_model = None
                         prefer_other_than = cur_ep_url
@@ -1394,11 +1415,8 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                             timeout_cd = max(30.0, self.min_interval_s)
                             self._apply_endpoint_cooldown(cur_ep_obj, timeout_cd, rate_limited=False)
                         saw_deadline_this_model = True
-                        if not cur_use_rf:
-                            deadline_without_rf_hits += 1
-                        can_retry_deadline = cur_use_rf or (
-                            deadline_without_rf_hits <= self.max_deadline_retries
-                        )
+                        deadline_hits += 1
+                        can_retry_deadline = deadline_hits <= self.max_deadline_retries
                         will_retry = m_try < max_attempts and can_retry_deadline
                         stopped_deadline_early = (m_try < max_attempts) and (not can_retry_deadline)
                         exc_isolated_tool40 = bool(
@@ -1428,10 +1446,7 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                     else:
                         will_retry = m_try < max_attempts and is_conn
                     if is_to:
-                        adapt_parts = []
-                        if will_retry and cur_use_rf:
-                            adapt_parts.append("tắt response_format phía proxy")
-                        adapt_note = f" (thử lại sẽ {', '.join(adapt_parts)})" if adapt_parts else ""
+                        adapt_note = ""
                         if outage_fallback_note:
                             adapt_note = outage_fallback_note
                         elif stopped_deadline_early:
@@ -1456,8 +1471,6 @@ class OpenAICompatClient(_OpenAIProxyPoolMixin, BaseClient):
                     )
                     write_log(log_dir, record, secrets, log_path=log_path)
                     if will_retry:
-                        if is_to:
-                            cur_use_rf = False
                         pin_url = None
                         pin_model = None
                         prefer_other_than = cur_ep_url
