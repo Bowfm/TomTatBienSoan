@@ -8,6 +8,7 @@ Nguồn chân lý duy nhất dùng chung cho:
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -294,37 +295,144 @@ def compute_proxy_src_fingerprint(src_dir: Path | str) -> str:
     return h.hexdigest()[:16]
 
 
+_WIN_EXECUTABLE_EXTS = (".exe", ".com", ".cmd", ".bat")
+
+
+def _is_posix_shebang_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def _is_valid_docker_executable_path(path: str | Path, *, is_windows: bool | None = None) -> bool:
+    """Xác thực đường dẫn lệnh `docker` có thể chạy trực tiếp bằng `subprocess.run` (tránh WinError 193 trên Windows).
+
+    Docker Desktop trên Windows luôn đặt song song 2 file trong `resources\\bin\\`:
+    - `docker` (script shell `#!/usr/bin/env sh` không đuôi dành cho Git Bash/WSL — gây `[WinError 193]`)
+    - `docker.exe` (file nhị phân Win32 thật)
+    """
+    if not path:
+        return False
+    p = Path(path)
+    if not p.is_file():
+        return False
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if win:
+        if p.suffix.lower() not in _WIN_EXECUTABLE_EXTS:
+            return False
+        if _is_posix_shebang_file(p):
+            return False
+    return True
+
+
+def _is_winerror_193_or_enoexec(exc: OSError) -> bool:
+    return getattr(exc, "winerror", None) == 193 or getattr(exc, "errno", None) == errno.ENOEXEC
+
+
+def iter_docker_executables() -> list[str]:
+    """Liệt kê danh sách ứng viên lệnh `docker` hợp lệ theo thứ tự ưu tiên (loại sạch script không đuôi trên Windows)."""
+    is_win = os.name == "nt"
+    raw_candidates: list[str] = []
+
+    if is_win:
+        # 1. Ưu tiên tuyệt đối các đuôi thực thi Win32 qua shutil.which
+        for name in ("docker.exe", "docker.com", "docker.cmd", "docker.bat"):
+            found = shutil.which(name)
+            if found:
+                raw_candidates.append(found)
+
+        # 2. Nếu shutil.which("docker") trả về script không đuôi (vd `...\resources\bin\docker` trên Python 3.11/3.12 cũ
+        #    hoặc khi PATHEXT có mục rỗng), tự kiểm tra file anh em `docker.exe`/`.cmd`/`.bat` cùng thư mục!
+        generic = shutil.which("docker")
+        if generic:
+            gp = Path(generic)
+            if gp.suffix.lower() in _WIN_EXECUTABLE_EXTS:
+                raw_candidates.append(str(gp))
+            else:
+                for ext in _WIN_EXECUTABLE_EXTS:
+                    sib = gp.parent / f"{gp.name}{ext}"
+                    if sib.is_file():
+                        raw_candidates.append(str(sib))
+
+        # 3. Quét trực tiếp từng thư mục trong PATH (miễn nhiễm khi biến PATHEXT trên máy bị hỏng/thiếu .EXE)
+        for raw_dir in (os.environ.get("PATH") or "").split(os.pathsep):
+            clean_dir = raw_dir.strip().strip('"')
+            if not clean_dir:
+                continue
+            dpath = Path(clean_dir)
+            if not dpath.is_dir():
+                continue
+            for ext in _WIN_EXECUTABLE_EXTS:
+                cand = dpath / f"docker{ext}"
+                if cand.is_file():
+                    raw_candidates.append(str(cand))
+
+        # 4. Các đường dẫn cài đặt Docker Desktop chuẩn trên Windows
+        for base in (
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            r"C:\Program Files",
+            os.environ.get("ProgramW6432", r"C:\Program Files"),
+        ):
+            if base:
+                raw_candidates.append(str(Path(base) / "Docker" / "Docker" / "resources" / "bin" / "docker.exe"))
+        local_app = os.environ.get("LocalAppData", "")
+        if local_app:
+            raw_candidates.append(str(Path(local_app) / "Programs" / "Docker" / "Docker" / "resources" / "bin" / "docker.exe"))
+    else:
+        found = shutil.which("docker")
+        if found:
+            raw_candidates.append(found)
+        for cand in ("/usr/local/bin/docker", "/usr/bin/docker"):
+            raw_candidates.append(cand)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for cand in raw_candidates:
+        if not _is_valid_docker_executable_path(cand, is_windows=is_win):
+            continue
+        key = os.path.normcase(os.path.abspath(cand))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(cand)
+    return deduped
+
+
 def _find_docker_executable() -> str | None:
-    docker_exe = shutil.which("docker")
-    if docker_exe:
-        return docker_exe
-    candidates = [
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Docker" / "Docker" / "resources" / "bin" / "docker.exe",
-        Path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"),
-        Path(os.environ.get("LocalAppData", "")) / "Programs" / "Docker" / "Docker" / "resources" / "bin" / "docker.exe",
-    ]
-    for cand in candidates:
-        if str(cand) and cand.is_file():
-            return str(cand)
-    return None
+    cands = iter_docker_executables()
+    return cands[0] if cands else None
+
+
+find_docker_executable = _find_docker_executable
 
 
 def _default_proxy_docker_runner(args: list[str], *, timeout_s: float = 25.0) -> tuple[int, str, str]:
-    docker_exe = _find_docker_executable()
-    if not docker_exe:
+    candidates = iter_docker_executables()
+    if not candidates:
         return -1, "", "docker executable not found"
-    try:
-        res = subprocess.run(
-            [docker_exe, *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-        )
-        return res.returncode, res.stdout or "", res.stderr or ""
-    except Exception as exc:  # noqa: BLE001
-        return -1, "", str(exc)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    last_err = "docker executable not found"
+    for docker_exe in candidates:
+        try:
+            res = subprocess.run(
+                [docker_exe, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                creationflags=creationflags,
+            )
+            return res.returncode, res.stdout or "", res.stderr or ""
+        except OSError as exc:
+            last_err = f"{docker_exe}: {exc}"
+            if _is_winerror_193_or_enoexec(exc):
+                continue
+            return -1, "", last_err
+        except Exception as exc:  # noqa: BLE001
+            return -1, "", str(exc)
+    return -1, "", last_err
 
 
 def _is_docker_daemon_unreachable(stderr: str) -> bool:
@@ -530,12 +638,28 @@ def ensure_proxy_docker_image_built(
     if build_runner is not None:
         rc = int(build_runner(cmd))
     else:
-        docker_exe = _find_docker_executable()
-        if not docker_exe:
-            print("[LOI] Khong tim thay lenh docker.", flush=True)
+        candidates = iter_docker_executables()
+        if not candidates:
+            print("[LOI] Khong tim thay lenh docker.exe hop le.", flush=True)
             return 1
-        res = subprocess.run([docker_exe, *cmd])
-        rc = int(res.returncode)
+        rc = 1
+        last_exc: Exception | None = None
+        last_exe = candidates[0]
+        for docker_exe in candidates:
+            last_exe = docker_exe
+            try:
+                res = subprocess.run([docker_exe, *cmd])
+                rc = int(res.returncode)
+                last_exc = None
+                break
+            except OSError as exc:
+                last_exc = exc
+                if _is_winerror_193_or_enoexec(exc):
+                    continue
+                break
+        if last_exc is not None:
+            print(f"[LOI] Khong chay duoc lenh 'docker build' ({last_exe}): {last_exc}", flush=True)
+            return 1
 
     if rc != 0:
         print(f"[LOI] Lenh 'docker build' that bai (ma loi {rc}).", flush=True)

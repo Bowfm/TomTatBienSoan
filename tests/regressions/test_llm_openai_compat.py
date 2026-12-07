@@ -7384,6 +7384,153 @@ def test_bug_149_docker_image_inspect_json_null_labels_missing_dockerfile_and_cl
     assert '"%PY_EXE%" -u -c' in (PROJECT_ROOT / "tools" / "gemini-web-proxy" / "khoi_dong_all.bat").read_text(encoding="ascii")
 
 
+def test_bug_150_windows_docker_executable_skips_extensionless_posix_shim_and_winerror_193_fallback(
+    tmp_path, monkeypatch, capsys
+):
+    """BUG-150: Trên Windows, Docker Desktop đặt song song file shell script không đuôi `docker` (`#!/usr/bin/env sh`)
+    và `docker.exe` trong cùng `resources\\bin\\`. Phải luôn loại bỏ script không đuôi / shebang POSIX khỏi danh sách
+    ứng viên, tự tìm `docker.exe` kể cả khi `shutil.which("docker")` trả về shim không đuôi hoặc `PATHEXT` hỏng,
+    và tự chuyển sang ứng viên kế tiếp nếu `subprocess.run` gặp `[WinError 193]` / `ENOEXEC`.
+    """
+    import subprocess
+    from types import SimpleNamespace
+    import tomtat.proxy_sync as ps
+    import tomtat.services.proxy_account_service as pas
+
+    bin_dir = tmp_path / "docker_bin"
+    bin_dir.mkdir()
+    docker_shim = bin_dir / "docker"
+    docker_shim.write_bytes(b"#!/usr/bin/env sh\nexec docker.exe \"$@\"\n")
+    docker_sh = bin_dir / "docker.sh"
+    docker_sh.write_bytes(b"#!/bin/sh\necho hi\n")
+    shebang_exe = bin_dir / "fake_shebang.exe"
+    shebang_exe.write_bytes(b"#!/usr/bin/env bash\necho nope\n")
+    docker_exe = bin_dir / "docker.exe"
+    docker_exe.write_bytes(b"MZ\x90\x00")
+    docker_cmd = bin_dir / "docker.cmd"
+    docker_cmd.write_text("@echo off\r\necho ok\r\n", encoding="ascii")
+
+    # 1. Xác thực kiểm tra đường dẫn thực thi hợp lệ trên Windows vs POSIX
+    assert ps._is_valid_docker_executable_path(docker_shim, is_windows=True) is False
+    assert ps._is_valid_docker_executable_path(docker_sh, is_windows=True) is False
+    assert ps._is_valid_docker_executable_path(shebang_exe, is_windows=True) is False
+    assert ps._is_valid_docker_executable_path(docker_exe, is_windows=True) is True
+    assert ps._is_valid_docker_executable_path(docker_cmd, is_windows=True) is True
+    assert ps._is_valid_docker_executable_path(docker_shim, is_windows=False) is True
+
+    # 2. Giả lập môi trường Windows khi shutil.which("docker") trả về shim không đuôi và PATHEXT hỏng
+    empty_prog = tmp_path / "empty_prog"
+    empty_prog.mkdir()
+    monkeypatch.setattr(ps.os, "name", "nt", raising=False)
+    monkeypatch.setenv("ProgramFiles", str(empty_prog))
+    monkeypatch.setenv("ProgramW6432", str(empty_prog))
+    monkeypatch.setenv("LocalAppData", str(empty_prog))
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    def _broken_which(name: str):
+        if name == "docker":
+            return str(docker_shim)
+        return None
+
+    monkeypatch.setattr(ps.shutil, "which", _broken_which)
+    resolved_ps = ps._find_docker_executable()
+    resolved_pas = pas.find_docker_executable()
+    assert resolved_ps is not None and resolved_ps.lower().endswith("docker.exe")
+    assert Path(resolved_ps) == docker_exe
+    assert resolved_pas == resolved_ps
+    cands = ps.iter_docker_executables()
+    assert str(docker_shim) not in cands
+    assert str(docker_exe) in cands
+
+    # 2b. Ngay cả khi PATH rỗng nhưng shutil.which("docker") trỏ vào shim không đuôi, vẫn tìm ra anh em docker.exe
+    monkeypatch.setenv("PATH", "")
+    assert Path(ps._find_docker_executable() or "") == docker_exe
+
+    # 3. Tự động fallback sang ứng viên kế tiếp khi ứng viên đầu dính WinError 193
+    bad_exe = str(tmp_path / "bad_docker.exe")
+    good_exe = str(docker_exe)
+
+    def _make_winerror_193():
+        exc = OSError(8, "%1 is not a valid Win32 application")
+        exc.winerror = 193
+        return exc
+
+    monkeypatch.setattr(ps, "iter_docker_executables", lambda: [bad_exe, good_exe])
+    monkeypatch.setattr(pas, "iter_docker_executables", lambda: [bad_exe, good_exe])
+
+    seen_proxy: list[list[str]] = []
+
+    def _fake_run_proxy(cmd, **_kwargs):
+        seen_proxy.append(list(cmd))
+        if cmd[0] == bad_exe:
+            raise _make_winerror_193()
+        return SimpleNamespace(returncode=0, stdout="ok-proxy", stderr="")
+
+    monkeypatch.setattr(ps.subprocess, "run", _fake_run_proxy)
+    rc_p, out_p, err_p = ps._default_proxy_docker_runner(["image", "inspect", "gemini-web-to-api:10m"])
+    assert (rc_p, out_p, err_p) == (0, "ok-proxy", "")
+    assert [c[0] for c in seen_proxy] == [bad_exe, good_exe]
+
+    seen_svc: list[list[str]] = []
+
+    def _fake_run_svc(cmd, **_kwargs):
+        seen_svc.append(list(cmd))
+        if cmd[0] == bad_exe:
+            raise _make_winerror_193()
+        return SimpleNamespace(returncode=0, stdout="ok-svc", stderr="")
+
+    monkeypatch.setattr(pas.subprocess, "run", _fake_run_svc)
+    rc_s, out_s, err_s = pas._default_docker_runner(["info"])
+    assert (rc_s, out_s, err_s) == (0, "ok-svc", "")
+    assert [c[0] for c in seen_svc] == [bad_exe, good_exe]
+
+    # 4. ensure_proxy_docker_image_built (nhánh gọi subprocess.run thật) fallback khi build dính WinError 193
+    pdir = tmp_path / "proxy_build_150"
+    (pdir / "src").mkdir(parents=True)
+    (pdir / "src" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (pdir / "src" / "main.go").write_text("package main\n", encoding="utf-8")
+
+    def _fake_inspect_missing(args, **_kwargs):
+        if args[:2] == ["image", "inspect"]:
+            return 1, "", "Error: No such image: gemini-web-to-api:10m"
+        return 0, "", ""
+
+    build_calls: list[list[str]] = []
+
+    def _fake_build_run_fallback(cmd, **_kwargs):
+        build_calls.append(list(cmd))
+        if cmd[0] == bad_exe:
+            raise _make_winerror_193()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(ps.subprocess, "run", _fake_build_run_fallback)
+    rc_b = ps.ensure_proxy_docker_image_built(pdir, docker_runner=_fake_inspect_missing)
+    assert rc_b == 0
+    assert [c[0] for c in build_calls] == [bad_exe, good_exe]
+    assert build_calls[1][1] == "build"
+
+    # 4b. Nếu mọi ứng viên đều dính WinError 193, trả về rc=1 gọn gàng kèm [LOI] (không văng traceback)
+    def _fake_build_all_fail(_cmd, **_kwargs):
+        raise _make_winerror_193()
+
+    monkeypatch.setattr(ps.subprocess, "run", _fake_build_all_fail)
+    capsys.readouterr()
+    rc_fail = ps.ensure_proxy_docker_image_built(pdir, docker_runner=_fake_inspect_missing)
+    out_fail = capsys.readouterr().out
+    assert rc_fail == 1
+    assert "[LOI] Khong chay duoc lenh 'docker build'" in out_fail
+
+    # 5. Hợp đồng tĩnh start_proxy.bat: ưu tiên `where docker.exe` trước `where docker`, thuần ASCII + CRLF
+    start_bat_raw = (PROJECT_ROOT / "tools" / "gemini-web-proxy" / "start_proxy.bat").read_bytes()
+    assert b"\r\n" in start_bat_raw
+    assert b"\n" not in start_bat_raw.replace(b"\r\n", b"")
+    start_bat_txt = start_bat_raw.decode("ascii")
+    idx_exe = start_bat_txt.find("where docker.exe >nul 2>&1")
+    idx_plain = start_bat_txt.find("where docker >nul 2>&1")
+    assert idx_exe != -1 and idx_plain != -1 and idx_exe < idx_plain
+
+
+
 
 
 

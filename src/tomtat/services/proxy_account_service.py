@@ -16,7 +16,6 @@ import hashlib
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import time
 from typing import Callable
@@ -42,9 +41,12 @@ from ..proxy_sync import (
     PROXY_ENV_EXAMPLE_NAME,
     PROXY_IMAGE_NAME,
     PROXY_SRC_HASH_LABEL,
+    _is_winerror_193_or_enoexec,
     _parse_docker_image_inspect_output,
     compute_proxy_src_fingerprint,
+    find_docker_executable,
     find_proxy_env_cookie_leaks,
+    iter_docker_executables,
 )
 from .client_service import reset_cached_client
 from .provider_service import _is_batch_busy, build_proxy_endpoints_snapshot
@@ -238,40 +240,32 @@ def render_proxy_env_content(
     return "\n".join(out_lines).rstrip("\n") + "\n"
 
 
-def find_docker_executable() -> str | None:
-    found = shutil.which("docker")
-    if found:
-        return found
-    candidates = [
-        r"C:\Program Files\Docker\Docker\resources\bin\docker.exe",
-        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Docker\Docker\resources\bin\docker.exe"),
-    ]
-    for cand in candidates:
-        if cand and os.path.isfile(cand):
-            return cand
-    return None
-
-
 def _default_docker_runner(args: list[str], *, timeout_s: float = 30.0) -> tuple[int, str, str]:
-    docker_exe = find_docker_executable()
-    if not docker_exe:
+    candidates = iter_docker_executables()
+    if not candidates:
         return 127, "", "Không tìm thấy lệnh docker. Hãy cài đặt Docker Desktop."
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    try:
-        proc = subprocess.run(
-            [docker_exe, *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            creationflags=creationflags,
-        )
-        return proc.returncode, proc.stdout or "", proc.stderr or ""
-    except subprocess.TimeoutExpired:
-        return 124, "", f"Lệnh docker quá thời gian ({int(timeout_s)}s)."
-    except OSError as exc:
-        return 1, "", str(exc)
+    last_err = "Không tìm thấy lệnh docker. Hãy cài đặt Docker Desktop."
+    for docker_exe in candidates:
+        try:
+            proc = subprocess.run(
+                [docker_exe, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                creationflags=creationflags,
+            )
+            return proc.returncode, proc.stdout or "", proc.stderr or ""
+        except subprocess.TimeoutExpired:
+            return 124, "", f"Lệnh docker quá thời gian ({int(timeout_s)}s)."
+        except OSError as exc:
+            last_err = f"{docker_exe}: {exc}"
+            if _is_winerror_193_or_enoexec(exc):
+                continue
+            return 1, "", last_err
+    return 1, "", last_err
 
 
 def probe_proxy_port(port: int, *, timeout_s: float = 1.5) -> dict:

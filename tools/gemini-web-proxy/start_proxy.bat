@@ -24,9 +24,11 @@ if "%SKIP_CHROME_SYNC%"=="0" if exist "%PY_EXE%" set "USE_CHROME_SYNC=1"
 
 if not exist "%COOKIES_DIR%" mkdir "%COOKIES_DIR%"
 
-where docker >nul 2>&1
+where docker.exe >nul 2>&1
 if not errorlevel 1 goto :check_docker_running
 if exist "C:\Program Files\Docker\Docker\resources\bin\docker.exe" set "PATH=C:\Program Files\Docker\Docker\resources\bin;%PATH%"
+where docker.exe >nul 2>&1
+if not errorlevel 1 goto :check_docker_running
 where docker >nul 2>&1
 if not errorlevel 1 goto :check_docker_running
 echo [LOI] Khong tim thay lenh docker. Hay kiem tra lai cai dat Docker Desktop.
