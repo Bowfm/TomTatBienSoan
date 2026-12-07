@@ -23,6 +23,7 @@ _CANCEL_TLS = threading.local()
 _MODEL_OVERRIDE_TLS = threading.local()
 _JUDGE_BACKFILL_TLS = threading.local()
 _JUDGE_ALL_ACCOUNTS_TLS = threading.local()
+_DEFER_JUDGE_TLS = threading.local()
 
 
 
@@ -265,6 +266,22 @@ def bind_judge_all_accounts_context(active: bool = True):
         yield
     finally:
         _JUDGE_ALL_ACCOUNTS_TLS.active = prev
+
+
+def is_defer_judge_context() -> bool:
+    """Trả True nếu luồng pipeline đang tách pha Chấm G-Eval sang làn `judge_only` bất đồng bộ (BUG-142)."""
+    return bool(getattr(_DEFER_JUDGE_TLS, "active", False))
+
+
+@contextlib.contextmanager
+def bind_defer_judge_context(active: bool = True):
+    """Bật/tắt chế độ hoãn bước G-Eval nội tuyến trong `process_file` để luồng Pro nhả slot ngay (BUG-142)."""
+    prev = bool(getattr(_DEFER_JUDGE_TLS, "active", False))
+    _DEFER_JUDGE_TLS.active = bool(active)
+    try:
+        yield
+    finally:
+        _DEFER_JUDGE_TLS.active = prev
 
 
 def sleep_with_cancel(seconds: float, cancel_event: threading.Event | None = None) -> None:

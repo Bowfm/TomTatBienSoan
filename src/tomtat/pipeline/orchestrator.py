@@ -20,6 +20,7 @@ from ..llm import (
     bind_model_override,
     check_not_cancelled,
     get_active_cancel_event,
+    is_defer_judge_context,
     normalize_model_override,
 )
 from ..prompts import PromptRenderer
@@ -377,12 +378,17 @@ def _run_judge_if_eligible(
     eff_cancel: threading.Event | None,
     backup_cb,
     force_check: bool = False,
+    defer_judge: bool = False,
+    defer_state: dict | None = None,
 ) -> tuple[bool, str | None]:
     """Chạy bước G-Eval khi judge.enabled=True và vượt qua gatekeeper only_if_checks_ok.
 
     Trả về `(ran_judge, skipped_reason)`:
     - Nếu bị chặn bởi `only_if_checks_ok`, ghi cờ giải thích rõ lý do lên `st["flags"]`
       để người dùng không nhầm tưởng pipeline bỏ sót bước chấm G-Eval.
+    - Nếu `defer_judge=True` và bản nháp đạt kiểm tra cơ học (`BUG-142`): không gọi `step_judge`
+      đồng bộ tại chỗ để luồng Pro nhả slot ngay; đánh dấu `defer_state["deferred"] = True`
+      để `BatchManager` đẩy bài sang hàng đợi làn `🎯 Chấm G-Eval` song song.
     - Nếu người dùng bấm Dừng (`LLMCancelledError`) khi bài đã xong `abstract` (`BUG-128`):
       giữ nguyên bản nháp đã hoàn tất (`Đã có nháp` nếu đạt kiểm tra cơ học) và chỉ gắn cờ;
       nếu dừng lúc đang tự sửa lại vòng 2 (`rewrite_once_if_below`), `step_judge` đã hoàn tác
@@ -406,6 +412,11 @@ def _run_judge_if_eligible(
         )
         _add_flag(st, reason)
         return False, reason
+
+    if defer_judge and checks_passed:
+        if defer_state is not None:
+            defer_state["deferred"] = True
+        return False, None
 
     try:
         check_not_cancelled(eff_cancel)
@@ -436,7 +447,8 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                  skip_suspicious: bool = False,
                  allow_suspicious: bool = False,
                  user_note: str = "",
-                 model_override: str | None = None) -> dict:
+                 model_override: str | None = None,
+                 defer_judge: bool | None = None) -> dict:
     """Xử lý một file .docx (toàn bộ pipeline hoặc chỉ một bước / chạy nối tiếp từ một bước)."""
     ws = FileWorkspace(cfg.work_dir, docx_path)
     st = ws.load_state()
@@ -449,6 +461,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             return {"skipped": True, "state": st}
 
     eff_cancel = cancel_event if cancel_event is not None else get_active_cancel_event()
+    eff_defer_judge = is_defer_judge_context() if defer_judge is None else bool(defer_judge)
     clean_note = nfc(str(user_note or "")).strip()[:1000]
     clean_model = normalize_model_override(model_override)
     ai_ver_note = _format_ai_version_note(clean_note, clean_model)
@@ -824,6 +837,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     version_note=ai_ver_note,
                 )
 
+                defer_auto_abs: dict[str, bool] = {"deferred": False}
                 _, judge_skipped_reason = _run_judge_if_eligible(
                     ws,
                     units_data,
@@ -835,6 +849,8 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     eff_cancel=eff_cancel,
                     backup_cb=_backup_before_ai,
                     force_check=pre_saved_auto_abs_ver is None,
+                    defer_judge=eff_defer_judge,
+                    defer_state=defer_auto_abs,
                 )
                 finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
                 st["current_step"] = None
@@ -846,6 +862,8 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 )
                 ws.save_state(st)
                 res_auto_abs: dict = {"skipped": False, "state": st, "auto_from_abstract": True}
+                if defer_auto_abs["deferred"]:
+                    res_auto_abs["judge_deferred"] = True
                 if judge_skipped_reason:
                     res_auto_abs["judge_skipped_reason"] = judge_skipped_reason
                     if judge_skipped_reason in (JUDGE_STOPPED_FLAG, JUDGE_REWRITE_STOPPED_FLAG):
@@ -1035,6 +1053,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             # trước khi bước vào `judge`, để file được coi là đã có nháp kể cả khi dừng lúc đang chấm G-Eval.
             judge_skipped_reason: str | None = None
             pre_saved_full_ver: int | None = None
+            defer_full: dict[str, bool] = {"deferred": False}
             if restart or abstract_regenerated or not st.get("judge"):
                 pre_saved_full_ver = _commit_draft_before_judge(
                     ws,
@@ -1056,6 +1075,8 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     eff_cancel=eff_cancel,
                     backup_cb=_backup_before_ai,
                     force_check=abstract_regenerated and pre_saved_full_ver is None,
+                    defer_judge=eff_defer_judge,
+                    defer_state=defer_full,
                 )
                 if ran_judge:
                     mutated_by_ai = True
@@ -1074,6 +1095,8 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 ws.save_draft_version(st, source="ai:pipeline", note=ai_ver_note)
             ws.save_state(st)
             res_full: dict = {"skipped": False, "state": st}
+            if defer_full["deferred"]:
+                res_full["judge_deferred"] = True
             if judge_skipped_reason:
                 res_full["judge_skipped_reason"] = judge_skipped_reason
                 if judge_skipped_reason in (JUDGE_STOPPED_FLAG, JUDGE_REWRITE_STOPPED_FLAG):

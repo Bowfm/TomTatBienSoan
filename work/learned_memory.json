@@ -1,6 +1,6 @@
 {
-  "total_approved_learned": 1606,
-  "updated_at": "2026-12-07T04:15:46",
+  "total_approved_learned": 1607,
+  "updated_at": "2026-12-07T12:35:50",
   "label_corrections": [
     {
       "stem": "S101256",
@@ -2226,6 +2226,17 @@
     ],
     "báo chí - công luận": [
       {
+        "stem": "S102467",
+        "style": "báo chí - công luận",
+        "n_docs": 1,
+        "compress": 0.379,
+        "ratio_bt": 0.642,
+        "extract_sample": "Nhờ sự chuyển giao kỹ thuật và sự hỗ trợ của các chuyên gia đến từ Trung tâm Ghép tạng, Bệnh viện Hữu nghị Việt Đức, Bệnh viện Đa khoa (BVĐK) tỉnh Thanh Hóa đã làm chủ các kỹ thuật ghép thận. Không chỉ ghép thận thành công từ người cùng huyết thống và không cùng huyết thống, BVĐK tỉnh Thanh Hóa còn là bệnh viện tỉnh đầu tiên trong cả nước thực hiện thành công ghép thận từ người cho chết não.\nNgày 28/5, lần đầu tiên BVĐK tỉnh Thanh Hóa đã đã thực hiện thành công ca ghép thận từ người cho không cùng huyết thống.\nBSCKII Lê Văn Sỹ, Giám đốc BVĐK tỉnh Thanh Hóa cho biết, thành công của ca ghép thận này là nhờ sự chuẩn bị rất kỹ của bệnh viện trong dự án “chuyển giao gói kỹ thuật ghép thận, triển ",
+        "abstract_sample": "Thanh Hóa làm chủ các kỹ thuật ghép thận\n\nNgày 28/5, Bệnh viện Đa khoa (BVĐK) tỉnh Thanh Hóa lần đầu thực hiện thành công ca ghép thận từ người cho không cùng huyết thống. Nhờ chuyển giao kỹ thuật và hỗ trợ từ Trung tâm Ghép tạng, Bệnh viện Hữu nghị Việt Đức, từ ca ghép thận đầu tiên ngày 29/6/2018 đến nay, BVĐK tỉnh Thanh Hóa đã thực hiện thành công 9 ca. Không chỉ ghép từ người cùng huyết thống và không cùng huyết thống, đây còn là bệnh viện tỉnh đầu tiên trong cả nước ghép thận thành công từ người cho chết não.\n\nBác sĩ chuyên khoa II Lê Văn Sỹ, Giám đốc BVĐK tỉnh Thanh Hóa cho biết, thành công này nhờ dự án chuyển giao gói kỹ thuật ghép thận từ năm 2016 đến nay; bệnh viện đã cử 46 cán bộ (30 bác sĩ) học tập tại Bệnh viện Hữu nghị Việt Đức qua 12 lớp, mỗi lớp 3 - 6 tháng. Theo Tiến sĩ, Bác sĩ Trương Thanh Tùng, Trưởng kíp ghép thận, tỷ lệ sống trên 1 năm sau ghép là 95%, tỷ lệ thận ghé",
+        "edits_note": "",
+        "learned_at": "2026-12-07T12:35:50"
+      },
+      {
         "stem": "S101249",
         "style": "báo chí - công luận",
         "n_docs": 1,
@@ -2235,17 +2246,6 @@
         "abstract_sample": "Cảnh báo mức độ nguy hiểm ung thư tụy\n\nTrưa 19/9, nhạc sĩ Phó Đức Phương qua đời vì ung thư tụy ở tuổi 76; trước đó, hồi tháng 6, diễn viên phim “Chạy Án” Khôi Nguyên cũng qua đời vì căn bệnh này. Theo Tổ chức Ung thư toàn cầu (GLOBOCAN), ung thư tụy đứng thứ 8-9 về số người mắc trên thế giới; ước tính năm 2018, Việt Nam có gần 1.000 người mắc mới và gần 900 trường hợp tử vong. Các nhà khoa học chưa xác định chính xác nguyên nhân, song viêm tụy mạn tính do lạm dụng rượu bia khiến tỷ lệ ung thư tụy cao gấp 20 lần bình thường, hút thuốc lá cao gấp 16 lần, bên cạnh yếu tố ăn quá mặn, quá nhiều chất béo.\n\nUng thư tuyến tụy khó điều trị vì khó phát hiện sớm, lây lan nhanh do tuyến tụy là điểm nối giữa các cơ quan quan trọng trong bụng và khả năng tái phát cao sau phẫu thuật. Nếu mổ được, chỉ khoảng 5% sống sót sau 5 năm, tỷ lệ tử vong trước 5 năm lên đến 95%; bệnh nhân không thể phẫu thuật có",
         "edits_note": "",
         "learned_at": "2026-12-07T04:13:46"
-      },
-      {
-        "stem": "S101264",
-        "style": "báo chí - công luận",
-        "n_docs": 1,
-        "compress": 0.36,
-        "ratio_bt": 0.608,
-        "extract_sample": "''Thánh ăn'' Yang Soo Bin đang dần lột xác hoàn toàn hậu giảm cân: mặt gầy thon rõ rệt, không quên chia sẻ một vài lưu ý quan trọng khi siết cân\nTừ tháng 9 năm ngoái, Yang Soo Bin đã chia sẻ nguyện vọng giảm cân của mình nhằm giúp cải thiện sức khỏe lẫn vóc dáng để trở nên hoàn thiện hơn. Cô vốn là một \"mukbang\" nức tiếng xứ Hàn nên chuyện từng đạt ngưỡng 131kg với vóc dáng đồ sộ là điều mà bất kỳ ai cũng biết.\nVào ngày 29/8 vừa qua, Soo Bin đã đánh dấu cột mốc giảm cân của mình xuống chỉ còn nặng 86kg, đồng nghĩa là cô nàng đã giảm được 45kg trong suốt 1 năm qua.\nĐến tối hôm qua, Soo Bin tiếp tục update những hình ảnh mới lên trang Instagram cá nhân. Khuôn mặt của Soo Bin trông gầy thon hơn",
-        "abstract_sample": "\"Thánh ăn\" Yang Soo Bin lột xác hậu giảm cân\n\nTối hôm qua, \"Thánh ăn\" Yang Soo Bin tiếp tục cập nhật hình ảnh mới lên trang Instagram cá nhân với khuôn mặt gầy thon hơn, 3 vòng lộ rõ, chân tay khỏe khoắn, gọn gàng hơn. Trước đó, ngày 29/8 vừa qua, nữ \"mukbang\" nức tiếng xứ Hàn từng đạt ngưỡng 131kg này đã đánh dấu cột mốc giảm cân xuống còn 86kg, tức giảm được 45kg trong 1 năm kể từ khi chia sẻ nguyện vọng cải thiện sức khỏe lẫn vóc dáng vào tháng 9 năm ngoái.\n\nSoo Bin bắt đầu chạy bộ ở phòng tập và trong công viên từ 3km tăng lên 6km, thậm chí 9km, giúp thể lực cải thiện rõ rệt và giảm 9kg ngay tháng đầu tiên. Thực đơn ăn kiêng mỗi ngày được cô cân đo đong đếm kỹ lưỡng để tiết chế lượng calo nạp vào, rời xa đồ chiên rán đầy dầu mỡ, chỉ trung thành với rau xanh, gạo lứt, thịt gà, cá. Cô cũng hé lộ một vài lưu ý quan trọng khi giảm cân gồm không xem gầy nhom quá mức là kết quả thành công,",
-        "edits_note": "",
-        "learned_at": "2026-12-07T04:13:35"
       }
     ],
     "chính luận": [
@@ -2275,6 +2275,37 @@
   },
   "schema_version": 2,
   "approved_history": [
+    {
+      "stem": "S102467",
+      "n_docs": 1,
+      "ai_guessed": "báo chí - công luận",
+      "ai_confidence": "cao",
+      "human_approved": "báo chí - công luận",
+      "label_corrected": false,
+      "snippet": "Thanh Hóa: Làm chủ các “công nghệ” ghép thận nhờ chuyển giao kỹ thuật (khoahocdoisong.vn) - Nhờ sự chuyển giao kỹ thuật và sự hỗ trợ của các chuyên gia đến từ Trung tâm Ghép tạng, Bệnh viện Hữu nghị Việt Đức, Bệnh viện Đa khoa (BVĐK) tỉnh Thanh Hóa đã làm chủ các kỹ thuật ghép thận. Không chỉ ghép thận thành công từ người cùng huyết thống và không cùng huyết thống, BVĐK tỉnh Thanh Hóa còn là bệnh viện tỉnh đầu tiên trong cả nước thực hiện thành công ghép thận từ người cho chết não. Thành công từ ghép thận không cùng huyết thống mở cơ hội sống cho nhiều người Ngày 28/5, lần đầu t … BVĐK tỉnh Thanh Hóa - nơi thực hiện thường quy, bài bản với tỷ lệ thành công cao sẽ giúp người bệnh sớm tiếp cận và được thụ hưởng các dịch vụ, kỹ thuật y tế hiện đại, chuyên sâu ngay tại địa phương, giảm chi phí khi phải chuyển bệnh nhân lên tuyến trung ương điều trị và giảm tải cho bệnh viện tuyến trung ương.",
+      "features": {
+        "total_words": 1040,
+        "n_docs": 1,
+        "n_units": 31,
+        "avg_words_per_unit": 33.55,
+        "short_unit_ratio": 0.0,
+        "url_count": 0,
+        "url_density": 0.0,
+        "semicolon_count": 0,
+        "semicolon_density": 0.0,
+        "digit_ratio": 0.011,
+        "noise_ratio": 0.002,
+        "vocab_div": 0.311,
+        "upper_ratio": 0.051
+      },
+      "compress": 0.379,
+      "ratio_bt": 0.642,
+      "extract_sample": "Nhờ sự chuyển giao kỹ thuật và sự hỗ trợ của các chuyên gia đến từ Trung tâm Ghép tạng, Bệnh viện Hữu nghị Việt Đức, Bệnh viện Đa khoa (BVĐK) tỉnh Thanh Hóa đã làm chủ các kỹ thuật ghép thận. Không chỉ ghép thận thành công từ người cùng huyết thống và không cùng huyết thống, BVĐK tỉnh Thanh Hóa còn là bệnh viện tỉnh đầu tiên trong cả nước thực hiện thành công ghép thận từ người cho chết não.\nNgày 28/5, lần đầu tiên BVĐK tỉnh Thanh Hóa đã đã thực hiện thành công ca ghép thận từ người cho không cùng huyết thống.\nBSCKII Lê Văn Sỹ, Giám đốc BVĐK tỉnh Thanh Hóa cho biết, thành công của ca ghép thận này là nhờ sự chuẩn bị rất kỹ của bệnh viện trong dự án “chuyển giao gói kỹ thuật ghép thận, triển ",
+      "abstract_sample": "Thanh Hóa làm chủ các kỹ thuật ghép thận\n\nNgày 28/5, Bệnh viện Đa khoa (BVĐK) tỉnh Thanh Hóa lần đầu thực hiện thành công ca ghép thận từ người cho không cùng huyết thống. Nhờ chuyển giao kỹ thuật và hỗ trợ từ Trung tâm Ghép tạng, Bệnh viện Hữu nghị Việt Đức, từ ca ghép thận đầu tiên ngày 29/6/2018 đến nay, BVĐK tỉnh Thanh Hóa đã thực hiện thành công 9 ca. Không chỉ ghép từ người cùng huyết thống và không cùng huyết thống, đây còn là bệnh viện tỉnh đầu tiên trong cả nước ghép thận thành công từ người cho chết não.\n\nBác sĩ chuyên khoa II Lê Văn Sỹ, Giám đốc BVĐK tỉnh Thanh Hóa cho biết, thành công này nhờ dự án chuyển giao gói kỹ thuật ghép thận từ năm 2016 đến nay; bệnh viện đã cử 46 cán bộ (30 bác sĩ) học tập tại Bệnh viện Hữu nghị Việt Đức qua 12 lớp, mỗi lớp 3 - 6 tháng. Theo Tiến sĩ, Bác sĩ Trương Thanh Tùng, Trưởng kíp ghép thận, tỷ lệ sống trên 1 năm sau ghép là 95%, tỷ lệ thận ghé",
+      "abstract_edited": false,
+      "edits_note": "",
+      "learned_at": "2026-12-07T12:35:50"
+    },
     {
       "stem": "S101290",
       "n_docs": 1,
