@@ -16,6 +16,8 @@ import {
 import {
   closePreviewModal,
   initUpdateChecker,
+  openArchiveModal,
+  openEvalOptModal,
   openLogsModal,
   openMemoryModal,
   openPreviewModal,
@@ -62,7 +64,7 @@ window.addEventListener("DOMContentLoaded", () => {
       deleteFiles(
         "all",
         [],
-        `Bạn có chắc muốn XÓA TẤT CẢ ${store.FILES.length} file (cả Chờ duyệt và Đã duyệt) để bắt đầu ngày làm việc mới?`
+        `Bạn có chắc muốn XÓA TẤT CẢ ${store.FILES.length} file (cả Chờ duyệt và Đã duyệt) để bắt đầu ngày làm việc mới?\n\n(An toàn: các file đã duyệt/đã có nháp sẽ được tự động sao lưu vào archive/YYYY-MM-DD-[số file]file/ trước khi xóa.)`
       );
     });
   }
@@ -70,7 +72,11 @@ window.addEventListener("DOMContentLoaded", () => {
     $("btn-clear-pending").addEventListener("click", () => {
       const n = store.FILES.filter((r) => !isApprovedStatus(r.status)).length;
       if (!n) return;
-      deleteFiles("pending", [], `Bạn có chắc muốn xóa tất cả ${n} file trong cột Chờ duyệt?`);
+      deleteFiles(
+        "pending",
+        [],
+        `Bạn có chắc muốn xóa tất cả ${n} file trong cột Chờ duyệt?\n\n(Các file đã có nháp sẽ được tự động sao lưu vào archive/YYYY-MM-DD-[số file]file/ trước khi xóa.)`
+      );
     });
   }
   if ($("btn-clear-approved")) {
@@ -80,7 +86,7 @@ window.addEventListener("DOMContentLoaded", () => {
       deleteFiles(
         "approved",
         [],
-        `Bạn có chắc muốn xóa tất cả ${n} file trong cột Đã duyệt (lưu ý: sẽ xóa cả file trong thư mục output/)?`
+        `Bạn có chắc muốn xóa tất cả ${n} file trong cột Đã duyệt (sẽ xóa khỏi workspace/output/ sau khi tự động sao lưu vào archive/YYYY-MM-DD-[số file]file/)?`
       );
     });
   }
@@ -130,6 +136,9 @@ window.addEventListener("DOMContentLoaded", () => {
   $("btn-approve").addEventListener("click", () => approveAndExport(false));
   if ($("btn-manual-discard")) $("btn-manual-discard").addEventListener("click", openManualDiscardModal);
   if ($("btn-memory-modal")) $("btn-memory-modal").addEventListener("click", openMemoryModal);
+  if ($("btn-eval-opt-modal")) $("btn-eval-opt-modal").addEventListener("click", () => openEvalOptModal("overview"));
+  if ($("btn-archive-modal")) $("btn-archive-modal").addEventListener("click", () => openArchiveModal("batches"));
+  if ($("btn-quick-archive")) $("btn-quick-archive").addEventListener("click", () => openArchiveModal("batches"));
   if ($("mode-badge")) {
     $("mode-badge").addEventListener("click", openMemoryModal);
     $("mode-badge").addEventListener("keydown", (e) => {

@@ -81,6 +81,25 @@ def run_checks(
         extract_excerpts=extract_excerpts,
     )
     check_abstract(data, style, extract, abstract, cfg, res)
+    if work_dir is not None and extract.strip():
+        try:
+            from ..eval_opt.calibrator import load_calibration, predict_file_risk_live
+
+            cal = load_calibration(work_dir)
+            if isinstance(cal, dict) and cal.get("enabled", False):
+                res.metrics["eval_risk"] = predict_file_risk_live(
+                    data,
+                    style,
+                    extract,
+                    abstract,
+                    cfg,
+                    work_dir=work_dir,
+                    stage="full" if abstract.strip() else "extract",
+                    local_error_codes=sorted({i.code for i in res.of(level=ERROR)}),
+                    local_warning_codes=sorted({i.code for i in res.of(level=WARNING)}),
+                )
+        except Exception:  # noqa: BLE001
+            pass
     return res
 
 

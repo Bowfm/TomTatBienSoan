@@ -47,6 +47,11 @@ LOCAL_ONLY_FILES = {
     "config.local.yaml",
 }
 
+# Thư mục lưu kho dữ liệu người dùng (bảo vệ tuyệt đối khỏi ghi đè/xóa khi cập nhật)
+USER_DATA_DIRS = {
+    "archive",
+}
+
 
 def is_protected_update_path(norm_rel: str) -> bool:
     """Trả về True nếu đường dẫn là dữ liệu/cấu hình cục bộ của người dùng không được ghi đè hay xóa khi cập nhật."""
@@ -54,7 +59,7 @@ def is_protected_update_path(norm_rel: str) -> bool:
     if not clean:
         return False
     first_part = clean.split("/")[0]
-    if first_part in (PROTECTED_ENTRIES | LOCAL_ONLY_FILES):
+    if first_part in (PROTECTED_ENTRIES | LOCAL_ONLY_FILES | USER_DATA_DIRS):
         return True
     return is_proxy_user_data_rel(clean)
 
@@ -308,7 +313,7 @@ def _normalize_extracted_file_bytes(norm_rel: str, data: bytes) -> bytes:
 def _repair_workspace_batch_line_endings(root: Path) -> int:
     """Tự sửa file `.bat`/`.cmd` trong workspace bị lưu LF hoặc dính BOM (vd. do git core.autocrlf=false)."""
     repaired = 0
-    skip_dirs = PROTECTED_ENTRIES | {".git", "__pycache__", "node_modules"}
+    skip_dirs = PROTECTED_ENTRIES | USER_DATA_DIRS | {".git", "__pycache__", "node_modules"}
     for cur_root, dirs, files in os.walk(root):
         rel_parts = Path(cur_root).relative_to(root).parts
         if rel_parts and rel_parts[0] in skip_dirs:

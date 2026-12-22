@@ -92,7 +92,11 @@ export async function openMemoryModal() {
       : "";
 
     const labelRulesText = (dr.label_rules || []).join("\n");
+    const extractRulesText = (dr.extract_rules || []).join("\n");
     const absRulesText = (dr.abstract_rules || []).join("\n");
+    const judgeNotesText = (dr.judge_calibration_notes || []).join("\n");
+    const vpCnt = Number(memInfo.verified_pass_count || 0);
+    const vfCnt = Number(memInfo.verified_fail_count || 0);
     const styleRulesObj = dr.style_rules || {};
     const styleRulesEntries = Object.entries(styleRulesObj).filter(([, arr]) => Array.isArray(arr) && arr.length > 0);
     const styleRulesSummaryHtml = styleRulesEntries.length
@@ -165,7 +169,11 @@ export async function openMemoryModal() {
           </div>
           <div class="mem-kpi-grid">
             <div class="mem-kpi"><span>Tổng lượt duyệt</span><strong>${Number(memInfo.total_approved_learned || 0)}</strong></div>
-            <div class="mem-kpi"><span>Kho tìm tương đồng</span><strong>${Number(memInfo.history_count || 0)} bài</strong></div>
+            <div class="mem-kpi">
+              <span>Kho tìm tương đồng</span>
+              <strong>${Number(memInfo.history_count || 0)} bài</strong>
+              ${vpCnt > 0 || vfCnt > 0 ? `<small class="muted" style="font-size:11px">✅ ${vpCnt} đạt thật · ⛔ ${vfCnt} không đạt (bị lọc)</small>` : ""}
+            </div>
             <div class="mem-kpi"><span>Ca sửa nhãn đã nhớ</span><strong>${Number(memInfo.corrections_count || 0)} ca</strong></div>
             <div class="mem-kpi"><span>Lịch sử file hủy</span><strong>${Number(memInfo.suspicious_invalid_count || 0)} hủy / ${Number(memInfo.suspicious_valid_count || 0)} hợp lệ</strong></div>
           </div>
@@ -191,16 +199,24 @@ export async function openMemoryModal() {
           ${dr.summary ? `<div class="mem-distill-summary">💡 ${escapeHtml(dr.summary)}</div>` : ""}
           <label class="chk-inline" style="margin:8px 0;font-size:13px">
             <input type="checkbox" id="chk-mem-rules-enabled" ${dr.enabled !== false ? "checked" : ""} ${busyOp ? "disabled" : ""}>
-            <strong>Áp dụng Sổ tay quy tắc này vào prompt Gán nhãn &amp; Biên soạn</strong>
+            <strong>Áp dụng Sổ tay quy tắc này vào prompt Gán nhãn, Trích chọn, Biên soạn &amp; G-Eval</strong>
           </label>
           <div class="mem-rules-grid">
             <div>
               <label for="txt-mem-label-rules" class="mem-label">Quy tắc phân loại nhãn (mỗi dòng 1 quy tắc):</label>
-              <textarea id="txt-mem-label-rules" rows="6" spellcheck="false" placeholder="Chưa có quy tắc nhãn. Bấm '✨ Đúc kết quy tắc mới' hoặc tự nhập mỗi dòng 1 quy tắc...">${escapeHtml(labelRulesText)}</textarea>
+              <textarea id="txt-mem-label-rules" rows="5" spellcheck="false" placeholder="Chưa có quy tắc nhãn. Bấm '✨ Đúc kết quy tắc mới' hoặc tự nhập mỗi dòng 1 quy tắc...">${escapeHtml(labelRulesText)}</textarea>
+            </div>
+            <div>
+              <label for="txt-mem-extract-rules" class="mem-label">Quy tắc trích chọn tối ưu ROUGE-2 (mỗi dòng 1 quy tắc):</label>
+              <textarea id="txt-mem-extract-rules" rows="5" spellcheck="false" placeholder="Chưa có quy tắc trích chọn. Bấm '✨ Đúc kết quy tắc mới' (có đối chiếu Đạt vs Trượt) hoặc tự nhập...">${escapeHtml(extractRulesText)}</textarea>
             </div>
             <div>
               <label for="txt-mem-abs-rules" class="mem-label">Quy tắc biên soạn chung (mỗi dòng 1 quy tắc):</label>
-              <textarea id="txt-mem-abs-rules" rows="6" spellcheck="false" placeholder="Chưa có quy tắc biên soạn. Bấm '✨ Đúc kết quy tắc mới' hoặc tự nhập mỗi dòng 1 quy tắc...">${escapeHtml(absRulesText)}</textarea>
+              <textarea id="txt-mem-abs-rules" rows="5" spellcheck="false" placeholder="Chưa có quy tắc biên soạn. Bấm '✨ Đúc kết quy tắc mới' hoặc tự nhập mỗi dòng 1 quy tắc...">${escapeHtml(absRulesText)}</textarea>
+            </div>
+            <div>
+              <label for="txt-mem-judge-notes" class="mem-label">Ghi chú hiệu chỉnh giám khảo G-Eval (mỗi dòng 1 ý):</label>
+              <textarea id="txt-mem-judge-notes" rows="5" spellcheck="false" placeholder="Các điểm dễ làm tụt G-Eval dưới 4,25 rút ra từ dữ liệu chấm thật...">${escapeHtml(judgeNotesText)}</textarea>
             </div>
           </div>
           ${styleRulesSummaryHtml}
@@ -292,10 +308,13 @@ export async function openMemoryModal() {
           const res = await api("/api/memory/distill", { method: "POST", body: JSON.stringify({}) });
           memInfo = { ...memInfo, ...(res.summary || {}) };
           if (res.rpd_status) renderRpdStatus(res.rpd_status);
+          const pairsN = Number(res.contrastive_pairs_used || 0);
           statusBanner = {
             tone: "ok",
             title: `Đã đúc kết xong bằng ${res.model_used || distillUi.doneFallbackModel} (${res.duration_s || 0}s)`,
-            message: "Sổ tay quy tắc đã được lưu và bật tự động cho các lần chạy sau.",
+            message: pairsN > 0
+              ? `Đã đối chiếu ${pairsN} cặp Đạt vs Trượt. Sổ tay quy tắc (Nhãn, Trích chọn, Biên soạn & G-Eval) đã lưu và bật tự động.`
+              : "Sổ tay quy tắc đã được lưu và bật tự động cho các lần chạy sau.",
           };
           await loadFileList(true);
         } catch (err) {
@@ -313,7 +332,9 @@ export async function openMemoryModal() {
         busyOp = true;
         const enabledVal = $("chk-mem-rules-enabled") ? $("chk-mem-rules-enabled").checked : true;
         const lblRules = parseLines($("txt-mem-label-rules") ? $("txt-mem-label-rules").value : "");
+        const extRules = parseLines($("txt-mem-extract-rules") ? $("txt-mem-extract-rules").value : "");
         const absRules = parseLines($("txt-mem-abs-rules") ? $("txt-mem-abs-rules").value : "");
+        const jdgNotes = parseLines($("txt-mem-judge-notes") ? $("txt-mem-judge-notes").value : "");
         renderContent();
         try {
           const res = await api("/api/memory/rules", {
@@ -321,14 +342,16 @@ export async function openMemoryModal() {
             body: JSON.stringify({
               enabled: enabledVal,
               label_rules: lblRules,
+              extract_rules: extRules,
               abstract_rules: absRules,
+              judge_calibration_notes: jdgNotes,
             }),
           });
           memInfo = { ...memInfo, ...(res.summary || {}) };
           statusBanner = {
             tone: "ok",
             title: "Đã lưu Sổ tay quy tắc",
-            message: `${lblRules.length} quy tắc nhãn, ${absRules.length} quy tắc biên soạn (${enabledVal ? "đang bật" : "đang tắt"}).`,
+            message: `${lblRules.length} nhãn · ${extRules.length} trích chọn · ${absRules.length} biên soạn · ${jdgNotes.length} G-Eval (${enabledVal ? "đang bật" : "đang tắt"}).`,
           };
           await loadFileList(true);
         } catch (err) {

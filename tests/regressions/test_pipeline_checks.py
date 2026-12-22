@@ -6409,6 +6409,2254 @@ def test_bug_148_style_classification_rules_for_pv_interview_colloquial_science_
     assert _lcp_len(le_a, le_b) < 250
 
 
+def test_bug_151_adaptive_extract_budget_f1_rouge2_and_long_doc_soft_trim(tmp_path, make_docx):
+    """BUG-151 (1): Ngân sách trích chọn thích ứng theo độ dài, estimate_rouge2 chuẩn F1
+    và cắt tỉa cục bộ mềm cho bài vừa/dài (>= 1.200 từ) nhằm chặn tụt Precision của ROUGE-2 F1."""
+    import copy
+    from tomtat.checks import CheckResult, check_extract, estimate_rouge2
+    from tomtat.llm.base import BaseClient, LLMResult
+    from tomtat.pipeline import step_extract, step_inspect, step_label_and_extract
+    from tomtat.prompts import PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.units import compute_budget
+
+    cfg = load_config()
+    assert cfg["extract"]["target"] == 0.26
+    assert cfg["extract"]["target_low"] == 0.16
+    assert cfg["extract"]["target_high"] == 0.45
+    assert cfg["extract"]["target_words_cap"] == 360
+    assert cfg["extract"]["target_high_words_cap"] == 420
+    assert cfg["extract"]["long_doc_trim_min_total"] == 1200
+
+    # 1. compute_budget hợp lệ trên mọi biên độ dài (0, ngắn, vừa, dài, rất dài)
+    for tw in (0, 127, 622, 1000, 1300, 1500, 2500, 4000, 9000):
+        b = compute_budget(tw, cfg)
+        assert b["extract_min"] <= b["extract_target_low"] <= b["extract_target_mid"] <= b["extract_target_high"] <= b["extract_max"]
+        if tw >= 1500:
+            assert b["extract_target_low"] >= int(tw * 0.12)
+        if 1200 <= tw <= 2600:
+            assert b["extract_target_high"] <= 420
+            assert b["extract_target_mid"] <= 360
+        if tw >= 4000:
+            assert 12 <= b["target_low_pct"] <= b["target_high_pct"] <= 16
+
+    # 2. estimate_rouge2 dùng F1 chuẩn (không dùng max(recall, f1)) và bỏ qua ai_extract hỏng 100%
+    core_themes = [
+        "chuyển đổi số doanh nghiệp và đầu tư công hạ tầng dữ liệu quốc gia",
+        "tăng trưởng kinh tế bền vững gắn với tín dụng xanh và năng lượng tái tạo",
+        "cải cách thủ tục hành chính hải quan điện tử thúc đẩy xuất khẩu nông sản",
+        "phát triển nguồn nhân lực bán dẫn và mạng lưới cảng biển chuỗi cung ứng",
+        "nâng cao năng lực cạnh tranh doanh nghiệp và hiện đại hóa hạ tầng giao thông",
+    ]
+    long_units = []
+    uid = 0
+    for idx_core in range(15):
+        uid += 1
+        th1 = core_themes[idx_core % len(core_themes)]
+        th2 = core_themes[(idx_core + 1) % len(core_themes)]
+        prefix = f"{idx_core + 1}. " if idx_core < 5 else ""
+        txt = (
+            f"{prefix}Chiến lược trọng tâm tập trung vào {th1}, đồng thời kết nối {th2} "
+            f"để nâng cao hiệu quả tăng trưởng kinh tế bền vững giai đoạn mới."
+        )
+        long_units.append({"id": uid, "para": 1 + (idx_core // 3), "text": txt, "words": len(txt.split())})
+
+    # 85 câu ví dụ phụ rời rạc (dùng hậu tố chữ cái sạch để không tạo nhiễu OCR dính số như 'Mụcphụ60')
+    for idx_side in range(85):
+        uid += 1
+        tag = chr(97 + (idx_side // 26)) + chr(97 + (idx_side % 26))
+        txt = (
+            f"Mụcphụ{tag} kểchuyện{tag} vềthôn{tag} tại{tag} xóm{tag} "
+            f"ngõ{tag} phố{tag} vườn{tag} ruộng{tag} đồi{tag} "
+            f"suối{tag} cầu{tag} bến{tag} chợ{tag} quán{tag} "
+            f"làng{tag} bản{tag} trại{tag} xưởng{tag} kho{tag}."
+        )
+        long_units.append({"id": uid, "para": 6 + (idx_side // 5), "text": txt, "words": len(txt.split())})
+
+    total_long = sum(u["words"] for u in long_units)
+    assert total_long >= 2000
+    full_src_text = "\n".join(u["text"] for u in long_units)
+    data_long = {
+        "file": "S15101.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": total_long, "units": long_units}],
+        # Cố tình nhét ai_extract = 100% văn bản gốc (lỗi gặp ở S104910.docx) -> phải bị bỏ qua!
+        "ai_extract": full_src_text,
+        "ai_abstract": "",
+        "budget": compute_budget(total_long, cfg),
+    }
+    focused_ext = "\n".join(u["text"] for u in long_units[:8])   # ~370 từ (~16%)
+    bloated_ext = "\n".join(u["text"] for u in long_units[:30])  # ~1.000 từ (~42% <= 50%)
+    r2_focused = estimate_rouge2(data_long, focused_ext)
+    r2_bloated = estimate_rouge2(data_long, bloated_ext)
+    assert r2_focused > r2_bloated + 15.0, f"F1 phải đánh giá bản gọn cao hơn hẳn bản phình: {r2_focused} vs {r2_bloated}"
+
+    # 3. check_extract cảnh báo compress_edge theo trần bài dài và rouge2_low nhắc BỚT (không nhắc CHỌN THÊM) khi quá dài
+    res_bloat = CheckResult()
+    check_extract(data_long, bloated_ext, cfg, res_bloat)
+    edge_warns = [w for w in res_bloat.warnings if w.code == "compress_edge"]
+    assert edge_warns and "ROUGE-2" in edge_warns[0].message and "bớt" in edge_warns[0].message.lower()
+    # Nếu bản phình có ROUGE-2 thấp (chọn toàn câu phụ cuối ~800 từ) -> thông báo phải khuyên BỚT
+    tail_bloated = "\n".join(u["text"] for u in long_units[50:90])
+    res_tail = CheckResult()
+    check_extract(data_long, tail_bloated, cfg, res_tail)
+    r2_errs = [e for e in res_tail.errors if e.code == "rouge2_low"]
+    assert r2_errs and "BỚT" in r2_errs[0].message
+
+    # 4. step_extract & step_label_and_extract tự cắt tỉa mềm cục bộ (0 RPD thừa) khi bài dài >= 1500 từ bị AI chọn phình 42%
+    cfg_run = load_config()
+    cfg_run["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg_run.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    (tmp_path / "input").mkdir(parents=True, exist_ok=True)
+    p_long = make_docx(tmp_path / "input" / "S15101.docx", ["", full_src_text, "", ""])
+    ws = FileWorkspace(cfg_run.work_dir, p_long)
+    st = ws.load_state()
+    units_data = step_inspect(ws, cfg_run, st)
+    renderer = PromptRenderer(cfg_run.prompts_dir)
+
+    class _BloatedLongClient(BaseClient):
+        model = "fake-long"
+
+        def __init__(self, c):
+            super().__init__(c)
+            self.calls = 0
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            self.calls += 1
+            # AI chọn 30 câu đầu (~1.000 từ, ~42% <= 50% nhưng vượt xa trần mềm 450 từ của bài dài!)
+            sels = [{"doc": 1, "ids": list(range(1, 31))}]
+            if step == "label_extract":
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "tin kinh tế"}],
+                        "confidence": "cao",
+                        "reason": "tin kinh tế",
+                        "selections": sels,
+                        "note": "Chọn 46 câu.",
+                    },
+                    text="{}",
+                    model=self.model,
+                )
+            return LLMResult(data={"selections": sels, "note": "Chọn 46 câu."}, text="{}", model=self.model)
+
+    cli_ext = _BloatedLongClient(cfg_run)
+    step_extract(ws, units_data, cli_ext, renderer, cfg_run, st)
+    assert cli_ext.calls == 1, "Bài dài bị chọn phình phải được cắt tỉa cục bộ mềm ngay lượt 1, không tốn RPD thừa."
+    assert st["extract"]["trimmed_local"] is True
+    assert st["extract"]["words"] <= units_data["budget"]["extract_target_high"] + 40
+    assert st["extract"]["compress"] >= 0.12
+    # Các mục mở đầu đánh số (1., 2., ...) vẫn được Pass 1 bảo toàn
+    assert 1 in st["extract"]["selections"]["1"] and 2 in st["extract"]["selections"]["1"]
+
+    st_le = ws.default_state()
+    cli_le = _BloatedLongClient(cfg_run)
+    step_label_and_extract(ws, units_data, cli_le, renderer, cfg_run, st_le)
+    assert cli_le.calls == 1
+    assert st_le["extract"]["words"] <= units_data["budget"]["extract_target_high"] + 40
+    assert st_le["extract"]["trimmed_local"] is True
+    assert "tối ưu ROUGE-2 bài dài" in st_le["extract"]["note"]
+
+    # 5. Bài siêu dài (~6.000 từ): estimate_rouge2 giữ ai_extract hợp lệ (~780 từ = 13%) thay vì loại oan do mốc 650 từ,
+    #    nhưng vẫn loại ai_extract phình 40% (2.400 từ)
+    ultra_units = [
+        {
+            "id": i + 1,
+            "para": 1 + (i // 5),
+            "text": f"Đơn vị {i + 1} trình bày số liệu thống kê kinh tế ngành công nghiệp chủ lực năm 2026 tại địa phương {i + 1} rất chi tiết.",
+            "words": 24,
+        }
+        for i in range(250)
+    ]
+    ultra_total = sum(u["words"] for u in ultra_units)
+    assert ultra_total == 6000
+    ultra_budget = compute_budget(ultra_total, cfg)
+    valid_ai_ext = "\n".join(u["text"] for u in ultra_units[210:243])  # 792 từ (~13.2%), tách hẳn khỏi nhóm đầu
+    bloated_ai_ext = "\n".join(u["text"] for u in ultra_units[100:200])  # 2.400 từ (40% -> vượt cap)
+    data_ultra_valid = {
+        "file": "S151ULTRA.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": ultra_total, "units": ultra_units}],
+        "ai_extract": valid_ai_ext,
+        "budget": ultra_budget,
+    }
+    data_ultra_bloat = {**data_ultra_valid, "ai_extract": bloated_ai_ext}
+    assert estimate_rouge2(data_ultra_valid, valid_ai_ext) >= 99.0, "ai_extract 792 từ (13.2%) của bài 6.000 từ phải được chấp nhận."
+    assert estimate_rouge2(data_ultra_bloat, bloated_ai_ext) < 50.0, "ai_extract phình 2.400 từ (40%) phải bị bỏ qua."
+
+    # 6. step_label_and_extract kích hoạt retry khi r2_est < 33% kể cả trong khung [low, high]
+    #    VÀ tự hoàn tác giữ lượt 1 nếu lượt sửa không cải thiện rouge2_est
+    r2_calls: list[str] = []
+
+    class _LowR2NoImproveClient(BaseClient):
+        model = "fake-r2"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            r2_calls.append(step)
+            if step == "label_extract":
+                # Chọn ~360 từ (đúng trong [low, high], không đứt chuỗi số) nhưng chủ yếu câu phụ cuối -> r2_est thấp (< 33%)
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [6, *list(range(60, 76))]}],
+                        "note": "pass1_in_band_low_r2",
+                    },
+                    text="{}",
+                    model=self.model,
+                )
+            # Lượt sửa cố tình tệ hơn (chỉ chọn toàn câu phụ cuối, không giữ câu 6 -> r2_est = 0%)
+            return LLMResult(
+                data={"selections": [{"doc": 1, "ids": list(range(70, 88))}], "note": "pass2_worse_r2"},
+                text="{}",
+                model=self.model,
+            )
+
+    st_r2 = ws.default_state()
+    step_label_and_extract(ws, units_data, _LowR2NoImproveClient(cfg_run), renderer, cfg_run, st_r2)
+    assert r2_calls == ["label_extract", "extract"], "ROUGE-2 thấp trong khung [low, high] phải kích hoạt lượt sửa."
+    assert st_r2["extract"]["note"] == "pass1_in_band_low_r2", "Lượt sửa làm giảm ROUGE-2 phải hoàn tác về lượt 1."
+
+    # 7. Đồng bộ lại units.json["budget"] cũ ở process_file (orchestrator) & FileService.approve_and_export
+    from tomtat.pipeline import process_file
+    from tomtat.services.file_service import FileService
+
+    ws_stale = FileWorkspace(cfg_run.work_dir, p_long)
+    stale_units = copy.deepcopy(units_data)
+    # Giả lập units.json cũ trước BUG-151 (target_mid=33%, target_high=45%)
+    stale_units["budget"] = {
+        "total_words": total_long,
+        "extract_min": int(total_long * 0.10),
+        "extract_max": int(total_long * 0.50),
+        "extract_target_low": int(total_long * 0.20),
+        "extract_target_mid": int(total_long * 0.33),
+        "extract_target_high": int(total_long * 0.45),
+        "target_low_pct": 20,
+        "target_mid_pct": 33,
+        "target_high_pct": 45,
+    }
+    ws_stale.save_units(stale_units)
+    # Bản trích chọn 42% (bloated_ext = ~1.000 từ): với budget CŨ (high=45%) sẽ không cảnh báo compress_edge,
+    # còn với budget MỚI (high=420 từ) phải cảnh báo compress_edge đúng trần mới;
+    # đồng thời với tail_bloated phải bị approve_and_export CHẶN vì rouge2_low + compress_edge theo budget mới.
+    svc = FileService(cfg_run)
+    app_res = svc.approve_and_export(
+        "S15101",
+        "báo chí - công luận",
+        tail_bloated,
+        "Tóm tắt ngắn gọn về các mục phụ trong văn bản dài.",
+        confirmed_warnings=True,
+    )
+    assert app_res["ok"] is False
+    app_issues = (app_res.get("checks") or {}).get("issues", [])
+    assert any(i["code"] == "rouge2_low" for i in app_issues)
+    assert any(i["code"] == "compress_edge" and "420" in i["message"] for i in app_issues)
+
+    # process_file với only_step="from_abstract" trên units.json cũ cũng phải chạy finalize_status bằng budget MỚI
+    st_stale = ws_stale.load_state()
+    st_stale["label"] = {"value": "báo chí - công luận", "confidence": "cao"}
+    st_stale["extract"] = {
+        "selections": {"1": list(range(1, 31))},
+        "text": bloated_ext,
+        "words": len(bloated_ext.split()),
+    }
+    ws_stale.save_state(st_stale)
+
+    class _DummyAbsClient(BaseClient):
+        model = "fake-abs"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            return LLMResult(
+                data={"abstract": "Tóm tắt ngắn gọn chiến lược chuyển đổi số doanh nghiệp và đầu tư hạ tầng.", "note": "ok"},
+                text="{}",
+                model=self.model,
+            )
+
+    cfg_no_judge = copy.deepcopy(cfg_run)
+    cfg_no_judge["judge"]["enabled"] = False
+    pf_res = process_file(p_long, cfg_no_judge, _DummyAbsClient(cfg_no_judge), only_step="from_abstract", force=True)
+    pf_issues = (pf_res["state"].get("checks") or {}).get("issues", [])
+    assert any(
+        i["code"] == "compress_edge" and "420" in i["message"] for i in pf_issues
+    ), "process_file phải làm mới budget từ cfg (420 từ) thay vì giữ units.json cũ (45%)."
+
+
+def test_bug_151_excessive_critical_framing_detector_check_retry_and_memory_filter(tmp_path, make_docx):
+    """BUG-151 (2): Chống nhồi lặp dày cụm từ phê phán ngoài bản gốc (>= 3 lần hoặc ở dòng tiêu đề)
+    vốn khiến tỷ lệ trượt G-Eval tăng lên 50,4% và kéo tụt BARTScore ở đợt 15, đồng thời không báo nhầm
+    bài Nhóm 2 (đấu tranh chính thống có sẵn từ ngữ đó trong gốc) và lọc sạch khỏi bộ nhớ few-shot."""
+    from tomtat.checks import CheckResult, check_abstract
+    from tomtat.llm.base import BaseClient, LLMResult
+    from tomtat.memory import format_label_memory, format_style_memory, record_approved_sample
+    from tomtat.pipeline import step_abstract, step_inspect
+    from tomtat.prompts import PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.textutil import find_excessive_critical_framing
+    from tomtat.units import assemble_extract, compute_budget
+
+    cfg = load_config()
+    assert "excessive_critical_framing" in cfg["abstract"]["retry_on_warnings"]
+
+    hostile_src = (
+        "Bài viết bàn về tình hình xã hội trong nước với nhiều lời chỉ trích nặng nề về bộ máy công quyền, "
+        "nêu các vụ việc cá nhân ở nước ngoài và gọi đó là vấn đề hệ thống."
+    )
+    # 1a. Bản cân bằng (1-2 khung phê phán ở thân bài + ngôi thứ ba sát nguồn + ngoặc kép) -> ĐẠT
+    balanced_abs = (
+        "Bài viết đưa ra góc nhìn quy chụp về bộ máy công quyền trong nước. "
+        "Tác giả cho rằng nhiều vụ việc vi phạm cá nhân ở nước ngoài phản ánh cái gọi là \"vấn đề hệ thống\" "
+        "và tác giả cáo buộc các cơ quan thiếu trách nhiệm giải trình."
+    )
+    res_ok = find_excessive_critical_framing(balanced_abs, preserve_source=hostile_src)
+    assert res_ok["excessive"] is False
+    assert 1 <= res_ok["total_added"] <= 2
+    assert res_ok["title_hits"] == []
+
+    # 1b. Bản nhồi dày >= 3 cụm phê phán ngoài nguồn -> BỊ BẮT
+    spammed_abs = (
+        "Bài viết xuyên tạc rằng bộ máy công quyền yếu kém, quy chụp ác ý các vụ việc cá nhân là \"vấn đề hệ thống\", "
+        "quy kết chủ quan cho tập thể và đưa ra cáo buộc phiến diện nhằm gán ghép trách nhiệm."
+    )
+    res_spam = find_excessive_critical_framing(spammed_abs, preserve_source=hostile_src)
+    assert res_spam["excessive"] is True
+    assert res_spam["total_added"] >= 4
+
+    # 1c. Đặt từ phê phán nặng ngay ở dòng tiêu đề -> BỊ BẮT kể cả khi thân bài chỉ có 1 cụm
+    titled_abs = (
+        "Luận điệu xuyên tạc về bộ máy công quyền\n\n"
+        "Tác giả cho rằng nhiều vụ việc cá nhân ở nước ngoài phản ánh \"vấn đề hệ thống\"."
+    )
+    res_title = find_excessive_critical_framing(titled_abs, preserve_source=hostile_src)
+    assert res_title["excessive"] is True
+    assert res_title["title_hits"]
+
+    # 1d. Bài Nhóm 2 (chính luận đấu tranh chính thống vốn đã có sẵn từ 'xuyên tạc', 'quy chụp', 'chống phá' trong bản gốc) -> 0 báo nhầm
+    group2_src = (
+        "Cần kiên quyết đấu tranh phản bác các luận điệu xuyên tạc, quy chụp và âm mưu chống phá, kích động "
+        "của các thế lực thù địch nhằm bảo vệ nền tảng tư tưởng của Đảng."
+    )
+    group2_abs = (
+        "Bài viết nhấn mạnh yêu cầu kiên quyết đấu tranh phản bác các luận điệu xuyên tạc, quy chụp và âm mưu "
+        "chống phá, kích động của các thế lực thù địch để bảo vệ nền tảng tư tưởng của Đảng."
+    )
+    res_g2 = find_excessive_critical_framing(group2_abs, preserve_source=group2_src)
+    assert res_g2["excessive"] is False
+    assert res_g2["total_added"] == 0
+
+    # 1e. Bắt được 'quy kết' trần ở tiêu đề (S98079), 'lệch lạc' + 'đánh giá chủ quan' (S98259),
+    #     và trừ đa gốc đúng cho 'luận điệu xuyên tạc' khi gốc chỉ có 1 trong 2 gốc từ
+    res_s98079 = find_excessive_critical_framing(
+        "Gia Ô Minh quy kết Trung Quốc mổ cướp nội tạng sống\n\n"
+        "Ông quy kết chủ quan các bệnh viện liên quan đến hoạt động mà ông gán ghép là mổ cướp nội tạng.",
+        preserve_source="Gia Ô Minh thăm bệnh viện tại Trung Quốc và đưa ra cáo buộc.",
+    )
+    assert res_s98079["excessive"] is True
+    assert "quy kết" in res_s98079["title_hits"]
+    assert res_s98079["total_added"] == 3
+
+    res_s98259 = find_excessive_critical_framing(
+        "Tác giả quy kết phiến diện về thành tựu kinh tế, quy chụp lãnh đạo, còn lệch lạc khi so sánh và đánh giá chủ quan năng lực quản lý.",
+        preserve_source="Bài đăng nhận xét về thành tựu kinh tế và lãnh đạo.",
+    )
+    assert res_s98259["excessive"] is True
+    assert res_s98259["total_added"] == 4
+
+    res_multi_root = find_excessive_critical_framing(
+        "Bài viết bác bỏ luận điệu xuyên tạc của tác giả.",
+        preserve_source="Bài gốc chỉ nhắc từ xuyên tạc một lần.",
+    )
+    assert res_multi_root["total_added"] == 1, "Cụm ghép 'luận điệu xuyên tạc' phải phát hiện 'luận điệu' mới thêm."
+
+    # 1f. Không báo nhầm cụm vật lý/kỹ thuật 'một chiều' (S86010) và dòng dẫn kết thúc bằng dấu hai chấm `:`
+    res_sci_fp = find_excessive_critical_framing(
+        "Các yếu tố kích động phản ứng miễn dịch:\n"
+        "- Tivi phát ra tín hiệu một chiều, van một chiều tĩnh mạch và dòng điện một chiều.",
+        preserve_source="Bài viết y học phân tích miễn dịch, tivi, tĩnh mạch và dòng điện.",
+    )
+    assert res_sci_fp["excessive"] is False
+    assert res_sci_fp["title_hits"] == []
+    assert "một chiều" not in res_sci_fp["added_hits"]
+
+    # 2. check_abstract phát WARNING excessive_critical_framing (không khóa cứng ERROR) & kích hoạt retry 1 vòng ở step_abstract
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    (tmp_path / "input").mkdir(parents=True, exist_ok=True)
+    doc_body = (
+        "Bài viết trên mạng xã hội nêu lại bốn sự việc liên quan đến cán bộ và nhân viên làm việc ở nước ngoài "
+        "tại Washington, Hồng Kông, Thụy Điển và Tokyo để chỉ trích gay gắt cơ quan đại diện ngoại giao Việt Nam. "
+        "Người đăng cho rằng những hành vi vi phạm cá nhân này chứng tỏ sự xuống cấp đạo đức chung của cả hệ thống. "
+        "Tác giả còn dùng nhiều câu vè châm biếm nhắm vào lãnh đạo và cơ quan đại diện ngoại giao."
+    )
+    p = make_docx(tmp_path / "input" / "S15102.docx", ["", doc_body, "", ""])
+    ws = FileWorkspace(cfg.work_dir, p)
+    st = ws.load_state()
+    units_data = step_inspect(ws, cfg, st)
+    ext_txt, _ = assemble_extract(units_data, {1: [1, 2, 3]})
+    st["label"] = {"value": "sinh hoạt hằng ngày", "confidence": "cao"}
+    st["extract"] = {"selections": {"1": [1, 2, 3]}, "text": ext_txt, "words": len(ext_txt.split())}
+
+    chk_spam = CheckResult()
+    check_abstract(units_data, "sinh hoạt hằng ngày", ext_txt, spammed_abs, cfg, chk_spam)
+    assert any(w.code == "excessive_critical_framing" for w in chk_spam.warnings)
+    assert not any(e.code == "excessive_critical_framing" for e in chk_spam.errors)
+
+    renderer = PromptRenderer(cfg.prompts_dir)
+    seen_prompts: list[str] = []
+
+    class _ToneRetryClient(BaseClient):
+        model = "fake-tone"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            seen_prompts.append(prompt)
+            if attempt == 1:
+                return LLMResult(
+                    data={
+                        "abstract": (
+                            "Bài đăng xuyên tạc cơ quan đại diện ngoại giao Việt Nam, quy chụp ác ý bốn sự việc "
+                            "ở Washington, Hồng Kông, Thụy Điển và Tokyo, quy kết chủ quan cho cả hệ thống "
+                            "và gán ghép cáo buộc phiến diện."
+                        ),
+                        "note": "attempt 1 spammed",
+                    },
+                    text="{}",
+                    model=self.model,
+                )
+            return LLMResult(
+                data={
+                    "abstract": (
+                        "Bài đăng dùng lời vè châm biếm để quy chụp các vụ việc cá nhân tại Washington, Hồng Kông, "
+                        "Thụy Điển và Tokyo cho cả cơ quan đại diện ngoại giao Việt Nam. Người viết cho rằng những "
+                        "sự việc này thể hiện sự \"xuống cấp đạo đức chung\" của hệ thống."
+                    ),
+                    "note": "attempt 2 balanced",
+                },
+                text="{}",
+                model=self.model,
+            )
+
+    step_abstract(ws, units_data, _ToneRetryClient(cfg), renderer, cfg, st)
+    assert len(seen_prompts) == 2, "Cảnh báo excessive_critical_framing phải kích hoạt retry lượt 2."
+    assert "cụm từ phê phán ngoài văn bản gốc" in seen_prompts[1]
+    assert not any(i["code"] == "excessive_critical_framing" for i in st["checks"]["issues"])
+
+    # 3. Bộ nhớ few-shot (format_style_memory) tự lọc cả mẫu nhồi phê phán lẫn mẫu gắn cờ eval_failed=True
+    work_mem = tmp_path / "work_mem"
+    work_mem.mkdir()
+    sample_units = {
+        "file": "S151A.docx",
+        "docs": [{"n": 1, "words": 100, "units": [{"id": 1, "para": 1, "text": hostile_src, "words": 35}]}],
+        "budget": compute_budget(100, cfg),
+    }
+    record_approved_sample(work_mem, sample_units, {"stem": "S151A", "label": {"value": "chính luận"}}, "chính luận", hostile_src, spammed_abs)
+    record_approved_sample(work_mem, sample_units, {"stem": "S151B", "label": {"value": "chính luận"}}, "chính luận", hostile_src, balanced_abs)
+    # Gắn thêm 1 mẫu sạch nhưng đánh dấu eval_failed=True trong JSON -> format_style_memory phải bỏ qua
+    import json as _json
+    mem_file = work_mem / "learned_memory.json"
+    raw_mem = _json.loads(mem_file.read_text(encoding="utf-8"))
+    raw_mem["approved_history"].append({
+        "stem": "S151C",
+        "n_docs": 1,
+        "ai_guessed": "chính luận",
+        "ai_confidence": "cao",
+        "human_approved": "chính luận",
+        "label_corrected": False,
+        "snippet": hostile_src,
+        "compress": 0.30,
+        "ratio_bt": 0.58,
+        "extract_sample": hostile_src,
+        "abstract_sample": balanced_abs,
+        "eval_failed": True,
+    })
+    mem_file.write_text(_json.dumps(raw_mem, ensure_ascii=False), encoding="utf-8")
+
+    style_mem = format_style_memory(work_mem, "chính luận", query_text=hostile_src, exclude_stem="S999")
+    assert "S151B" in style_mem
+    assert "S151A" not in style_mem, "Mẫu biên soạn nhồi >= 3 cụm phê phán không được lọt vào few-shot."
+    assert "S151C" not in style_mem, "Mẫu đánh dấu eval_failed=True không được lọt vào few-shot."
+    label_mem = format_label_memory(work_mem, query_text=hostile_src, exclude_stem="S999")
+    assert "S151C" in label_mem or "S151B" in label_mem
+
+    # 4. FileService.distill_rules_with_ai cũng phải lọc bỏ mẫu eval_failed=True và mẫu nhồi phê phán >= 3 lần
+    from tomtat.services.file_service import FileService
+
+    cfg_distill = load_config()
+    cfg_distill["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(work_mem),
+        "prompts": str(cfg_distill.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    captured_distill: dict = {}
+
+    class _DistillCaptureClient(BaseClient):
+        model = "fake-distill"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            captured_distill["samples"] = list((context or {}).get("edited_abstracts") or [])
+            return LLMResult(
+                data={"label_rules": [], "abstract_rules": [], "style_rules": {}, "summary": "ok"},
+                text="{}",
+                model=self.model,
+            )
+
+    FileService(cfg_distill).distill_rules_with_ai(_DistillCaptureClient(cfg_distill))
+    distill_stems = {s["stem"] for s in captured_distill.get("samples") or []}
+    assert "S151B" in distill_stems
+    assert "S151A" not in distill_stems, "distill_rules_with_ai không được đưa mẫu nhồi >= 3 cụm phê phán vào đúc kết."
+    assert "S151C" not in distill_stems, "distill_rules_with_ai không được đưa mẫu eval_failed=True vào đúc kết."
+
+
+def test_bug_151_prompts_judge_skill_balance_and_doc_first_lcp():
+    """BUG-151 (3): Hợp đồng prompt/judge/skill đồng bộ ngân sách ROUGE-2 bài dài và
+    tiết chế cụm phê phán 1–2 lần (chống tụt G-Eval/BARTScore) mà vẫn giữ doc-first LCP < 250."""
+    from tomtat.prompts import ABSTRACT_SCHEMA, JUDGE_SCHEMA, PromptRenderer
+
+    renderer = PromptRenderer(PROJECT_ROOT / "prompts")
+
+    # 1. Quy tắc tiết chế 1-2 khung phê phán & không đặt ở tiêu đề hiện diện nhất quán
+    for rel in (
+        "prompts/system.md",
+        "prompts/abstract.md",
+        "prompts/judge.md",
+        "prompts/distill_rules.md",
+        "prompts/styles/chinh-luan.md",
+        "prompts/styles/bao-chi.md",
+        "prompts/styles/sinh-hoat.md",
+        ".agents/skills/tomtat-batch/SKILL.md",
+        "AGENTS.md",
+    ):
+        txt = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+        assert "1–2" in txt, f"{rel} thiếu quy tắc tiết chế 1–2 khung phê phán (BUG-151)"
+        assert "≥ 3" in txt, f"{rel} thiếu ngưỡng cảnh báo lặp dày ≥ 3 cụm phê phán (BUG-151)"
+
+    assert "1–2" in ABSTRACT_SCHEMA["properties"]["note"]["description"]
+    assert "≥ 3" in JUDGE_SCHEMA["properties"]["issues"]["description"]
+
+    # 2. extract.md & label_extract.md hiển thị khối bài dài ROUGE-2 khi total_words >= 1500 và giữ LCP < 250
+    def _lcp_len(a: str, b: str) -> int:
+        n = 0
+        for ca, cb in zip(a, b):
+            if ca != cb:
+                break
+            n += 1
+        return n
+
+    b_long = {
+        "total_words": 2400,
+        "extract_min": 240,
+        "extract_max": 1200,
+        "extract_target_low": 288,
+        "extract_target_high": 450,
+        "extract_target_mid": 360,
+        "target_low_pct": 12,
+        "target_high_pct": 19,
+        "target_mid_pct": 15,
+    }
+    b_short = {
+        "total_words": 800,
+        "extract_min": 80,
+        "extract_max": 400,
+        "extract_target_low": 128,
+        "extract_target_high": 360,
+        "extract_target_mid": 208,
+        "target_low_pct": 16,
+        "target_high_pct": 45,
+        "target_mid_pct": 26,
+    }
+    for tpl in ("extract.md", "label_extract.md"):
+        p_long_a = renderer.render(
+            tpl,
+            docs=[{"n": 1, "words": 2400}],
+            units_listing="[1] Bài dài A về hạ tầng cảng biển khu vực Đông Nam Bộ năm 2026.",
+            query="",
+            budget=b_long,
+            learned_label_memory="",
+            retry_message="",
+            user_note="",
+        )
+        p_long_b = renderer.render(
+            tpl,
+            docs=[{"n": 1, "words": 2400}],
+            units_listing="[1] Bài dài B về cải cách giáo dục phổ thông vùng trung du miền núi.",
+            query="",
+            budget=b_long,
+            learned_label_memory="",
+            retry_message="",
+            user_note="",
+        )
+        p_short = renderer.render(
+            tpl,
+            docs=[{"n": 1, "words": 800}],
+            units_listing="[1] Bài ngắn về dinh dưỡng mùa đông.",
+            query="",
+            budget=b_short,
+            learned_label_memory="",
+            retry_message="",
+            user_note="",
+        )
+        assert "LƯU Ý BẮT BUỘC CHO BÀI DÀI" in p_long_a
+        assert "LƯU Ý BẮT BUỘC CHO BÀI DÀI" not in p_short
+        assert _lcp_len(p_long_a, p_long_b) < 250, f"{tpl} phá vỡ doc-first LCP < 250"
+
+
+def test_bug_151_step_judge_rewrite_blocks_new_excessive_critical_framing(tmp_path):
+    """BUG-151 (4): `step_judge` khi bật `rewrite_once_if_below=True` PHẢI từ chối bản tự sửa lại
+    nếu phát sinh mới cảnh báo `excessive_critical_framing` (nhồi >= 3 cụm phê phán ngoài bản gốc
+    hoặc đặt cụm phê phán ở tiêu đề dù 0 lỗi cơ học), hoàn tác giữ bản vòng 1 + gắn cờ từ chối;
+    đồng thời vẫn cho phép giữ bản mới nếu vòng 1 vốn đã có cảnh báo này và vòng 2 đã gỡ bỏ được."""
+    from tomtat.checks import run_checks
+    from tomtat.llm.base import LLMResult
+    from tomtat.pipeline.steps import JUDGE_REWRITE_REJECTED_PREFIX, step_judge
+    from tomtat.prompts import PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.units import compute_budget
+
+    cfg = load_config()
+    cfg["judge"]["enabled"] = True
+    cfg["judge"]["rewrite_once_if_below"] = True
+    cfg["judge"]["min_average"] = 4.25
+    cfg["judge"]["min_consistency"] = 4.25
+    renderer = PromptRenderer(cfg.prompts_dir)
+
+    u1 = (
+        "Bài viết trên mạng xã hội nêu lại bốn sự việc liên quan đến nhân viên làm việc ở nước ngoài "
+        "tại các cơ quan đại diện và đặt câu hỏi về trách nhiệm quản lý nhân sự."
+    )
+    u2 = (
+        "Người đăng cho rằng những hành vi vi phạm cá nhân này phản ánh vấn đề chung của bộ máy "
+        "và kêu gọi thay đổi cách kiểm tra, giám sát hoạt động công vụ tại cơ quan đại diện."
+    )
+    u3 = (
+        "Ngoài ra bài đăng sử dụng nhiều câu vè châm biếm nhắm vào cán bộ phụ trách "
+        "cùng các yêu cầu công khai thông tin xử lý kỷ luật từng trường hợp cụ thể."
+    )
+    u4 = (
+        "Các ý kiến thảo luận bên dưới tập trung tranh luận về quy trình tuyển chọn, đào tạo "
+        "và cơ chế đánh giá đạo đức công vụ đối với nhân sự công tác tại nước ngoài."
+    )
+    u5 = (
+        "Nhiều người đọc nhấn mạnh rằng các cơ quan đại diện cần duy trì kỷ cương hành chính, "
+        "lắng nghe phản ánh của công dân và xử lý nghiêm những cá nhân vi phạm quy định."
+    )
+    u6 = (
+        "Một số bình luận khác đề xuất tăng cường kiểm tra định kỳ, công bố tiêu chuẩn đạo đức "
+        "nghề nghiệp và tách bạch rõ trách nhiệm cá nhân với uy tín chung của cơ quan."
+    )
+    u7 = (
+        "Các chuyên gia quản trị công cho rằng việc truyền thông kịp thời, minh bạch kết quả xử lý "
+        "sẽ giúp ổn định dư luận và củng cố niềm tin đối với hoạt động đối ngoại."
+    )
+    u8 = (
+        "Bối cảnh thảo luận cũng nhắc lại yêu cầu nâng cao chất lượng bồi dưỡng kỹ năng ứng xử "
+        "và trách nhiệm giải trình của đội ngũ cán bộ công tác ở địa bàn nước ngoài."
+    )
+    units = [
+        {"id": idx, "para": idx, "text": txt, "words": len(txt.split())}
+        for idx, txt in enumerate((u1, u2, u3, u4, u5, u6, u7, u8), start=1)
+    ]
+    total_w = sum(u["words"] for u in units)
+    ext_txt = f"{u1}\n{u2}\n{u3}"
+    units_data = {
+        "file": "S151J.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "budget": compute_budget(total_w, cfg),
+        "ai_extract": ext_txt,
+        "ai_abstract": "",
+    }
+
+    clean_v1_abs = (
+        "Bài viết trên mạng xã hội dùng nhiều câu vè châm biếm để quy chụp bốn sự việc vi phạm cá nhân "
+        "của nhân viên làm việc ở nước ngoài cho bộ máy cơ quan đại diện và yêu cầu công khai thông tin xử lý kỷ luật."
+    )
+    spammed_v2_abs = (
+        "Bài viết trên mạng xã hội xuyên tạc cơ quan đại diện, quy chụp ác ý bốn sự việc nhân viên "
+        "làm việc ở nước ngoài, quy kết chủ quan cho bộ máy và gán ghép cáo buộc phiến diện khi yêu cầu công khai thông tin xử lý kỷ luật."
+    )
+    titled_v2_abs = (
+        "Luận điệu xuyên tạc về cơ quan đại diện\n\n"
+        "Bài viết trên mạng xã hội nêu lại bốn sự việc nhân viên làm việc ở nước ngoài, đặt câu hỏi về trách nhiệm quản lý nhân sự "
+        "và yêu cầu công khai thông tin xử lý kỷ luật từng trường hợp cụ thể."
+    )
+
+    def _make_judge_state(stem: str, abs_text: str):
+        ws = FileWorkspace(tmp_path / "work", stem)
+        chk = run_checks(units_data, "chính luận", ext_txt, abs_text, cfg, extract_selections={1: [1, 2, 3]})
+        st = {
+            "file": f"{stem}.docx",
+            "stem": stem,
+            "status": "da_co_nhap",
+            "flags": [],
+            "label": {"value": "chính luận", "confidence": "cao"},
+            "extract": {"selections": {"1": [1, 2, 3]}, "text": ext_txt, "words": len(ext_txt.split())},
+            "abstract": {"text": abs_text, "words": len(abs_text.split()), "attempts": 1},
+            "checks": chk.to_dict(),
+        }
+        ws.save_state(st)
+        return ws, st
+
+    def _low_judge_result():
+        return LLMResult(
+            text="{}",
+            data={
+                "extract_ok": True,
+                "extract_issue": "",
+                "issues": ["[Nhất quán] Chỉnh lại cách diễn đạt cho rõ hơn."],
+                "summary": "Điểm trung bình 4.0.",
+                "relevance": 4.0,
+                "coherence": 4.0,
+                "consistency": 4.0,
+                "fluency": 4.0,
+            },
+            model="edu-judge",
+            usage={},
+        )
+
+    def _high_judge_result():
+        return LLMResult(
+            text="{}",
+            data={
+                "extract_ok": True,
+                "extract_issue": "",
+                "issues": [],
+                "summary": "Chuẩn mực, cân bằng.",
+                "relevance": 4.75,
+                "coherence": 4.75,
+                "consistency": 4.75,
+                "fluency": 4.75,
+            },
+            model="edu-judge",
+            usage={},
+        )
+
+    # Xác nhận tiền đề: cả spammed_v2_abs và titled_v2_abs đều có 0 lỗi cơ học (chỉ phát WARNING excessive_critical_framing)
+    for cand_txt in (spammed_v2_abs, titled_v2_abs):
+        chk_pre = run_checks(units_data, "chính luận", ext_txt, cand_txt, cfg, extract_selections={1: [1, 2, 3]})
+        assert chk_pre.to_dict()["n_errors"] == 0, f"Precondition failed: {chk_pre.to_dict()['issues']}"
+        assert any(w.code == "excessive_critical_framing" for w in chk_pre.warnings)
+
+    # 1a. Vòng 1 sạch (0 lỗi, không có excessive_critical_framing) -> vòng 2 tự sửa nhồi >= 3 cụm phê phán (vẫn 0 lỗi)
+    #     -> PHẢI từ chối ngay trước khi chấm lại vòng 2, hoàn tác về vòng 1 và gắn cờ từ chối rõ ràng
+    ws_a, st_a = _make_judge_state("S151JA", clean_v1_abs)
+    assert st_a["checks"]["n_errors"] == 0
+    assert not any(i["code"] == "excessive_critical_framing" for i in st_a["checks"]["issues"])
+    steps_a: list[str] = []
+
+    class _ClientSpamRewrite:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            steps_a.append(step)
+            if step == "judge":
+                return _low_judge_result()
+            return LLMResult(text="{}", data={"abstract": spammed_v2_abs, "note": "spammed"}, model="pro-main", usage={})
+
+    step_judge(ws_a, units_data, _ClientSpamRewrite(), renderer, cfg, st_a)
+    assert steps_a == ["judge", "abstract"], "Phải chặn ngay sau kiểm tra cơ học, không tốn lượt re-judge."
+    assert st_a["abstract"]["text"] == clean_v1_abs
+    assert st_a["judge"]["rewritten"] is False
+    assert st_a["judge"]["average"] == 4.0
+    assert not any(i["code"] == "excessive_critical_framing" for i in st_a["checks"]["issues"])
+    assert any(
+        str(f).startswith(JUDGE_REWRITE_REJECTED_PREFIX)
+        and "excessive_critical_framing" in str(f)
+        and "lỗi cơ học" not in str(f)
+        for f in (st_a.get("flags") or [])
+    )
+
+    # 1b. Vòng 1 sạch -> vòng 2 đặt cụm phê phán ngay dòng tiêu đề (1 cụm nhưng title_hits != []) -> PHẢI từ chối
+    ws_b, st_b = _make_judge_state("S151JB", clean_v1_abs)
+    steps_b: list[str] = []
+
+    class _ClientTitleRewrite:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            steps_b.append(step)
+            if step == "judge":
+                return _low_judge_result()
+            return LLMResult(text="{}", data={"abstract": titled_v2_abs, "note": "titled"}, model="pro-main", usage={})
+
+    step_judge(ws_b, units_data, _ClientTitleRewrite(), renderer, cfg, st_b)
+    assert steps_b == ["judge", "abstract"]
+    assert st_b["abstract"]["text"] == clean_v1_abs
+    assert st_b["judge"]["rewritten"] is False
+    assert any(
+        str(f).startswith(JUDGE_REWRITE_REJECTED_PREFIX)
+        and "excessive_critical_framing" in str(f)
+        and "lỗi cơ học" not in str(f)
+        for f in (st_b.get("flags") or [])
+    )
+
+    # 1c. Vòng 1 VỐN ĐÃ CÓ excessive_critical_framing -> vòng 2 bỏ được cảnh báo và điểm cao hơn -> GIỮ bản mới
+    ws_c, st_c = _make_judge_state("S151JC", spammed_v2_abs)
+    assert st_c["checks"]["n_errors"] == 0
+    assert any(i["code"] == "excessive_critical_framing" for i in st_c["checks"]["issues"])
+    steps_c: list[str] = []
+
+    class _ClientCleanUpRewrite:
+        def __init__(self):
+            self.j_calls = 0
+
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            steps_c.append(step)
+            if step == "judge":
+                self.j_calls += 1
+                return _low_judge_result() if self.j_calls == 1 else _high_judge_result()
+            return LLMResult(text="{}", data={"abstract": clean_v1_abs, "note": "cleaned"}, model="pro-main", usage={})
+
+    step_judge(ws_c, units_data, _ClientCleanUpRewrite(), renderer, cfg, st_c)
+    assert steps_c == ["judge", "abstract", "judge"]
+    assert st_c["abstract"]["text"] == clean_v1_abs
+    assert st_c["judge"]["rewritten"] is True
+    assert st_c["judge"]["average"] == 4.75
+    assert not any(i["code"] == "excessive_critical_framing" for i in st_c["checks"]["issues"])
+    assert not any(str(f).startswith(JUDGE_REWRITE_REJECTED_PREFIX) for f in (st_c.get("flags") or []))
+
+    # 1d. Vòng 1 sạch -> vòng 2 vừa vượt trần B/T (> 70%, lỗi cơ học) vừa nhồi phê phán -> nêu đủ cả 2 lý do khi từ chối
+    ws_d, st_d = _make_judge_state("S151JD", clean_v1_abs)
+    bloated_spammed = f"{spammed_v2_abs} {spammed_v2_abs} {spammed_v2_abs}"
+
+    class _ClientBothBadRewrite:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            if step == "judge":
+                return _low_judge_result()
+            return LLMResult(text="{}", data={"abstract": bloated_spammed, "note": "both_bad"}, model="pro-main", usage={})
+
+    step_judge(ws_d, units_data, _ClientBothBadRewrite(), renderer, cfg, st_d)
+    assert st_d["abstract"]["text"] == clean_v1_abs
+    assert any(
+        str(f).startswith(JUDGE_REWRITE_REJECTED_PREFIX)
+        and "lỗi cơ học" in str(f)
+        and "excessive_critical_framing" in str(f)
+        for f in (st_d.get("flags") or [])
+    )
+
+    # 1e. Stale old_chk (state.json cũ trước BUG-151 không ghi excessive_critical_framing dù old_abs có 5 cụm):
+    #     vòng 2 giảm từ 5 cụm xuống 3 cụm (không thêm tiêu đề phê phán) và điểm G-Eval cao hơn -> KHÔNG từ chối oan
+    spam3_abs = (
+        "Bài viết trên mạng xã hội xuyên tạc bộ máy cơ quan đại diện, quy chụp nhân viên làm việc ở nước ngoài "
+        "và quy kết chủ quan khi yêu cầu công khai thông tin xử lý kỷ luật."
+    )
+    ws_e, st_e = _make_judge_state("S151JE", spammed_v2_abs)
+    st_e["checks"] = {"ok": True, "n_errors": 0, "n_warnings": 0, "issues": []}
+    ws_e.save_state(st_e)
+    steps_e: list[str] = []
+
+    class _ClientStaleReduceRewrite:
+        def __init__(self):
+            self.j_calls = 0
+
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            steps_e.append(step)
+            if step == "judge":
+                self.j_calls += 1
+                return _low_judge_result() if self.j_calls == 1 else _high_judge_result()
+            return LLMResult(text="{}", data={"abstract": spam3_abs, "note": "reduced_5_to_3"}, model="pro-main", usage={})
+
+    step_judge(ws_e, units_data, _ClientStaleReduceRewrite(), renderer, cfg, st_e)
+    assert steps_e == ["judge", "abstract", "judge"]
+    assert st_e["judge"]["rewritten"] is True
+    assert st_e["abstract"]["text"] == spam3_abs
+
+    # 1f. Vòng 1 vốn có 3 cụm ở thân bài (0 tiêu đề) -> vòng 2 làm nặng thêm (nhét phê phán lên tiêu đề hoặc tăng mật độ)
+    #     -> PHẢI từ chối và hoàn tác giữ vòng 1 kèm cờ ghi rõ 'làm nặng thêm'
+    escalated_title_abs = (
+        "Luận điệu xuyên tạc cơ quan đại diện\n\n"
+        "Bài viết trên mạng xã hội xuyên tạc bộ máy cơ quan đại diện, quy chụp nhân viên ở nước ngoài "
+        "và quy kết chủ quan khi yêu cầu công khai xử lý kỷ luật."
+    )
+    chk_esc = run_checks(units_data, "chính luận", ext_txt, escalated_title_abs, cfg, extract_selections={1: [1, 2, 3]})
+    assert chk_esc.to_dict()["n_errors"] == 0
+    ws_f, st_f = _make_judge_state("S151JF", spam3_abs)
+    steps_f: list[str] = []
+
+    class _ClientEscalateRewrite:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            steps_f.append(step)
+            if step == "judge":
+                return _low_judge_result()
+            return LLMResult(text="{}", data={"abstract": escalated_title_abs, "note": "escalated"}, model="pro-main", usage={})
+
+    step_judge(ws_f, units_data, _ClientEscalateRewrite(), renderer, cfg, st_f)
+    assert steps_f == ["judge", "abstract"]
+    assert st_f["judge"]["rewritten"] is False
+    assert st_f["abstract"]["text"] == spam3_abs
+    assert any(
+        str(f).startswith(JUDGE_REWRITE_REJECTED_PREFIX)
+        and "làm nặng thêm" in str(f)
+        and "excessive_critical_framing" in str(f)
+        for f in (st_f.get("flags") or [])
+    )
+
+    # 1g. Kết hợp extract_ok=False (cập nhật extract mới) + abstract vòng 2 phát sinh excessive_critical_framing
+    #     kèm missing_reasoning=True và model mới -> hoàn tác sạch cả extract, abstract, checks, judge, model_used & flags
+    ws_g, st_g = _make_judge_state("S151JG", clean_v1_abs)
+    st_g["model_used"] = "clean-v1-model"
+    st_g["flags"] = ["Cờ hiện hữu vòng 1"]
+    ws_g.save_state(st_g)
+    steps_g: list[str] = []
+
+    class _ClientExtOkFalseThenSpam:
+        def generate_json(self, step, system, prompt, schema, **kwargs):
+            steps_g.append(step)
+            if step == "judge":
+                return LLMResult(
+                    text="{}",
+                    data={
+                        "extract_ok": False,
+                        "extract_issue": "Bổ sung thêm ý về quy trình tuyển chọn.",
+                        "issues": ["[Nhất quán] Bổ sung ý mới."],
+                        "summary": "Cần bổ sung trích chọn.",
+                        "relevance": 4.0,
+                        "coherence": 4.0,
+                        "consistency": 4.0,
+                        "fluency": 4.0,
+                    },
+                    model="edu-judge",
+                    usage={},
+                )
+            if step == "extract":
+                return LLMResult(
+                    text="{}",
+                    data={"selections": [{"doc": 1, "ids": [1, 2, 3, 4]}], "note": "new_ext_v2"},
+                    model="bad-ext-model",
+                    usage={},
+                    missing_reasoning=True,
+                )
+            return LLMResult(
+                text="{}",
+                data={"abstract": spammed_v2_abs, "note": "spammed_v2"},
+                model="bad-abs-model",
+                usage={},
+                missing_reasoning=True,
+            )
+
+    step_judge(ws_g, units_data, _ClientExtOkFalseThenSpam(), renderer, cfg, st_g)
+    assert steps_g == ["judge", "extract", "abstract"]
+    assert st_g["extract"]["selections"] == {"1": [1, 2, 3]}
+    assert st_g["abstract"]["text"] == clean_v1_abs
+    assert st_g["model_used"] == "clean-v1-model"
+    assert "Cờ hiện hữu vòng 1" in st_g["flags"]
+    assert not any("Thiếu suy luận" in str(f) for f in st_g["flags"])
+    assert any(
+        str(f).startswith(JUDGE_REWRITE_REJECTED_PREFIX) and "excessive_critical_framing" in str(f)
+        for f in st_g["flags"]
+    )
+
+
+def test_bug_151_step_label_and_extract_combined_rollback_and_rouge2_guard(tmp_path):
+    """BUG-151 (5): Khóa 2 lỗ hổng hoàn tác trong `step_label_and_extract`:
+    (1) Khi lượt 1 đạt ngưỡng cứng [10%, 50%] nhưng kích hoạt đồng thời nhiều lý do sửa
+        (vd `r2_low_problem` + `ocr_problems`, hoặc `r2_low_problem` + `exc_trim_problem`)
+        mà lượt sửa không cải thiện BẤT KỲ tiêu chí nào -> PHẢI hoàn tác giữ lượt 1;
+    (2) Khi lượt 1 đã đạt `rouge2_est >= 33%` (chỉ gọi sửa vì OCR/đứt đề mục/excerpt trim)
+        mà lượt sửa làm tụt `rouge2_est < 33%` (biến đạt thành `ERROR rouge2_low`) -> PHẢI hoàn tác."""
+    from tomtat.checks import estimate_rouge2
+    from tomtat.llm.base import BaseClient, LLMResult
+    from tomtat.pipeline import step_label_and_extract
+    from tomtat.prompts import PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.units import compute_budget
+
+    cfg = load_config()
+    cfg["paths"] = {
+        "input": str(tmp_path / "input"),
+        "output": str(tmp_path / "output"),
+        "work": str(tmp_path / "work"),
+        "prompts": str(cfg.prompts_dir),
+        "report": str(tmp_path / "output" / "baocao.xlsx"),
+    }
+    renderer = PromptRenderer(cfg.prompts_dir)
+
+    # Xây dựng văn bản có:
+    # - 5 câu trọng tâm đánh số 1..5 (câu 3 có dính nhiễu OCR `đã69 họp` để kích hoạt ocr_problems)
+    # - 15 câu phụ rời rạc (câu 11 có dính nhiễu OCR `đạo71 tác` để kích hoạt r2_low + ocr đồng thời)
+    core_sentences = [
+        "1. Chiến lược chuyển đổi số doanh nghiệp và đầu tư công hạ tầng dữ liệu quốc gia tạo động lực tăng trưởng bền vững.",
+        "2. Tín dụng xanh và năng lượng tái tạo gắn với cải cách thủ tục hành chính hải quan điện tử thúc đẩy xuất khẩu nông sản.",
+        "3. Ban chỉ đạo đã69 họp triển khai chuyển đổi số doanh nghiệp, hạ tầng dữ liệu quốc gia và tín dụng xanh trên toàn quốc.",
+        "4. Nguồn nhân lực bán dẫn kết nối mạng lưới cảng biển, chuỗi cung ứng và cải cách thủ tục hành chính hải quan điện tử.",
+        "5. Năng lực cạnh tranh doanh nghiệp và hạ tầng dữ liệu quốc gia nâng cao hiệu quả tăng trưởng bền vững giai đoạn mới.",
+    ]
+    filler_sentences = []
+    for idx in range(15):
+        tag = chr(97 + idx)
+        if idx == 5:
+            # Câu phụ #11 (uid=11) có dính nhiễu OCR `đạo71`
+            txt = (
+                f"Mụcphụ{tag} kểchuyện{tag} đạo71 vềthôn{tag} xóm{tag} "
+                f"ngõ{tag} phố{tag} vườn{tag} ruộng{tag} đồi{tag} "
+                f"suối{tag} cầu{tag} bến{tag} chợ{tag} quán{tag} làng{tag}."
+            )
+        else:
+            txt = (
+                f"Mụcphụ{tag} kểchuyện{tag} bình{tag} vềthôn{tag} xóm{tag} "
+                f"ngõ{tag} phố{tag} vườn{tag} ruộng{tag} đồi{tag} "
+                f"suối{tag} cầu{tag} bến{tag} chợ{tag} quán{tag} làng{tag}."
+            )
+        filler_sentences.append(txt)
+
+    all_sents = core_sentences + filler_sentences
+    units = [
+        {"id": i + 1, "para": i + 1, "text": txt, "words": len(txt.split())}
+        for i, txt in enumerate(all_sents)
+    ]
+    total_w = sum(u["words"] for u in units)
+    data = {
+        "file": "S151R.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "ai_extract": "\n".join(core_sentences[:4]),
+        "ai_abstract": "",
+        "budget": compute_budget(total_w, cfg),
+    }
+
+    # Xác nhận tiền đề ROUGE-2 của các tổ hợp câu trước khi test pipeline
+    assert estimate_rouge2(data, "\n".join(all_sents[i - 1] for i in (1, 2, 3, 4))) >= 80.0
+    assert estimate_rouge2(data, "\n".join(all_sents[i - 1] for i in (3, 4, 5))) >= 50.0
+    assert estimate_rouge2(data, "\n".join(all_sents[i - 1] for i in (11, 12, 13, 14))) < 15.0
+    assert estimate_rouge2(data, "\n".join(all_sents[i - 1] for i in (15, 16, 17, 18))) < 15.0
+
+    # 1. Tổ hợp (r2_low_problem + ocr_problems) nhưng lượt sửa KHÔNG cải thiện cả OCR lẫn ROUGE-2 -> PHẢI hoàn tác
+    calls_1: list[str] = []
+
+    class _CombinedNoImproveClient(BaseClient):
+        model = "fake-comb"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            calls_1.append(step)
+            if step == "label_extract":
+                # uid 11 (có OCR đạo71) + 12, 13, 14 -> trong [10%, 50%], r2_est < 33%, ocr_noise = 1
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [11, 12, 13, 14]}],
+                        "note": "pass1_combined_r2_ocr",
+                    },
+                    text="{}",
+                    model=self.model,
+                )
+            # Lượt sửa vẫn giữ uid 11 (OCR không giảm: 1 >= 1) và chọn đuôi phụ khác (r2 vẫn <= lượt 1)
+            return LLMResult(
+                data={"selections": [{"doc": 1, "ids": [11, 15, 16, 17]}], "note": "pass2_still_bad"},
+                text="{}",
+                model=self.model,
+            )
+
+    ws1 = FileWorkspace(cfg.work_dir, "S151R1")
+    st1 = ws1.default_state()
+    step_label_and_extract(ws1, data, _CombinedNoImproveClient(cfg), renderer, cfg, st1)
+    assert calls_1 == ["label_extract", "extract"]
+    assert st1["extract"]["note"] == "pass1_combined_r2_ocr", "Không cải thiện bất kỳ tiêu chí tổ hợp nào phải hoàn tác."
+
+    # 2. Tổ hợp (r2_low_problem + ocr_problems) nhưng lượt sửa cải thiện thật -> CHẤP NHẬN
+    class _CombinedImproveClient(BaseClient):
+        model = "fake-comb-ok"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            if step == "label_extract":
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [11, 12, 13, 14]}],
+                        "note": "pass1_combined_r2_ocr",
+                    },
+                    text="{}",
+                    model=self.model,
+                )
+            return LLMResult(
+                data={
+                    "selections": [{
+                        "doc": 1,
+                        "ids": [1, 2, 3, 4],
+                        "excerpts": [{
+                            "id": 3,
+                            "spans": [
+                                "3. Ban chỉ đạo đã",
+                                "họp triển khai chuyển đổi số doanh nghiệp, hạ tầng dữ liệu quốc gia và tín dụng xanh trên toàn quốc.",
+                            ],
+                        }],
+                    }],
+                    "note": "pass2_improved",
+                },
+                text="{}",
+                model=self.model,
+            )
+
+    ws2 = FileWorkspace(cfg.work_dir, "S151R2")
+    st2 = ws2.default_state()
+    step_label_and_extract(ws2, data, _CombinedImproveClient(cfg), renderer, cfg, st2)
+    assert st2["extract"]["note"] == "pass2_improved"
+    assert st2["extract"]["rouge2_est"] >= 33.0
+
+    # 3. Tổ hợp (r2_low_problem + exc_trim_problem): lượt 1 trích đoạn bị từ chối gây hard trim (>50%)
+    #    và ROUGE-2 < 33%; lượt 2 vẫn hard trim và ROUGE-2 không tăng -> PHẢI hoàn tác
+    calls_3: list[str] = []
+
+    class _CombinedExcTrimNoImproveClient(BaseClient):
+        model = "fake-exctrim"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            calls_3.append(step)
+            # Chọn 14 câu phụ cuối (> 50% tổng từ) kèm excerpt không khớp để ép exc_trim_problem=True + r2_low_problem=True
+            over_filler = list(range(7, 21))
+            if step == "label_extract":
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{
+                            "doc": 1,
+                            "ids": over_filler,
+                            "excerpts": [{"id": 7, "spans": ["nội dung bịa không khớp nguyên văn"]}],
+                        }],
+                        "note": "pass1_r2_exctrim",
+                    },
+                    text="{}",
+                    model=self.model,
+                )
+            return LLMResult(
+                data={
+                    "selections": [{
+                        "doc": 1,
+                        "ids": list(range(6, 20)),
+                        "excerpts": [{"id": 6, "spans": ["tiếp tục không khớp nguyên văn"]}],
+                    }],
+                    "note": "pass2_still_hard_trimmed",
+                },
+                text="{}",
+                model=self.model,
+            )
+
+    ws3 = FileWorkspace(cfg.work_dir, "S151R3")
+    st3 = ws3.default_state()
+    step_label_and_extract(ws3, data, _CombinedExcTrimNoImproveClient(cfg), renderer, cfg, st3)
+    assert calls_3 == ["label_extract", "extract"]
+    assert st3["extract"]["note"].startswith("pass1_r2_exctrim")
+
+    # 4. Bảo vệ chống tụt ROUGE-2 dưới ngưỡng khi sửa `ocr_problems`:
+    #    Lượt 1 đạt r2_est >= 33% (chọn [1, 2, 3, 4], dính OCR `đã69` ở uid 3);
+    #    Lượt 2 bỏ hết câu trọng tâm sang [15, 16, 17, 18] (sạch OCR nhưng r2_est < 33%) -> PHẢI hoàn tác!
+    calls_4: list[str] = []
+
+    class _OcrFixBreaksRouge2Client(BaseClient):
+        model = "fake-ocr-r2"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            calls_4.append(step)
+            if step == "label_extract":
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [1, 2, 3, 4]}],
+                        "note": "pass1_good_r2_with_ocr",
+                    },
+                    text="{}",
+                    model=self.model,
+                )
+            return LLMResult(
+                data={"selections": [{"doc": 1, "ids": [15, 16, 17, 18]}], "note": "pass2_clean_ocr_but_low_r2"},
+                text="{}",
+                model=self.model,
+            )
+
+    ws4 = FileWorkspace(cfg.work_dir, "S151R4")
+    st4 = ws4.default_state()
+    step_label_and_extract(ws4, data, _OcrFixBreaksRouge2Client(cfg), renderer, cfg, st4)
+    assert calls_4 == ["label_extract", "extract"]
+    assert st4["extract"]["note"] == "pass1_good_r2_with_ocr", "Sửa OCR làm tụt ROUGE-2 < 33% phải hoàn tác về lượt 1."
+    assert st4["extract"]["rouge2_est"] >= 33.0
+
+    # 5. Bảo vệ chống tụt ROUGE-2 dưới ngưỡng khi sửa `gap_problems`:
+    #    Lượt 1 chọn [3, 4, 5] (bỏ sót mở đầu 1., 2. -> gap_problems=True nhưng r2_est >= 33%);
+    #    Lượt 2 bỏ chuỗi đánh số sang [15, 16, 17, 18] (0 severe gap nhưng r2_est < 33%) -> PHẢI hoàn tác!
+    calls_5: list[str] = []
+
+    class _GapFixBreaksRouge2Client(BaseClient):
+        model = "fake-gap-r2"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            calls_5.append(step)
+            if step == "label_extract":
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [3, 4, 5]}],
+                        "note": "pass1_good_r2_with_gap",
+                    },
+                    text="{}",
+                    model=self.model,
+                )
+            return LLMResult(
+                data={"selections": [{"doc": 1, "ids": [15, 16, 17, 18]}], "note": "pass2_no_gap_but_low_r2"},
+                text="{}",
+                model=self.model,
+            )
+
+    ws5 = FileWorkspace(cfg.work_dir, "S151R5")
+    st5 = ws5.default_state()
+    step_label_and_extract(ws5, data, _GapFixBreaksRouge2Client(cfg), renderer, cfg, st5)
+    assert calls_5 == ["label_extract", "extract"]
+    assert st5["extract"]["note"] == "pass1_good_r2_with_gap", "Sửa đứt đề mục làm tụt ROUGE-2 < 33% phải hoàn tác về lượt 1."
+    assert st5["extract"]["rouge2_est"] >= 33.0
+
+    # Xây dựng dữ liệu không đánh số (để cô lập tương tác chéo r2_low + ocr và id_errors, không lẫn gap_problems)
+    from tomtat.pipeline import step_extract
+
+    plain_core = [s.split(". ", 1)[1] for s in core_sentences]
+    plain_fillers = []
+    for idx in range(15):
+        tag = chr(97 + idx)
+        mid_tok = f"đạo7{idx}" if idx in (5, 6, 7) else f"bình{tag}"
+        plain_fillers.append(
+            f"Mụcphụ{tag} kểchuyện{tag} {mid_tok} vềthôn{tag} xóm{tag} "
+            f"ngõ{tag} phố{tag} vườn{tag} ruộng{tag} đồi{tag} "
+            f"suối{tag} cầu{tag} bến{tag} chợ{tag} quán{tag} làng{tag}."
+        )
+    plain_sents = plain_core + plain_fillers
+    plain_units = [
+        {"id": i + 1, "para": i + 1, "text": txt, "words": len(txt.split())}
+        for i, txt in enumerate(plain_sents)
+    ]
+    plain_tw = sum(u["words"] for u in plain_units)
+    plain_data = {
+        "file": "S151RP.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": plain_tw, "units": plain_units}],
+        "ai_extract": "\n".join(plain_core[:4]),
+        "ai_abstract": "",
+        "budget": compute_budget(plain_tw, cfg),
+    }
+
+    # 6. Đánh đổi chéo trong tổ hợp (r2_low_problem + ocr_problems):
+    #    Lượt 1 có r2 ~ 29% (< 33%) + 1 OCR (uid 3); lượt 2 sạch OCR (0) nhưng kéo sập r2 xuống 0%
+    #    kèm missing_reasoning=True và model khác -> PHẢI hoàn tác về lượt 1 và khôi phục sạch model_used + flags!
+    class _CrossCrashR2ForOcrClient(BaseClient):
+        model = "clean-m1"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            if step == "label_extract":
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [3, 16, 17, 18]}],
+                        "note": "pass1_r2_29_ocr_1",
+                    },
+                    text="{}",
+                    model="clean-m1",
+                )
+            return LLMResult(
+                data={"selections": [{"doc": 1, "ids": [15, 16, 17, 18]}], "note": "pass2_r2_0_ocr_0"},
+                text="{}",
+                model="discarded-m2",
+                missing_reasoning=True,
+            )
+
+    ws6 = FileWorkspace(cfg.work_dir, "S151R6")
+    st6 = ws6.default_state()
+    step_label_and_extract(ws6, plain_data, _CrossCrashR2ForOcrClient(cfg), renderer, cfg, st6)
+    assert st6["extract"]["note"] == "pass1_r2_29_ocr_1", "Không được đánh đổi giảm mạnh ROUGE-2 chỉ để xóa 1 cảnh báo OCR."
+    assert st6["extract"]["rouge2_est"] > 20.0
+    assert st6["model_used"] == "clean-m1"
+    assert not any("Thiếu suy luận" in str(f) for f in (st6.get("flags") or []))
+
+    # 7. Đánh đổi chéo OCR khi vẫn trượt ROUGE-2 (< 33%):
+    #    Lượt 1 có r2 = 0%, ocr = 1 (uid 11); lượt 2 vẫn < 33% (~29%) nhưng tăng vọt OCR lên 4 (uid 3,11,12,13) -> PHẢI hoàn tác!
+    class _CrossWorsenOcrWhileStillLowR2Client(BaseClient):
+        model = "m1"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            if step == "label_extract":
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [11, 16, 17, 18]}],
+                        "note": "pass1_r2_0_ocr_1",
+                    },
+                    text="{}",
+                    model="m1",
+                )
+            return LLMResult(
+                data={"selections": [{"doc": 1, "ids": [3, 11, 12, 13]}], "note": "pass2_r2_29_ocr_4"},
+                text="{}",
+                model="m2",
+            )
+
+    ws7 = FileWorkspace(cfg.work_dir, "S151R7")
+    st7 = ws7.default_state()
+    step_label_and_extract(ws7, plain_data, _CrossWorsenOcrWhileStillLowR2Client(cfg), renderer, cfg, st7)
+    assert st7["extract"]["note"] == "pass1_r2_0_ocr_1", "Chưa vượt ngưỡng ROUGE-2 mà làm tăng số lỗi OCR phải hoàn tác."
+
+    # 7b. Ngược lại, nếu lượt 2 thực sự GỠ ĐƯỢC lỗi cứng ROUGE-2 (>= 33%, vd 0% -> >= 80%) dù dính 1 OCR -> CHẤP NHẬN!
+    class _CrossFixHardR2ErrorClient(BaseClient):
+        model = "m1"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            if step == "label_extract":
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [15, 16, 17, 18]}],
+                        "note": "pass1_r2_0_ocr_0",
+                    },
+                    text="{}",
+                    model="m1",
+                )
+            return LLMResult(
+                data={"selections": [{"doc": 1, "ids": [1, 2, 3, 4]}], "note": "pass2_fixed_r2_pass"},
+                text="{}",
+                model="m2",
+            )
+
+    ws7b = FileWorkspace(cfg.work_dir, "S151R7B")
+    st7b = ws7b.default_state()
+    step_label_and_extract(ws7b, plain_data, _CrossFixHardR2ErrorClient(cfg), renderer, cfg, st7b)
+    assert st7b["extract"]["note"] == "pass2_fixed_r2_pass"
+    assert st7b["extract"]["rouge2_est"] >= 80.0
+
+    # 8. Lượt 2 phát sinh `id_errors` (bịa ID 999 không tồn tại) trong khi lượt 1 sạch ID -> PHẢI hoàn tác!
+    class _Pass2HallucinatedIdClient(BaseClient):
+        model = "m1"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            if step == "label_extract":
+                return LLMResult(
+                    data={
+                        "label": "báo chí - công luận",
+                        "per_doc": [{"doc": 1, "label": "báo chí - công luận", "reason": "ok"}],
+                        "confidence": "cao",
+                        "reason": "ok",
+                        "selections": [{"doc": 1, "ids": [1, 2, 3, 4]}],
+                        "note": "pass1_clean_ids",
+                    },
+                    text="{}",
+                    model="m1",
+                )
+            return LLMResult(
+                data={"selections": [{"doc": 1, "ids": [1, 2, 4, 5, 999]}], "note": "pass2_bad_id_999"},
+                text="{}",
+                model="m2",
+            )
+
+    ws8 = FileWorkspace(cfg.work_dir, "S151R8")
+    st8 = ws8.default_state()
+    step_label_and_extract(ws8, plain_data, _Pass2HallucinatedIdClient(cfg), renderer, cfg, st8)
+    assert st8["extract"]["note"] == "pass1_clean_ids"
+    assert st8["extract"]["id_errors"] == []
+
+    # 9. `step_extract` trực tiếp (max_attempts=2) phải ưu tiên lượt có ROUGE-2 gần ngưỡng (29%, 1 OCR)
+    #    thay vì chọn lượt r2 = 0% chỉ vì ít hơn 1 cảnh báo OCR
+    class _DirectStepExtractR2PrefClient(BaseClient):
+        model = "m1"
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            if attempt == 1:
+                return LLMResult(
+                    data={"selections": [{"doc": 1, "ids": [3, 16, 17, 18]}], "note": "att1_r2_29_ocr_1"},
+                    text="{}",
+                    model="m1",
+                )
+            return LLMResult(
+                data={"selections": [{"doc": 1, "ids": [15, 16, 17, 18]}], "note": "att2_r2_0_ocr_0"},
+                text="{}",
+                model="m2",
+            )
+
+    ws9 = FileWorkspace(cfg.work_dir, "S151R9")
+    st9 = ws9.default_state()
+    step_extract(ws9, plain_data, _DirectStepExtractR2PrefClient(cfg), renderer, cfg, st9)
+    assert st9["extract"]["note"] == "att1_r2_29_ocr_1"
+    assert st9["extract"]["rouge2_est"] > 20.0
+
+
+def test_bug_151_critical_framing_compound_dedup_technical_source_and_scoring_doc():
+    """BUG-151 (6):
+    - Các cụm phê phán ghép đơn (`quy kết một chiều`, `quy kết vô căn cứ`, `gán ghép phiến diện`,
+      `gán ghép một chiều`, `quy chụp phiến diện`, `quy chụp vô căn cứ`, `xuyên tạc một chiều`...)
+      chỉ tính đúng 1 hit (không tách đôi thành 2 hit làm bài Nhóm 3 hợp lệ dùng 2 cụm bị báo nhầm `excessive=True`).
+    - Cụm kỹ thuật/vật lý `dòng điện một chiều` / `van một chiều` trong `preserve_source` KHÔNG được cộng vào
+      `src_root_counts['một chiều']`, nên KHÔNG cấp miễn trừ sai cho `lập luận một chiều` phê phán mới thêm.
+    - Docstring của `estimate_rouge2` đồng bộ chính xác với trần thích ứng và `extract_target_mid` (dự phòng 360)."""
+    from tomtat.checks.scoring import estimate_rouge2
+    from tomtat.textutil import find_excessive_critical_framing
+
+    neutral_src = "Bài viết bàn về chính sách kinh tế xã hội và năng lực quản lý điều hành của các cơ quan."
+
+    # 1. Mỗi cụm ghép đơn phải tính đúng 1 hit (không tách đôi thành 2 hit)
+    compound_phrases = (
+        "quy kết một chiều",
+        "quy kết vô căn cứ",
+        "quy kết phiến diện",
+        "gán ghép phiến diện",
+        "gán ghép một chiều",
+        "gán ghép vô căn cứ",
+        "quy chụp phiến diện",
+        "quy chụp vô căn cứ",
+        "quy chụp một chiều",
+        "xuyên tạc một chiều",
+        "xuyên tạc một chiều rằng",
+        "luận điệu quy chụp",
+        "luận điệu phiến diện",
+        "luận điệu quy kết chủ quan",
+        "luận điệu xuyên tạc một chiều",
+        "luận điệu quy chụp vô căn cứ",
+        "cổ súy một chiều",
+        "cáo buộc quy chụp vô căn cứ",
+        "bóp méo phiến diện",
+        "bôi nhọ vô căn cứ",
+        "bôi nhọ lệch lạc",
+    )
+    for phrase in compound_phrases:
+        res = find_excessive_critical_framing(
+            f"Tác giả {phrase} về chính sách quản lý điều hành.",
+            preserve_source=neutral_src,
+        )
+        assert res["total_added"] == 1, f"Cụm '{phrase}' bị tách đếm sai: {res}"
+        assert res["excessive"] is False
+
+    # Bài Nhóm 3 hợp lệ chỉ dùng ĐÚNG 2 cụm ghép -> total_added == 2, excessive == False (trước đây bị đếm thành 4!)
+    two_compounds_abs = (
+        "Tác giả quy kết một chiều về chính sách điều hành và gán ghép phiến diện trách nhiệm cho bộ máy quản lý."
+    )
+    res_two = find_excessive_critical_framing(two_compounds_abs, preserve_source=neutral_src)
+    assert res_two["total_added"] == 2
+    assert res_two["excessive"] is False
+
+    # Nhồi 3 cụm ghép -> total_added == 3, excessive == True
+    three_compounds_abs = (
+        "Tác giả quy kết một chiều về chính sách, gán ghép phiến diện trách nhiệm và quy chụp vô căn cứ lãnh đạo."
+    )
+    res_three = find_excessive_critical_framing(three_compounds_abs, preserve_source=neutral_src)
+    assert res_three["total_added"] == 3
+    assert res_three["excessive"] is True
+
+    # Trừ đa gốc đúng: gốc có 'quy kết' nhưng không có 'một chiều' -> 'quy kết một chiều' vẫn tính 1 hit;
+    # gốc Nhóm 2 có đủ cả 'quy kết' lẫn phê phán 'một chiều' -> 0 hit
+    res_partial_src = find_excessive_critical_framing(
+        "Bài viết quy kết một chiều về chính sách.",
+        preserve_source="Bản gốc chỉ xuất hiện từ quy kết một lần.",
+    )
+    assert res_partial_src["total_added"] == 1
+
+    res_full_g2 = find_excessive_critical_framing(
+        "Cần bác bỏ kiểu quy kết một chiều đối với chính sách.",
+        preserve_source="Cần đấu tranh phản bác lối quy kết chủ quan và cái nhìn một chiều.",
+    )
+    assert res_full_g2["total_added"] == 0
+    assert res_full_g2["excessive"] is False
+
+    # 2. Cụm kỹ thuật/vật lý trong `preserve_source` (`dòng điện một chiều`, `van một chiều`) KHÔNG được miễn trừ
+    #    cho cụm phê phán `lập luận một chiều` / `góc nhìn một chiều` mới thêm trong bản biên soạn
+    tech_src = (
+        "Báo cáo kỹ thuật giải thích nguyên lý hoạt động của dòng điện một chiều trong mạch chỉnh lưu "
+        "và cơ chế đóng mở của van một chiều trong hệ thống thủy lực."
+    )
+    res_tech_one = find_excessive_critical_framing(
+        "Tác giả đưa ra lập luận một chiều về báo cáo kỹ thuật và hệ thống thủy lực.",
+        preserve_source=tech_src,
+    )
+    assert res_tech_one["total_added"] == 1, f"Không được miễn trừ 'lập luận một chiều' nhờ 'dòng điện một chiều' ở gốc: {res_tech_one}"
+    assert res_tech_one["added_hits"] == ["lập luận một chiều"]
+
+    res_tech_spam = find_excessive_critical_framing(
+        "Tác giả đưa ra lập luận một chiều, góc nhìn một chiều và nhận xét một chiều về hệ thống.",
+        preserve_source=tech_src,
+    )
+    assert res_tech_spam["total_added"] == 3
+    assert res_tech_spam["excessive"] is True
+
+    res_tech_title = find_excessive_critical_framing(
+        "Lập luận một chiều về hệ thống thủy lực\n\n"
+        "Bài viết mô tả dòng điện một chiều và van một chiều trong thiết bị.",
+        preserve_source=tech_src,
+    )
+    assert res_tech_title["excessive"] is True
+    assert res_tech_title["title_hits"] == ["lập luận một chiều"]
+    assert res_tech_title["total_added"] == 1
+
+    # Nguồn pha trộn 1 cụm kỹ thuật (`van một chiều`) + 1 cụm phê phán (`nhìn nhận một chiều`) -> chỉ miễn trừ đúng 1 lần
+    mixed_src = "Thiết bị dùng van một chiều và tác giả có cách nhìn nhận một chiều về vấn đề."
+    res_mixed_1 = find_excessive_critical_framing(
+        "Bài viết nêu cách lập luận một chiều về thiết bị.",
+        preserve_source=mixed_src,
+    )
+    assert res_mixed_1["total_added"] == 0
+    res_mixed_2 = find_excessive_critical_framing(
+        "Bài viết nêu lập luận một chiều và góc nhìn một chiều về thiết bị.",
+        preserve_source=mixed_src,
+    )
+    assert res_mixed_2["total_added"] == 1
+
+    # `tuyên truyền một chiều` là cụm phê phán (KHÔNG phải thuật ngữ kỹ thuật `truyền một chiều`),
+    # phải bị phát hiện ở cả thân bài lẫn tiêu đề; còn `dẫn truyền một chiều` kỹ thuật vẫn được loại trừ
+    res_prop = find_excessive_critical_framing(
+        "Tuyên truyền một chiều về chính sách\n\n"
+        "Bài viết tuyên truyền một chiều, lập luận một chiều và góc nhìn một chiều về chính sách.",
+        preserve_source=neutral_src,
+    )
+    assert res_prop["excessive"] is True
+    assert res_prop["title_hits"] == ["một chiều"]
+    assert res_prop["total_added"] == 4
+
+    res_tech_trans = find_excessive_critical_framing(
+        "Hệ thống dẫn truyền một chiều và truyền một chiều tín hiệu hoạt động ổn định.",
+        preserve_source=neutral_src,
+    )
+    assert res_tech_trans["excessive"] is False
+    assert res_tech_trans["total_added"] == 0
+
+    res_prop_g2 = find_excessive_critical_framing(
+        "Cần bác bỏ kiểu tuyên truyền một chiều chống chính sách.",
+        preserve_source="Bài viết kêu gọi bác bỏ hoạt động tuyên truyền một chiều trên mạng xã hội.",
+    )
+    assert res_prop_g2["excessive"] is False
+    assert res_prop_g2["total_added"] == 0
+
+    # 3. Docstring của `estimate_rouge2` đồng bộ với logic mã nguồn thực tế
+    doc = estimate_rouge2.__doc__ or ""
+    assert "<= 650 từ" not in doc
+    assert "tối đa 380 từ" not in doc
+    assert "extract_target_high" in doc
+    assert "extract_target_mid" in doc
+    assert "360" in doc
+
+
+def test_bug_153_submodular_rouge2_pseudo_ref_and_severity_boundary():
+    """BUG-153: Khắc phục hiện tượng bài dạng blog/đa mục không có `ai_extract` hợp lệ
+    (như `S106826`, `S106945`) liên tục bị `ERROR rouge2_low` dù trích chọn tốt:
+    (1) `estimate_rouge2` bổ sung pseudo-reference bao phủ đa chủ đề (submodular) có lọc
+        từ hư & câu cảm thán/chúc tụng/liên kết mạng xã hội nên bản trích chọn cân đối các mục
+        chính đạt `>= 33%`, trong khi bản lạc đề/đuôi bài vẫn `< 18%` và bản phình vẫn bị F1 phạt;
+    (2) `check_extract` chỉ hạ `rouge2_low` từ `ERROR` xuống `WARNING` khi KHÔNG có `ai_extract`
+        hợp lệ, bản trích chọn nằm gọn trong `[target_low, target_high]` và `18% <= r2_est < 33%`;
+        mọi trường hợp phình quá trần, quá ngắn, có `ai_extract` hợp lệ hoặc `< 18%` vẫn giữ `ERROR`."""
+    from tomtat.checks import (
+        ERROR,
+        WARNING,
+        CheckResult,
+        check_extract,
+        estimate_rouge2,
+        has_sane_ai_extract,
+    )
+    from tomtat.units import compute_budget
+
+    cfg = load_config()
+
+    # 1. Mô phỏng bài dạng blog tâm sự sức khỏe (S106945): câu cảm thán/chúc tụng lặp cụm "các mẹ", "từng chút"
+    #    xen giữa 3 phần nội dung thực (Viêm, Tắc, Phòng ngừa); ai_extract bị phình 86% -> không hợp lệ
+    blog_sents = [
+        "VIÊM TẮC SỮA LÀ NỖI ÁM ẢNH KINH HOÀNG CỦA CÁC MẸ SAU SINH.",
+        "Các mẹ có công nhận rằng viêm tắc sữa nhiều khi còn đáng sợ hơn cả đau đẻ ko ?",
+        "Cố gắng từng chút từng chút một nhé các mẹ!",
+        "Các mẹ đừng lo lắng quá nhé các mẹ ơi!",
+        "Hôm sau các mẹ đã thấy cắt sốt rồi nhé các mẹ!",
+        "Chúc các mẹ đừng bao giờ mắc phải tình trạng này!",
+        "1. Viêm tuyến vú: Biểu hiện là bầu ngực nóng đỏ, sốt nhẹ và gai lạnh toàn thân do vi khuẩn xâm nhập ống dẫn sữa.",
+        "Nguyên nhân viêm tuyến vú chủ yếu do sức đề kháng suy giảm khiến ổ viêm hình thành và lan rộng trong nhu mô tuyến.",
+        "Cách xử lý viêm tuyến vú gồm chườm ấm nhẹ, vắt dồn sữa viêm ra ngoài bằng tay và kết hợp uống lá đinh lăng hạ sốt.",
+        "Nếu ổ viêm tiến triển nặng kèm sốt cao liên tục, người bệnh cần thăm khám chuyên khoa để dùng kháng sinh đúng phác đồ.",
+        "Mình thấy nhiều mẹ cứ chịu đau ở nhà rồi để nặng thêm rất khổ thân các mẹ.",
+        "2. Tắc tia sữa: Biểu hiện là ngực nổi cục cứng thành mảng lớn, đầu ti có điểm trắng đục cản trở dòng sữa chảy.",
+        "Nguyên nhân tắc tia sữa thường do cặn béo đông đặc kết tủa làm bít hẹp lòng ống dẫn sữa sau cữ bú không kiệt.",
+        "Cách xử lý tắc tia sữa là khai thông đầu tia bị bít bằng kỹ thuật nhẹ nhàng kết hợp chườm ấm và vắt tay đều đặn.",
+        "Sau khi thông tia cần cho bé bú đúng khớp ngậm để dòng sữa lưu thông hoàn toàn tránh tái tắc cục cứng.",
+        "Cố gắng từng chút từng chút một nhé các mẹ để sớm hết đau!",
+        "3. Phòng ngừa tái phát: Vệ sinh đầu ti sạch sẽ bằng nước muối sinh lý ngay sau mỗi lần cho bé bú hoặc hút sữa.",
+        "Hạn chế thực phẩm nhiều chất béo bão hòa, uống đủ nước ấm mỗi ngày để giảm nguy cơ kết tủa cặn béo trong sữa.",
+        "Lựa chọn áo ngực vừa vặn thoáng khí, tránh mặc quá chật gây chèn ép hệ thống ống dẫn sữa vùng bầu ngực.",
+        "Duy trì cữ hút sữa đều đặn đúng giờ giúp tuyến vú thông thoáng và hạn chế viêm tắc sữa quay lại.",
+        "Nguồn: Sưu tầm trên nhóm chia sẻ kinh nghiệm nuôi con.",
+        "Chúc các mẹ thật nhiều sức khỏe và nuôi con nhàn tênh nhé các mẹ!",
+        "Link bài gốc: https://example.com/groups/chia-se-cac-me/12345",
+        "Đừng quên chia sẻ bài viết cho các mẹ khác cùng đọc nhé các mẹ!",
+        "Ghi chú bên lề về chuyện mua sắm quần áo trẻ sơ sinh ngoài chợ đầu tuần vừa qua.",
+        "Lịch tiêm phòng định kỳ tại trạm y tế phường thường mở cửa vào sáng thứ năm.",
+        "Một cửa hàng ở khu vực trung tâm có bày bán nhiều mẫu bình thủy tinh dung tích nhỏ.",
+        "Thời tiết mùa đông lạnh giá nên gia đình cần đóng kín cửa giữ ấm phòng ngủ ban đêm.",
+        "Thực đơn bữa tối hôm nay gồm canh rau ngót nấu thịt bằm kèm dưa cải muối chua.",
+        "Cách gấp khăn xô cotton gọn gàng giúp tiết kiệm diện tích trong giỏ đồ đi sinh bệnh viện.",
+    ]
+    blog_units = [
+        {"id": i + 1, "para": 1 + (i // 3), "text": txt, "words": len(txt.split())}
+        for i, txt in enumerate(blog_sents)
+    ]
+    blog_total = sum(u["words"] for u in blog_units)
+    bloated_ai = "\n".join(blog_sents[:26])  # ~86% -> ai_sane=False
+    blog_data = {
+        "file": "S153BLOG.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": blog_total, "units": blog_units}],
+        "ai_extract": bloated_ai,
+        "budget": compute_budget(blog_total, cfg),
+    }
+    assert has_sane_ai_extract(blog_data) is False
+
+    # Trích chọn chuẩn: bỏ sạch câu cảm thán/chúc tụng/link, chọn cân đối cả 3 mục Viêm + Tắc + Phòng ngừa (~29%)
+    good_ids = [7, 9, 12, 14, 17, 18, 19]
+    good_blog_ext = "\n".join(blog_sents[i - 1] for i in good_ids)
+    r2_good = estimate_rouge2(blog_data, good_blog_ext)
+    assert r2_good >= 33.0, f"Bản trích chọn cân đối 3 mục phải đạt >= 33%, thực tế: {r2_good}%"
+    res_good = CheckResult()
+    check_extract(blog_data, good_blog_ext, cfg, res_good)
+    assert not [i for i in res_good.issues if i.code == "rouge2_low"]
+    assert res_good.ok is True
+
+    # Trích chọn lạc đề (toàn câu phụ cuối bài, đúng khung số từ) -> phải vẫn < 18% và bị ERROR đỏ cứng!
+    garbage_blog_ext = "\n".join(blog_sents[24:30])
+    r2_garbage = estimate_rouge2(blog_data, garbage_blog_ext)
+    assert r2_garbage < 18.0, f"Trích chọn lạc đề phải < 18%, thực tế: {r2_garbage}%"
+    res_garbage = CheckResult()
+    check_extract(blog_data, garbage_blog_ext, cfg, res_garbage)
+    r2_garbage_errs = [e for e in res_garbage.errors if e.code == "rouge2_low"]
+    assert r2_garbage_errs and res_garbage.ok is False
+
+    # 2. Kiểm chứng ranh giới ERROR vs WARNING của `rouge2_low` khi điểm rơi vùng biên [18%, 33%)
+    #    Dựng tài liệu 20 câu (~420 từ, khung mục tiêu [67, 189] từ) không có ai_extract hợp lệ:
+    #    - 6 câu chủ đề A chia sẻ nhiều cụm từ chuyên ngành -> tạo pseudo-reference ~110 từ;
+    #    - 14 câu phụ hoàn toàn rời rạc -> chọn 1 câu chủ đề A + 4 câu phụ (~95 từ, nằm gọn trong [67, 189])
+    #      để tạo đúng trường hợp vùng biên `18% <= r2_est < 33%`.
+    core_a = [
+        "Chính sách chuyển đổi năng lượng sạch thúc đẩy phát triển lưới điện thông minh giai đoạn mới rất đồng bộ.",
+        "Phát triển lưới điện thông minh gắn với chính sách chuyển đổi năng lượng sạch và hạ tầng truyền tải điện.",
+        "Hạ tầng truyền tải điện phục vụ chuyển đổi năng lượng sạch giúp nâng cao hiệu suất lưới điện thông minh.",
+        "Đầu tư hạ tầng truyền tải điện cùng lưới điện thông minh tạo động lực chuyển đổi năng lượng sạch toàn diện.",
+        "Hiệu suất lưới điện thông minh tăng mạnh nhờ chính sách chuyển đổi năng lượng sạch và lưu trữ pin công suất lớn.",
+        "Lưu trữ pin công suất lớn kết hợp hạ tầng truyền tải điện giúp chính sách chuyển đổi năng lượng sạch ổn định.",
+    ]
+    side_b = [
+        f"Đoạn phụ{chr(97 + i)} mô tả chi tiết{chr(97 + i)} hồ sơ{chr(97 + i)} lưu trữ{chr(97 + i)} kho{chr(97 + i)} vật tư{chr(97 + i)} định kỳ{chr(97 + i)} quý{i} tại xưởng{chr(97 + i)}."
+        for i in range(1, 15)
+    ]
+    border_sents = core_a + side_b
+    border_units = [
+        {"id": i + 1, "para": i + 1, "text": txt, "words": len(txt.split())}
+        for i, txt in enumerate(border_sents)
+    ]
+    border_total = sum(u["words"] for u in border_units)
+    border_data_no_ai = {
+        "file": "S153BORDER.docx",
+        "kind": "S",
+        "query": "",
+        "docs": [{"n": 1, "row": 1, "words": border_total, "units": border_units}],
+        "ai_extract": "",
+        "budget": compute_budget(border_total, cfg),
+    }
+    # Chọn 1 câu lõi + 4 câu phụ -> ~95 từ (nằm gọn trong [target_low, target_high]), r2 nằm trong [18%, 33%)
+    border_ext = "\n".join([border_sents[0], border_sents[8], border_sents[9], border_sents[10], border_sents[11]])
+    r2_border = estimate_rouge2(border_data_no_ai, border_ext)
+    assert 18.0 <= r2_border < 33.0, f"Kỳ vọng mẫu vùng biên [18%, 33%), thực tế: {r2_border}%"
+
+    # 2a. Không có ai_extract + trong khung mục tiêu + [18%, 33%) -> hạ xuống WARNING (không chặn duyệt/G-Eval)
+    res_warn = CheckResult()
+    check_extract(border_data_no_ai, border_ext, cfg, res_warn)
+    assert res_warn.ok is True
+    assert not [e for e in res_warn.errors if e.code == "rouge2_low"]
+    r2_warns = [w for w in res_warn.warnings if w.code == "rouge2_low"]
+    assert r2_warns and "không có gợi ý tham chiếu hợp lệ" in r2_warns[0].message
+
+    # 2b. Cùng bản trích chọn vùng biên đó nhưng file CÓ ai_extract hợp lệ -> BẮT BUỘC giữ ERROR cứng!
+    border_data_with_ai = {
+        **border_data_no_ai,
+        "ai_extract": "\n".join(core_a[:5]),
+    }
+    assert has_sane_ai_extract(border_data_with_ai) is True
+    r2_with_ai = estimate_rouge2(border_data_with_ai, border_ext)
+    assert 18.0 <= r2_with_ai < 33.0
+    res_err_ai = CheckResult()
+    check_extract(border_data_with_ai, border_ext, cfg, res_err_ai)
+    assert res_err_ai.ok is False
+    assert any(e.code == "rouge2_low" and e.level == ERROR for e in res_err_ai.errors)
+
+    # 2c. Không có ai_extract nhưng trích chọn quá ngắn (< target_low) dù r2 nằm trong [18%, 33%) -> vẫn giữ ERROR cứng!
+    short_ext = border_sents[0]  # ~20 từ < target_low (70 từ)
+    border_data_short = {
+        **border_data_no_ai,
+        "budget": {**border_data_no_ai["budget"], "extract_target_low": 70, "extract_min": 15},
+    }
+    r2_short = estimate_rouge2(border_data_short, short_ext)
+    assert 18.0 <= r2_short < 33.0, f"Kỳ vọng short_ext rơi vùng biên [18%, 33%), thực tế: {r2_short}%"
+    res_short = CheckResult()
+    check_extract(border_data_short, short_ext, cfg, res_short)
+    assert any(e.code == "rouge2_low" and e.level == ERROR for e in res_short.errors)
+
+    # 2d. Không có ai_extract nhưng trích chọn phình vượt target_high (cùng độ phủ thấp) -> vẫn giữ ERROR cứng!
+    bloated_border_ext = "\n".join([border_sents[0]] + side_b[:8])
+    border_data_cap = {
+        **border_data_no_ai,
+        "budget": {**border_data_no_ai["budget"], "extract_target_high": 120},
+    }
+    r2_bloat_border = estimate_rouge2(border_data_cap, bloated_border_ext)
+    assert r2_bloat_border < 33.0
+    res_bloat_border = CheckResult()
+    check_extract(border_data_cap, bloated_border_ext, cfg, res_bloat_border)
+    assert any(e.code == "rouge2_low" and e.level == ERROR for e in res_bloat_border.errors)
+    assert WARNING != ERROR
+
+
+def test_bug_154_query_focused_rouge2_pseudo_ref_trimming_and_prompts():
+    """BUG-154: Khắc phục hiện tượng bài có câu truy vấn `query` khu trú (như `S110514`: ~27% đau đầu gối
+    + ~73% bài phụ đu đủ bị loại bởi `'bỏ thông tin phụ'`) bị `ERROR rouge2_low` (< 18%) dù trích chọn
+    bám sát 100% câu truy vấn:
+    (1) `extract_query_signals` lọc từ hư & từ chỉ dẫn khung truy vấn (`liệt kê`, `bỏ thông tin phụ`...),
+        chỉ giữ từ khóa & bigram nội dung đặc thù;
+    (2) `estimate_rouge2` bổ sung pseudo-reference bám sát câu truy vấn (`_build_query_focused_pseudo_bigrams`,
+        dùng IDF + lan truyền ngữ cảnh cục bộ + submodular cùng ngân sách `target_w` và chấm F1 chuẩn):
+        bản trích chọn bám sát truy vấn đạt `>= 33%` (0 lỗi), trong khi bản lạc đề/rác vẫn bị phạt mạnh;
+    (3) `trim_extract_selections` dùng `extract_query_signals` để ưu tiên giữ câu trả lời câu truy vấn khi
+        cắt tỉa cục bộ thay vì cộng 1.35 cho từ hư (`và`, `cần`, `của`...);
+    (4) Prompts `label_extract.md`, `extract.md`, `abstract.md` (cả nhánh thường lẫn `compress_only`) và
+        `.agents/skills/tomtat-batch/SKILL.md` yêu cầu rõ trả lời đủ từng vế `query`, không để tiêu đề rỗng,
+        tuân thủ chỉ dẫn loại trừ và giữ nguyên bất biến doc-first `LCP < 250` (`BUG-059`)."""
+    from tomtat.checks import (
+        CheckResult,
+        check_extract,
+        estimate_rouge2,
+        extract_query_signals,
+        has_sane_ai_extract,
+    )
+    from tomtat.prompts import PromptRenderer
+    from tomtat.units import compute_budget, trim_extract_selections
+
+    cfg = load_config()
+
+    # 1. `extract_query_signals` lọc sạch từ hư & từ chỉ dẫn khung, giữ đúng từ khóa & bigram chủ đề
+    q_s110514 = (
+        "Liệt kê nguyên nhân, dấu hiệu cần khám, biện pháp điều trị nhẹ "
+        "và lưu ý phòng ngừa đau đầu gối, bỏ thông tin phụ."
+    )
+    q_terms, q_bi = extract_query_signals(q_s110514)
+    for stop_or_meta in ("và", "cần", "liệt", "kê", "bỏ", "thông", "tin", "phụ"):
+        assert stop_or_meta not in q_terms, f"Không được giữ từ hư/chỉ dẫn '{stop_or_meta}' trong q_terms"
+    for expected in ("đau", "đầu", "gối", "nguyên", "nhân", "khám", "trị", "phòng", "ngừa"):
+        assert expected in q_terms, f"Thiếu từ khóa nội dung '{expected}' trong q_terms"
+    assert ("đầu", "gối") in q_bi and ("đau", "đầu") in q_bi
+
+    # 2. Mô phỏng bài dạng S110514: 10 câu đầu về đau đầu gối (~27% bài) + 28 câu sau là bài phụ đu đủ (~73% bài)
+    knee_sents = [
+        "Đau đầu gối là tình trạng thường gặp ảnh hưởng trực tiếp tới vận động khớp gối hằng ngày.",
+        "Nguyên nhân đau đầu gối gồm viêm khớp dạng thấp, thoái hóa sụn khớp, chấn thương dây chằng và tổn thương bao hoạt dịch.",
+        "Dấu hiệu cần khám bác sĩ ngay là đầu gối sưng tấy nhiều, nóng đỏ, sốt hoặc đau nhức kéo dài không giảm.",
+        "Các biện pháp điều trị nhẹ tại nhà áp dụng cho chứng đau đầu gối ở thể nhẹ không tổn thương nặng.",
+        "Chườm nóng bằng muối hột rang bọc vải sạch lên khớp gối giúp thư giãn cơ và giảm đau nhức hiệu quả.",
+        "Chườm lạnh bằng gạc mát khi đầu gối mới sưng nhẹ kết hợp kê cao chân và nghỉ ngơi hợp lý.",
+        "Tập các động tác duỗi thẳng chân nhẹ nhàng trên sàn giúp tăng sức mạnh cơ quanh khớp đầu gối.",
+        "Lưu ý phòng ngừa đau đầu gối cần giữ cân nặng hợp lý, khởi động kỹ trước khi vận động và tránh mang vác quá nặng.",
+        "Người bệnh nên đi giày dép êm vừa chân, tránh ngồi xổm lâu để bảo vệ sụn khớp gối lâu dài.",
+        "Nếu đau đầu gối tái phát nhiều lần cần đi khám chuyên khoa cơ xương khớp để chẩn đoán chính xác.",
+    ]
+    papaya_sents = [
+        f"Bài thuốc số {i} từ đu đủ chín và lá đu đủ xanh giúp dưỡng da mặt mịn màng, trị tàn nhang mụn nhọt và hỗ trợ tiêu hóa tốt hơn mỗi ngày."
+        for i in range(1, 29)
+    ]
+    all_sents = knee_sents + papaya_sents
+    units = [
+        {"id": i + 1, "para": 1 + (i // 3), "text": txt, "words": len(txt.split())}
+        for i, txt in enumerate(all_sents)
+    ]
+    total_w = sum(u["words"] for u in units)
+    bloated_ai = "\n".join(all_sents[:32])  # > 70% -> has_sane_ai_extract == False
+    data = {
+        "file": "S154QUERY.docx",
+        "kind": "S",
+        "query": q_s110514,
+        "docs": [{"n": 1, "row": 1, "words": total_w, "units": units}],
+        "ai_extract": bloated_ai,
+        "budget": compute_budget(total_w, cfg),
+    }
+    assert has_sane_ai_extract(data) is False
+
+    # Trích chọn bám sát 100% câu truy vấn đau đầu gối (~22% bài, bỏ sạch 28 câu đu đủ ngoài truy vấn) -> >= 33% và 0 lỗi!
+    query_faithful_ext = "\n".join(knee_sents[:9])
+    r2_q = estimate_rouge2(data, query_faithful_ext)
+    assert r2_q >= 33.0, f"Trích chọn bám sát truy vấn phải đạt >= 33%, thực tế: {r2_q}%"
+    res_q = CheckResult()
+    check_extract(data, query_faithful_ext, cfg, res_q)
+    assert res_q.ok is True
+    assert not [i for i in res_q.issues if i.code == "rouge2_low"]
+
+    # Bản trích chọn rác không ăn nhập (câu giả lập độc lập không khớp chủ đề lẫn truy vấn) -> vẫn bị < 18% & ERROR!
+    noise_units = [
+        {"id": i + 1, "para": i + 1, "text": txt, "words": len(txt.split())}
+        for i, txt in enumerate(
+            knee_sents
+            + [
+                f"Mục phụ{chr(97 + j)} kể chuyện{chr(97 + j)} thời tiết{chr(97 + j)} chợ chiều{chr(97 + j)} xe buýt{chr(97 + j)} góc phố{chr(97 + j)} mùa thu{chr(97 + j)} năm ngoái."
+                for j in range(18)
+            ]
+        )
+    ]
+    n_tw = sum(u["words"] for u in noise_units)
+    noise_data = {
+        "file": "S154NOISE.docx",
+        "kind": "S",
+        "query": q_s110514,
+        "docs": [{"n": 1, "row": 1, "words": n_tw, "units": noise_units}],
+        "ai_extract": "",
+        "budget": compute_budget(n_tw, cfg),
+    }
+    garbage_ext = "\n".join(u["text"] for u in noise_units[18:25])
+    assert estimate_rouge2(noise_data, garbage_ext) < 18.0
+
+    # 3. `trim_extract_selections` khi cắt tỉa phải giữ lại câu khớp từ khóa truy vấn thay vì câu phụ chỉ chứa từ hư
+    trim_units = [
+        {"id": 1, "para": 1, "text": "Bản tin tổng hợp các sự kiện và vấn đề được nhiều người quan tâm trong tuần qua.", "words": 17},
+        {"id": 2, "para": 2, "text": "Các chuyên gia cũng nêu nhiều nhận định và lưu ý cần thiết cho người dân trong sinh hoạt.", "words": 19},
+        {"id": 3, "para": 3, "text": "Các chuyên gia cũng nêu nhiều nhận định và góc nhìn cần thiết cho người dân trong tuần này.", "words": 19},
+        {"id": 4, "para": 4, "text": "Nguyên nhân đau đầu gối và dấu hiệu cần khám gồm sưng khớp gối kèm biện pháp điều trị phòng ngừa.", "words": 21},
+    ]
+    trim_tw = sum(u["words"] for u in trim_units)
+    trim_data = {
+        "file": "S154TRIM.docx",
+        "kind": "S",
+        "query": q_s110514,
+        "docs": [{"n": 1, "row": 1, "words": trim_tw, "units": trim_units}],
+        "ai_extract": "",
+        "budget": compute_budget(trim_tw, cfg),
+    }
+    trimmed, changed = trim_extract_selections(trim_data, {1: [1, 2, 3, 4]}, max_words=25, target_words=22)
+    assert changed is True
+    assert 4 in trimmed[1], f"trim_extract_selections phải giữ lại câu trả lời câu truy vấn (u4), nhận được: {trimmed}"
+
+    # 4. Hợp đồng prompts & SKILL.md: yêu cầu bám sát từng vế query + giữ nguyên doc-first LCP < 250
+    for rel in ("prompts/label_extract.md", "prompts/extract.md"):
+        txt = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+        assert "BẮT BUỘC BÁM SÁT TỪNG Ý TRUY VẤN" in txt
+        assert "bỏ thông tin phụ" in txt
+    abs_txt = (PROJECT_ROOT / "prompts/abstract.md").read_text(encoding="utf-8")
+    assert "BẮT BUỘC trả lời trực tiếp, đầy đủ mọi vế của `CÂU TRUY VẤN (QUERY)`" in abs_txt
+    assert "BẮT BUỘC giữ đủ câu trả lời cho mọi vế của `CÂU TRUY VẤN (QUERY)`" in abs_txt
+    skill_txt = (PROJECT_ROOT / ".agents/skills/tomtat-batch/SKILL.md").read_text(encoding="utf-8")
+    assert "Câu truy vấn (`Query:`)" in skill_txt and "bỏ thông tin phụ" in skill_txt
+
+    renderer = PromptRenderer(PROJECT_ROOT / "prompts")
+    docs_mock = [{"n": 1, "words": 200}]
+    targets = {"direction": "shorter", "short_max": 120, "short_low": 80, "short_high": 100}
+    pa = renderer.render(
+        "abstract.md",
+        style="khoa học",
+        docs=docs_mock,
+        extract="Tài liệu riêng A bàn về bệnh khớp gối và cách phòng ngừa.",
+        extract_words=80,
+        targets=targets,
+        ratio_limit=0.70,
+        style_guide="",
+        query=q_s110514,
+        merged_source="【Tài liệu riêng A bàn về bệnh khớp gối và cách phòng ngừa.】",
+    )
+    pb = renderer.render(
+        "abstract.md",
+        style="khoa học",
+        docs=docs_mock,
+        extract="Tài liệu riêng B bàn về lịch sử phát triển ngành điện tử.",
+        extract_words=80,
+        targets=targets,
+        ratio_limit=0.70,
+        style_guide="",
+        query="Tóm tắt lịch sử ngành điện tử.",
+        merged_source="【Tài liệu riêng B bàn về lịch sử phát triển ngành điện tử.】",
+    )
+    lcp = 0
+    for ca, cb in zip(pa, pb):
+        if ca != cb:
+            break
+        lcp += 1
+    assert lcp < 250, f"abstract.md với query phá vỡ doc-first LCP < 250 (lcp={lcp})"
+    assert "BẮT BUỘC trả lời trực tiếp, đầy đủ mọi vế" in pa
+
+
+def test_bug_155_long_doc_risk_explanations_and_auto_rerun_refinement_hints(tmp_path):
+    """BUG-155:
+    1) Bộ giải thích rủi ro (`predict_pass_risk` / `predict_file_risk_live`) và `format_extract_memory`
+       tuyệt đối KHÔNG khuyên con số độ dài mâu thuẫn hay nhỏ hơn sàn cứng 10% (như hard-code `280–420 từ`
+       hoặc mốc bucket `4.500` từ `540–657 từ` trên bài 5.604 từ có sàn cứng `561` từ), đồng thời khử trùng
+       câu giải thích độ dài trích chọn và chuẩn hóa `stage='extract_only'`.
+    2) Khi bấm chạy lại (`restart=True`, `from_extract`, `from_abstract`) trên bài ĐÃ CÓ NHÁP mà để trống
+       `user_note`, `process_file` phải tự thu thập gợi ý tinh chỉnh từ bản nháp cũ TRƯỚC khi xóa state
+       và truyền riêng cho bước `extract` / `abstract` (kèm `[G-Eval lần trước góp ý]` khi giữ nguyên trích chọn),
+       nhưng KHÔNG tự chèn ở lần chạy đầu tiên, KHÔNG đè lên `user_note` của người dùng, KHÔNG làm bẩn
+       `version.note`, và bảo toàn doc-first `LCP < 250` (`BUG-059`).
+    """
+    from docx import Document
+
+    from tomtat.config import load_config
+    from tomtat.eval_opt import (
+        GEVAL_MODEL_FEATURES,
+        ROUGE_MODEL_FEATURES,
+        build_rerun_refinement_hints,
+        format_extract_memory,
+        format_rerun_hints,
+        predict_pass_risk,
+    )
+    from tomtat.eval_opt.calibrator import _save_calibration
+    from tomtat.llm import MockClient
+    from tomtat.pipeline import process_file
+    from tomtat.prompts import PromptRenderer
+    from tomtat.state import FileWorkspace
+    from tomtat.units import compute_budget, inspect_docx
+
+    cfg = load_config()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Dựng hồ sơ hiệu chỉnh giống thực tế trên bài rất dài >= 4.000 từ (bucket rep_w=4500 -> 540–640 từ)
+    r_weights = {
+        "log_total_words": 0.42,
+        "log_extract_words": 0.47,
+        "excess_ext_words": 0.53,
+        "compress": 0.31,
+        "r2_est_current": -0.13,
+        "style_sinh_hoat": 0.27,
+    }
+    r_means = {
+        "log_total_words": 7.26,
+        "log_extract_words": 6.31,
+        "excess_ext_words": 0.66,
+        "compress": 0.39,
+        "r2_est_current": 55.6,
+        "style_sinh_hoat": 0.26,
+    }
+    r_stds = {
+        "log_total_words": 0.39,
+        "log_extract_words": 0.40,
+        "excess_ext_words": 1.09,
+        "compress": 0.04,
+        "r2_est_current": 14.5,
+        "style_sinh_hoat": 0.44,
+    }
+    g_weights = {"avg_sent_words": 0.36, "third_person_log": 0.21}
+    g_means = {"avg_sent_words": 35.0, "third_person_log": 0.93}
+    g_stds = {"avg_sent_words": 10.7, "third_person_log": 0.97}
+    models = {
+        "rouge": {
+            "metric": "rouge",
+            "mode": "l2_logistic",
+            "active": True,
+            "high_risk_threshold": 0.41,
+            "warn_threshold": 0.22,
+            "feature_names": list(ROUGE_MODEL_FEATURES),
+            "intercept": -1.98,
+            "weights": [r_weights.get(k, 0.0) for k in ROUGE_MODEL_FEATURES],
+            "means": [r_means.get(k, 0.0) for k in ROUGE_MODEL_FEATURES],
+            "stds": [r_stds.get(k, 1.0) for k in ROUGE_MODEL_FEATURES],
+        },
+        "geval": {
+            "metric": "geval",
+            "mode": "l2_logistic",
+            "active": True,
+            "high_risk_threshold": 0.40,
+            "warn_threshold": 0.06,
+            "feature_names": list(GEVAL_MODEL_FEATURES),
+            "intercept": -2.89,
+            "weights": [g_weights.get(k, 0.0) for k in GEVAL_MODEL_FEATURES],
+            "means": [g_means.get(k, 0.0) for k in GEVAL_MODEL_FEATURES],
+            "stds": [g_stds.get(k, 1.0) for k in GEVAL_MODEL_FEATURES],
+        },
+        "bartscore": {
+            "metric": "bartscore",
+            "mode": "heuristic_fallback",
+            "active": False,
+            "high_risk_threshold": 0.55,
+            "warn_threshold": 0.30,
+        },
+    }
+    cal = {
+        "schema_version": 1,
+        "enabled": True,
+        "updated_at": "2026-12-12T00:00:00",
+        "budget_profile": {
+            "segments": {
+                "sinh hoạt hằng ngày|>=4000": {
+                    "style": "sinh hoạt hằng ngày",
+                    "length_bucket": ">=4000",
+                    "n": 15,
+                    "pass_rate": 0.06,
+                    "rouge_fail_rate": 0.94,
+                    "geval_fail_rate": 0.1,
+                    "low_scale": 0.98,
+                    "mid_scale": 0.96,
+                    "high_scale": 0.95,
+                    "target_low": 540,
+                    "target_mid": 585,
+                    "target_high": 640,
+                }
+            }
+        },
+        "risk_models": models,
+    }
+    _save_calibration(work_dir, cal)
+
+    tw_long = 5604
+    b_long = compute_budget(tw_long, cfg, style="sinh hoạt hằng ngày", work_dir=work_dir)
+    assert b_long["extract_min"] == 561
+    assert b_long["extract_target_low"] >= 673
+
+    feats_upper = {
+        "style": "sinh hoạt hằng ngày",
+        "total_words": tw_long,
+        "length_bucket": ">=4000",
+        "extract_words": 783,
+        "compress": round(783 / tw_long, 4),
+        "r2_est_current": 34.8,
+        "r2_submodular": 34.8,
+        "r2_global": 33.0,
+        "r2_vs_ai_extract": None,
+        "r2_vs_ai_precision": None,
+        "r2_vs_ai_recall": 40.0,
+        "has_sane_ai_extract": 0,
+        "lead3_selected_ratio": 0.33,
+        "matched_unit_ratio": 0.14,
+        "critical_added": 0,
+        "critical_title_hits": 0,
+        "third_person_markers": 9,
+        "quote_pair_count": 1,
+        "novel_word_ratio": 0.018,
+        "novel_bigram_ratio": 0.38,
+        "uni_src_cov": 0.98,
+        "uni_ext_cov": 0.95,
+        "bi_src_cov": 0.60,
+        "bi_ext_cov": 0.58,
+        "avg_sent_words": 44.5,
+        "bart_est_current": -1.12,
+        "ratio_bt": 0.61,
+        "missing_nums_count": 0,
+        "has_title_line": 0,
+        "local_warning_count": 0,
+        "local_warning_codes": [],
+    }
+    pred_upper = predict_pass_risk(feats_upper, cal, stage="full", budget=b_long)
+    joined_upper = " | ".join(pred_upper["top_reasons"])
+    assert "280–420" not in joined_upper, f"Không được hard-code 280–420 trên bài 5604 từ: {joined_upper}"
+    assert "540–640" not in joined_upper, f"Không được in mốc bucket 4500 từ thấp hơn sàn 10%: {joined_upper}"
+    assert f"{b_long['extract_min']} từ" in joined_upper
+    assert f"{b_long['extract_target_low']}–{b_long['extract_target_high']} từ" in joined_upper
+    # Chỉ có tối đa 1 dòng về độ dài trích chọn (đã khử trùng log_total_words vs log_extract_words/excess_ext_words)
+    len_reasons = [r for r in pred_upper["top_reasons"] if "khung mục tiêu" in r or "vùng mục tiêu" in r]
+    assert len(len_reasons) == 1
+
+    # Khi bản trích chọn đã rút sát cận dưới (~675 từ) -> giải thích trung thực rủi ro nền, không khuyên cắt dưới sàn
+    feats_tight = dict(feats_upper, extract_words=675, compress=round(675 / tw_long, 4))
+    pred_tight = predict_pass_risk(feats_tight, cal, stage="extract_only", budget=b_long)
+    assert pred_tight["stage"] == "extract"
+    joined_tight = " | ".join(pred_tight["top_reasons"])
+    assert "280–420" not in joined_tight
+    assert "540–640" not in joined_tight
+    assert "nên rút gọn" not in joined_tight and "vượt vùng mục tiêu" not in joined_tight
+
+    # format_extract_memory cũng phải dùng đúng ngân sách thực tế bài 5604 từ (không in 540–640 hay > 420)
+    ext_mem_long = format_extract_memory(
+        work_dir,
+        query_text="Kinh nghiệm chăm sóc sức khỏe và điều trị đột quỵ",
+        style="sinh hoạt hằng ngày",
+        total_words=tw_long,
+        exclude_stem="S113610",
+        budget=b_long,
+    )
+    assert "540–640" not in ext_mem_long
+    assert "> 420" not in ext_mem_long
+    assert f"{b_long['extract_target_low']}–{b_long['extract_target_high']} từ" in ext_mem_long
+
+    # 2. Kiểm chứng luồng process_file tự truyền rerun_hints khi chạy lại bài đã có nháp
+    input_dir = tmp_path / "input"
+    output_dir = tmp_path / "output"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg["paths"] = {
+        "input": str(input_dir),
+        "output": str(output_dir),
+        "work": str(work_dir),
+        "prompts": str(PROJECT_ROOT / "prompts"),
+        "report": str(output_dir / "baocao.xlsx"),
+    }
+    cfg["combine_label_extract"] = True
+    cfg["judge"]["enabled"] = False
+    cfg["eval_opt"] = {"enabled": True, "extract_risk_retry": False, "smart_auto_judge": False}
+
+    sents = [
+        f"Đoạn số {i} phân tích chi tiết tác động của chương trình chuyển đổi năng lượng sạch, lưu trữ điện và lưới truyền tải thông minh tại khu vực miền Trung giai đoạn năm 2026."
+        for i in range(1, 25)
+    ]
+    docx_p = input_dir / "S15501.docx"
+    doc = Document()
+    tbl = doc.add_table(rows=4, cols=1)
+    tbl.cell(0, 0).text = ""
+    tbl.cell(1, 0).text = " ".join(sents)
+    tbl.cell(2, 0).text = " ".join(sents[:5])
+    tbl.cell(3, 0).text = "Tóm tắt chuyển đổi năng lượng sạch."
+    doc.save(str(docx_p))
+
+    class _SpyClient(MockClient):
+        def __init__(self, c):
+            super().__init__(c)
+            self.prompts: list[tuple[str, str]] = []
+
+        def generate_json(self, step, system, prompt, schema, *, log_dir=None, attempt=0, context=None):
+            self.prompts.append((step, prompt))
+            return super().generate_json(step, system, prompt, schema, log_dir=log_dir, attempt=attempt, context=context)
+
+    # 2a. Lần đầu chạy (chưa có nháp) -> KHÔNG có khối GỢI Ý TINH CHỈNH
+    c_first = _SpyClient(cfg)
+    process_file(docx_p, cfg, c_first, force=True)
+    assert all("GỢI Ý TINH CHỈNH TỪ BẢN NHÁP LẦN TRƯỚC" not in pr for _, pr in c_first.prompts)
+
+    # Giả lập bản nháp cũ có trích chọn dài vượt mục tiêu, câu biên soạn dài > 42 từ/câu, lặp >= 5 cụm dẫn ngôi thứ ba và có góp ý G-Eval
+    ws = FileWorkspace(work_dir, docx_p)
+    st_prev = ws.load_state()
+    u_prev = inspect_docx(docx_p, cfg)
+    st_prev["label"]["value"] = "khoa học"
+    st_prev["extract"]["text"] = " ".join(sents[:12])
+    st_prev["extract"]["words"] = len(st_prev["extract"]["text"].split())
+    st_prev["abstract"]["text"] = (
+        "Theo tác giả bài viết, người viết cho rằng và tác giả nhấn mạnh rằng chương trình chuyển đổi năng lượng sạch "
+        "cùng hệ thống lưu trữ điện và lưới truyền tải thông minh tại miền Trung sẽ tạo ra bước ngoặt lớn cho kinh tế "
+        "nên bài viết khẳng định cần đầu tư đồng bộ hạ tầng và đào tạo nhân lực chuyên sâu trong nhiều năm tới."
+    )
+    st_prev["abstract"]["words"] = len(st_prev["abstract"]["text"].split())
+    st_prev["judge"] = {
+        "relevance": 4.5,
+        "coherence": 4.5,
+        "consistency": 4.5,
+        "fluency": 4.5,
+        "average": 4.5,
+        "issues": ["[Trôi chảy] Cần tách câu cuối cho gọn hơn."],
+        "summary": "Khá tốt.",
+        "extract_ok": True,
+        "extract_issue": "",
+        "rewritten": False,
+        "model_used": "mock",
+    }
+    st_prev["stale_steps"] = []
+    ws.save_state(st_prev)
+
+    # Kiểm tra trực tiếp build_rerun_refinement_hints
+    hints_full = build_rerun_refinement_hints(st_prev, u_prev, cfg, work_dir=work_dir, include_judge_abstract_issues=False)
+    assert hints_full["extract"], "Phải sinh gợi ý rút gọn trích chọn khi bản cũ vượt khung"
+    assert any("câu quá dài" in h for h in hints_full["abstract"])
+    assert any("ngôi thứ ba" in h for h in hints_full["abstract"])
+    assert not any("[G-Eval lần trước góp ý]" in h for h in hints_full["abstract"])
+
+    # 2b. Chạy lại cả bài (`restart=True`, `user_note=""`):
+    #     phải thu thập gợi ý TRƯỚC khi xóa state, truyền đúng cho label_extract & abstract, và giữ version.note sạch
+    c_rerun_all = _SpyClient(cfg)
+    process_file(docx_p, cfg, c_rerun_all, force=True, restart=True, user_note="")
+    le_prompts = [pr for s, pr in c_rerun_all.prompts if s == "label_extract"]
+    abs_prompts = [pr for s, pr in c_rerun_all.prompts if s == "abstract"]
+    assert le_prompts and "GỢI Ý TINH CHỈNH TỪ BẢN NHÁP LẦN TRƯỚC" in le_prompts[0]
+    assert abs_prompts and "GỢI Ý TINH CHỈNH TỪ BẢN NHÁP LẦN TRƯỚC" in abs_prompts[0]
+    assert "câu quá dài" in abs_prompts[0]
+    assert "[G-Eval lần trước góp ý]" not in abs_prompts[0]
+    latest_ver = ws.latest_draft_version()
+    assert latest_ver is not None and latest_ver.get("note", "") == ""
+
+    # 2c. Chạy lại `from_abstract` với `user_note=""` -> nhận cả gợi ý định lượng lẫn góp ý G-Eval lần trước
+    ws.save_state(st_prev)
+    c_from_abs = _SpyClient(cfg)
+    process_file(docx_p, cfg, c_from_abs, force=True, only_step="from_abstract", user_note="")
+    fa_prompts = [pr for s, pr in c_from_abs.prompts if s == "abstract"]
+    assert fa_prompts and "GỢI Ý TINH CHỈNH TỪ BẢN NHÁP LẦN TRƯỚC" in fa_prompts[0]
+    assert "[G-Eval lần trước góp ý] [Trôi chảy] Cần tách câu cuối cho gọn hơn." in fa_prompts[0]
+
+    # 2d. Chạy lại khi người dùng CÓ nhập `user_note` -> tuyệt đối ưu tiên `user_note`, KHÔNG tự chèn rerun_hints
+    ws.save_state(st_prev)
+    c_with_note = _SpyClient(cfg)
+    process_file(docx_p, cfg, c_with_note, force=True, restart=True, user_note="Chỉ giữ số liệu năm 2026.")
+    for _, pr in c_with_note.prompts:
+        assert "Chỉ giữ số liệu năm 2026." in pr
+        assert "GỢI Ý TINH CHỈNH TỪ BẢN NHÁP LẦN TRƯỚC" not in pr
+
+    # 3. Bảo toàn bất biến doc-first LCP < 250 (BUG-059) khi có `rerun_hints` trên cả 3 template
+    renderer = PromptRenderer(PROJECT_ROOT / "prompts")
+    hints_str = format_rerun_hints(hints_full["extract"] + hints_full["abstract"])
+    doc_a = "=== VĂN BẢN 1 ===\n[1] (18 từ) Nghiên cứu sinh học biển về rạn san hô vùng nhiệt đới miền Trung."
+    doc_b = "=== VĂN BẢN 1 ===\n[1] (18 từ) Báo cáo giao thông đường sắt cao tốc kết nối các đô thị phía Bắc."
+    b_tpl = compute_budget(1800, cfg)
+    for tpl in ("label_extract.md", "extract.md"):
+        pa = renderer.render(tpl, docs=[{"n": 1, "words": 1800}], budget=b_tpl, query="", units_listing=doc_a, rerun_hints=hints_str)
+        pb = renderer.render(tpl, docs=[{"n": 1, "words": 1800}], budget=b_tpl, query="", units_listing=doc_b, rerun_hints=hints_str)
+        lcp_e = 0
+        for ca, cb in zip(pa, pb):
+            if ca != cb:
+                break
+            lcp_e += 1
+        assert lcp_e < 250, f"{tpl} có rerun_hints vi phạm doc-first LCP < 250 (lcp={lcp_e})"
+        assert "GỢI Ý TINH CHỈNH TỪ BẢN NHÁP LẦN TRƯỚC" in pa
+
+    pa_abs = renderer.render(
+        "abstract.md",
+        style="khoa học",
+        docs=[{"n": 1, "words": 1800}],
+        extract=doc_a,
+        extract_words=100,
+        targets={"direction": "shorter", "short_max": 70, "short_low": 48, "short_high": 60},
+        ratio_limit=0.70,
+        style_guide="",
+        merged_source=f"【{doc_a}】",
+        rerun_hints=hints_str,
+    )
+    pb_abs = renderer.render(
+        "abstract.md",
+        style="khoa học",
+        docs=[{"n": 1, "words": 1800}],
+        extract=doc_b,
+        extract_words=100,
+        targets={"direction": "shorter", "short_max": 70, "short_low": 48, "short_high": 60},
+        ratio_limit=0.70,
+        style_guide="",
+        merged_source=f"【{doc_b}】",
+        rerun_hints=hints_str,
+    )
+    lcp_abs = 0
+    for ca, cb in zip(pa_abs, pb_abs):
+        if ca != cb:
+            break
+        lcp_abs += 1
+    assert lcp_abs < 250, f"abstract.md có rerun_hints vi phạm doc-first LCP < 250 (lcp={lcp_abs})"
+    assert "GỢI Ý TINH CHỈNH TỪ BẢN NHÁP LẦN TRƯỚC" in pa_abs
+
+
+
+
+
+
+
 
 
 

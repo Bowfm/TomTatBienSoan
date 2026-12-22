@@ -173,19 +173,101 @@ def build_units(paras: list[str]) -> list[UnitItem]:
             units.append({"id": uid, "para": para_no, "text": s, "words": count_words(s)})
     return units
 
-def compute_budget(total: int, cfg: dict) -> DocumentBudget:
+def compute_budget(
+    total: int,
+    cfg: dict,
+    *,
+    style: str | None = None,
+    has_query: bool | None = None,
+    n_docs: int = 1,
+    work_dir: str | Path | None = None,
+) -> DocumentBudget:
+    """Tính ngân sách trích chọn thích ứng theo độ dài văn bản (tối ưu ROUGE-2 F1 cho cả bài ngắn và bài dài).
+
+    - Ngưỡng cứng luôn giữ nguyên `[compress_min, compress_max]` (`10%–50%`).
+    - Với bài ngắn (`< 1.000` từ): bám sát khoảng tỷ lệ `[target_low, target_high]` quanh `target` (mặc định `16%–45%`, lý tưởng `26%`).
+    - Với bài vừa/dài (`>= ~1.200` từ): tự động kẹp trần số từ mục tiêu quanh `target_words_cap` / `target_high_words_cap`
+      (mặc định `~360` / `420` từ) để tránh bản trích chọn phình 500–2.000+ từ làm tụt mạnh Precision của ROUGE-2 F1,
+      đồng thời luôn giữ sàn an toàn `>= long_doc_floor_ratio` (`12%`, chừa đệm `>= 2%` trên sàn cứng `10%`).
+    - Nếu truyền `work_dir` và có hồ sơ hiệu chỉnh đang bật tại `work/eval_calibration.json`, tự động điều chỉnh
+      mượt theo phân khúc `(style, length_bucket)` (Empirical Bayes) trong khi luôn khóa cứng mọi bất biến trên.
+    """
     g, e = cfg["grading"], cfg["extract"]
-    return {
-        "total_words": total,
-        "extract_min": math.ceil(total * g["compress_min"]),
-        "extract_max": math.floor(total * g["compress_max"]),
-        "extract_target_low": round(total * e["target_low"]),
-        "extract_target_high": round(total * e["target_high"]),
-        "extract_target_mid": round(total * e["target"]),
-        "target_low_pct": int(round(e["target_low"] * 100)),
-        "target_high_pct": int(round(e["target_high"] * 100)),
-        "target_mid_pct": int(round(e["target"] * 100)),
+    total_i = max(0, int(total or 0))
+    c_min = float(g.get("compress_min", 0.10))
+    c_max = float(g.get("compress_max", 0.50))
+    extract_min = math.ceil(total_i * c_min)
+    extract_max = math.floor(total_i * c_max)
+
+    t_low_r = float(e.get("target_low", 0.16))
+    t_mid_r = float(e.get("target", 0.26))
+    t_high_r = float(e.get("target_high", 0.35))
+
+    raw_low = round(total_i * t_low_r)
+    raw_mid = round(total_i * t_mid_r)
+    raw_high = round(total_i * t_high_r)
+
+    mid_cap_cfg = int(e.get("target_words_cap") or 0)
+    high_cap_cfg = int(e.get("target_high_words_cap") or 0)
+
+    if total_i > 0 and (mid_cap_cfg > 0 or high_cap_cfg > 0):
+        floor_ratio = max(c_min + 0.02, float(e.get("long_doc_floor_ratio", 0.12)))
+        safe_floor = max(extract_min, math.ceil(total_i * floor_ratio))
+
+        if high_cap_cfg > 0:
+            high_floor = min(extract_max, safe_floor + max(15, round(total_i * 0.03)))
+            high_w = min(extract_max, raw_high, max(high_floor, high_cap_cfg))
+        else:
+            high_w = min(extract_max, raw_high)
+
+        if mid_cap_cfg > 0:
+            mid_floor = min(high_w, safe_floor + max(8, round(total_i * 0.015)))
+            mid_w = min(high_w, raw_mid, max(mid_floor, mid_cap_cfg))
+        else:
+            mid_w = min(high_w, raw_mid)
+
+        low_cap = max(safe_floor, round(mid_w * 0.80))
+        low_w = min(mid_w, raw_low, low_cap)
+    else:
+        low_w, mid_w, high_w = raw_low, raw_mid, raw_high
+
+    if total_i > 0 and extract_max >= extract_min:
+        high_w = max(extract_min, min(extract_max, high_w))
+        mid_w = max(extract_min, min(high_w, mid_w))
+        low_w = max(extract_min, min(mid_w, low_w))
+        low_pct = int(round(low_w / total_i * 100))
+        mid_pct = int(round(mid_w / total_i * 100))
+        high_pct = int(round(high_w / total_i * 100))
+    else:
+        low_w = mid_w = high_w = 0
+        low_pct = int(round(t_low_r * 100))
+        mid_pct = int(round(t_mid_r * 100))
+        high_pct = int(round(t_high_r * 100))
+
+    budget_out: DocumentBudget = {
+        "total_words": total_i,
+        "extract_min": extract_min,
+        "extract_max": extract_max,
+        "extract_target_low": low_w,
+        "extract_target_high": high_w,
+        "extract_target_mid": mid_w,
+        "target_low_pct": low_pct,
+        "target_high_pct": high_pct,
+        "target_mid_pct": mid_pct,
     }
+    if work_dir is not None and total_i > 0:
+        from ..eval_opt.calibrator import apply_calibrated_budget
+
+        budget_out = apply_calibrated_budget(
+            budget_out,
+            total_i,
+            cfg,
+            style=style,
+            has_query=has_query,
+            n_docs=n_docs,
+            work_dir=work_dir,
+        )
+    return budget_out
 
 def abstract_targets(n_extract: int, cfg: dict) -> dict:
     """Khoảng số từ mục tiêu cho bản biên soạn, tính từ số từ bản trích chọn (luôn B/T <= ratio_limit)."""

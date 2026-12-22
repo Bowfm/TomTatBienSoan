@@ -4,6 +4,7 @@ from __future__ import annotations
 from flask import current_app
 
 from ...config import Config
+from ...services.archive_service import ArchiveService
 from ...services.batch_service import BatchManager
 from ...services.file_service import FileService
 
@@ -18,6 +19,10 @@ def is_mock_mode() -> bool:
 
 def get_file_service() -> FileService:
     return FileService(get_cfg())
+
+
+def get_archive_service() -> ArchiveService:
+    return ArchiveService(get_cfg())
 
 
 def get_batch_mgr() -> BatchManager:

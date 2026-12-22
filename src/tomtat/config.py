@@ -312,6 +312,36 @@ class Config(dict):
     def prompts_dir(self) -> Path:
         return self.path("prompts")
 
+    @property
+    def archive_dir(self) -> Path:
+        paths = self.get("paths") or {}
+        raw = paths.get("archive")
+        if raw:
+            p = Path(raw)
+            if p.is_absolute():
+                return p
+        else:
+            p = Path("archive")
+        try:
+            w_parent = self.work_dir.resolve().parent
+            i_parent = self.input_dir.resolve().parent
+            if w_parent == i_parent and w_parent != self.root.resolve():
+                return w_parent / p
+        except Exception:
+            pass
+        return self.root / p
+
+    @property
+    def report_dir(self) -> Path:
+        try:
+            w_parent = self.work_dir.resolve().parent
+            i_parent = self.input_dir.resolve().parent
+            if w_parent == i_parent and w_parent != self.root.resolve():
+                return w_parent / "report"
+        except Exception:
+            pass
+        return self.root / "report"
+
     def reload(self) -> None:
         """Nạp lại các mục config non-path từ disk (extract, abstract, grading, gemini, llm, openai_compat, ...)."""
         try:

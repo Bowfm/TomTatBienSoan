@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Duyệt Tóm tắt - Biên soạn</title>
-  <link rel="stylesheet" href="/static/app.css?v=20261207a">
+  <link rel="stylesheet" href="/static/app.css?v=20261211b">
 </head>
 
 <body>
@@ -24,6 +24,12 @@
       <button id="btn-memory-modal" class="btn"
         title="{% if llm_provider == 'openai_compat' %}Xem kho bài tự học, đúc kết sổ tay quy tắc (Proxy Web) và thống kê tự học file nghi hủy{% else %}Xem kho bài tự học, đúc kết sổ tay quy tắc (Flash-Lite, 0 RPD model chính) và thống kê tự học file nghi hủy{% endif %}">🧠
         Bộ nhớ học</button>
+      <button id="btn-eval-opt-modal" class="btn"
+        title="Kho bài đã chấm (.docx + Excel), phân tích Đạt vs Trượt, hiệu chỉnh khoảng vàng &amp; dự báo rủi ro Đạt (0 API)">🎯
+        Tối ưu Đạt</button>
+      <button id="btn-archive-modal" class="btn"
+        title="Chốt &amp; lưu kho batch theo ngày, đối chiếu báo cáo chấm điểm Excel và khôi phục bài không đạt">📦
+        Kho batch</button>
       <button id="btn-logs" class="btn">📋 Xem log AI</button>
       <button id="btn-preview" class="btn">Xem trước bảng cuối</button>
       <button id="btn-approve" class="btn btn-primary">Duyệt &amp; Ghi .docx</button>
@@ -134,10 +140,13 @@
           <span>· Đã có nháp: <strong id="cnt-draft">0</strong></span>
           <span id="cnt-unprocessed-wrap">· Chưa xử lý: <strong id="cnt-unprocessed">0</strong></span>
           <span id="cnt-stale-wrap" class="hidden">· Cần biên soạn lại: <strong id="cnt-stale">0</strong></span>
+          <span id="cnt-high-risk-wrap" class="hidden">· Rủi ro cao: <strong id="cnt-high-risk">0</strong></span>
           <span id="cnt-suspicious-wrap" class="hidden">· Nghi hủy: <strong id="cnt-suspicious">0</strong></span>
           <span>· Đã duyệt: <strong id="cnt-approved">0</strong></span>
+          <button id="btn-quick-archive" class="btn-link-archive"
+            title="Chốt &amp; lưu kho các file đã làm của ca/ngày hôm nay vào archive/">📦 Lưu kho</button>
           <button id="btn-clear-all" class="btn-link-danger"
-            title="Xóa toàn bộ file của ca/ngày hiện tại để làm ngày mới">🧹 Xóa hết</button>
+            title="Xóa toàn bộ file của ca/ngày hiện tại để làm ngày mới (tự sao lưu bài đã làm vào archive/ trước khi xóa)">🧹 Xóa hết</button>
         </div>
       </div>
 
@@ -159,6 +168,8 @@
                 <option value="chua_xu_ly">Chưa xử lý</option>
                 <option value="loi">Lỗi</option>
                 <option value="__stale_abstract__">↻ Cần biên soạn lại</option>
+                <option value="__eval_high_risk__">🔴 Rủi ro trượt cao</option>
+                <option value="__eval_warn_risk__">🟡 Rủi ro trượt (Đỏ + Vàng)</option>
                 <option value="__needs_judge__">🎯 Chưa chấm G-Eval</option>
                 <option value="__suspicious_pending__">⚠️ Nghi hủy (chờ xem)</option>
                 <option value="__suspicious_invalid__">⛔ Đã đánh dấu hủy</option>
@@ -349,6 +360,7 @@
                   <small>cần ≥ 4,25 / 5,0</small>
                 </div>
               </div>
+              <div id="eval-risk-box" class="eval-risk-box hidden"></div>
               <div id="issues-list" class="issues-list"></div>
             </div>
 

@@ -155,6 +155,8 @@ def collect_rows(cfg: dict, files: list[Path] | None = None, reverse: bool = Tru
             ratio_str = f"{metrics.get('ratio_name', 'B/T')} = {metrics['ratio']:.3f}"
 
         model_used = _infer_model_from_logs(ws, st)
+        eval_risk = metrics.get("eval_risk") if isinstance(metrics.get("eval_risk"), dict) else None
+        eval_risk_avail = bool(eval_risk and eval_risk.get("available"))
 
         rows.append({
             "file": st.get("file") or docx_path.name,
@@ -174,6 +176,12 @@ def collect_rows(cfg: dict, files: list[Path] | None = None, reverse: bool = Tru
             "n_errors": chk.get("n_errors", 0),
             "n_warnings": n_warnings,
             "warnings": " | ".join(warn_msgs),
+            "eval_pass_prob": eval_risk.get("pass_prob") if eval_risk_avail else None,
+            "eval_risk_level": str(eval_risk.get("risk_level") or "") if eval_risk_avail else "",
+            "eval_rouge_high": bool(eval_risk.get("rouge_high_risk")) if eval_risk_avail else False,
+            "eval_geval_high": bool(eval_risk.get("geval_high_risk")) if eval_risk_avail else False,
+            "eval_bart_high": bool(eval_risk.get("bart_high_risk")) if eval_risk_avail else False,
+            "eval_risk_reasons": list(eval_risk.get("top_reasons") or [])[:2] if eval_risk_avail else [],
             "is_suspicious": susp_info["is_suspicious"],
             "suspicious_reasons": susp_info["suspicious_reasons"],
             "suspicious_decision": susp_info["suspicious_decision"],

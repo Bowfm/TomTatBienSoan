@@ -25,7 +25,7 @@ graph TD
     subgraph "Presentation Layer"
         CLI["cli.py (680 LOC)"]
         APP["web/app.py (110 LOC)"]
-        ROUTES["web/routes/<br/>files, process, review, system, _helpers"]
+        ROUTES["web/routes/<br/>files, process, review, system, archive, eval_opt, _helpers"]
         FE["web/static/<br/>app.js + modules/{editor/, modals/, ...}<br/>app.css + styles/{base,layout,editor,modals}.css"]
         SCRIPTS["scripts/agent_batch.py"]
     end
@@ -43,6 +43,7 @@ graph TD
         PIPE["pipeline/<br/>orchestrator, steps, stale"]
         CHK["checks/<br/>core, extract_checks, abstract_checks,<br/>scoring, suspicious, feedback"]
         MEM["memory/<br/>store, retrieval, suspicious_learning, backfill"]
+        EVAL["eval_opt/<br/>corpus, features, calibrator, risk_model, guidance"]
         UNITS["units/<br/>core, structure, trimming"]
         TEXT["textutil/<br/>core, hygiene"]
     end
@@ -96,6 +97,11 @@ graph TD
     PIPE --> STATE
     PIPE --> UNITS
     PIPE --> MEM
+    PIPE --> EVAL
+    CHK --> EVAL
+    UNITS --> EVAL
+    FS --> EVAL
+    ROUTES --> EVAL
 
     LLM_GEM --> LLM_BASE
     LLM_OAI --> LLM_BASE
@@ -173,7 +179,8 @@ Tất cả symbol công khai được re-export qua `tomtat.llm`, `tomtat.llm.ba
 | :--- | ---: | ---: | :--- |
 | `pipeline/` (`orchestrator`, `steps`, `stale`) | 4 | 2.106 | Điều phối `Pipeline` & `process_file`, 5 bước xử lý (`step_inspect`, `step_label`, `step_extract`, `step_label_and_extract`, `step_abstract`, `step_judge`), đồ thị `STALE_DEPENDENTS`. |
 | `checks/` (`core`, `extract_checks`, `abstract_checks`, `scoring`, `suspicious`, `feedback`) | 7 | 1.687 | 25+ quy tắc kiểm tra cơ học: `_UnitMatcherIndex` kiểm nguyên văn + `excerpts`, kiểm độ dài `B/T <= 70%`, số liệu/ngoại lai/viết tắt/thoát chuỗi, ước lượng ROUGE-2/BARTScore/G-Eval, phát hiện file nghi hủy. |
-| `memory/` (`store`, `retrieval`, `suspicious_learning`, `backfill`) | 5 | 1.727 | Lưu trữ `learned_memory.json`, cache chỉ mục TF-IDF truy xuất bài mẫu gần nhất, tự học/hiệu chỉnh luật nghi hủy offline, backfill từ bài đã duyệt. |
+| `memory/` (`store`, `retrieval`, `suspicious_learning`, `backfill`) | 5 | 1.727 | Lưu trữ `learned_memory.json`, cache chỉ mục TF-IDF truy xuất bài mẫu gần nhất (ưu tiên `verified_pass`, cấm `verified_fail`), tự học/hiệu chỉnh luật nghi hủy offline, backfill từ bài đã duyệt. |
+| `eval_opt/` (`corpus`, `features`, `calibrator`, `risk_model`, `guidance`) | 6 | ~3.000 | Kho dữ liệu chấm điểm `work/eval_corpus.sqlite` (nhập trực tiếp `.docx` + Excel `ĐƠN`/`ĐA`/`LỖI`), trích xuất ~35 đặc trưng offline (0 API), hiệu chỉnh ngân sách Empirical Bayes (`work/eval_calibration.json`), bộ dự báo rủi ro L2 Logistic Regression (5-fold CV) cho ROUGE-2 / G-Eval / BARTScore, hướng dẫn 3 bước (`extract`, `abstract`, `judge`), cặp đối chiếu Đạt vs Trượt và Selective Risk Gate / Smart Auto-Judge. |
 | `units/` (`core`, `structure`, `trimming`) | 4 | 1.531 | Phân rã văn bản thành `units`, `units_content_digest` duy nhất toàn dự án, xử lý `excerpts` & ghép bản trích chọn, giữ đề mục đánh số, cắt tỉa cục bộ khi > 50%. |
 | `textutil/` (`core`, `hygiene`) | 3 | 1.136 | Chuẩn hóa NFC, đếm từ, tách câu (`TextConfig`), làm sạch/phát hiện chuỗi thoát (`\n`, `&#10;`, `<br>`), ký tự ngoại lai, từ tiếng Anh lọt, từ viết tắt phi chuẩn. |
 | `state.py`, `models.py`, `docx_io.py`, `prompts.py` | 4 | 1.070 | `FileWorkspace` & lịch sử phiên bản `drafts/vNNN.json`, `TypedDict` mô hình dữ liệu, đọc/ghi `.docx` theo mẫu bảng 3 hàng, render prompt Jinja2 + JSON schemas. |
@@ -183,8 +190,8 @@ Tất cả symbol công khai được re-export qua `tomtat.llm`, `tomtat.llm.ba
 | Package / Module | Files | LOC | Trách nhiệm chính |
 | :--- | ---: | ---: | :--- |
 | `services/` (`batch_service`, `file_service`, `rerun_service`, `provider_service`, `client_service`, `log_service`) | 7 | 4.457 | Toàn bộ nghiệp vụ dùng chung cho Web và CLI: hàng đợi song song `BatchManager` + SSE + `retry_until_draft`, vòng đời file, chạy lại từng bước có xếp hàng, cấu hình/kiểm tra Provider, quản lý cache client & RPD, chuẩn hóa & dọn log treo. |
-| `web/` (`app.py`, `routes/{files,process,review,system,_helpers}.py`) | 8 | 1.195 | Lớp HTTP mỏng (Blueprint) xác thực input và ủy quyền hoàn toàn xuống `services/`. |
-| `web/static/modules/` (`editor/`, `modals/`, `batch`, `sidebar`, `provider`, `state`, `utils`) + `app.js` | 22 | 6.787 | SPA ES Modules chia theo miền (`editor.js` và `modals.js` là barrel mỏng re-export từ 7 submodule mỗi thư mục). |
+| `web/` (`app.py`, `routes/{files,process,review,system,archive,eval_opt,_helpers}.py`) | 10 | ~1.700 | Lớp HTTP mỏng (Blueprint) xác thực input và ủy quyền xuống `services/` và `eval_opt/`. |
+| `web/static/modules/` (`editor/`, `modals/` gồm `archive.js` & `eval_opt.js`, `batch`, `sidebar`, `provider`, `state`, `utils`) + `app.js` | 24 | ~8.200 | SPA ES Modules chia theo miền (`editor.js` và `modals.js` là barrel mỏng), gồm huy hiệu `🎯 Dự báo Đạt`, bộ lọc rủi ro cao và bảng quản lý Kho Batch / Tối ưu Đạt. |
 | `web/static/styles/` (`base`, `layout`, `editor`, `modals`) + `app.css` | 5 | 2.056 | Giao diện tách 4 stylesheet theo phạm vi, nạp tập trung qua `@import` trong `app.css`. |
 | `updater.py` & `proxy_sync.py` | 2 | ~1.060 | Cập nhật OTA từ GitHub (Git/ZIP, bảo vệ `PROTECTED_ENTRIES` cùng `tools/gemini-web-proxy/{proxy*.env,cookies*/}`) và quản lý thư mục Proxy đơn nhất `tools/gemini-web-proxy/` (tự tạo `proxy.env` từ `proxy.env.example`, di trú 1 lần cookie cũ từ `work/gemini-web-proxy/`, kiểm tra chống lộ cookie dùng chung cho `updater.py`, `web/app.py`, `.agents/push_helper.py` và `.agents/verify_guard.py`). |
 | `config.py`, `cli.py`, `report.py` | 3 | 1.508 | Tải/hợp nhất `config.yaml` + `config.local.yaml` + `api_keys.txt`, lệnh CLI `tomtat`, xuất báo cáo Excel/CSV theo yêu cầu. |
@@ -196,7 +203,7 @@ Tất cả symbol công khai được re-export qua `tomtat.llm`, `tomtat.llm.ba
 Để tránh lặp lại các lỗi đã khắc phục, dự án vận hành quy trình khóa lỗi 3 lớp (xem chi tiết tại [AGENTS.md](../AGENTS.md) và [docs/KNOWN_BUGS.md](KNOWN_BUGS.md)):
 
 1. **Guard tĩnh nhanh (`.agents/verify_guard.py`):** Kiểm tra cú pháp Python toàn bộ `src/tomtat/`, `scripts/`, `.agents/`, kiểm tra ES module `import`/`export` (kể cả barrel re-export) & cú pháp JS qua Node.js, kiểm tra CSS `@import`, xác thực `config.yaml`, đối chiếu ID/script/style trong `index.html`, và chặn tuyệt đối rò rỉ cookie hoặc file rác upstream trong `tools/gemini-web-proxy/`.
-2. **Unit & Integration tests (`tests/test_*.py`):** 58 test bao phủ `textutil`, `docx_io`, `checks`, `llm`, `openai_compat`, `pipeline`, `services`, `agent_batch`.
+2. **Unit & Integration tests (`tests/test_*.py`):** Bao phủ `textutil`, `docx_io`, `checks`, `llm`, `openai_compat`, `pipeline`, `services`, `agent_batch`, `archive_service`, và `eval_opt` (4 giai đoạn Eval-Driven Pass-Rate Optimizer).
 3. **Bộ Regression Tests chia theo 6 miền (`tests/regressions/`):** 224 test gắn trực tiếp với từng mục `BUG-001` → `BUG-106`:
    - `test_llm_gemini.py` (80 tests)
    - `test_services_web.py` (51 tests)

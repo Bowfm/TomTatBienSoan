@@ -10,6 +10,7 @@ import time
 from .. import STYLES
 from ..checks import resolve_suspicious_status, retry_feedback, run_checks, sync_suspicious_state
 from ..docx_io import DocxError
+from ..eval_opt import build_rerun_refinement_hints, format_rerun_hints
 from ..llm import (
     BaseClient,
     LLMAllModelsOutageError,
@@ -35,7 +36,7 @@ from ..state import (
     FileWorkspace,
 )
 from ..textutil import configure as configure_textutil, nfc
-from ..units import inspect_docx
+from ..units import compute_budget, inspect_docx
 from .stale import (
     LABEL_REVIEW_FLAG,
     STEPS_ORDER,
@@ -167,6 +168,78 @@ class Pipeline:
 
         return list(await asyncio.gather(*(_one(p) for p in docx_paths)))
 
+def _refresh_units_budget(
+    units_data: UnitsData | None,
+    cfg: dict,
+    *,
+    st: FileState | None = None,
+    work_dir: Path | None = None,
+) -> UnitsData | None:
+    """Đồng bộ lại `units_data['budget']` theo cấu hình `cfg` hiện hành (và hồ sơ hiệu chỉnh nếu bật)."""
+    if units_data and "total_words" in (units_data.get("budget") or {}):
+        known_style = str(((st or {}).get("label") or {}).get("value") or "").strip() or None
+        units_data["budget"] = compute_budget(
+            units_data["budget"]["total_words"],
+            cfg,
+            style=known_style,
+            has_query=bool(str(units_data.get("query") or "").strip()),
+            n_docs=len(units_data.get("docs") or ()),
+            work_dir=work_dir,
+        )
+    return units_data
+
+
+SMART_JUDGE_FLAG_PREFIX = "[Smart Auto-Judge]"
+
+
+def _should_trigger_smart_judge(
+    units_data: UnitsData,
+    st: FileState,
+    cfg: dict,
+    work_dir: Path,
+) -> tuple[bool, dict | None]:
+    """Kiểm tra có kích hoạt Smart Auto-Judge cho bài rủi ro G-Eval/BARTScore cao hay không (0 API)."""
+    j_cfg = cfg.get("judge") or {}
+    if j_cfg.get("enabled", False):
+        return False, None
+    eo_cfg = cfg.get("eval_opt") or {}
+    if not eo_cfg.get("enabled", True) or not eo_cfg.get("smart_auto_judge", True):
+        return False, None
+    ext_t = str((st.get("extract") or {}).get("text") or "").strip()
+    abs_t = str((st.get("abstract") or {}).get("text") or "").strip()
+    if not (ext_t and abs_t):
+        return False, None
+
+    risk = ((st.get("checks") or {}).get("metrics") or {}).get("eval_risk")
+    if not isinstance(risk, dict):
+        try:
+            from ..eval_opt import predict_file_risk_live
+
+            chk_d = st.get("checks") or {}
+            issues_d = chk_d.get("issues") or []
+            err_codes = sorted({i.get("code") for i in issues_d if isinstance(i, dict) and i.get("level") == "error" and i.get("code")})
+            warn_codes = sorted({i.get("code") for i in issues_d if isinstance(i, dict) and i.get("level") == "warning" and i.get("code")})
+            risk = predict_file_risk_live(
+                units_data,
+                str((st.get("label") or {}).get("value") or ""),
+                ext_t,
+                abs_t,
+                cfg,
+                work_dir=work_dir,
+                stage="full",
+                local_error_codes=err_codes,
+                local_warning_codes=warn_codes,
+            )
+        except Exception:  # noqa: BLE001
+            return False, None
+
+    if not isinstance(risk, dict) or not risk.get("available"):
+        return False, None
+    if risk.get("geval_high_risk") or risk.get("bart_high_risk"):
+        return True, risk
+    return False, risk
+
+
 def _blocked_suspicious_result(ws: FileWorkspace, st: FileState, susp_info: dict) -> dict:
     """Dừng chạy tự động khi file nghi hủy chưa được người dùng xác nhận hợp lệ."""
     st["current_step"] = None
@@ -186,6 +259,7 @@ def _clear_judge_skip_flags(st: dict) -> None:
         if not str(f).startswith("Bỏ qua bước tự chấm G-Eval")
         and not str(f).startswith("Đã dừng thủ công trong lúc tự sửa lại theo góp ý G-Eval")
         and not str(f).startswith(JUDGE_REWRITE_REJECTED_PREFIX)
+        and not str(f).startswith(SMART_JUDGE_FLAG_PREFIX)
     ]
 
 def _clear_judge_state(st: dict) -> None:
@@ -251,6 +325,7 @@ def _run_label_and_extract_parallel(
     *,
     user_note: str = "",
     model_override: str | None = None,
+    extract_rerun_hints: str = "",
 ) -> None:
     """Chạy song song bước Gán nhãn (label) và Trích chọn (extract) vì 2 bước hoàn toàn độc lập.
 
@@ -277,7 +352,16 @@ def _run_label_and_extract_parallel(
     def _run_extract_worker() -> None:
         try:
             with bind_cancel_event(linked_ev), bind_model_override(model_override):
-                step_extract(proxy_ws, units_data, client, renderer, cfg, st_ex, user_note=user_note)
+                step_extract(
+                    proxy_ws,
+                    units_data,
+                    client,
+                    renderer,
+                    cfg,
+                    st_ex,
+                    user_note=user_note,
+                    rerun_hints=extract_rerun_hints,
+                )
         except BaseException as exc:  # noqa: BLE001
             errs["extract"] = exc
             pair_cancel.set()
@@ -346,14 +430,17 @@ def _commit_draft_before_judge(
 ) -> int | None:
     """Chốt ngay trạng thái `Đã có nháp` + bản chụp nháp sau khi xong `abstract`, TRƯỚC khi vào `judge` (BUG-128).
 
-    Chỉ chạy khi `judge.enabled=True` để không thay đổi số phiên bản khi tắt G-Eval tự động.
+    Chạy khi `judge.enabled=True` HOẶC khi Smart Auto-Judge sắp kích hoạt trên bài rủi ro cao.
     Trả về số version vừa lưu (`int`) nếu đã ghi snapshot mới để cuối chuỗi cập nhật tại chỗ
     (không đẻ thêm version trùng, bảo toàn `BUG-057`), hoặc `None` nếu không ghi mới.
     """
-    if not bool((cfg.get("judge") or {}).get("enabled", False)):
-        return None
     if not ((st.get("extract") or {}).get("text") and (st.get("abstract") or {}).get("text")):
         return None
+    judge_on = bool((cfg.get("judge") or {}).get("enabled", False))
+    if not judge_on:
+        smart_on, _ = _should_trigger_smart_judge(units_data, st, cfg, ws.dir.parent)
+        if not smart_on:
+            return None
     finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
     saved_ver: int | None = None
     if ws.differs_from_latest_version(st):
@@ -391,10 +478,29 @@ def _run_judge_if_eligible(
       về bản nháp vòng 1 và giữ điểm G-Eval vòng 1 kèm cờ `JUDGE_REWRITE_STOPPED_FLAG`.
     """
     j_cfg = cfg.get("judge", {})
+    smart_triggered = False
+    smart_risk: dict | None = None
+    eff_cfg = cfg
     if not j_cfg.get("enabled", False):
-        return False, None
+        if st.get("checks") is None or force_check:
+            finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
+        smart_triggered, smart_risk = _should_trigger_smart_judge(units_data, st, cfg, ws.dir.parent)
+        if not smart_triggered:
+            return False, None
+        eo_cfg = cfg.get("eval_opt") or {}
+        if eo_cfg.get("smart_judge_rewrite", True):
+            eff_cfg = copy.deepcopy(cfg)
+            eff_cfg.setdefault("judge", {})["rewrite_once_if_below"] = True
 
     _clear_judge_skip_flags(st)
+    if smart_triggered and smart_risk is not None:
+        gp = float(smart_risk.get("geval_fail_prob") or 0.0)
+        bp = float(smart_risk.get("bart_fail_prob") or 0.0)
+        _add_flag(
+            st,
+            f"{SMART_JUDGE_FLAG_PREFIX} Tự động kích hoạt chấm G-Eval do dự báo rủi ro cao "
+            f"(G-Eval={gp:.0%}, BART={bp:.0%}).",
+        )
     chk_cur = st.get("checks")
     if chk_cur is None or force_check:
         chk_cur = finalize_status(units_data, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent).get("checks")
@@ -422,7 +528,7 @@ def _run_judge_if_eligible(
         # Bước judge tự động trong chuỗi chạy lại luôn dùng chuỗi cấu hình riêng (BUG-032),
         # tránh tiêu tốn RPD của model chính mà người dùng khóa cho bước trích chọn/biên soạn.
         with bind_model_override(None):
-            step_judge(ws, units_data, client, renderer, cfg, st)
+            step_judge(ws, units_data, client, renderer, eff_cfg, st)
         if st.get("judge") is None:
             # BUG-147: Tự sửa lại bản biên soạn vòng 2 thành công nhưng lượt chấm lại G-Eval bị lỗi ->
             # đã xóa điểm cũ và giữ bản mới để tự động vào danh sách chấm bù G-Eval.
@@ -512,6 +618,50 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     "state": st,
                 }
 
+    # Thu thập gợi ý tinh chỉnh tự động từ bản nháp trước (0 API) khi chạy lại mà không có ghi chú người dùng,
+    # thực hiện TRƯỚC khi nhánh `restart=True` xóa trắng `st` (BUG-155).
+    extract_rerun_hints = ""
+    abstract_rerun_hints = ""
+    if not clean_note and bool((cfg.get("eval_opt") or {}).get("enabled", True)):
+        prev_ext_present = bool(str((st.get("extract") or {}).get("text") or "").strip())
+        prev_abs_present = bool(str((st.get("abstract") or {}).get("text") or "").strip())
+        is_rerun_with_draft = bool(
+            (prev_ext_present or prev_abs_present)
+            and (
+                restart
+                or force
+                or only_step in (
+                    "label_extract",
+                    "extract",
+                    "extract_abstract",
+                    "from_extract",
+                    "abstract",
+                    "from_abstract",
+                )
+            )
+        )
+        if is_rerun_with_draft and only_step not in ("inspect", "label", "judge"):
+            prev_units_for_hints = _refresh_units_budget(ws.load_units(), cfg, st=st, work_dir=ws.dir.parent)
+            if prev_units_for_hints is not None:
+                prev_stale_set = set(st.get("stale_steps") or [])
+                keep_ext_for_judge = bool(
+                    only_step in ("abstract", "from_abstract")
+                    and "abstract" not in prev_stale_set
+                )
+                try:
+                    hints_map = build_rerun_refinement_hints(
+                        st,
+                        prev_units_for_hints,
+                        cfg,
+                        work_dir=ws.dir.parent,
+                        include_judge_abstract_issues=keep_ext_for_judge,
+                    )
+                    extract_rerun_hints = format_rerun_hints(hints_map.get("extract"))
+                    abstract_rerun_hints = format_rerun_hints(hints_map.get("abstract"))
+                except Exception:  # noqa: BLE001
+                    extract_rerun_hints = ""
+                    abstract_rerun_hints = ""
+
     # Xóa thông báo lỗi cũ trong flags mỗi khi bắt đầu chạy lại
     old_err = st.get("error_message")
     st["flags"] = [
@@ -564,7 +714,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         with bind_cancel_event(eff_cancel), bind_model_override(clean_model):
             check_not_cancelled(eff_cancel)
             if only_step:
-                units_data = ws.load_units()
+                units_data = _refresh_units_budget(ws.load_units(), cfg, st=st, work_dir=ws.dir.parent)
                 if only_step == "inspect" or units_data is None:
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "inspect"
@@ -608,7 +758,11 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "label_extract"
                     ws.save_state(st)
-                    step_label_and_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    step_label_and_extract(
+                        ws, units_data, client, renderer, cfg, st,
+                        user_note=clean_note,
+                        rerun_hints=extract_rerun_hints,
+                    )
                     mutated_by_ai = True
                     new_label = nfc(str((st.get("label") or {}).get("value") or "")).strip()
                     differs = new_label != prev_label
@@ -623,7 +777,11 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "extract"
                     ws.save_state(st)
-                    step_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    step_extract(
+                        ws, units_data, client, renderer, cfg, st,
+                        user_note=clean_note,
+                        rerun_hints=extract_rerun_hints,
+                    )
                     mutated_by_ai = True
                     _mark_stale_after(st, "extract", reason="Bản trích chọn vừa được AI tạo lại")
                 elif only_step == "extract_abstract":
@@ -636,12 +794,20 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "extract"
                     ws.save_state(st)
-                    step_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    step_extract(
+                        ws, units_data, client, renderer, cfg, st,
+                        user_note=clean_note,
+                        rerun_hints=extract_rerun_hints,
+                    )
                     mutated_by_ai = True
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "abstract"
                     ws.save_state(st)
-                    step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    step_abstract(
+                        ws, units_data, client, renderer, cfg, st,
+                        user_note=clean_note,
+                        rerun_hints=abstract_rerun_hints,
+                    )
                     _clear_judge_state(st)
                     _mark_stale_after(st, "abstract", reason="Bản trích chọn và Bản biên soạn vừa được AI tạo lại")
                 elif only_step == "from_extract":
@@ -650,7 +816,11 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "extract"
                     ws.save_state(st)
-                    step_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    step_extract(
+                        ws, units_data, client, renderer, cfg, st,
+                        user_note=clean_note,
+                        rerun_hints=extract_rerun_hints,
+                    )
                     mutated_by_ai = True
                     _clear_judge_state(st)
                     _mark_stale_after(st, "extract", reason="Bản trích chọn vừa được AI tạo lại")
@@ -659,7 +829,11 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "abstract"
                     ws.save_state(st)
-                    step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    step_abstract(
+                        ws, units_data, client, renderer, cfg, st,
+                        user_note=clean_note,
+                        rerun_hints=abstract_rerun_hints,
+                    )
                     _clear_judge_state(st)
                     ws.save_state(st)
                     pre_saved_draft_ver = _commit_draft_before_judge(
@@ -688,7 +862,11 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "abstract"
                     ws.save_state(st)
-                    step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    step_abstract(
+                        ws, units_data, client, renderer, cfg, st,
+                        user_note=clean_note,
+                        rerun_hints=abstract_rerun_hints,
+                    )
                     mutated_by_ai = True
                     _clear_judge_state(st)
                     ws.save_state(st)
@@ -730,7 +908,11 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     check_not_cancelled(eff_cancel)
                     st["current_step"] = "abstract"
                     ws.save_state(st)
-                    step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    step_abstract(
+                        ws, units_data, client, renderer, cfg, st,
+                        user_note=clean_note,
+                        rerun_hints=abstract_rerun_hints,
+                    )
                     mutated_by_ai = True
                     _clear_judge_state(st)
                     _mark_stale_after(st, "abstract", reason="Bản biên soạn vừa được AI viết lại")
@@ -808,7 +990,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 ws.save_state(st)
 
             # Tải units_data đã tách câu (nếu chưa có hoặc đang restart từ đầu thì gọi step_inspect)
-            units_data = None if (restart and ws.docx_path.exists()) else ws.load_units()
+            units_data = None if (restart and ws.docx_path.exists()) else _refresh_units_budget(ws.load_units(), cfg, st=st, work_dir=ws.dir.parent)
             if units_data is None:
                 check_not_cancelled(eff_cancel)
                 st["current_step"] = "inspect"
@@ -940,7 +1122,11 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 mutated_by_ai = True
                 st["current_step"] = "label_extract"
                 ws.save_state(st)
-                step_label_and_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                step_label_and_extract(
+                    ws, units_data, client, renderer, cfg, st,
+                    user_note=clean_note,
+                    rerun_hints=extract_rerun_hints,
+                )
                 ran_ai = True
                 has_valid_label = bool(
                     (st.get("label") or {}).get("value") in STYLES
@@ -969,6 +1155,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     eff_cancel,
                     user_note=clean_note,
                     model_override=clean_model,
+                    extract_rerun_hints=extract_rerun_hints,
                 )
                 ran_ai = True
                 has_valid_label = bool(
@@ -1004,7 +1191,11 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                     mutated_by_ai = True
                     st["current_step"] = "extract"
                     ws.save_state(st)
-                    step_extract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                    step_extract(
+                        ws, units_data, client, renderer, cfg, st,
+                        user_note=clean_note,
+                        rerun_hints=extract_rerun_hints,
+                    )
                     ran_ai = True
                     prev_ext_text = (st.get("extract") or {}).get("text", "")
                     prev_ext_sels = (st.get("extract") or {}).get("selections") or {}
@@ -1051,6 +1242,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                         ws, units_data, client, renderer, cfg, st,
                         extra_errors=err_list,
                         user_note=clean_note,
+                        rerun_hints=abstract_rerun_hints,
                     )
                     _clear_judge_state(st)
                     mutated_by_ai = True
@@ -1066,7 +1258,11 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
                 _clear_judge_state(st)
                 st["current_step"] = "abstract"
                 ws.save_state(st)
-                step_abstract(ws, units_data, client, renderer, cfg, st, user_note=clean_note)
+                step_abstract(
+                    ws, units_data, client, renderer, cfg, st,
+                    user_note=clean_note,
+                    rerun_hints="" if abstract_is_stale else abstract_rerun_hints,
+                )
                 mutated_by_ai = True
                 ran_ai = True
                 abstract_regenerated = True
@@ -1148,7 +1344,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
         ):
             st["status"] = prev_status
         elif (st.get("extract") or {}).get("text") and (st.get("abstract") or {}).get("text"):
-            u_cur = ws.load_units()
+            u_cur = _refresh_units_budget(ws.load_units(), cfg, st=st, work_dir=ws.dir.parent)
             if u_cur:
                 finalize_status(u_cur, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
             else:
@@ -1164,7 +1360,7 @@ def process_file(docx_path: Path, cfg: dict, client: BaseClient, *,
             st["current_step"] = None
             st["error_message"] = None
             if (st.get("extract") or {}).get("text") and (st.get("abstract") or {}).get("text"):
-                u_cur = ws.load_units()
+                u_cur = _refresh_units_budget(ws.load_units(), cfg, st=st, work_dir=ws.dir.parent)
                 if u_cur:
                     finalize_status(u_cur, st, cfg, ignore_mismatch=ignore_mismatch, work_dir=ws.dir.parent)
                 else:

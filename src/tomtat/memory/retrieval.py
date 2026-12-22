@@ -9,8 +9,10 @@ from pathlib import Path
 import re
 
 from .. import STYLES
+from ..eval_opt.features import length_bucket, truncate_on_sentence_boundary
 from ..textutil import (
     count_words,
+    find_excessive_critical_framing,
     find_foreign_latin_words,
     find_foreign_script_chars,
     find_improper_abbreviations,
@@ -32,6 +34,32 @@ from .store import (
     _prune_approved_history,
     _save_memory_unlocked,
 )
+
+
+_LENGTH_BUCKET_ORDER: dict[str, int] = {
+    "<500": 0,
+    "500-999": 1,
+    "1000-1499": 2,
+    "1500-2499": 3,
+    "2500-3999": 4,
+    ">=4000": 5,
+}
+
+
+def _is_verified_pass(sample: dict | None) -> bool:
+    return bool(
+        isinstance(sample, dict)
+        and sample.get("eval_status") == "verified_pass"
+        and not sample.get("eval_failed")
+    )
+
+
+def _sample_length_bucket(sample: dict) -> str:
+    lb = str(sample.get("length_bucket") or "").strip()
+    if lb in _LENGTH_BUCKET_ORDER:
+        return lb
+    tw = int(sample.get("total_words") or (sample.get("features") or {}).get("total_words") or 0)
+    return length_bucket(tw) if tw > 0 else ""
 
 
 def _tokenize_vi(text: str | None) -> list[str]:
@@ -212,10 +240,11 @@ def record_approved_sample(
         ai_conf = str(lb.get("ai_confidence") or lb.get("confidence") or "").strip()
         final_style = nfc(str(final_style or "")).strip()
 
-        snippet = _build_representative_snippet(units_data, max_chars=550)
-        full_snippet = _full_text_from_units(units_data, max_chars=900)
+        snippet = truncate_on_sentence_boundary(_build_representative_snippet(units_data, max_chars=700), 600)
+        full_snippet = truncate_on_sentence_boundary(_full_text_from_units(units_data, max_chars=1500), 1200)
         features = extract_document_features(units_data)
         now_str = datetime.now().isoformat(timespec="seconds")
+        has_query = bool(str(units_data.get("query") or "").strip())
 
         label_corrected = bool(final_style in STYLES and ai_label and ai_label != final_style)
         is_borderline = bool(final_style in STYLES and ai_conf in ("thap", "trung_binh"))
@@ -256,16 +285,23 @@ def record_approved_sample(
                 edits_note = "Người duyệt đã tinh chỉnh câu chữ và dấu câu chuẩn xác hơn."
 
         # Cập nhật bucket style_examples (tương thích ngược)
+        ext_clean_sample = truncate_on_sentence_boundary(final_extract, 1400)
+        abs_clean_sample = truncate_on_sentence_boundary(final_abstract, 1600)
         if final_style in STYLES and final_abstract.strip() and final_extract.strip():
             bucket = [ex for ex in mem["style_examples"].get(final_style, []) if ex.get("stem") != stem]
             bucket.insert(0, {
                 "stem": stem,
                 "style": final_style,
                 "n_docs": len(units_data.get("docs") or []),
+                "has_query": has_query,
+                "total_words": total_w,
+                "length_bucket": length_bucket(total_w) if total_w > 0 else "",
+                "extract_words": n_ext,
+                "abstract_words": n_abs,
                 "compress": compress,
                 "ratio_bt": ratio_bt,
-                "extract_sample": final_extract.strip()[:700],
-                "abstract_sample": final_abstract.strip()[:900],
+                "extract_sample": ext_clean_sample,
+                "abstract_sample": abs_clean_sample,
                 "edits_note": edits_note,
                 "learned_at": now_str,
             })
@@ -277,6 +313,11 @@ def record_approved_sample(
             hist.insert(0, {
                 "stem": stem,
                 "n_docs": len(units_data.get("docs") or []),
+                "has_query": has_query,
+                "total_words": total_w,
+                "length_bucket": length_bucket(total_w) if total_w > 0 else "",
+                "extract_words": n_ext,
+                "abstract_words": n_abs,
                 "ai_guessed": ai_label or final_style,
                 "ai_confidence": ai_conf,
                 "human_approved": final_style,
@@ -285,8 +326,8 @@ def record_approved_sample(
                 "features": features,
                 "compress": compress,
                 "ratio_bt": ratio_bt,
-                "extract_sample": final_extract.strip()[:700],
-                "abstract_sample": final_abstract.strip()[:900],
+                "extract_sample": ext_clean_sample,
+                "abstract_sample": abs_clean_sample,
                 "abstract_edited": abstract_edited,
                 "edits_note": edits_note,
                 "learned_at": now_str,
@@ -363,6 +404,7 @@ def format_label_memory(
             "human_approved": h_style,
             "label_corrected": bool(h.get("label_corrected")),
             "is_from_corrections": False,
+            "verified_pass": _is_verified_pass(h),
             "snippet": snip,
         })
 
@@ -374,9 +416,14 @@ def format_label_memory(
             sims = _compute_tfidf_cosine_batch(q_tokens, corpus_toks)
             scored: list[tuple[float, float, int, dict]] = []
             for idx, (cand, sim) in enumerate(zip(candidates, sims)):
-                boost = 1.6 if cand["label_corrected"] else (
-                    1.25 if cand["is_from_corrections"] or cand["ai_confidence"] in ("thap", "trung_binh") else 0.9
-                )
+                if cand["label_corrected"]:
+                    boost = 1.6
+                elif cand["is_from_corrections"] or cand["ai_confidence"] in ("thap", "trung_binh"):
+                    boost = 1.25
+                elif cand.get("verified_pass"):
+                    boost = 1.12
+                else:
+                    boost = 0.9
                 recency_tie = max(0.0, 0.005 * (1.0 - idx / max(1, len(candidates))))
                 scored.append((sim * boost + recency_tie, sim, idx, cand))
             scored.sort(key=lambda x: (-x[0], x[2]))
@@ -435,6 +482,31 @@ def format_label_memory(
 
     return "\n\n".join(sections)
 
+def is_clean_style_sample(sample: dict) -> bool:
+    """Kiểm tra mẫu biên soạn có đủ sạch để dùng cho few-shot & đúc kết sổ tay quy tắc không.
+
+    Loại trừ: mẫu đánh dấu `eval_failed=True` / `eval_status=='verified_fail'` (trượt đánh giá thực tế),
+    mẫu dính ký tự ngoại lai, song ngữ/tiếng Anh thừa, viết tắt phi chuẩn hoặc nhồi dày cụm từ phê phán ngoài bản gốc.
+    """
+    if not isinstance(sample, dict) or sample.get("eval_failed") or sample.get("eval_status") == "verified_fail":
+        return False
+    ab_txt = str(sample.get("abstract_sample") or "")
+    if not ab_txt.strip():
+        return False
+    ref_txt = f"{sample.get('extract_sample') or ''}\n{sample.get('snippet') or ''}"
+    if find_foreign_script_chars(ab_txt, preserve_source=ref_txt, max_items=1):
+        return False
+    latin_hits = find_foreign_latin_words(ab_txt, preserve_source=ref_txt, max_items=4)
+    for h_msg in latin_hits:
+        if "song ngữ" in h_msg or "'brain'" in h_msg.lower() or "'brains'" in h_msg.lower():
+            return False
+    if find_improper_abbreviations(ab_txt, preserve_source=ref_txt, max_items=1):
+        return False
+    if find_excessive_critical_framing(ab_txt, preserve_source=ref_txt)["excessive"]:
+        return False
+    return True
+
+
 def format_style_memory(
     work_dir: Path,
     style: str,
@@ -442,10 +514,14 @@ def format_style_memory(
     *,
     exclude_stem: str = "",
     n_docs: int = 1,
+    total_words: int = 0,
+    has_query: bool | None = None,
 ) -> str:
     """Tạo khối kinh nghiệm biên soạn cho bước `abstract`:
     - Sổ tay quy tắc biên soạn chung + riêng cho phong cách `style` (nếu bật)
-    - Top 2 bài mẫu chuẩn giống bài hiện tại nhất thuộc đúng phong cách `style`.
+    - Top 2 bài mẫu chuẩn giống bài hiện tại nhất thuộc đúng phong cách `style`
+      (ưu tiên 3 tầng `verified_pass` >> `unverified`, cấm `verified_fail`; kết hợp truy xuất đa chiều
+      theo TF-IDF + đơn/đa văn bản + bậc độ dài + có/không `query` + vùng ngọt tỉ lệ nén/B-T).
     """
     style = nfc(str(style or "")).strip()
     with _MEMORY_LOCK:
@@ -468,19 +544,6 @@ def format_style_memory(
             + "\n".join(f"- {r}" for r in combined_rules)
         )
 
-    def _is_clean_style_sample(sample: dict) -> bool:
-        ab_txt = str(sample.get("abstract_sample") or "")
-        ref_txt = f"{sample.get('extract_sample') or ''}\n{sample.get('snippet') or ''}"
-        if find_foreign_script_chars(ab_txt, preserve_source=ref_txt, max_items=1):
-            return False
-        latin_hits = find_foreign_latin_words(ab_txt, preserve_source=ref_txt, max_items=4)
-        for h_msg in latin_hits:
-            if "song ngữ" in h_msg or "'brain'" in h_msg.lower() or "'brains'" in h_msg.lower():
-                return False
-        if find_improper_abbreviations(ab_txt, preserve_source=ref_txt, max_items=1):
-            return False
-        return True
-
     excl = str(exclude_stem or "").replace(".docx", "").strip()
     candidates: list[dict] = []
     seen_stems: set[str] = set()
@@ -492,7 +555,7 @@ def format_style_memory(
             continue
         if not str(h.get("extract_sample") or "").strip() or not str(h.get("abstract_sample") or "").strip():
             continue
-        if not _is_clean_style_sample(h):
+        if not is_clean_style_sample(h):
             continue
         seen_stems.add(st_name)
         candidates.append(h)
@@ -503,7 +566,7 @@ def format_style_memory(
             continue
         if not str(ex.get("extract_sample") or "").strip() or not str(ex.get("abstract_sample") or "").strip():
             continue
-        if not _is_clean_style_sample(ex):
+        if not is_clean_style_sample(ex):
             continue
         seen_stems.add(st_name)
         candidates.append(ex)
@@ -511,24 +574,51 @@ def format_style_memory(
     chosen: list[dict] = []
     if candidates:
         q_tokens = _tokenize_vi(query_text) if query_text else []
+        want_multi = n_docs > 1
+        want_bucket = length_bucket(total_words) if total_words and total_words > 0 else ""
+        want_b_idx = _LENGTH_BUCKET_ORDER.get(want_bucket, -1)
+
         if q_tokens and len(candidates) > TOP_K_STYLE_EXAMPLES:
             corpus_toks = [
                 _tokenize_vi(f"{c.get('extract_sample', '')} {c.get('snippet', '')}")
                 for c in candidates
             ]
             sims = _compute_tfidf_cosine_batch(q_tokens, corpus_toks)
-            want_multi = n_docs > 1
             scored: list[tuple[float, int, dict]] = []
             for idx, (cand, sim) in enumerate(zip(candidates, sims)):
+                is_vp = _is_verified_pass(cand)
+                base_sim = sim * (1.35 if is_vp else 1.0)
+                bonus = 0.10 if is_vp else 0.0
                 cand_multi = int(cand.get("n_docs") or 1) > 1
-                bonus = (0.12 if cand_multi == want_multi else 0.0) + (
-                    0.08 if cand.get("abstract_edited") or cand.get("edits_note") else 0.0
-                )
-                scored.append((sim + bonus, idx, cand))
+                if cand_multi == want_multi:
+                    bonus += 0.08
+                if want_b_idx >= 0:
+                    c_b = _sample_length_bucket(cand)
+                    c_idx = _LENGTH_BUCKET_ORDER.get(c_b, -1)
+                    if c_idx >= 0:
+                        diff_b = abs(c_idx - want_b_idx)
+                        if diff_b == 0:
+                            bonus += 0.06
+                        elif diff_b == 1:
+                            bonus += 0.03
+                if has_query is not None and "has_query" in cand:
+                    if bool(cand.get("has_query")) == bool(has_query):
+                        bonus += 0.05
+                if cand.get("abstract_edited") or cand.get("edits_note"):
+                    bonus += 0.06
+                comp_v = float(cand.get("compress") or 0.0)
+                rbt_v = float(cand.get("ratio_bt") or 0.0)
+                if 0.15 <= comp_v <= 0.35 and 0.45 <= rbt_v <= 0.65:
+                    bonus += 0.04
+                scored.append((base_sim + bonus, idx, cand))
             scored.sort(key=lambda x: (-x[0], x[1]))
             chosen = [c for _, _, c in scored[:TOP_K_STYLE_EXAMPLES]]
         else:
-            chosen = candidates[:TOP_K_STYLE_EXAMPLES]
+            ranked = sorted(
+                enumerate(candidates),
+                key=lambda pair: (0 if _is_verified_pass(pair[1]) else 1, pair[0]),
+            )
+            chosen = [c for _, c in ranked[:TOP_K_STYLE_EXAMPLES]]
 
     if chosen:
         blocks.append(
@@ -539,10 +629,25 @@ def format_style_memory(
             note_line = f"\n- Lưu ý khi người duyệt chỉnh sửa: {ex['edits_note']}" if ex.get("edits_note") else ""
             compress_v = float(ex.get("compress") or 0.3)
             ratio_v = float(ex.get("ratio_bt") or 0.6)
+            verified_tag = " — Đạt chuẩn chấm thật" if _is_verified_pass(ex) else ""
+            ext_show = truncate_on_sentence_boundary(str(ex.get("extract_sample") or ""), 1200)
+            abs_show = truncate_on_sentence_boundary(str(ex.get("abstract_sample") or ""), 1400)
             blocks.append(
-                f"### Mẫu chuẩn #{i} (Bài `{ex['stem']}`, Compress={compress_v:.0%}, B/T={ratio_v:.0%}){note_line}\n"
-                f"**Trích chọn mẫu (trích đoạn):**\n\"\"\"\n{ex['extract_sample']}\n\"\"\"\n"
-                f"**Bản biên soạn chuẩn đã duyệt:**\n\"\"\"\n{ex['abstract_sample']}\n\"\"\""
+                f"### Mẫu chuẩn #{i} (Bài `{ex['stem']}`{verified_tag}, Compress={compress_v:.0%}, B/T={ratio_v:.0%}){note_line}\n"
+                f"**Trích chọn mẫu (trích đoạn):**\n\"\"\"\n{ext_show}\n\"\"\"\n"
+                f"**Bản biên soạn chuẩn đã duyệt:**\n\"\"\"\n{abs_show}\n\"\"\""
             )
+
+    from ..eval_opt.guidance import format_abstract_anti_patterns
+
+    anti_block = format_abstract_anti_patterns(
+        work_dir,
+        style=style,
+        query_text=query_text,
+        total_words=total_words,
+        exclude_stem=excl,
+    )
+    if anti_block:
+        blocks.append(anti_block)
 
     return "\n\n".join(blocks)

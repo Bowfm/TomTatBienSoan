@@ -6,6 +6,7 @@ import re
 from ..textutil import (
     bigrams,
     count_words,
+    find_excessive_critical_framing,
     find_foreign_latin_words,
     find_foreign_script_chars,
     find_improper_abbreviations,
@@ -237,6 +238,28 @@ def check_abstract(data: dict, style: str, extract: str, abstract: str, cfg: dic
             "improper_abbreviation",
             f"Bản biên soạn còn chứa từ viết tắt tùy tiện hoặc chưa viết đầy đủ ({samples}); "
             "hãy viết đầy đủ bằng tiếng Việt chuẩn mực (kể cả khi văn bản gốc viết tắt) và tuyệt đối không tự ý viết tắt.",
+            "abstract",
+        )
+
+    crit_res = find_excessive_critical_framing(abs_n, preserve_source=src_plain)
+    if crit_res["excessive"]:
+        parts_msg: list[str] = []
+        if crit_res["total_added"] > int(crit_res.get("max_allowed", 2)):
+            sample_phrases = ", ".join(dict.fromkeys(crit_res["added_hits"][:6]))
+            parts_msg.append(
+                f"chèn lặp {crit_res['total_added']} lần cụm từ phê phán ngoài văn bản gốc ({sample_phrases})"
+            )
+        if crit_res["title_hits"]:
+            t_phrases = ", ".join(dict.fromkeys(crit_res["title_hits"][:3]))
+            parts_msg.append(f"đặt từ phê phán nặng ngay ở dòng tiêu đề ({t_phrases})")
+        res.add(
+            WARNING,
+            "excessive_critical_framing",
+            "Bản biên soạn " + " và ".join(parts_msg) + " — nguy cơ tụt điểm G-Eval (tính nhất quán/trôi chảy) "
+            "và BARTScore. Nếu là bài phản động nhắm trực tiếp vào Đảng/Nhà nước Việt Nam, chỉ nên định khung phê phán "
+            "cô đọng 1–2 lần (tập trung ở câu mở đầu/điểm cốt lõi, không đặt ở tiêu đề); các câu sau giữ ngôi thứ ba "
+            "sát nguồn ('tác giả cáo buộc', 'bài viết cho rằng', 'theo tác giả'...) kèm ngoặc kép cho cụm từ quy chụp. "
+            "Nếu không phải bài chống phá trực tiếp Đảng/Nhà nước Việt Nam thì chỉ trình bày trung lập, thận trọng.",
             "abstract",
         )
 

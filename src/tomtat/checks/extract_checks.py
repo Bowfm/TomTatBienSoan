@@ -25,7 +25,9 @@ from ..units import (
     normalize_selections,
 )
 from .core import ERROR, WARNING, CheckResult
-from .scoring import estimate_rouge2
+from .scoring import estimate_rouge2, has_sane_ai_extract
+
+_ROUGE2_PSEUDO_HARD_FLOOR = 18.0
 
 _SENT_END_RE = re.compile(r'[.!?…]+["”’\')\]]*$')
 _INLINE_SENT_END_RE = re.compile(r'[.!?…]+["”’\')\]]*(?=\s|$)')
@@ -941,15 +943,21 @@ def check_extract(
     if not extract.strip():
         res.add(ERROR, "extract_empty", "Bản trích chọn đang trống.", "extract")
         return
-    lo, hi = data["budget"]["extract_min"], data["budget"]["extract_max"]
-    mid = data["budget"]["extract_target_mid"]
+    b = data["budget"]
+    lo, hi = b["extract_min"], b["extract_max"]
+    mid = b["extract_target_mid"]
+    t_lo = int(b.get("extract_target_low") or round(total * e["target_low"]))
+    t_hi = int(b.get("extract_target_high") or round(total * e["target_high"]))
+    t_lo_r = (t_lo / total) if total else float(e["target_low"])
+    t_hi_r = (t_hi / total) if total else float(e["target_high"])
+    t_mid_r = (mid / total) if total else float(e["target"])
     if compress > g["compress_max"]:
         res.add(
             ERROR,
             "compress_high",
             f"Bản trích chọn {n_ext} từ = {compress:.1%} bản gốc ({total} từ), vượt "
             f"{g['compress_max']:.0%}: cần bớt ít nhất {n_ext - hi} từ (nên bớt khoảng "
-            f"{n_ext - mid} từ để về ~{e['target']:.0%}).",
+            f"{max(0, n_ext - mid)} từ để về ~{mid} từ / {t_mid_r:.0%}).",
             "extract",
         )
     elif compress < g["compress_min"]:
@@ -958,17 +966,18 @@ def check_extract(
             "compress_low",
             f"Bản trích chọn {n_ext} từ = {compress:.1%} bản gốc ({total} từ), dưới "
             f"{g['compress_min']:.0%}: cần thêm ít nhất {lo - n_ext} từ (nên thêm khoảng "
-            f"{mid - n_ext} từ để về ~{e['target']:.0%}).",
+            f"{max(0, mid - n_ext)} từ để về ~{mid} từ / {t_mid_r:.0%}).",
             "extract",
         )
-    elif compress < e["target_low"] or compress > e["target_high"]:
+    elif n_ext < t_lo or n_ext > t_hi:
         delta = mid - n_ext
         how = f"thêm khoảng {delta} từ" if delta > 0 else f"bớt khoảng {-delta} từ"
+        extra_hint = " (trích chọn quá dài dễ làm tụt Precision của ROUGE-2)" if n_ext > t_hi else ""
         res.add(
             WARNING,
             "compress_edge",
-            f"Compress {compress:.3f} đạt nhưng sát biên (nên {e['target_low']:.2f}-"
-            f"{e['target_high']:.2f}); {how} để về ~{e['target']:.0%}.",
+            f"Compress {compress:.3f} ({n_ext} từ) đạt ngưỡng cứng nhưng ngoài khoảng mục tiêu tối ưu ROUGE-2 "
+            f"({t_lo}–{t_hi} từ, ~{t_lo_r:.0%}–{t_hi_r:.0%}){extra_hint}; nên {how} để về ~{mid} từ.",
             "extract",
         )
 
@@ -1156,15 +1165,50 @@ def check_extract(
                 "extract",
             )
 
-    # Ước lượng ROUGE-2 (ngưỡng >= 33.00%)
+    # Ước lượng ROUGE-2 (ngưỡng > 33.00%)
     r2_min = float(g.get("rouge2_min", 0.33)) * 100.0
     r2_est = estimate_rouge2(data, extract)
     res.metrics["rouge2_est"] = r2_est
     if r2_est < r2_min:
+        ai_sane = has_sane_ai_extract(data)
+        in_target_band = (
+            g["compress_min"] <= compress <= g["compress_max"]
+            and t_lo <= n_ext <= t_hi
+        )
+        # BUG-153: Khi file không có gợi ý ai_extract hợp lệ (chỉ đối chiếu pseudo-reference tự động),
+        # bản trích chọn đã nằm gọn trong khung mục tiêu [t_lo, t_hi] và vẫn bám chủ đề ở vùng biên
+        # (>= 18%) -> gắn WARNING để không chặn oan G-Eval và nút Duyệt/Xuất.
+        # Vẫn giữ ERROR cứng nếu trích chọn phình vượt trần / quá ngắn, có ai_extract chuẩn, hoặc < 18%.
+        r2_level = (
+            WARNING
+            if (not ai_sane and in_target_band and r2_est >= _ROUGE2_PSEUDO_HARD_FLOOR)
+            else ERROR
+        )
+        if n_ext > t_hi:
+            r2_hint = (
+                f"bản trích chọn đang khá dài ({n_ext} từ = {compress:.1%}, vượt mục tiêu {t_hi} từ) "
+                f"làm loãng Precision của ROUGE-2 F1. Hãy BỚT các câu/vế phụ để cô đọng về khoảng "
+                f"{t_lo}–{t_hi} từ (lý tưởng ~{mid} từ), ưu tiên giữ câu mở đầu/luận đề và sự kiện cốt lõi."
+            )
+        elif n_ext < t_lo:
+            r2_hint = (
+                f"bản trích chọn còn hơi ngắn ({n_ext} từ < mục tiêu {t_lo} từ). "
+                f"Hãy CHỌN THÊM các câu nêu luận đề, sự kiện chính để về khoảng {t_lo}–{t_hi} từ."
+            )
+        elif r2_level == WARNING:
+            r2_hint = (
+                f"file gốc không có gợi ý tham chiếu hợp lệ nên đây chỉ là ước lượng tự động "
+                f"(độ dài {n_ext} từ đã nằm trong khung mục tiêu {t_lo}–{t_hi} từ). "
+                f"Hãy kiểm tra nhanh xem bản trích chọn đã phủ đủ các ý chính trước khi duyệt."
+            )
+        else:
+            r2_hint = (
+                f"bản trích chọn chưa bám đủ các câu/cụm từ trọng tâm nhất. "
+                f"Hãy ưu tiên câu mở đầu, luận đề và sự kiện cốt lõi trong khoảng {t_lo}–{t_hi} từ."
+            )
         res.add(
-            ERROR,
+            r2_level,
             "rouge2_low",
-            f"ROUGE-2 ước lượng = {r2_est:.2f}% < ngưỡng {r2_min:.2f}%: bản trích chọn chưa phủ đủ các câu/cụm từ "
-            "trọng tâm. Hãy chọn thêm các câu nêu luận đề, sự kiện chính hoặc sát với gợi ý trọng tâm.",
+            f"ROUGE-2 ước lượng = {r2_est:.2f}% < ngưỡng {r2_min:.2f}%: {r2_hint}",
             "extract",
         )

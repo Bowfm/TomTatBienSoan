@@ -130,6 +130,7 @@ def api_files():
         "configured_models": prov_info.get("configured_models") or get_configured_models(cfg),
         "learned_count": svc.get_learned_count(),
         "memory_stats": svc.get_memory_compact_stats(),
+        "eval_opt_stats": svc.get_eval_opt_compact_stats(),
         "rpd_status": rpd_status,
         "running_stems": running_stems,
         "running_steps": running_steps,

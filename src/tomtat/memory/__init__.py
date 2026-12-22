@@ -12,6 +12,7 @@ from .retrieval import (
     extract_document_features,
     format_label_memory,
     format_style_memory,
+    is_clean_style_sample,
     record_approved_sample,
 )
 from .store import (
@@ -43,6 +44,8 @@ from .store import (
     load_memory,
     memory_path,
     recompute_suspicious_rule_stats,
+    sync_eval_failed_flags,
+    sync_verified_eval_samples,
     update_distilled_rules,
 )
 from .suspicious_learning import (
@@ -62,12 +65,15 @@ __all__ = [
     "record_approved_sample",
     "format_label_memory",
     "format_style_memory",
+    "is_clean_style_sample",
     "record_suspicious_feedback",
     "evaluate_learned_suspicious",
     "delete_suspicious_history_item",
     "set_suspicious_calibration_enabled",
     "reset_suspicious_calibration",
     "recompute_suspicious_rule_stats",
+    "sync_eval_failed_flags",
+    "sync_verified_eval_samples",
     "update_distilled_rules",
     "backfill_memory_from_workspace",
     "get_memory_summary",

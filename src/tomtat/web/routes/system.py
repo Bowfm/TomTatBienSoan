@@ -36,17 +36,33 @@ bp = Blueprint("system", __name__)
 
 @bp.post("/api/delete-files")
 def api_delete_files():
-    """Xóa một hoặc nhiều file (hoặc toàn bộ batch trong ngày) khỏi input\\, work\\ và output\\."""
+    """Xóa một hoặc nhiều file (hoặc toàn bộ batch trong ngày) khỏi input\\, work\\ và output\\.
+
+    Mặc định tự động sao lưu các file đã duyệt/đã xuất/đã có nháp vào `archive/YYYY-MM-DD/`
+    trước khi xóa (truyền `skip_archive=true` để bỏ qua sao lưu).
+    """
     payload = request.get_json(force=True) or {}
     mode = payload.get("mode", "selected")  # selected | pending | approved | all
     req_stems = [str(s).replace(".docx", "") for s in (payload.get("stems") or [])]
+    skip_archive = bool(payload.get("skip_archive", False))
+    tag = str(payload.get("archive_tag") or "").strip()
 
     svc = _service()
-    deleted = svc.delete_files(stems=req_stems, mode=mode)
+    res = svc.delete_files_with_archive(
+        stems=req_stems,
+        mode=mode,
+        auto_archive=not skip_archive,
+        tag=tag,
+    )
     return jsonify({
         "ok": True,
-        "deleted": deleted,
-        "count": len(deleted),
+        "deleted": res["deleted"],
+        "count": res["count"],
+        "archived_count": res["archived_count"],
+        "archived_stems": res["archived_stems"],
+        "archive_batch_id": res["archive_batch_id"],
+        "already_archived_count": res.get("already_archived_count", 0),
+        "already_archived_batches": res.get("already_archived_batches", []),
     })
 
 

@@ -1,6 +1,7 @@
 """Package services — Tầng nghiệp vụ trung tâm giữa presentation (CLI/Web) và core domain."""
 from __future__ import annotations
 
+from .archive_service import ArchiveService
 from .batch_service import BatchManager, resolve_files
 from .client_service import (
     get_live_client_if_any,
@@ -33,6 +34,7 @@ from .proxy_chrome_sync import (
 from .rerun_service import execute_file_rerun, execute_process_batch
 
 __all__ = [
+    "ArchiveService",
     "FileService",
     "BatchManager",
     "make_client",

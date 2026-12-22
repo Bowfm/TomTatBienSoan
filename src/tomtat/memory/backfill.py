@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .. import STYLES
+from ..eval_opt.features import length_bucket, truncate_on_sentence_boundary
 from ..state import STATUS_APPROVED, STATUS_EXPORTED, read_json
 from ..textutil import count_words, nfc
 from .retrieval import _build_representative_snippet, _full_text_from_units, extract_document_features
@@ -72,12 +73,20 @@ def backfill_memory_from_workspace(work_dir: Path) -> dict:
                     n_abs = count_words(final_abs)
                     compress = round(n_ext / total_w, 3) if total_w else 0.3
                     ratio_bt = round(n_abs / n_ext, 3) if n_ext else 0.6
-                    snippet = _build_representative_snippet(units, max_chars=550)
-                    full_snip = _full_text_from_units(units, max_chars=900)
+                    snippet = truncate_on_sentence_boundary(_build_representative_snippet(units, max_chars=700), 600)
+                    full_snip = truncate_on_sentence_boundary(_full_text_from_units(units, max_chars=1500), 1200)
+                    ext_clean = truncate_on_sentence_boundary(final_ext, 1400)
+                    abs_clean = truncate_on_sentence_boundary(final_abs, 1600)
+                    has_q = bool(str(units.get("query") or "").strip())
 
                     mem["approved_history"].append({
                         "stem": stem,
                         "n_docs": len(units.get("docs") or []),
+                        "has_query": has_q,
+                        "total_words": total_w,
+                        "length_bucket": length_bucket(total_w) if total_w > 0 else "",
+                        "extract_words": n_ext,
+                        "abstract_words": n_abs,
                         "ai_guessed": ai_label or final_style,
                         "ai_confidence": ai_conf,
                         "human_approved": final_style,
@@ -86,8 +95,8 @@ def backfill_memory_from_workspace(work_dir: Path) -> dict:
                         "features": extract_document_features(units),
                         "compress": compress,
                         "ratio_bt": ratio_bt,
-                        "extract_sample": final_ext[:700],
-                        "abstract_sample": final_abs[:900],
+                        "extract_sample": ext_clean,
+                        "abstract_sample": abs_clean,
                         "abstract_edited": False,
                         "edits_note": "",
                         "learned_at": st.get("updated_at") or now_str,
@@ -113,10 +122,15 @@ def backfill_memory_from_workspace(work_dir: Path) -> dict:
                             "stem": stem,
                             "style": final_style,
                             "n_docs": len(units.get("docs") or []),
+                            "has_query": has_q,
+                            "total_words": total_w,
+                            "length_bucket": length_bucket(total_w) if total_w > 0 else "",
+                            "extract_words": n_ext,
+                            "abstract_words": n_abs,
                             "compress": compress,
                             "ratio_bt": ratio_bt,
-                            "extract_sample": final_ext[:700],
-                            "abstract_sample": final_abs[:900],
+                            "extract_sample": ext_clean,
+                            "abstract_sample": abs_clean,
                             "edits_note": "",
                             "learned_at": st.get("updated_at") or now_str,
                         })

@@ -245,6 +245,34 @@ export function renderChecks(chk) {
     $("m-geval").style.color = hasGe ? (Number(ge) >= 4.25 ? "#047857" : "#b91c1c") : "";
   }
 
+  const riskBox = $("eval-risk-box");
+  if (riskBox) {
+    const er = m.eval_risk;
+    if (er && er.available) {
+      const lvl = er.risk_level || "low";
+      const pct = er.pass_prob !== undefined && er.pass_prob !== null ? `${Math.round(Number(er.pass_prob) * 100)}%` : "—";
+      const rPct = er.rouge_fail_prob !== undefined && er.rouge_fail_prob !== null ? `${Math.round(Number(er.rouge_fail_prob) * 100)}%` : "—";
+      const gPct = er.geval_fail_prob !== undefined && er.geval_fail_prob !== null ? `${Math.round(Number(er.geval_fail_prob) * 100)}%` : "—";
+      const bPct = er.bart_fail_prob !== undefined && er.bart_fail_prob !== null ? `${Math.round(Number(er.bart_fail_prob) * 100)}%` : "—";
+      const lbl = lvl === "high" ? "🔴 Rủi ro trượt cao" : lvl === "medium" ? "🟡 Cần lưu ý" : "🟢 Vùng an toàn";
+      const reasons = Array.isArray(er.top_reasons) ? er.top_reasons.filter(Boolean) : [];
+      const reasonsHtml = reasons.length
+        ? `<ul class="eval-risk-reasons">${reasons.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`
+        : "";
+      riskBox.className = `eval-risk-box eval-risk-box-${lvl}`;
+      riskBox.innerHTML = `
+        <div class="eval-risk-head">
+          <strong>🎯 Dự báo Đạt: ${pct} (${lbl})</strong>
+          <span class="eval-risk-sub">P(trượt ROUGE): <strong${er.rouge_high_risk ? ' style="color:#b91c1c"' : ""}>${rPct}</strong> · P(trượt G-Eval): <strong${er.geval_high_risk ? ' style="color:#b91c1c"' : ""}>${gPct}</strong> · P(trượt BART): <strong${er.bart_high_risk ? ' style="color:#b91c1c"' : ""}>${bPct}</strong></span>
+        </div>
+        ${reasonsHtml}
+      `;
+    } else {
+      riskBox.className = "eval-risk-box hidden";
+      riskBox.innerHTML = "";
+    }
+  }
+
   const sents = chk.extract_sentences || [];
   const badVerb = sents.filter((s) => s.status === "not_verbatim").length;
   const badOrd = sents.filter((s) => s.status === "out_of_order").length;

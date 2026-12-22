@@ -7,6 +7,7 @@ paths:                        # đường dẫn tương đối tính từ thư m
   input: input
   output: output
   work: work
+  archive: archive
   prompts: prompts
   report: output/baocao.xlsx    # chỉ dùng khi chạy thủ công lệnh 'tomtat report' (không tự động tạo trong output/)
 
@@ -202,9 +203,13 @@ grading:
 
 # ---------------- Trích chọn ----------------
 extract:
-  target: 0.33                # tỉ lệ nhắm tới (~33%, nâng nhẹ từ 0.30 để trích chọn nhiều từ hơn)
-  target_low: 0.20            # khoảng an toàn để cảnh báo (không ép retry khi đã đạt chuẩn cứng 10%-50%)
-  target_high: 0.45           # biên trên khoảng an toàn; nếu AI chọn > 50% hệ thống tự cắt tỉa local về <= 45%
+  target: 0.26                # tỉ lệ nhắm tới cơ sở (~26%, tối ưu ROUGE-2 F1 và tránh kéo dài >35-45% làm loãng Precision)
+  target_low: 0.16            # biên dưới khoảng mục tiêu an toàn (luôn cao hơn chuẩn cứng 10%)
+  target_high: 0.45           # biên trên cho bài ngắn (<1.000 từ); bài vừa/dài tự kẹp theo target_high_words_cap (420 từ) để tối ưu ROUGE-2
+  target_words_cap: 360       # trần số từ trích chọn lý tưởng cho bài dài (>= ~1.400 từ, khớp đỉnh ROUGE-2 đợt 15 ở 250-420 từ)
+  target_high_words_cap: 420  # trần mềm số từ trích chọn tối ưu cho bài vừa/dài (dữ liệu đợt 15: bài <1.500 từ tăng mạnh lỗi khi >=420 từ)
+  long_doc_floor_ratio: 0.12  # sàn tỉ lệ nén an toàn cho bài rất dài (>= 3.000 từ), chừa đệm >= 2% trên sàn cứng 10% chống lệch đếm từ
+  long_doc_trim_min_total: 1200  # kích hoạt cắt tỉa mềm cục bộ bảo vệ ROUGE-2 khi bài gốc >= 1.200 từ và AI chọn vượt quá xa trần mềm
   max_attempts: 2             # số lần gọi AI tối đa cho bước trích chọn (hầu hết chỉ cần 1 lượt)
 
 # ---------------- Biên soạn ----------------
@@ -217,7 +222,7 @@ abstract:
   max_attempts: 2             # số lần gọi AI tối đa cho bước biên soạn (giảm từ 3 xuống 2 để tiết kiệm RPD)
   coverage_warn: 0.35         # tỉ lệ cặp từ của bản biên soạn có trong bản gốc < 0,35 -> cảnh báo
   # Mã cảnh báo vẫn kích hoạt thử lại và được gửi cho model
-  retry_on_warnings: [number_missing, decimal_point_suspect]
+  retry_on_warnings: [number_missing, decimal_point_suspect, excessive_critical_framing]
 
 # ---------------- Nhãn ----------------
 label:
@@ -230,6 +235,13 @@ judge:
   min_average: 4.25
   min_consistency: 4.25        # Ngưỡng tối thiểu riêng cho Độ nhất quán (4.0 trở xuống = có lỗi lệch nghĩa/bịa ý cần cảnh báo hoặc tự sửa 1 vòng)
   rewrite_once_if_below: false
+
+# ---------------- Tối ưu Tỷ lệ Đạt (Eval-Driven Selective Risk Gate) ----------------
+eval_opt:
+  enabled: true               # true: sử dụng hồ sơ work/eval_calibration.json (nếu có và đang bật) cho ngân sách phân khúc, cảnh báo Anti-Pattern & Cổng rủi ro
+  extract_risk_retry: true    # true: tự động tinh chỉnh trích chọn 1 vòng khi bộ dự báo P(fail_rouge) chạm mức rủi ro CAO (FPR <= 5%) và hoàn tác nếu vòng 2 không giảm rủi ro
+  smart_auto_judge: true      # true: tự động bật chấm G-Eval riêng cho nhóm bài có rủi ro G-Eval/BARTScore CAO ngay cả khi đang tắt judge.enabled để tiết kiệm RPD
+  smart_judge_rewrite: true   # true: khi Smart Auto-Judge kích hoạt và điểm G-Eval thấp, cho phép tự sửa 1 vòng để cứu bài ngay trong luồng chạy
 
 # ---------------- Bố cục file ----------------
 layout:

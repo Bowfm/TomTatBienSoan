@@ -12,6 +12,11 @@ from ..checks import (
     run_checks,
     sync_suspicious_state,
 )
+from ..eval_opt import (
+    format_extract_memory,
+    format_judge_memory,
+    predict_file_risk_live,
+)
 from ..llm import (
     BaseClient,
     LLMCancelledError,
@@ -41,7 +46,12 @@ from ..state import (
     STATUS_PENDING,
     FileWorkspace,
 )
-from ..textutil import configure as configure_textutil, count_words, nfc
+from ..textutil import (
+    configure as configure_textutil,
+    count_words,
+    find_excessive_critical_framing,
+    nfc,
+)
 from ..units import (
     abstract_targets,
     annotated_source_text,
@@ -168,6 +178,24 @@ def step_label(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
     _clear_stale(st, "label")
     ws.save_state(st)
 
+def _gap_missing_count(severe_gaps: list[dict]) -> int:
+    """Tổng số mục bị bỏ sót trên các chuỗi đánh số đứt đoạn nghiêm trọng."""
+    return sum(
+        len(g.get("missing_opening") or ())
+        + len(g.get("missing_internal") or ())
+        + len(g.get("missing_trailing") or ())
+        for g in severe_gaps
+    )
+
+
+def _has_check_issue(chk_dict: dict | None, code: str) -> bool:
+    """True nếu kết quả kiểm tra dạng dict chứa issue có mã `code`."""
+    return any(
+        isinstance(iss, dict) and iss.get("code") == code
+        for iss in ((chk_dict or {}).get("issues") or [])
+    )
+
+
 def _format_sequence_gap_problems(gaps: list[dict], budget: dict) -> list[str]:
     """Tạo phản hồi cụ thể gửi lại cho AI khi bản trích chọn bỏ sót mục mở đầu, nhảy cóc hoặc cắt cụt đuôi chuỗi."""
     msgs: list[str] = []
@@ -222,6 +250,137 @@ def _format_ocr_noise_problems(ocr_hits: list[dict], *, multi_doc: bool = False)
         "— hệ thống tự ghép dính dấu câu kết/ngắt nên không bị thừa khoảng trắng) mà vẫn giữ trọn ý chính."
     ]
 
+def _format_rouge2_problem(
+    r2_est: float,
+    r2_min: float,
+    n_ext: int,
+    ratio: float,
+    budget: dict,
+) -> str:
+    """Tạo phản hồi định hướng độ dài cho lỗi ROUGE-2 ước lượng thấp."""
+    t_lo = int(budget.get("extract_target_low") or 0)
+    t_hi = int(budget.get("extract_target_high") or 0)
+    t_mid = int(budget.get("extract_target_mid") or 0)
+    if t_hi > 0 and n_ext > t_hi:
+        return (
+            f"Điểm ROUGE-2 F1 ước lượng chỉ đạt {r2_est:.2f}% (< ngưỡng {r2_min:.2f}%) do bản trích chọn đang quá dài "
+            f"({n_ext} từ = {ratio:.1%}, vượt mục tiêu {t_hi} từ) làm loãng độ chính xác (Precision). "
+            f"Hãy BỚT các câu/vế phụ hoặc dùng `excerpts` để cô đọng về khoảng {t_lo}–{t_hi} từ (lý tưởng ~{t_mid} từ), "
+            "giữ lại câu mở đầu, luận đề và sự kiện cốt lõi nhất."
+        )
+    if t_lo > 0 and n_ext < t_lo:
+        return (
+            f"Điểm ROUGE-2 F1 ước lượng chỉ đạt {r2_est:.2f}% (< ngưỡng {r2_min:.2f}%) và bản trích chọn hơi ngắn "
+            f"({n_ext} từ < {t_lo} từ). Hãy CHỌN THÊM các câu luận đề, sự kiện cốt lõi để về khoảng {t_lo}–{t_hi} từ."
+        )
+    return (
+        f"Điểm ROUGE-2 F1 ước lượng hiện chỉ đạt {r2_est:.2f}% (< ngưỡng {r2_min:.2f}%). "
+        f"Hãy ưu tiên câu mở đầu, luận đề, sự kiện cốt lõi và giữ gọn trong khoảng {t_lo}–{t_hi} từ (lý tưởng ~{t_mid} từ)."
+    )
+
+
+def _apply_extract_trim(
+    units_data: dict,
+    sel_map: dict[int, list[int]],
+    exc_map: dict[int, dict[int, list[str]]],
+    text: str,
+    per_doc_words: dict[int, int],
+    n_ext: int,
+    budget: dict,
+    ext_cfg: dict,
+) -> tuple[dict[int, list[int]], dict[int, dict[int, list[str]]], str, dict[int, int], int, bool, str]:
+    """Áp dụng cắt tỉa cục bộ (0 RPD):
+    - Hard trim khi vượt trần cứng 50% (`extract_max`) về `extract_target_high`.
+    - Soft ROUGE-2 guard trim cho bài vừa/dài (`total >= long_doc_trim_min_total`, mặc định 1.200 từ)
+      khi AI chọn phình vượt xa trần mềm (`> max(480, 1.15 * extract_target_high)`): chỉ chạy Pass 1
+      (`soft_only=True`) để bảo vệ trọn vẹn đề mục/chuỗi đánh số và giữ `>= extract_target_low`.
+    """
+    if not sel_map:
+        return sel_map, exc_map, text, per_doc_words, n_ext, False, ""
+
+    total = int(budget.get("total_words") or 0)
+    trimmed_local = False
+    trim_kind = ""
+    if n_ext > budget["extract_max"]:
+        sel_map, trimmed_local = trim_extract_selections(
+            units_data,
+            sel_map,
+            max_words=budget["extract_max"],
+            target_words=budget["extract_target_high"],
+            min_words=budget["extract_min"],
+            excerpts=exc_map,
+            soft_only=False,
+        )
+        if trimmed_local:
+            trim_kind = "hard"
+    else:
+        long_min_total = int(ext_cfg.get("long_doc_trim_min_total", 1200) or 0)
+        if long_min_total > 0 and total >= long_min_total:
+            long_trigger = max(480, round(int(budget["extract_target_high"]) * 1.15))
+            if n_ext > long_trigger:
+                sel_map, trimmed_local = trim_extract_selections(
+                    units_data,
+                    sel_map,
+                    max_words=long_trigger,
+                    target_words=budget["extract_target_high"],
+                    min_words=budget["extract_target_low"],
+                    excerpts=exc_map,
+                    soft_only=True,
+                )
+                if trimmed_local:
+                    trim_kind = "rouge2_long"
+
+    if trimmed_local:
+        exc_map = {
+            dn: {uid: sps for uid, sps in umap.items() if uid in set(sel_map.get(dn) or ())}
+            for dn, umap in exc_map.items()
+        }
+        exc_map = {dn: umap for dn, umap in exc_map.items() if umap}
+        text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
+        n_ext = count_words(text)
+    return sel_map, exc_map, text, per_doc_words, n_ext, trimmed_local, trim_kind
+
+
+def _eval_extract_risk_if_enabled(
+    units_data: dict,
+    style: str,
+    text: str,
+    cfg: dict,
+    work_dir,
+) -> dict | None:
+    """Đánh giá rủi ro trượt ROUGE-2 (0 API) ngay sau bước trích chọn nếu `eval_opt.extract_risk_retry` bật."""
+    eo_cfg = cfg.get("eval_opt") or {}
+    if not eo_cfg.get("enabled", True) or not eo_cfg.get("extract_risk_retry", True):
+        return None
+    if not text.strip():
+        return None
+    try:
+        pred = predict_file_risk_live(
+            units_data,
+            style,
+            text,
+            "",
+            cfg,
+            work_dir=work_dir,
+            stage="extract",
+            local_error_codes=[],
+            local_warning_codes=[],
+        )
+        return pred if pred.get("available") else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _format_rouge_risk_problem(ext_risk: dict, budget: dict) -> str:
+    prob = float(ext_risk.get("rouge_fail_prob") or 0.0)
+    reasons = [str(r).strip() for r in (ext_risk.get("top_reasons") or ()) if str(r).strip()]
+    detail = "; ".join(reasons[:2]) if reasons else (
+        f"hãy cô đọng gọn về khoảng {budget['extract_target_low']}–{budget['extract_target_high']} từ "
+        f"(lý tưởng ~{budget['extract_target_mid']} từ) và ưu tiên câu mở đầu/ý cốt lõi."
+    )
+    return f"[Dự báo rủi ro ROUGE-2 cao ({prob:.0%})] {detail}"
+
+
 def step_label_and_extract(
     ws: FileWorkspace,
     units_data: UnitsData,
@@ -230,6 +389,7 @@ def step_label_and_extract(
     cfg: dict,
     st: FileState,
     user_note: str = "",
+    rerun_hints: str = "",
 ) -> None:
     """Bước gộp 1+2: Gán nhãn phong cách chức năng + Trích chọn ID câu trong 1 lượt gọi AI duy nhất.
 
@@ -243,10 +403,19 @@ def step_label_and_extract(
     max_attempts = int(ext_cfg.get("max_attempts", 2))
     from ..units import compute_budget
     total = units_data["budget"]["total_words"]
-    budget = compute_budget(total, cfg)
+    known_style = str((st.get("label") or {}).get("value") or "").strip() or None
+    budget = compute_budget(
+        total,
+        cfg,
+        style=known_style,
+        has_query=bool(str(units_data.get("query") or "").strip()),
+        n_docs=len(units_data.get("docs") or ()),
+        work_dir=ws.dir.parent,
+    )
     units_data["budget"] = budget
 
     clean_note = nfc(str(user_note or "")).strip()
+    clean_rerun_hints = nfc(str(rerun_hints or "")).strip()
     src_for_label = source_text_for_label(units_data)
     prompt = renderer.render(
         "label_extract.md",
@@ -259,8 +428,20 @@ def step_label_and_extract(
             query_text=src_for_label,
             exclude_stem=ws.stem,
         ),
+        learned_extract_memory=format_extract_memory(
+            ws.dir.parent,
+            query_text=src_for_label,
+            style=known_style or "",
+            total_words=total,
+            has_query=bool(str(units_data.get("query") or "").strip()),
+            n_docs=len(units_data.get("docs") or ()),
+            exclude_stem=ws.stem,
+            budget=budget,
+        ),
+        rerun_hints=clean_rerun_hints,
         user_note=clean_note,
     )
+    target_ratio = (budget["extract_target_mid"] / total) if total else float(ext_cfg["target"])
     res = client.generate_json(
         "label_extract",
         renderer.system(),
@@ -268,7 +449,7 @@ def step_label_and_extract(
         LABEL_EXTRACT_SCHEMA,
         log_dir=ws.logs_dir,
         attempt=1,
-        context={"data": units_data, "target_ratio": ext_cfg["target"]},
+        context={"data": units_data, "target_ratio": target_ratio},
     )
     out = res.data
 
@@ -319,31 +500,17 @@ def step_label_and_extract(
     sel_map, _headings_added = ensure_extract_headings(units_data, sel_map)
     text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
     n_ext = count_words(text)
-    trimmed_local = False
-    if n_ext > budget["extract_max"] and sel_map:
-        sel_map, trimmed_local = trim_extract_selections(
-            units_data,
-            sel_map,
-            max_words=budget["extract_max"],
-            target_words=budget["extract_target_high"],
-            min_words=budget["extract_min"],
-            excerpts=exc_map,
-        )
-        if trimmed_local:
-            exc_map = {
-                dn: {uid: sps for uid, sps in umap.items() if uid in set(sel_map.get(dn) or ())}
-                for dn, umap in exc_map.items()
-            }
-            exc_map = {dn: umap for dn, umap in exc_map.items() if umap}
-            text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
-            n_ext = count_words(text)
+    sel_map, exc_map, text, per_doc_words, n_ext, trimmed_local, trim_kind = _apply_extract_trim(
+        units_data, sel_map, exc_map, text, per_doc_words, n_ext, budget, ext_cfg
+    )
 
     ratio = n_ext / total if total else 0.0
     r2_est = estimate_rouge2(units_data, text)
     r2_min = float(g_cfg.get("rouge2_min", 0.33)) * 100.0
     note = nfc(out.get("note", "")).strip()
     if trimmed_local:
-        trim_tag = f"[Tự động cắt tỉa cục bộ về {n_ext}/{total} từ ({ratio:.1%}) để đạt ngưỡng ≤ 50%]"
+        reason_vi = "để tối ưu ROUGE-2 bài dài" if trim_kind == "rouge2_long" else "để đạt ngưỡng ≤ 50%"
+        trim_tag = f"[Tự động cắt tỉa cục bộ về {n_ext}/{total} từ ({ratio:.1%}) {reason_vi}]"
         note = f"{note} {trim_tag}".strip() if note else trim_tag
 
     exc_serialized = {
@@ -357,6 +524,9 @@ def step_label_and_extract(
         "text": text,
         "words": n_ext,
         "ratio": round(ratio, 4),
+        "compress": round(ratio, 4),
+        "trimmed_local": trimmed_local,
+        "trim_kind": trim_kind,
         "per_doc_words": {str(k): v for k, v in per_doc_words.items()},
         "id_errors": id_errors,
         "attempts": 1,
@@ -399,12 +569,16 @@ def step_label_and_extract(
             f"{g_cfg['compress_max']:.0%} ({budget['extract_max']} từ). Hãy BỚT các câu phụ khoảng "
             f"{max(cut, n_ext - budget['extract_max'])} từ để đưa về khoảng {budget['extract_target_mid']} từ."
         )
-    if r2_est < r2_min and n_ext < budget["extract_target_low"]:
-        repair_problems.append(
-            f"Điểm ROUGE-2 ước lượng hiện chỉ đạt {r2_est:.2f}% (< ngưỡng {r2_min:.2f}%). "
-            "Hãy chọn thêm các câu luận đề, sự kiện cốt lõi."
-        )
-    exc_trim_problem = bool(trimmed_local and exc_warnings)
+    r2_low_problem = bool(r2_est < r2_min)
+    if r2_low_problem:
+        repair_problems.append(_format_rouge2_problem(r2_est, r2_min, n_ext, ratio, budget))
+    ext_risk = _eval_extract_risk_if_enabled(units_data, final_label, text, cfg, ws.dir.parent)
+    if ext_risk is not None:
+        st["extract"]["rouge_risk"] = ext_risk.get("rouge_fail_prob")
+    r2_risk_problem = bool(ext_risk and ext_risk.get("rouge_high_risk") and not r2_low_problem)
+    if r2_risk_problem and ext_risk is not None:
+        repair_problems.append(_format_rouge_risk_problem(ext_risk, budget))
+    exc_trim_problem = bool(trim_kind == "hard" and exc_warnings)
     if exc_warnings and (repair_problems or exc_trim_problem):
         sample_warns = "; ".join(exc_warnings[:3])
         repair_problems.append(
@@ -419,7 +593,8 @@ def step_label_and_extract(
             or n_ext > budget["extract_max"]
             or not text.strip()
             or bool(id_errors)
-            or (r2_est < r2_min and n_ext < budget["extract_target_low"])
+            or r2_low_problem
+            or r2_risk_problem
             or bool(gap_problems)
             or bool(ocr_problems)
             or exc_trim_problem
@@ -430,6 +605,8 @@ def step_label_and_extract(
         repair_cfg.setdefault("extract", {})["max_attempts"] = 1
         repair_msg = "\n".join(f"- {p}" for p in repair_problems)
         prev_ext_snapshot = copy.deepcopy(st["extract"])
+        prev_model_used = st.get("model_used")
+        prev_flags = copy.deepcopy(st.get("flags") or [])
         step_extract(
             ws,
             units_data,
@@ -439,47 +616,123 @@ def step_label_and_extract(
             st,
             initial_retry_message=repair_msg,
             user_note=clean_note,
+            rerun_hints=clean_rerun_hints,
         )
-        # Nếu chỉ chạy sửa vì đứt thứ tự mục đánh số, dính nhiễu OCR hoặc bị cắt tỉa do từ chối excerpt
-        # mà lượt sửa không cải thiện (hoặc làm hỏng ngưỡng cứng), giữ bản tốt hơn
-        if (gap_problems or ocr_problems or exc_trim_problem) and n_ext >= budget["extract_min"] and n_ext <= budget["extract_max"] and text.strip() and not id_errors:
+        # Nếu lượt 1 đã đạt ngưỡng cứng (10%–50%, không rỗng, không ID lỗi) và chỉ gọi sửa vì
+        # đứt chuỗi đề mục, dính nhiễu OCR, từ chối excerpt, ROUGE-2 thấp hoặc rủi ro ROUGE-2 cao
+        # mà lượt sửa không cải thiện tiêu chí kích hoạt (hoặc phá ngưỡng cứng / phát sinh ID lỗi / làm tụt ROUGE-2)
+        # -> hoàn tác giữ bản tốt hơn
+        if (
+            (gap_problems or ocr_problems or exc_trim_problem or r2_low_problem or r2_risk_problem)
+            and n_ext >= budget["extract_min"]
+            and n_ext <= budget["extract_max"]
+            and text.strip()
+            and not id_errors
+        ):
             new_ext = st.get("extract") or {}
             new_w = int(new_ext.get("words") or 0)
             new_sel = new_ext.get("selections") or {}
             new_exc = new_ext.get("excerpts") or {}
+            new_id_errors = list(new_ext.get("id_errors") or [])
+            old_severe_gap_list = [g for g in seq_gaps if g.get("severe")]
+            old_gap_score = (len(old_severe_gap_list), _gap_missing_count(old_severe_gap_list))
             new_gaps = [
                 g for g in find_extract_numbered_sequence_gaps(units_data, new_sel, max_words=budget["extract_max"])
                 if g.get("severe")
             ]
-            old_severe_gaps = len([g for g in seq_gaps if g.get("severe")])
+            new_gap_score = (len(new_gaps), _gap_missing_count(new_gaps))
             new_ocr = find_extract_ocr_glued_noise(units_data, new_sel, excerpts=new_exc)
-            new_in_hard = budget["extract_min"] <= new_w <= budget["extract_max"] and bool((new_ext.get("text") or "").strip())
+            new_r2 = float(new_ext.get("rouge2_est") or 0.0)
+            new_ext_risk = (
+                _eval_extract_risk_if_enabled(units_data, final_label, str(new_ext.get("text") or ""), cfg, ws.dir.parent)
+                if r2_risk_problem
+                else None
+            )
+            if new_ext_risk is not None:
+                new_ext["rouge_risk"] = new_ext_risk.get("rouge_fail_prob")
+            old_r_prob = float((ext_risk or {}).get("rouge_fail_prob") or 0.0)
+            new_r_prob = float((new_ext_risk or {}).get("rouge_fail_prob") or old_r_prob)
+            new_in_hard = (
+                budget["extract_min"] <= new_w <= budget["extract_max"]
+                and bool((new_ext.get("text") or "").strip())
+                and not new_id_errors
+            )
+            old_all_docs = all(sel_map.get(d["n"]) for d in units_data["docs"])
+            new_all_docs = all(new_sel.get(str(d["n"])) or new_sel.get(d["n"]) for d in units_data["docs"])
+            new_hard_trimmed = (
+                bool(new_ext.get("trimmed_local"))
+                and new_ext.get("trim_kind", "hard") == "hard"
+            )
+            fixed_r2_error = bool(r2_low_problem) and (new_r2 >= r2_min)
+            r2_regressed = (
+                ((not r2_low_problem) and (new_r2 < r2_min))
+                or (bool(r2_low_problem) and (new_r2 < r2_est))
+            )
+            risk_regressed = bool(r2_risk_problem and new_ext_risk is not None and new_r_prob > old_r_prob)
+            ocr_regressed = (
+                (not fixed_r2_error)
+                and (bool(ocr_problems) or bool(r2_low_problem))
+                and (len(new_ocr) > len(ocr_noise))
+            )
+            improved_any = (
+                (bool(gap_problems) and new_gap_score < old_gap_score)
+                or (bool(ocr_problems) and len(new_ocr) < len(ocr_noise))
+                or (bool(exc_trim_problem) and not new_hard_trimmed)
+                or (bool(r2_low_problem) and new_r2 > r2_est)
+                or (bool(r2_risk_problem) and new_ext_risk is not None and new_r_prob <= old_r_prob - 0.02)
+            )
             if (
                 not new_in_hard
-                or len(new_gaps) > old_severe_gaps
-                or (ocr_problems and not gap_problems and not exc_trim_problem and len(new_ocr) >= len(ocr_noise))
-                or (exc_trim_problem and not gap_problems and not ocr_problems and bool(new_ext.get("trimmed_local")))
+                or (old_all_docs and not new_all_docs)
+                or new_gap_score > old_gap_score
+                or r2_regressed
+                or risk_regressed
+                or ocr_regressed
+                or not improved_any
             ):
                 st["extract"] = prev_ext_snapshot
+                st["model_used"] = prev_model_used
+                st["flags"] = prev_flags
                 ws.save_state(st)
 
 def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                  renderer: PromptRenderer, cfg: dict, st: FileState,
-                 *, initial_retry_message: str = "", user_note: str = "") -> None:
+                 *, initial_retry_message: str = "", user_note: str = "",
+                 rerun_hints: str = "") -> None:
     ext_cfg = cfg["extract"]
     g_cfg = cfg["grading"]
     max_attempts = int(ext_cfg.get("max_attempts", 2))
     from ..units import compute_budget
     total = units_data["budget"]["total_words"]
-    budget = compute_budget(total, cfg)
+    known_style = str((st.get("label") or {}).get("value") or "").strip() or None
+    budget = compute_budget(
+        total,
+        cfg,
+        style=known_style,
+        has_query=bool(str(units_data.get("query") or "").strip()),
+        n_docs=len(units_data.get("docs") or ()),
+        work_dir=ws.dir.parent,
+    )
     units_data["budget"] = budget
 
     clean_note = nfc(str(user_note or "")).strip()
+    clean_rerun_hints = nfc(str(rerun_hints or "")).strip()
     retry_msg = initial_retry_message
     best = None
     best_dist = float("inf")
     best_missing_reasoning = False
 
+    target_ratio = (budget["extract_target_mid"] / total) if total else float(ext_cfg["target"])
+    ext_mem_block = format_extract_memory(
+        ws.dir.parent,
+        query_text=source_text_for_label(units_data),
+        style=known_style or "",
+        total_words=total,
+        has_query=bool(str(units_data.get("query") or "").strip()),
+        n_docs=len(units_data.get("docs") or ()),
+        exclude_stem=ws.stem,
+        budget=budget,
+    )
     for attempt in range(1, max_attempts + 1):
         check_not_cancelled()
         prompt = renderer.render(
@@ -488,6 +741,8 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             budget=budget,
             query=units_data.get("query", ""),
             units_listing=units_listing(units_data, with_words=True),
+            learned_extract_memory=ext_mem_block,
+            rerun_hints=clean_rerun_hints,
             retry_message=retry_msg,
             user_note=clean_note,
         )
@@ -498,7 +753,7 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             EXTRACT_SCHEMA,
             log_dir=ws.logs_dir,
             attempt=attempt,
-            context={"data": units_data, "target_ratio": ext_cfg["target"]},
+            context={"data": units_data, "target_ratio": target_ratio},
         )
         raw_sels = res.data.get("selections") or []
         sel_map, id_errors = normalize_selections(units_data, raw_sels)
@@ -507,31 +762,17 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         sel_map, _headings_added = ensure_extract_headings(units_data, sel_map)
         text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
         n_ext = count_words(text)
-        trimmed_local = False
-        if n_ext > budget["extract_max"] and sel_map:
-            sel_map, trimmed_local = trim_extract_selections(
-                units_data,
-                sel_map,
-                max_words=budget["extract_max"],
-                target_words=budget["extract_target_high"],
-                min_words=budget["extract_min"],
-                excerpts=exc_map,
-            )
-            if trimmed_local:
-                exc_map = {
-                    dn: {uid: sps for uid, sps in umap.items() if uid in set(sel_map.get(dn) or ())}
-                    for dn, umap in exc_map.items()
-                }
-                exc_map = {dn: umap for dn, umap in exc_map.items() if umap}
-                text, per_doc_words = assemble_extract(units_data, sel_map, excerpts=exc_map)
-                n_ext = count_words(text)
+        sel_map, exc_map, text, per_doc_words, n_ext, trimmed_local, trim_kind = _apply_extract_trim(
+            units_data, sel_map, exc_map, text, per_doc_words, n_ext, budget, ext_cfg
+        )
 
         ratio = n_ext / total if total else 0.0
         r2_est = estimate_rouge2(units_data, text)
         r2_min = float(g_cfg.get("rouge2_min", 0.33)) * 100.0
         note = nfc(res.data.get("note", "")).strip()
         if trimmed_local:
-            trim_tag = f"[Tự động cắt tỉa cục bộ về {n_ext}/{total} từ ({ratio:.1%}) để đạt ngưỡng ≤ 50%]"
+            reason_vi = "để tối ưu ROUGE-2 bài dài" if trim_kind == "rouge2_long" else "để đạt ngưỡng ≤ 50%"
+            trim_tag = f"[Tự động cắt tỉa cục bộ về {n_ext}/{total} từ ({ratio:.1%}) {reason_vi}]"
             note = f"{note} {trim_tag}".strip() if note else trim_tag
 
         exc_serialized = {
@@ -547,9 +788,11 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             "words": n_ext,
             "compress": round(ratio, 4),
             "rouge2_est": r2_est,
+            "id_errors": id_errors,
             "note": note,
             "attempts": attempt,
             "trimmed_local": trimmed_local,
+            "trim_kind": trim_kind,
             "custom_edited": False,
             "model_used": res.model,
         }
@@ -557,15 +800,28 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         gap_problems = _format_sequence_gap_problems(seq_gaps, budget)
         ocr_noise = find_extract_ocr_glued_noise(units_data, sel_map, excerpts=exc_map)
         ocr_problems = _format_ocr_noise_problems(ocr_noise, multi_doc=len(units_data["docs"]) > 1)
-        in_hard = (
+        missing_docs = (
+            [d["n"] for d in units_data["docs"] if not sel_map.get(d["n"])]
+            if len(units_data["docs"]) > 1
+            else []
+        )
+        in_struct = (
             g_cfg["compress_min"] <= ratio <= g_cfg["compress_max"]
-            and r2_est >= r2_min
+            and bool(text.strip())
             and not id_errors
         )
-        exc_trim_problem = bool(trimmed_local and exc_warnings)
+        r2_penalty = (5.0 + (r2_min - r2_est) / 10.0) if r2_est < r2_min else 0.0
+        exc_trim_problem = bool(trim_kind == "hard" and exc_warnings)
+        ext_risk_cur = _eval_extract_risk_if_enabled(units_data, known_style or "", text, cfg, ws.dir.parent)
+        if ext_risk_cur is not None:
+            candidate["rouge_risk"] = ext_risk_cur.get("rouge_fail_prob")
+        risk_penalty = (1.5 * float(ext_risk_cur.get("rouge_fail_prob") or 0.0)) if ext_risk_cur else 0.0
         dist = (
-            abs(ratio - ext_cfg["target"])
-            + (0 if in_hard else 10)
+            abs(ratio - target_ratio)
+            + (0.0 if in_struct else 10.0)
+            + r2_penalty
+            + risk_penalty
+            + (4.0 * len(missing_docs))
             + (2.0 * len(gap_problems))
             + (1.0 * len(ocr_noise))
             + (0.5 if exc_trim_problem else 0.0)
@@ -577,13 +833,12 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             best_missing_reasoning = bool(getattr(res, "missing_reasoning", False))
 
         # Chỉ thử lại khi vi phạm ngưỡng CỨNG, đứt thứ tự đề mục đánh số nghiêm trọng, dính nhiễu OCR gắn liền từ,
-        # hoặc bị cắt tỉa cục bộ do excerpts bị từ chối không khớp nguyên văn
+        # rủi ro ROUGE-2 cao từ bộ dự báo, hoặc bị cắt tỉa cục bộ do excerpts bị từ chối không khớp nguyên văn
         problems = list(id_errors) + list(gap_problems) + list(ocr_problems)
         if r2_est < r2_min:
-            problems.append(
-                f"Điểm ROUGE-2 ước lượng hiện chỉ đạt {r2_est:.2f}% (< ngưỡng {r2_min:.2f}%). "
-                "Hãy ưu tiên chọn các câu chứa luận đề, sự kiện cốt lõi và các câu sát với phần Gợi ý trích chọn tham chiếu."
-            )
+            problems.append(_format_rouge2_problem(r2_est, r2_min, n_ext, ratio, budget))
+        elif ext_risk_cur and ext_risk_cur.get("rouge_high_risk") and attempt < max_attempts:
+            problems.append(_format_rouge_risk_problem(ext_risk_cur, budget))
         if ratio < g_cfg["compress_min"]:
             need = budget["extract_target_mid"] - n_ext
             problems.append(
@@ -598,10 +853,8 @@ def step_extract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                 f"{g_cfg['compress_max']:.0%} ({budget['extract_max']} từ). Hãy BỚT các câu phụ khoảng "
                 f"{max(cut, n_ext - budget['extract_max'])} từ để đưa về khoảng {budget['extract_target_mid']} từ."
             )
-        if len(units_data["docs"]) > 1:
-            missing_docs = [d["n"] for d in units_data["docs"] if not sel_map.get(d["n"])]
-            if missing_docs:
-                problems.append(f"Chưa chọn câu nào cho văn bản số {missing_docs}; mỗi văn bản phải có đại diện.")
+        if missing_docs:
+            problems.append(f"Chưa chọn câu nào cho văn bản số {missing_docs}; mỗi văn bản phải có đại diện.")
         if exc_warnings and (problems or exc_trim_problem):
             sample_warns = "; ".join(exc_warnings[:3])
             problems.append(
@@ -651,9 +904,11 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
                             renderer: PromptRenderer, cfg: dict, st: dict,
                             extra_errors: list[str] | None = None,
                             max_attempts: int | None = None,
-                            user_note: str = "") -> None:
+                            user_note: str = "",
+                            rerun_hints: str = "") -> None:
     abs_cfg = cfg["abstract"]
     clean_note = nfc(str(user_note or "")).strip()
+    clean_rerun_hints = nfc(str(rerun_hints or "")).strip()
     style = st["label"]["value"] or STYLES[0]
     extract_text = st["extract"]["text"]
     n_ext = count_words(extract_text)
@@ -752,10 +1007,13 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
                 query_text=extract_text,
                 exclude_stem=ws.stem,
                 n_docs=n_docs,
+                total_words=int((units_data.get("budget") or {}).get("total_words") or 0),
+                has_query=bool(str(units_data.get("query") or "").strip()),
             ),
             query=units_data.get("query", ""),
             source_text=source_text(units_data),
             merged_source=merged_source,
+            rerun_hints=clean_rerun_hints,
             user_note=clean_note,
         )
         res = client.generate_json(
@@ -863,9 +1121,9 @@ def _generate_abstract_loop(ws: FileWorkspace, units_data: dict, client: BaseCli
 
 def step_abstract(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                   renderer: PromptRenderer, cfg: dict, st: FileState,
-                  user_note: str = "") -> None:
+                  user_note: str = "", rerun_hints: str = "") -> None:
     st.setdefault("abstract", {})["attempts"] = 0
-    _generate_abstract_loop(ws, units_data, client, renderer, cfg, st, user_note=user_note)
+    _generate_abstract_loop(ws, units_data, client, renderer, cfg, st, user_note=user_note, rerun_hints=rerun_hints)
 
 def _judge_quality_rank(j: dict) -> tuple[int, float, float]:
     """Khóa so sánh chất lượng kết quả G-Eval (lớn hơn = tốt hơn)."""
@@ -935,6 +1193,7 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         abstract_words=count_words(abstract_text),
         source_text=source_text(units_data),
         merged_source=merged_source,
+        learned_judge_memory=format_judge_memory(ws.dir.parent, style=style),
         user_note=nfc(str(user_note or "")).strip(),
     )
     # BUG-145: Chốt trạng thái động `allow_all_accounts` ngay trước MỖI lượt gọi `judge`
@@ -993,11 +1252,15 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
         old_abs = copy.deepcopy(st["abstract"])
         old_chk = copy.deepcopy(st.get("checks"))
         old_judge = copy.deepcopy(st["judge"])
+        old_model_used = st.get("model_used")
+        old_flags = copy.deepcopy(st.get("flags") or [])
         old_n_err = int((old_chk or {}).get("n_errors", 0))
         fb = list(issues) or [f"Điểm G-Eval trung bình {avg} < {min_avg}: {st['judge']['summary']}"]
         rewritten_ready = False
         try:
             if extract_ok is False:
+                pre_ext_model = st.get("model_used")
+                pre_ext_flags = copy.deepcopy(st.get("flags") or [])
                 ext_repair_cfg = copy.deepcopy(cfg)
                 ext_repair_cfg.setdefault("extract", {})["max_attempts"] = 1
                 ext_hint = extract_issue or (
@@ -1029,6 +1292,8 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                 )
                 if ext_chk.of(level="error", target="extract"):
                     st["extract"] = old_ext
+                    st["model_used"] = pre_ext_model
+                    st["flags"] = pre_ext_flags
                 else:
                     fb.insert(0, f"Bản trích chọn đã được bổ sung đầy đủ hơn ({ext_hint}); hãy biên soạn lại đồng bộ đủ các ý mới.")
 
@@ -1039,13 +1304,49 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             )
             new_chk = st.get("checks") or {}
             new_n_err = int(new_chk.get("n_errors", 0))
-            if new_n_err > old_n_err:
+            src_plain_judge = nfc(
+                " ".join(u["text"] for d in (units_data.get("docs") or []) for u in (d.get("units") or []))
+            )
+            old_crit = find_excessive_critical_framing(old_abs.get("text", ""), preserve_source=src_plain_judge)
+            new_crit = find_excessive_critical_framing(
+                (st.get("abstract") or {}).get("text", ""),
+                preserve_source=src_plain_judge,
+            )
+            old_has_excessive_crit = (
+                _has_check_issue(old_chk, "excessive_critical_framing") or bool(old_crit["excessive"])
+            )
+            new_has_excessive_crit = (
+                _has_check_issue(new_chk, "excessive_critical_framing") or bool(new_crit["excessive"])
+            )
+            introduced_excessive_crit = new_has_excessive_crit and not old_has_excessive_crit
+            worsened_excessive_crit = (
+                old_has_excessive_crit
+                and new_has_excessive_crit
+                and (
+                    (bool(new_crit["title_hits"]) and not bool(old_crit["title_hits"]))
+                    or int(new_crit["total_added"]) > int(old_crit["total_added"])
+                )
+            )
+            if new_n_err > old_n_err or introduced_excessive_crit or worsened_excessive_crit:
                 st["extract"] = old_ext
                 st["abstract"] = old_abs
                 st["checks"] = old_chk
                 st["judge"] = old_judge
+                st["model_used"] = old_model_used
+                st["flags"] = old_flags
+                reject_reasons: list[str] = []
+                if new_n_err > old_n_err:
+                    reject_reasons.append(f"còn {new_n_err} lỗi cơ học")
+                if introduced_excessive_crit:
+                    reject_reasons.append(
+                        "phát sinh mới cảnh báo lặp dày cụm từ phê phán ngoài bản gốc (excessive_critical_framing)"
+                    )
+                elif worsened_excessive_crit:
+                    reject_reasons.append(
+                        "làm nặng thêm cảnh báo lặp dày cụm từ phê phán ngoài bản gốc (excessive_critical_framing)"
+                    )
                 rewrite_rejected_note = (
-                    f"{JUDGE_REWRITE_REJECTED_PREFIX} do còn {new_n_err} lỗi cơ học "
+                    f"{JUDGE_REWRITE_REJECTED_PREFIX} do {' và '.join(reject_reasons)} "
                     "(giữ nguyên bản nháp vòng 1 và điểm G-Eval cũ)."
                 )
             else:
@@ -1056,6 +1357,8 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
                     st["abstract"] = old_abs
                     st["checks"] = old_chk
                     st["judge"] = old_judge
+                    st["model_used"] = old_model_used
+                    st["flags"] = old_flags
                 else:
                     st["judge"]["rewritten"] = True
                     _sync_judge_flags(st, min_avg, min_cons)
@@ -1082,6 +1385,8 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             st["abstract"] = old_abs
             st["checks"] = old_chk
             st["judge"] = old_judge
+            st["model_used"] = old_model_used
+            st["flags"] = old_flags
             _sync_judge_flags(st, min_avg, min_cons)
             _add_flag(st, JUDGE_REWRITE_STOPPED_FLAG)
             _clear_stale(st, "judge")
@@ -1107,6 +1412,8 @@ def step_judge(ws: FileWorkspace, units_data: UnitsData, client: BaseClient,
             st["abstract"] = old_abs
             st["checks"] = old_chk
             st["judge"] = old_judge
+            st["model_used"] = old_model_used
+            st["flags"] = old_flags
 
     _sync_judge_flags(st, min_avg, min_cons)
     if rewrite_rejected_note:

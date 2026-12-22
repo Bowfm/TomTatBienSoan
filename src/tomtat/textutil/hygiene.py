@@ -1137,3 +1137,174 @@ def find_ocr_glued_noise(text: str | None, *, max_items: int = 10) -> list[str]:
                     break
 
     return hits
+
+
+_CRITICAL_ONEWAY_PREFIX_EXCLUSION_RE = re.compile(
+    r"(?<![0-9A-Za-zÀ-ỹđĐ])tuyên\s+truyền\s+$",
+    re.IGNORECASE | re.UNICODE,
+)
+
+_NON_CRITICAL_ONEWAY_PREFIX_RE = re.compile(
+    r"(?<![0-9A-Za-zÀ-ỹđĐ])(?:van|đường|dòng\s+điện|dòng|tín\s+hiệu|tương\s+tác|giao\s+thông|giao\s+tiếp|"
+    r"thông\s+tin|tiếp\s+nhận|âm\s+thanh|sóng|cửa|kính|vé|chuyến|phản\s+ứng|truyền|"
+    r"luồng|kênh|mạch|mối\s+quan\s+hệ)\s+$",
+    re.IGNORECASE | re.UNICODE,
+)
+
+_CRITICAL_MODIFIER_PATTERN = (
+    r"(?:một\s+chiều|phiến\s+diện|vô\s+căn\s+cứ|chủ\s+quan|ác\s+ý|lệch\s+lạc)"
+)
+
+_CRITICAL_FRAMING_RE = re.compile(
+    r"(?<![0-9A-Za-zÀ-ỹđĐ])(?:"
+    rf"luận\s+điệu(?:\s+(?:(?:xuyên\s+tạc|quy\s+chụp|quy\s+kết|gán\s+ghép|bóp\s+méo|bôi\s+nhọ)(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|{_CRITICAL_MODIFIER_PATTERN}|kích\s+động|chống\s+chế\s+độ|chống\s+phá))?|"
+    rf"xuyên\s+tạc(?:\s+{_CRITICAL_MODIFIER_PATTERN})?(?:\s+rằng)?|"
+    rf"quy\s+chụp(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|"
+    rf"quy\s+kết(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|"
+    rf"cáo\s+buộc\s+(?:quy\s+chụp(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|{_CRITICAL_MODIFIER_PATTERN})|"
+    rf"gán\s+ghép(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|"
+    rf"phủ\s+nhận\s+{_CRITICAL_MODIFIER_PATTERN}|"
+    rf"suy\s+diễn\s+(?:quy\s+chụp(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|{_CRITICAL_MODIFIER_PATTERN})|"
+    rf"lập\s+luận\s+(?:quy\s+chụp(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|{_CRITICAL_MODIFIER_PATTERN})|"
+    rf"góc\s+nhìn\s+(?:quy\s+chụp(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|{_CRITICAL_MODIFIER_PATTERN})|"
+    rf"bình\s+luận\s+(?:quy\s+chụp(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|{_CRITICAL_MODIFIER_PATTERN})|"
+    rf"bàn\s+luận\s+{_CRITICAL_MODIFIER_PATTERN}|"
+    rf"(?:nhận\s+định|đánh\s+giá|nhận\s+xét|phán\s+xét)\s+(?:quy\s+chụp(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|{_CRITICAL_MODIFIER_PATTERN})|"
+    rf"bóp\s+méo(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|"
+    rf"bôi\s+nhọ(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|"
+    rf"cổ\s+súy(?:\s+{_CRITICAL_MODIFIER_PATTERN})?|"
+    r"kích\s+động|"
+    r"vô\s+căn\s+cứ|"
+    r"phiến\s+diện|"
+    r"một\s+chiều|"
+    r"lệch\s+lạc|"
+    r"chống\s+chế\s+độ|"
+    r"chống\s+phá"
+    r")(?![0-9A-Za-zÀ-ỹđĐ])",
+    re.IGNORECASE | re.UNICODE,
+)
+
+_CRITICAL_ROOT_KEYS: tuple[str, ...] = (
+    "xuyên tạc",
+    "quy chụp",
+    "quy kết",
+    "gán ghép",
+    "bóp méo",
+    "luận điệu",
+    "cổ súy",
+    "kích động",
+    "vô căn cứ",
+    "phiến diện",
+    "một chiều",
+    "bôi nhọ",
+    "lệch lạc",
+    "chủ quan",
+    "ác ý",
+    "chống chế độ",
+    "chống phá",
+)
+_CRITICAL_ROOT_RES: dict[str, re.Pattern[str]] = {
+    key: re.compile(
+        r"(?<![0-9A-Za-zÀ-ỹđĐ])" + re.escape(key).replace(r"\ ", r"\s+") + r"(?![0-9A-Za-zÀ-ỹđĐ])",
+        re.IGNORECASE | re.UNICODE,
+    )
+    for key in _CRITICAL_ROOT_KEYS
+}
+
+
+def _critical_framing_roots(phrase_low: str) -> list[str]:
+    roots = [root for root in _CRITICAL_ROOT_KEYS if root in phrase_low]
+    return roots or [phrase_low]
+
+
+def _is_non_critical_oneway(full_text: str, start_idx: int, norm_hit: str) -> bool:
+    if norm_hit != "một chiều":
+        return False
+    prefix = full_text[max(0, start_idx - 40):start_idx]
+    if _CRITICAL_ONEWAY_PREFIX_EXCLUSION_RE.search(prefix):
+        return False
+    return bool(_NON_CRITICAL_ONEWAY_PREFIX_RE.search(prefix))
+
+
+def find_excessive_critical_framing(
+    text: str,
+    *,
+    preserve_source: str | None = None,
+    max_allowed: int = 2,
+) -> dict:
+    """Phát hiện bản biên soạn lạm dụng/nhồi lặp dày đặc cụm từ phê phán ngoài văn bản gốc
+    (`> max_allowed`, mặc định `>= 3` lần) hoặc đặt cụm từ phê phán nặng ngay ở dòng tiêu đề.
+
+    Tự động trừ số lần cụm từ gốc vốn đã có mặt trong `preserve_source` để tuyệt đối KHÔNG
+    báo nhầm trên các bài chính luận chính thống đấu tranh phản bác quan điểm sai trái (Nhóm 2),
+    đồng thời loại trừ cụm vật lý/kỹ thuật (`van một chiều`, `tín hiệu một chiều`, `dòng điện một chiều`...)
+    và dòng dẫn kết thúc bằng dấu hai chấm (`:`).
+    """
+    eff_max = max(0, int(max_allowed))
+    s = nfc(str(text or "")).strip()
+    if not s:
+        return {
+            "excessive": False,
+            "total_added": 0,
+            "max_allowed": eff_max,
+            "added_hits": [],
+            "title_hits": [],
+        }
+
+    src_low = nfc(str(preserve_source or "")).lower()
+    src_root_counts: dict[str, int] = {}
+    if src_low:
+        for root, pat in _CRITICAL_ROOT_RES.items():
+            if root == "một chiều":
+                cnt = sum(
+                    1
+                    for m in pat.finditer(src_low)
+                    if not _is_non_critical_oneway(src_low, m.start(), root)
+                )
+            else:
+                cnt = len(pat.findall(src_low))
+            if cnt > 0:
+                src_root_counts[root] = cnt
+
+    added_hits: list[str] = []
+    used_root_counts: dict[str, int] = {}
+    for m in _CRITICAL_FRAMING_RE.finditer(s):
+        norm_hit = re.sub(r"\s+", " ", m.group(0).strip().lower())
+        if _is_non_critical_oneway(s, m.start(), norm_hit):
+            continue
+        roots = _critical_framing_roots(norm_hit)
+        is_added = False
+        for root in roots:
+            used_root_counts[root] = used_root_counts.get(root, 0) + 1
+            if used_root_counts[root] > src_root_counts.get(root, 0):
+                is_added = True
+        if is_added:
+            added_hits.append(norm_hit)
+
+    # Kiểm tra riêng dòng tiêu đề độc lập (nếu có >= 2 dòng, dòng đầu ngắn không kết thúc bằng dấu kết câu hoặc `:`)
+    title_hits: list[str] = []
+    non_empty_lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if len(non_empty_lines) >= 2:
+        first_ln = non_empty_lines[0]
+        if (
+            len(first_ln.split()) <= 25
+            and not first_ln.rstrip().endswith((".", "!", "?", ";", ":"))
+            and not first_ln.startswith(("-", "•", "*", "–", "—"))
+        ):
+            for m in _CRITICAL_FRAMING_RE.finditer(first_ln):
+                norm_hit = re.sub(r"\s+", " ", m.group(0).strip().lower())
+                if _is_non_critical_oneway(first_ln, m.start(), norm_hit):
+                    continue
+                roots = _critical_framing_roots(norm_hit)
+                if any(src_root_counts.get(root, 0) == 0 for root in roots):
+                    title_hits.append(norm_hit)
+
+    total_added = len(added_hits)
+    excessive = (total_added > eff_max) or bool(title_hits)
+    return {
+        "excessive": excessive,
+        "total_added": total_added,
+        "max_allowed": eff_max,
+        "added_hits": added_hits,
+        "title_hits": title_hits,
+    }

@@ -20,6 +20,7 @@ def trim_extract_selections(
     target_words: int | None = None,
     min_words: int = 0,
     excerpts=None,
+    soft_only: bool = False,
 ) -> tuple[dict[int, list[int]], bool]:
     """Tự động cắt tỉa cục bộ danh sách câu trích chọn khi vượt trần `max_words` (không tốn RPD).
 
@@ -124,15 +125,30 @@ def trim_extract_selections(
             if sa_has_body:
                 doc_standalone_init_has_body[dn] = sa_has_body
 
-    # Tính điểm trọng tâm (salience) tương đồng heuristic ROUGE-2
+    # Tính điểm trọng tâm (salience) tương đồng heuristic ROUGE-2 (lọc từ hư câu truy vấn theo BUG-154)
+    from ..checks.scoring import extract_query_signals
+
     all_src_bi: list[tuple[str, str]] = []
     for d in data.get("docs") or []:
         for u in d.get("units") or []:
             all_src_bi.extend(bigrams(u["text"]))
     freq = Counter(all_src_bi)
-    q_toks = set(_lower_tokens(data.get("query") or ""))
+    q_toks, q_bigrams = extract_query_signals(data.get("query") or "")
     ai_ext = (data.get("ai_extract") or "").strip()
-    ai_bi_set = set(bigrams(ai_ext)) if (ai_ext and count_words(ai_ext) >= 15) else set()
+    budget_d = data.get("budget") or {}
+    total_doc_words = int(budget_d.get("total_words") or 0)
+    b_high = int(budget_d.get("extract_target_high") or 0)
+    ai_words_cap = max(
+        650,
+        round(b_high * 1.25) if b_high > 0 else round(total_doc_words * 0.20),
+    )
+    ai_w = count_words(ai_ext) if ai_ext else 0
+    ai_sane = bool(
+        ai_ext
+        and ai_w >= 15
+        and (not total_doc_words or (0.10 <= (ai_w / total_doc_words) <= 0.50 and ai_w <= ai_words_cap))
+    )
+    ai_bi_set = set(bigrams(ai_ext)) if ai_sane else set()
 
     scored: list[tuple[float, int, int, int, int]] = []
     # (score, -words, -idx, doc_n, uid) -> tăng dần: thấp điểm nhất bị loại trước
@@ -157,8 +173,12 @@ def trim_extract_selections(
                 centrality = 0.0
             if idx < 3:
                 centrality *= 1.25
-            if q_toks and (q_toks & set(_lower_tokens(eff_text))):
-                centrality *= 1.35
+            if q_toks:
+                u_tok_set = set(_lower_tokens(eff_text))
+                q_t_hits = len(q_toks & u_tok_set)
+                q_b_hits = len(q_bigrams & set(u_bi)) if (q_bigrams and u_bi) else 0
+                if q_t_hits or q_b_hits:
+                    centrality *= (1.0 + 0.45 * min(q_t_hits, 8) + 0.85 * min(q_b_hits, 4))
             if ai_bi_set and u_bi:
                 overlap_ratio = sum(1 for b in u_bi if b in ai_bi_set) / len(u_bi)
                 centrality *= (1.0 + 1.5 * overlap_ratio)
@@ -239,7 +259,7 @@ def trim_extract_selections(
             est_words -= w
             changed = True
 
-    # Pass 1: hạ về mức mục tiêu (vd 45%) — tỉa các câu phụ/giải thích trước, bảo vệ nguyên vẹn
+    # Pass 1: hạ về mức mục tiêu (vd 35% hoặc trần bài dài) — tỉa các câu phụ/giải thích trước, bảo vệ nguyên vẹn
     # đề mục có nội dung, toàn bộ mạch đầu mục đánh số (1., 2., ...) và tối thiểu 1 câu thân bài cho mỗi đề mục độc lập
     _try_drop_pass(
         allow_under_min=False,
@@ -250,60 +270,61 @@ def trim_extract_selections(
         allow_drop_last_sa_body=False,
         stop_at=goal,
     )
-    # Pass 2: nếu vẫn > max_words (50%), nới min_words/empty_doc nhưng vẫn giữ đề mục & đầu mục đánh số
-    if est_words > max_words:
-        _try_drop_pass(
-            allow_under_min=True,
-            allow_empty_doc=False,
-            allow_drop_active_heading=False,
-            allow_drop_seq_lead=False,
-            allow_drop_seq_opening=False,
-            allow_drop_last_sa_body=False,
-            stop_at=max_words,
-        )
-    if est_words > max_words:
-        _try_drop_pass(
-            allow_under_min=True,
-            allow_empty_doc=True,
-            allow_drop_active_heading=False,
-            allow_drop_seq_lead=False,
-            allow_drop_seq_opening=False,
-            allow_drop_last_sa_body=False,
-            stop_at=max_words,
-        )
-    # Pass 2b: cho phép giảm câu thân bài cuối của đề mục độc lập nếu buộc phải nén thêm
-    if est_words > max_words:
-        _try_drop_pass(
-            allow_under_min=True,
-            allow_empty_doc=True,
-            allow_drop_active_heading=False,
-            allow_drop_seq_lead=False,
-            allow_drop_seq_opening=False,
-            allow_drop_last_sa_body=True,
-            stop_at=max_words,
-        )
-    # Pass 3: nếu ngay cả các đầu mục đánh số cũng vượt 50%, ưu tiên giữ mục mở đầu (1., 2.) và tỉa các mục sau ít trọng tâm
-    if est_words > max_words:
-        _try_drop_pass(
-            allow_under_min=True,
-            allow_empty_doc=True,
-            allow_drop_active_heading=False,
-            allow_drop_seq_lead=True,
-            allow_drop_seq_opening=False,
-            allow_drop_last_sa_body=True,
-            stop_at=max_words,
-        )
-    # Pass 4 (bất đắc dĩ): chỉ chạm vào mục mở đầu / đề mục đang có nội dung nếu mọi cách khác đều không hạ được <= max_words
-    if est_words > max_words:
-        _try_drop_pass(
-            allow_under_min=True,
-            allow_empty_doc=True,
-            allow_drop_active_heading=True,
-            allow_drop_seq_lead=True,
-            allow_drop_seq_opening=True,
-            allow_drop_last_sa_body=True,
-            stop_at=max_words,
-        )
+    if not soft_only:
+        # Pass 2: nếu vẫn > max_words (50%), nới min_words/empty_doc nhưng vẫn giữ đề mục & đầu mục đánh số
+        if est_words > max_words:
+            _try_drop_pass(
+                allow_under_min=True,
+                allow_empty_doc=False,
+                allow_drop_active_heading=False,
+                allow_drop_seq_lead=False,
+                allow_drop_seq_opening=False,
+                allow_drop_last_sa_body=False,
+                stop_at=max_words,
+            )
+        if est_words > max_words:
+            _try_drop_pass(
+                allow_under_min=True,
+                allow_empty_doc=True,
+                allow_drop_active_heading=False,
+                allow_drop_seq_lead=False,
+                allow_drop_seq_opening=False,
+                allow_drop_last_sa_body=False,
+                stop_at=max_words,
+            )
+        # Pass 2b: cho phép giảm câu thân bài cuối của đề mục độc lập nếu buộc phải nén thêm
+        if est_words > max_words:
+            _try_drop_pass(
+                allow_under_min=True,
+                allow_empty_doc=True,
+                allow_drop_active_heading=False,
+                allow_drop_seq_lead=False,
+                allow_drop_seq_opening=False,
+                allow_drop_last_sa_body=True,
+                stop_at=max_words,
+            )
+        # Pass 3: nếu ngay cả các đầu mục đánh số cũng vượt 50%, ưu tiên giữ mục mở đầu (1., 2.) và tỉa các mục sau ít trọng tâm
+        if est_words > max_words:
+            _try_drop_pass(
+                allow_under_min=True,
+                allow_empty_doc=True,
+                allow_drop_active_heading=False,
+                allow_drop_seq_lead=True,
+                allow_drop_seq_opening=False,
+                allow_drop_last_sa_body=True,
+                stop_at=max_words,
+            )
+        # Pass 4 (bất đắc dĩ): chỉ chạm vào mục mở đầu / đề mục đang có nội dung nếu mọi cách khác đều không hạ được <= max_words
+        if est_words > max_words:
+            _try_drop_pass(
+                allow_under_min=True,
+                allow_empty_doc=True,
+                allow_drop_active_heading=True,
+                allow_drop_seq_lead=True,
+                allow_drop_seq_opening=True,
+                allow_drop_last_sa_body=True,
+                stop_at=max_words,
+            )
 
     # Dọn tiêu đề độc lập rỗng và câu dẫn kết thúc bằng `:` bị cụt thân bài (khi Pass 2b–4 buộc phải cắt sạch thân bài)
     if changed:
@@ -331,8 +352,8 @@ def trim_extract_selections(
                         est_words -= w
 
     trimmed = {dn: sorted(ids) for dn, ids in active.items() if ids}
-    # Đối chiếu lại bằng count_words thực tế sau khi ghép; cắt thêm nếu còn dư vài từ do nối câu
-    if changed:
+    # Đối chiếu lại bằng count_words thực tế sau khi ghép; cắt thêm nếu còn dư vài từ do nối câu (chỉ với hard trim)
+    if changed and not soft_only:
         actual_text, _ = assemble_extract(data, trimmed, excerpts=exc_map)
         actual_words = count_words(actual_text)
         if actual_words > max_words:

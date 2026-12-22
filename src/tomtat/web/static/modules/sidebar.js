@@ -320,12 +320,22 @@ export function isRowUnprocessed(r) {
   );
 }
 
+export function isRowEvalHighRisk(r) {
+  return Boolean(r && r.eval_risk_level === "high");
+}
+
+export function isRowEvalWarnRisk(r) {
+  return Boolean(r && (r.eval_risk_level === "high" || r.eval_risk_level === "medium"));
+}
+
 export function pendingFiles() {
   const f = $("filter-status") ? $("filter-status").value : "";
   const list = store.FILES.filter((r) => {
     if (isApprovedStatus(r.status)) return false;
     if (!f) return true;
     if (f === "__stale_abstract__") return isRowStaleAbstract(r);
+    if (f === "__eval_high_risk__") return isRowEvalHighRisk(r);
+    if (f === "__eval_warn_risk__") return isRowEvalWarnRisk(r);
     if (f === "__needs_judge__") return isRowNeedsJudge(r);
     if (f === "__suspicious_pending__") return Boolean(r.is_suspicious && !r.suspicious_decision);
     if (f === "__suspicious_invalid__") return Boolean(r.suspicious_decision === "invalid");
@@ -667,6 +677,18 @@ export async function loadFileList(keepCurrent = true, opts = {}) {
     const extra = rulesN > 0 && rulesOn ? ` · ${rulesN} quy tắc` : "";
     memBtn.textContent = learnedN > 0 ? `🧠 Bộ nhớ (${learnedN}${extra})` : "🧠 Bộ nhớ học";
   }
+  const evalBtn = $("btn-eval-opt-modal");
+  if (evalBtn) {
+    const eos = data.eval_opt_stats || {};
+    const nSamples = Number(eos.sample_count || 0);
+    if (eos.has_calibration && eos.enabled && nSamples > 0) {
+      evalBtn.textContent = `🎯 Tối ưu Đạt (${nSamples})`;
+    } else if (eos.has_calibration && !eos.enabled) {
+      evalBtn.textContent = "🎯 Tối ưu Đạt (Tắt)";
+    } else {
+      evalBtn.textContent = "🎯 Tối ưu Đạt";
+    }
+  }
   const badge = $("mode-badge");
   if (badge) {
     if (data.mock) {
@@ -800,7 +822,25 @@ function buildFileItemState(r, defaultPillText) {
       : "Đã chỉnh sửa phong cách hoặc Bản trích chọn — Bấm '▶ Chạy AI' để chạy lại từ bước Biên soạn.";
     staleBadge = `<span class="badge-stale-abstract" title="${escapeHtml(staleHint)}">↻ Cần biên soạn lại</span>`;
   }
-  return { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge, staleBadge };
+  let evalRiskBadge = "";
+  if (!isBusy && r.eval_risk_level && r.eval_pass_prob !== null && r.eval_pass_prob !== undefined) {
+    const pct = Math.round(Number(r.eval_pass_prob) * 100);
+    const flags = [];
+    if (r.eval_rouge_high) flags.push("ROUGE-2");
+    if (r.eval_geval_high) flags.push("G-Eval");
+    if (r.eval_bart_high) flags.push("BARTScore");
+    const reasonHint = (r.eval_risk_reasons || []).join("; ");
+    const flagPart = flags.length ? ` · Nguy cơ: ${flags.join(", ")}` : "";
+    const tip = `Dự báo Đạt: ${pct}%${flagPart}${reasonHint ? ` — ${reasonHint}` : ""}`;
+    if (r.eval_risk_level === "high") {
+      evalRiskBadge = `<span class="badge-eval-risk badge-eval-high" title="${escapeHtml(tip)}">🔴 ${pct}%</span>`;
+    } else if (r.eval_risk_level === "medium") {
+      evalRiskBadge = `<span class="badge-eval-risk badge-eval-med" title="${escapeHtml(tip)}">🟡 ${pct}%</span>`;
+    } else {
+      evalRiskBadge = `<span class="badge-eval-risk badge-eval-low" title="${escapeHtml(tip)}">🟢 ${pct}%</span>`;
+    }
+  }
+  return { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge, staleBadge, evalRiskBadge };
 }
 
 export function syncActiveFileItem() {
@@ -827,12 +867,14 @@ export function renderFileList() {
   ).length;
   const errorCount = allPending.filter((r) => r.status === "loi").length;
   const staleCount = allPending.filter((r) => isRowStaleAbstract(r)).length;
+  const highRiskCount = allPending.filter((r) => isRowEvalHighRisk(r)).length;
   const suspBlockedCount = allPending.filter((r) => isRowSuspiciousBlocked(r)).length;
 
   setText("cnt-total", store.FILES.length);
   setText("cnt-draft", draftCount);
   setText("cnt-unprocessed", unprocessedCount);
   setText("cnt-stale", staleCount);
+  setText("cnt-high-risk", highRiskCount);
   setText("cnt-suspicious", suspBlockedCount);
   setText("cnt-approved", allApproved.length);
   setText("badge-pending", allPending.length);
@@ -841,6 +883,11 @@ export function renderFileList() {
   if (staleWrap) {
     staleWrap.classList.toggle("hidden", staleCount === 0);
     staleWrap.title = `${staleCount} file đã sửa phong cách/trích chọn — sẽ được ưu tiên chạy lại từ bước Biên soạn khi bấm '▶ Chạy AI'`;
+  }
+  const highRiskWrap = $("cnt-high-risk-wrap");
+  if (highRiskWrap) {
+    highRiskWrap.classList.toggle("hidden", highRiskCount === 0);
+    highRiskWrap.title = `${highRiskCount} file được bộ dự báo đánh dấu Rủi ro trượt cao (🔴) — lọc bằng '🔴 Rủi ro trượt cao' để rà ưu tiên`;
   }
   const suspWrap = $("cnt-suspicious-wrap");
   if (suspWrap) {
@@ -867,13 +914,13 @@ export function renderFileList() {
       const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
       const target = frag || ul;
       for (const r of list) {
-        const { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge, staleBadge } = buildFileItemState(r, r.status_vi);
+        const { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge, staleBadge, evalRiskBadge } = buildFileItemState(r, r.status_vi);
         const li = document.createElement("li");
         li.className = "file-item" + (stem === store.CURRENT_STEM ? " active" : "");
         li.dataset.stem = stem;
         li.innerHTML = `
           <div class="file-item-top">
-            <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">${escapeHtml(r.file)} ${suspBadge} ${staleBadge}</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">${escapeHtml(r.file)} ${evalRiskBadge} ${suspBadge} ${staleBadge}</span>
             <span style="display:flex;align-items:center;gap:4px">
               <span class="status-pill ${pillClass}">${escapeHtml(pillText)}</span>
               ${stopItemHtml}
@@ -921,14 +968,15 @@ export function renderDoneList() {
       const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
       const target = frag || doneUl;
       for (const r of doneFiles) {
-        const { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge } = buildFileItemState(r, "Đã duyệt");
+        const { stem, isBusy, pillClass, pillText, stopItemHtml, suspBadge, evalRiskBadge } = buildFileItemState(r, "Đã duyệt");
         const li = document.createElement("li");
         li.className = "file-item" + (stem === store.CURRENT_STEM ? " active" : "");
         li.dataset.stem = stem;
         li.innerHTML = `
           <div class="file-item-top">
-            <span style="display:inline-flex;align-items:center;gap:6px">
+            <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
               <strong>${escapeHtml(r.file)}</strong>
+              ${evalRiskBadge}
               ${suspBadge}
             </span>
             <span style="display:flex;align-items:center;gap:4px">
@@ -992,7 +1040,19 @@ export async function deleteFiles(mode, stems = [], confirmMsg = "") {
       $("editor-pane").classList.add("hidden");
       $("empty-state").classList.remove("hidden");
     }
-    showToast(`Đã xóa ${data.count} file.`);
+    const archCnt = Number(data.archived_count || 0);
+    const alreadyCnt = Number(data.already_archived_count || 0);
+    const alreadyBatches = Array.isArray(data.already_archived_batches) ? data.already_archived_batches : [];
+    const batchHint = alreadyBatches.length ? ` (${alreadyBatches.slice(0, 2).join(", ")})` : "";
+    let archPart = "";
+    if (archCnt > 0 && data.archive_batch_id && alreadyCnt > 0) {
+      archPart = ` (tự sao lưu ${archCnt} bài mới/đã sửa vào archive/${data.archive_batch_id}; ${alreadyCnt} bài đã lưu sẵn trong kho)`;
+    } else if (archCnt > 0 && data.archive_batch_id) {
+      archPart = ` (đã tự sao lưu ${archCnt} bài vào archive/${data.archive_batch_id})`;
+    } else if (alreadyCnt > 0) {
+      archPart = ` (${alreadyCnt} bài đã lưu sẵn trong kho${batchHint}, không tạo bản trùng)`;
+    }
+    showToast(`Đã xóa ${data.count} file${archPart}.`);
   } catch (err) {
     showToast(err.message, true);
   }

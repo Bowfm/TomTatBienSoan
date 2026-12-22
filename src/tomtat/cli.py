@@ -576,6 +576,510 @@ def cmd_rpd(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def cmd_archive(args: argparse.Namespace, cfg: Config) -> int:
+    """Lưu kho batch theo ngày, tra cứu, đối chiếu báo cáo chấm điểm Excel và khôi phục bài không đạt."""
+    from .services.archive_service import ArchiveService, parse_stems_text
+    from .state import read_json
+
+    svc = ArchiveService(cfg)
+    action = getattr(args, "archive_action", "")
+
+    if action == "save":
+        stems = list(args.stems) if getattr(args, "stems", None) else None
+        try:
+            res = svc.archive_batch(
+                stems=stems,
+                mode=args.mode,
+                include_drafts=bool(args.include_drafts),
+                batch_date=args.date or None,
+                tag=args.tag or "",
+                custom_batch_id=getattr(args, "name", "") or "",
+                note=args.note or "",
+                clear_after=bool(args.clear),
+                source="cli",
+            )
+        except ValueError as exc:
+            print(f"LỖI: {exc}", file=sys.stderr)
+            return 2
+        if res["archived_count"] == 0:
+            print(
+                f"Không có file nào đủ điều kiện lưu kho (đã bỏ qua {res['skipped_count']} file "
+                "chưa xử lý/hủy bài/chưa duyệt; dùng --include-drafts nếu muốn lưu cả bài nháp)."
+            )
+            return 0
+        size_mb = res["size_bytes"] / (1024 * 1024)
+        extra_clear = f" | Đã dọn {res['cleared_count']} file đã lưu khỏi workspace" if res["cleared_count"] else ""
+        print(
+            f"[ĐÃ LƯU KHO] Batch '{res['batch_id']}': lưu {res['archived_count']} file "
+            f"(tổng trong batch: {res.get('total_in_batch', res['archived_count'])}, dung lượng: {size_mb:.2f} MB)"
+            f"{extra_clear}."
+        )
+        print(f"  Thư mục: {res['batch_dir']}")
+        return 0
+
+    if action == "list":
+        data = svc.list_batches()
+        batches = data.get("batches") or []
+        if not batches:
+            print(f"Chưa có batch nào trong '{data['archive_dir']}'.")
+            return 0
+        tot_mb = data["total_size_bytes"] / (1024 * 1024)
+        print(
+            f"Kho lưu trữ batch: {data['archive_dir']} "
+            f"({data['total_batches']} batch | {data['total_unique_stems']} bài duy nhất | {tot_mb:.2f} MB)"
+        )
+        print(f"{'MÃ BATCH':<24} {'SỐ BÀI':>6} {'DUYỆT':>6} {'NHÁP':>5} {'COMP TB':>8} {'DUNG LƯỢNG':>10} {'COMMIT':<9} GHI CHÚ")
+        print("-" * 92)
+        for b in batches:
+            comp_s = f"{b['avg_compress']:.1%}" if isinstance(b.get("avg_compress"), (int, float)) else "—"
+            sz_mb = f"{int(b.get('size_bytes') or 0) / (1024 * 1024):.2f} MB"
+            note_s = str(b.get("note") or "")[:36]
+            print(
+                f"{str(b.get('batch_id') or '')[:24]:<24} "
+                f"{int(b.get('file_count') or 0):>6} "
+                f"{int(b.get('approved_count') or 0):>6} "
+                f"{int(b.get('draft_count') or 0):>5} "
+                f"{comp_s:>8} {sz_mb:>10} {str(b.get('git_commit') or '—')[:8]:<9} {note_s}"
+            )
+        return 0
+
+    if action == "lookup":
+        res = svc.lookup_stem(args.query)
+        matches = res.get("matches") or []
+        if not matches:
+            print(f"Không tìm thấy bài nào khớp '{args.query}' trong kho archive/.")
+            return 0
+        print(f"Tìm thấy {len(matches)} bài khớp '{args.query}':")
+        for m in matches:
+            hist_str = ", ".join(
+                f"{h['batch_id']} ({h.get('style') or '—'}, comp={h['compress']:.1%})"
+                if isinstance(h.get("compress"), (int, float))
+                else f"{h['batch_id']} ({h.get('style') or '—'})"
+                for h in (m.get("history") or [])
+            )
+            print(f"  - {m['stem']} ({m['versions_count']} bản): {hist_str}")
+        return 0
+
+    if action == "analyze":
+        excel_p = Path(args.excel)
+        if not excel_p.is_absolute():
+            excel_p = (Path.cwd() / excel_p).resolve()
+        failed_stems: list[str] | None = None
+        if getattr(args, "failed_file", ""):
+            fp = Path(args.failed_file)
+            if not fp.is_absolute():
+                fp = (Path.cwd() / fp).resolve()
+            if not fp.is_file():
+                print(f"LỖI: Không tìm thấy file danh sách lỗi: {fp}", file=sys.stderr)
+                return 2
+            failed_stems = parse_stems_text(fp.read_text(encoding="utf-8-sig"))
+        batch_ids = (
+            [b.strip() for b in str(args.batches).split(",") if b.strip()]
+            if getattr(args, "batches", "")
+            else None
+        )
+        try:
+            rep = svc.analyze_grading_report(
+                excel_p,
+                failed_stems=failed_stems,
+                batch_ids=batch_ids,
+                report_name=args.name or "",
+                save_report=not bool(args.no_save),
+                sync_memory=bool(args.sync_memory),
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"LỖI: {exc}", file=sys.stderr)
+            return 2
+
+        ov = rep["overview"]
+        print(
+            f"[ĐỐI CHIẾU] {rep['excel_file']}: khớp {ov['matched_total']} bài | "
+            f"Đạt {ov['passed_count']} ({ov['pass_rate']:.1%}) | "
+            f"Không đạt {ov['failed_count']} (có trong kho: {ov['archived_failed_count']})"
+        )
+        if rep["by_metric"]:
+            top_m = ", ".join(f"{k}={v}" for k, v in rep["by_metric"].items())
+            print(f"  Tiêu chí trượt: {top_m}")
+        if rep.get("memory_sync"):
+            ms = rep["memory_sync"]
+            print(
+                f"  Đã đồng bộ bộ nhớ học: gắn eval_failed={ms.get('marked_failed', 0)}, "
+                f"gỡ cờ={ms.get('cleared_passed', 0)}."
+            )
+        if rep.get("saved_report_md"):
+            print(f"  Báo cáo Markdown: {rep['saved_report_md']}")
+            print(f"  Dữ liệu JSON    : {rep['saved_report_json']}")
+        return 0
+
+    if action == "restore":
+        target_stems = list(args.stems or [])
+        eval_notes: dict[str, str] = {}
+        if getattr(args, "from_report", ""):
+            rp = Path(args.from_report)
+            if not rp.is_absolute():
+                rp = (Path.cwd() / rp).resolve()
+            rep_data = read_json(rp)
+            if not isinstance(rep_data, dict):
+                print(f"LỖI: Không đọc được file báo cáo JSON: {rp}", file=sys.stderr)
+                return 2
+            for item in rep_data.get("failed_details") or []:
+                st_k = str(item.get("stem") or "").strip()
+                if st_k and item.get("can_restore", True):
+                    if st_k not in target_stems:
+                        target_stems.append(st_k)
+                    if item.get("summary_note"):
+                        eval_notes[st_k] = str(item["summary_note"])
+        if not target_stems:
+            print("LỖI: Cần truyền ít nhất 1 stem hoặc --from-report <file.json>.", file=sys.stderr)
+            return 2
+        try:
+            res = svc.restore_files(
+                target_stems,
+                batch_id=args.batch or None,
+                mode=args.mode,
+                overwrite=bool(args.overwrite),
+                eval_notes=eval_notes,
+            )
+        except ValueError as exc:
+            print(f"LỖI: {exc}", file=sys.stderr)
+            return 2
+        print(
+            f"[KHÔI PHỤC] Chế độ={res['mode']} | Thành công: {res['restored_count']} | "
+            f"Bỏ qua (đã có trong input/): {res['skipped_existing_count']} | "
+            f"Chưa có trong kho: {res['missing_in_archive_count']}"
+        )
+        if res["skipped_existing"]:
+            print("  Bỏ qua (dùng --overwrite để ghi đè):", ", ".join(res["skipped_existing"][:15]))
+        if res["missing_in_archive"]:
+            print("  Không có trong archive/:", ", ".join(res["missing_in_archive"][:15]))
+        return 0
+
+    if action == "rename":
+        try:
+            res = svc.rename_batch(
+                args.batch_id,
+                args.new_batch_id,
+                new_note=args.note if args.note is not None else None,
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(f"LỖI: {exc}", file=sys.stderr)
+            return 2
+        print(f"[ĐÃ ĐỔI TÊN] {res['old_batch_id']} -> {res['batch_id']} (ngày: {res['date']})")
+        return 0
+
+    print("LỖI: Thiếu hành động archive (save | list | lookup | rename | analyze | restore).", file=sys.stderr)
+    return 2
+
+
+def cmd_eval(args: argparse.Namespace, cfg: Config) -> int:
+    """Quản lý kho dữ liệu bài đã chấm (`work/eval_corpus.sqlite`): nhập `.docx` + Excel, xem tổng quan, phân tích sâu."""
+    from .eval_opt import (
+        build_corpus_analysis,
+        get_eval_corpus_summary,
+        import_graded_corpus,
+        load_calibration,
+        predict_file_risk_live,
+        render_corpus_analysis_markdown,
+        run_calibration,
+        set_calibration_enabled,
+    )
+    from .services.archive_service import parse_stems_text
+    from .state import write_json_atomic
+
+    action = str(getattr(args, "eval_action", "") or "").strip().lower()
+    work_dir = cfg.work_dir
+
+    if action == "status":
+        s = get_eval_corpus_summary(work_dir)
+        if not s["exists"]:
+            print(f"Chưa khởi tạo kho dữ liệu chấm điểm ({s['db_path']}). Dùng `tomtat eval import ...` để nhập.")
+            return 0
+        print(
+            f"[KHO ĐÃ CHẤM] {s['db_path']} | {s['reports_count']} báo cáo | "
+            f"Đạt: {s['verified_pass']} | Không đạt: {s['verified_fail']} ({s['pass_rate']:.2%}) | "
+            f"Chưa chấm: {s['ungraded']} | Cặp Trượt→Đạt: {s['paired_improvements']}"
+        )
+        for rep in s["reports"]:
+            print(
+                f"  - {rep['report_id']} ({rep['imported_at']}): "
+                f"Đạt={rep['matched_pass']}, Không đạt={rep['matched_fail']} ({rep['pass_rate']:.1%}), "
+                f"Chưa chấm={rep['ungraded_count']} [{rep['excel_file'] or 'danh sách tay'}]"
+            )
+        return 0
+
+    if action == "import":
+        excel_p = None
+        if getattr(args, "excel", ""):
+            excel_p = Path(args.excel)
+            if not excel_p.is_absolute():
+                excel_p = (Path.cwd() / excel_p).resolve()
+            if not excel_p.is_file():
+                print(f"LỖI: Không tìm thấy file Excel báo cáo: {excel_p}", file=sys.stderr)
+                return 2
+
+        docx_dirs: list[Path] = []
+        for raw_d in (getattr(args, "docx_dir", None) or []):
+            dp = Path(raw_d)
+            if not dp.is_absolute():
+                dp = (Path.cwd() / dp).resolve()
+            docx_dirs.append(dp)
+
+        arch_dir = None
+        if getattr(args, "from_archive", False):
+            arch_dir = cfg.archive_dir
+
+        if not docx_dirs and not arch_dir:
+            print("LỖI: Cần truyền ít nhất một `--docx-dir <thư_mục>` hoặc `--from-archive`.", file=sys.stderr)
+            return 2
+
+        passed_stems = None
+        if getattr(args, "passed_file", ""):
+            pf = Path(args.passed_file)
+            if not pf.is_absolute():
+                pf = (Path.cwd() / pf).resolve()
+            passed_stems = parse_stems_text(pf.read_text(encoding="utf-8-sig"))
+
+        failed_stems = None
+        if getattr(args, "failed_file", ""):
+            ff = Path(args.failed_file)
+            if not ff.is_absolute():
+                ff = (Path.cwd() / ff).resolve()
+            failed_stems = parse_stems_text(ff.read_text(encoding="utf-8-sig"))
+
+        write_passed = getattr(args, "write_passed_list", "") or None
+        if write_passed:
+            wp = Path(write_passed)
+            if not wp.is_absolute():
+                wp = (Path.cwd() / wp).resolve()
+            write_passed = wp
+
+        res = import_graded_corpus(
+            work_dir,
+            cfg,
+            excel_path=excel_p,
+            docx_dirs=docx_dirs or None,
+            archive_dir=arch_dir,
+            passed_stems=passed_stems,
+            failed_stems=failed_stems,
+            report_name=getattr(args, "name", "") or "",
+            include_ungraded=not bool(getattr(args, "graded_only", False)),
+            sync_memory=not bool(getattr(args, "no_sync_memory", False)),
+            write_passed_list_to=write_passed,
+            recompute_features=bool(getattr(args, "recompute", False)),
+        )
+        print(
+            f"[EVAL IMPORT] report={res['report_id']} | phát hiện={res['total_discovered']} .docx "
+            f"(cache={res['cache_hits']}, bỏ qua={res['skipped_count']})"
+        )
+        print(
+            f"  Đạt: {res['imported_pass']} | Không đạt: {res['imported_fail']} "
+            f"(tỷ lệ Đạt: {res['pass_rate']:.2%}) | Chưa chấm: {res['imported_ungraded']}"
+        )
+        if res.get("memory_sync"):
+            ms = res["memory_sync"]
+            print(
+                f"  Đồng bộ learned_memory.json: thêm={ms.get('inserted', 0)}, cập nhật={ms.get('updated', 0)}, "
+                f"tổng verified_pass={ms.get('verified_pass_total', 0)}, verified_fail={ms.get('verified_fail_total', 0)}"
+            )
+        if write_passed:
+            print(f"  Đã ghi danh sách file Đạt: {write_passed}")
+        return 0
+
+    if action == "analyze":
+        rep_id = (getattr(args, "report_id", "") or "").strip() or None
+        analysis = build_corpus_analysis(work_dir, report_id=rep_id)
+        ov = analysis["overview"]
+        if ov["total_graded"] == 0:
+            print("Chưa có bài đã chấm nào trong kho eval_corpus.sqlite. Hãy chạy `tomtat eval import` trước.")
+            return 0
+        md = render_corpus_analysis_markdown(analysis)
+        out_md = getattr(args, "out", "") or ""
+        if out_md:
+            op = Path(out_md)
+            if not op.is_absolute():
+                op = (Path.cwd() / op).resolve()
+            op.parent.mkdir(parents=True, exist_ok=True)
+            op.write_text(md, encoding="utf-8")
+            write_json_atomic(op.with_suffix(".json"), analysis)
+            print(f"[EVAL ANALYZE] Tổng={ov['total_graded']} | Đạt={ov['verified_pass']} ({ov['pass_rate']:.2%}) | Không đạt={ov['verified_fail']}")
+            print(f"  Đã lưu báo cáo: {op}")
+            print(f"  Đã lưu JSON   : {op.with_suffix('.json')}")
+        else:
+            print(md)
+        return 0
+
+    if action == "calibrate":
+        if getattr(args, "disable", False):
+            try:
+                cal = set_calibration_enabled(work_dir, False)
+            except FileNotFoundError as exc:
+                print(f"LỖI: {exc}", file=sys.stderr)
+                return 2
+            print(f"[EVAL CALIBRATE] Đã TẮT hồ sơ hiệu chỉnh ({work_dir / 'eval_calibration.json'}).")
+            return 0
+
+        rep_id = (getattr(args, "report_id", "") or "").strip() or None
+        apply_flag = not bool(getattr(args, "no_apply", False))
+        l2_val = float(getattr(args, "l2", 10.0) or 10.0)
+        try:
+            cal = run_calibration(
+                work_dir,
+                cfg,
+                report_id=rep_id,
+                apply=apply_flag,
+                l2_reg=l2_val,
+            )
+        except ValueError as exc:
+            print(f"LỖI: {exc}", file=sys.stderr)
+            return 2
+
+        status_vi = "ĐANG BẬT (đã áp dụng)" if cal.get("enabled") else "CHỈ THỬ NGHIỆM (chưa bật)"
+        print(
+            f"[EVAL CALIBRATE] run=#{cal.get('run_id')} | {status_vi} | "
+            f"n={cal['sample_count']} (Đạt={cal['pass_count']}, Trượt={cal['fail_count']}, {cal['pass_rate']:.2%})"
+        )
+        print("  Mô hình dự báo rủi ro (5-fold Stratified CV):")
+        for m_name in ("rouge", "geval", "bartscore"):
+            m = (cal.get("risk_models") or {}).get(m_name) or {}
+            if m.get("mode") == "l2_logistic":
+                hm = m.get("high_risk_metrics") or {}
+                wm = m.get("warn_metrics") or {}
+                act_s = "ACTIVE" if m.get("active") else f"INACTIVE ({m.get('reason')})"
+                print(
+                    f"    - {m_name:9s} [{act_s}]: CV AUC={m.get('cv_auc'):.3f}, AP={m.get('cv_ap'):.3f}, "
+                    f"Brier={m.get('cv_brier'):.4f} | "
+                    f"High(thr={m.get('high_risk_threshold'):.2f}): Recall={hm.get('recall', 0):.1%}, "
+                    f"Prec={hm.get('precision', 0):.1%}, FPR={hm.get('fpr', 0):.1%} | "
+                    f"Warn(thr={m.get('warn_threshold'):.2f}): Recall={wm.get('recall', 0):.1%}, FPR={wm.get('fpr', 0):.1%}"
+                )
+            else:
+                print(f"    - {m_name:9s} [HEURISTIC]: {m.get('reason')}")
+
+        bt = cal.get("backtest") or {}
+        bp = bt.get("on_verified_pass") or {}
+        bf = bt.get("on_verified_fail_all") or {}
+        br = bt.get("on_rouge_fail") or {}
+        bg = bt.get("on_geval_fail") or {}
+        print("  Backtest tổng hợp (0 API vs luật ERROR cũ):")
+        print(
+            f"    - Trên {bf.get('total', 0)} bài Trượt     : "
+            f"ERROR cũ={bf.get('current_error_caught', 0)} ({bf.get('current_error_rate', 0):.1%}) -> "
+            f"HighRisk={bf.get('high_risk_flagged', 0)} ({bf.get('high_risk_rate', 0):.1%}), "
+            f"Med+High={bf.get('medium_or_high_flagged', 0)} ({bf.get('medium_or_high_rate', 0):.1%})"
+        )
+        print(
+            f"    - Trên {br.get('total', 0)} bài trượt ROUGE : "
+            f"HighRisk={br.get('high_risk_flagged', 0)} ({br.get('high_risk_rate', 0):.1%}) | "
+            f"Trên {bg.get('total', 0)} bài trượt G-Eval: HighRisk={bg.get('high_risk_flagged', 0)} ({bg.get('high_risk_rate', 0):.1%})"
+        )
+        print(
+            f"    - Trên {bp.get('total', 0)} bài Đạt (FPR) : "
+            f"ERROR cũ={bp.get('current_error_caught', 0)} ({bp.get('current_error_rate', 0):.1%}) | "
+            f"HighRisk={bp.get('high_risk_flagged', 0)} ({bp.get('high_risk_rate', 0):.1%}), "
+            f"Med+High={bp.get('medium_or_high_flagged', 0)} ({bp.get('medium_or_high_rate', 0):.1%})"
+        )
+        segs = (cal.get("budget_profile") or {}).get("segments") or {}
+        changed_segs = [
+            v for k, v in sorted(segs.items())
+            if not k.startswith("*|") and (v.get("mid_scale") != 1.0 or v.get("high_scale") != 1.0)
+        ]
+        if changed_segs:
+            print(f"  Phân khúc ngân sách được tinh chỉnh ({len(changed_segs)} nhóm):")
+            for seg in changed_segs[:12]:
+                print(
+                    f"    - {seg['style']:20s} | {seg['length_bucket']:10s} (n={seg['n']:3d}, Đạt={seg['pass_rate']:.1%}): "
+                    f"mid {seg['base_target_mid']}->{seg['target_mid']}w, high {seg['base_target_high']}->{seg['target_high']}w"
+                )
+        return 0
+
+    if action == "predict":
+        cal = load_calibration(work_dir)
+        if not isinstance(cal, dict) or not cal.get("enabled", False):
+            print("Chưa có hồ sơ hiệu chỉnh đang bật. Hãy chạy `tomtat eval calibrate` trước.", file=sys.stderr)
+            return 2
+        from .services import FileService
+        from .state import FileWorkspace
+
+        svc = FileService(cfg)
+        target_stems = [Path(str(s)).stem for s in (getattr(args, "stems", None) or []) if str(s).strip()]
+        if target_stems:
+            docx_paths = [svc.resolve_file(s) for s in target_stems]
+        else:
+            docx_paths = sorted(cfg.input_dir.glob("*.docx"))
+
+        if not docx_paths:
+            print("Không có file .docx nào trong input/ để dự báo.")
+            return 0
+
+        results: list[tuple[float, str, dict]] = []
+        for dp in docx_paths:
+            ws = FileWorkspace(work_dir, dp)
+            st = ws.load_state()
+            u = ws.load_units()
+            if not u:
+                continue
+            ext_t = str((st.get("extract") or {}).get("text") or "").strip()
+            abs_t = str((st.get("abstract") or {}).get("text") or "").strip()
+            if not ext_t:
+                continue
+            style_v = str((st.get("label") or {}).get("value") or "").strip()
+            pred = predict_file_risk_live(
+                u,
+                style_v,
+                ext_t,
+                abs_t,
+                cfg,
+                work_dir=work_dir,
+                stage="full" if abs_t else "extract",
+            )
+            results.append((float(pred.get("pass_prob") if pred.get("pass_prob") is not None else 1.0), dp.stem, pred))
+
+        if not results:
+            print("Chưa có file nào đã trích chọn/biên soạn trong work/ để dự báo.")
+            return 0
+
+        results.sort(key=lambda x: (x[0], x[1]))
+        limit_n = len(results) if getattr(args, "all", False) else int(getattr(args, "top", 25) or 25)
+        high_c = sum(1 for _, _, p in results if p["risk_level"] == "high")
+        med_c = sum(1 for _, _, p in results if p["risk_level"] == "medium")
+        low_c = sum(1 for _, _, p in results if p["risk_level"] == "low")
+        print(f"[DỰ BÁO ĐẠT] {len(results)} bài | Đỏ (rủi ro cao): {high_c} | Vàng (cần rà): {med_c} | Xanh (an toàn): {low_c}")
+        for prob, stem, pred in results[:limit_n]:
+            lvl_vi = {"high": "ĐỎ  ", "medium": "VÀNG", "low": "XANH"}.get(pred["risk_level"], "????")
+            r_p = f"{pred['rouge_fail_prob']:.0%}" if pred["rouge_fail_prob"] is not None else "-"
+            g_p = f"{pred['geval_fail_prob']:.0%}" if pred["geval_fail_prob"] is not None else "-"
+            reason = (pred.get("top_reasons") or ["Không phát hiện rủi ro nổi bật."])[0]
+            print(f"  [{lvl_vi}] {stem:10s} | Đạt={prob:5.1%} (P_rouge={r_p:>4s}, P_geval={g_p:>4s}) | {reason}")
+        return 0
+
+    if action == "distill":
+        from .llm import MockClient
+        from .services import FileService, build_client
+
+        svc = FileService(cfg)
+        client = MockClient(cfg) if getattr(args, "mock", False) else build_client(cfg, force_mock=False)
+        try:
+            res = svc.distill_rules_with_ai(client)
+        except Exception as exc:  # noqa: BLE001
+            print(f"LỖI đúc kết quy tắc: {exc}", file=sys.stderr)
+            return 2
+        dr = (res.get("summary") or {}).get("distilled_rules") or {}
+        print(
+            f"[EVAL DISTILL] model={res.get('model_used')} ({res.get('duration_s')}s) | "
+            f"cặp đối chiếu={res.get('contrastive_pairs_used', 0)}"
+        )
+        print(
+            f"  Quy tắc: nhãn={len(dr.get('label_rules') or [])}, trích chọn={len(dr.get('extract_rules') or [])}, "
+            f"biên soạn={len(dr.get('abstract_rules') or [])}, hiệu chỉnh G-Eval={len(dr.get('judge_calibration_notes') or [])}"
+        )
+        if dr.get("summary"):
+            print(f"  Tóm tắt: {dr['summary']}")
+        return 0
+
+    print("LỖI: Thiếu hành động eval (status | import | analyze | calibrate | predict | distill).", file=sys.stderr)
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="tomtat",
@@ -663,6 +1167,93 @@ def build_parser() -> argparse.ArgumentParser:
     p_rpd.add_argument("--unlock", action="store_true", help="Mở khóa trạng thái hết RPD/cooldown hiện tại")
     p_rpd.add_argument("--include-manual", action="store_true", help="Khi dùng --unlock hàng loạt: mở khóa cả các mục bạn đã tự khóa thủ công")
     p_rpd.set_defaults(func=cmd_rpd)
+
+    # archive
+    p_arch = sub.add_parser("archive", help="Lưu kho batch theo ngày, đối chiếu báo cáo chấm điểm và khôi phục bài không đạt")
+    arch_sub = p_arch.add_subparsers(dest="archive_action", required=True)
+
+    p_arch_save = arch_sub.add_parser("save", help="Chốt & lưu các file đã làm vào archive/YYYY-MM-DD-<N>file[_tag]/")
+    p_arch_save.add_argument("stems", nargs="*", default=None, help="Danh sách stem cụ thể (bỏ trống = toàn bộ file đủ điều kiện)")
+    p_arch_save.add_argument("--mode", choices=("approved", "all"), default="approved", help="Mặc định 'approved' (chỉ bài đã duyệt/xuất); 'all' để lưu kèm bài nháp")
+    p_arch_save.add_argument("--include-drafts", action="store_true", help="Lưu kèm cả các bài mới có nháp (da_co_nhap)")
+    p_arch_save.add_argument("--date", default="", help="Ngày batch tùy chỉnh (YYYY-MM-DD, mặc định hôm nay)")
+    p_arch_save.add_argument("--tag", default="", help="Nhãn đợt tùy chọn (vd: dot16 -> 2026-12-08-120file_dot16)")
+    p_arch_save.add_argument("--name", default="", help="Tên thư mục batch tùy chỉnh (ghi đè quy tắc tự đặt tên)")
+    p_arch_save.add_argument("--note", default="", help="Ghi chú cho batch lưu trữ")
+    p_arch_save.add_argument("--clear", action="store_true", help="Dọn sạch CHỈ những file đã lưu thành công khỏi input/, output/, work/")
+    p_arch_save.set_defaults(func=cmd_archive)
+
+    p_arch_rename = arch_sub.add_parser("rename", help="Đổi tên một batch đã lưu trong archive/")
+    p_arch_rename.add_argument("batch_id", help="Mã batch hiện tại (vd: 2026-12-11-120file_dot18)")
+    p_arch_rename.add_argument("new_batch_id", help="Mã batch mới (vd: 2026-12-10-120file_dot18)")
+    p_arch_rename.add_argument("--note", default=None, help="Cập nhật lại ghi chú batch (tùy chọn)")
+    p_arch_rename.set_defaults(func=cmd_archive)
+
+    p_arch_list = arch_sub.add_parser("list", help="Liệt kê toàn bộ các batch đã lưu trong archive/")
+    p_arch_list.set_defaults(func=cmd_archive)
+
+    p_arch_lookup = arch_sub.add_parser("lookup", help="Tra cứu nhanh lịch sử lưu kho của 1 stem")
+    p_arch_lookup.add_argument("query", help="Tên file hoặc một phần stem (vd: S104910)")
+    p_arch_lookup.set_defaults(func=cmd_archive)
+
+    p_arch_analyze = arch_sub.add_parser("analyze", help="Đối chiếu file Excel báo cáo chấm điểm với kho archive/")
+    p_arch_analyze.add_argument("excel", help="Đường dẫn file Excel báo cáo chấm điểm (sheet ĐƠN / LỖI)")
+    p_arch_analyze.add_argument("--failed-file", default="", help="Đường dẫn file failed_files.txt (tùy chọn)")
+    p_arch_analyze.add_argument("--batches", default="", help="Lọc theo mã batch phân tách bởi dấu phẩy (vd: 2026-12-08,2026-12-09)")
+    p_arch_analyze.add_argument("--name", default="", help="Tên báo cáo lưu vào report/")
+    p_arch_analyze.add_argument("--sync-memory", action="store_true", help="Tự động cập nhật cờ eval_failed trong work/learned_memory.json")
+    p_arch_analyze.add_argument("--no-save", action="store_true", help="Không ghi file .md/.json ra thư mục report/")
+    p_arch_analyze.set_defaults(func=cmd_archive)
+
+    p_arch_restore = arch_sub.add_parser("restore", help="Khôi phục bài từ archive/ về input/ để làm lại")
+    p_arch_restore.add_argument("stems", nargs="*", default=None, help="Danh sách stem cần khôi phục")
+    p_arch_restore.add_argument("--from-report", default="", help="Đọc danh sách bài không đạt từ file JSON báo cáo đối chiếu")
+    p_arch_restore.add_argument("--batch", default="", help="Lấy từ mã batch cụ thể (mặc định: bản mới nhất)")
+    p_arch_restore.add_argument("--mode", choices=("clean", "with_draft"), default="clean", help="'clean' (mặc định: file gốc sạch) hoặc 'with_draft' (kèm nháp cũ)")
+    p_arch_restore.add_argument("--overwrite", action="store_true", help="Cho phép ghi đè nếu file đã tồn tại trong input/")
+    p_arch_restore.set_defaults(func=cmd_archive)
+
+    # eval (kho bài đã chấm & tối ưu tỷ lệ đạt)
+    p_eval = sub.add_parser("eval", help="Nhập kho .docx đã chấm + Excel báo cáo và phân tích tối ưu tỷ lệ đạt")
+    eval_sub = p_eval.add_subparsers(dest="eval_action", required=True)
+
+    p_eval_st = eval_sub.add_parser("status", help="Xem thống kê kho bài đã chấm (work/eval_corpus.sqlite)")
+    p_eval_st.set_defaults(func=cmd_eval)
+
+    p_eval_imp = eval_sub.add_parser("import", help="Nhập các file .docx đã chấm và báo cáo Excel vào work/eval_corpus.sqlite")
+    p_eval_imp.add_argument("--excel", default="", help="Đường dẫn file Excel báo cáo chấm điểm (sheet ĐƠN / ĐA / LỖI)")
+    p_eval_imp.add_argument("--docx-dir", action="append", default=[], help="Thư mục chứa file .docx (quét đệ quy, có thể truyền nhiều lần)")
+    p_eval_imp.add_argument("--from-archive", action="store_true", help="Nhập thêm các file đã xuất từ kho archive/")
+    p_eval_imp.add_argument("--passed-file", default="", help="File danh sách stem Đạt (tùy chọn)")
+    p_eval_imp.add_argument("--failed-file", default="", help="File danh sách stem Không đạt (tùy chọn)")
+    p_eval_imp.add_argument("--name", default="", help="Tên đợt/báo cáo (mặc định lấy từ tên file Excel)")
+    p_eval_imp.add_argument("--write-passed-list", default="", help="Xuất danh sách stem Đạt ra file .txt")
+    p_eval_imp.add_argument("--graded-only", action="store_true", help="Chỉ lưu bài Đạt/Không đạt, bỏ qua bài chưa chấm")
+    p_eval_imp.add_argument("--no-sync-memory", action="store_true", help="Không đồng bộ sang work/learned_memory.json")
+    p_eval_imp.add_argument("--recompute", action="store_true", help="Tính lại toàn bộ đặc trưng (bỏ qua cache SHA-256)")
+    p_eval_imp.set_defaults(func=cmd_eval)
+
+    p_eval_ana = eval_sub.add_parser("analyze", help="Phân tích định lượng tập Đạt vs Không đạt trong kho eval_corpus.sqlite")
+    p_eval_ana.add_argument("--report-id", default="", help="Chỉ phân tích 1 đợt báo cáo cụ thể (bỏ trống = toàn bộ kho)")
+    p_eval_ana.add_argument("--out", default="", help="Đường dẫn file .md xuất báo cáo (tự kèm file .json)")
+    p_eval_ana.set_defaults(func=cmd_eval)
+
+    p_eval_cal = eval_sub.add_parser("calibrate", help="Hiệu chỉnh ngân sách theo phân khúc & huấn luyện bộ dự báo rủi ro 5-fold CV (0 API)")
+    p_eval_cal.add_argument("--report-id", default="", help="Chỉ hiệu chỉnh trên 1 đợt báo cáo cụ thể (bỏ trống = toàn bộ kho)")
+    p_eval_cal.add_argument("--no-apply", action="store_true", help="Chỉ chạy kiểm định thử nghiệm, chưa bật áp dụng vào pipeline")
+    p_eval_cal.add_argument("--disable", action="store_true", help="Tắt hồ sơ hiệu chỉnh hiện có (hoàn tác về ngân sách mặc định)")
+    p_eval_cal.add_argument("--l2", type=float, default=10.0, help="Hệ số điều chuẩn L2 cho mô hình Logistic (mặc định 10.0)")
+    p_eval_cal.set_defaults(func=cmd_eval)
+
+    p_eval_pred = eval_sub.add_parser("predict", help="Dự báo xác suất Đạt & rủi ro trượt (0 API) cho các bài đang có trong input/")
+    p_eval_pred.add_argument("stems", nargs="*", default=None, help="Danh sách stem cụ thể (bỏ trống = toàn bộ bài đã có nháp trong input/)")
+    p_eval_pred.add_argument("--top", type=int, default=25, help="Số bài rủi ro cao nhất cần hiển thị (mặc định 25)")
+    p_eval_pred.add_argument("--all", action="store_true", help="Hiển thị toàn bộ danh sách bài")
+    p_eval_pred.set_defaults(func=cmd_eval)
+
+    p_eval_dis = eval_sub.add_parser("distill", help="Đúc kết Sổ tay quy tắc đối chiếu (Đạt vs Không đạt) gồm cả extract_rules & judge_calibration_notes")
+    p_eval_dis.add_argument("--mock", action="store_true", help="Chạy giả lập (--mock, 0 API)")
+    p_eval_dis.set_defaults(func=cmd_eval)
 
     return p
 

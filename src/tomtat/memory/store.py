@@ -16,7 +16,7 @@ from ..textutil import nfc
 MEMORY_SCHEMA_VERSION = 2
 MAX_LABEL_CORRECTIONS = 300       # Giữ lịch sử sửa nhãn khó dài hạn (trước đây chỉ giữ 15)
 MAX_STYLE_EXAMPLES_PER_STYLE = 2  # Giữ tương thích ngược bucket cũ (2 mẫu mới nhất/phong cách)
-MAX_APPROVED_HISTORY = 2000       # Kho bài đã duyệt dùng cho truy xuất tương đồng (Dynamic Few-Shot)
+MAX_APPROVED_HISTORY = 3500       # Kho bài đã duyệt + mẫu Đạt xác thực dùng cho truy xuất tương đồng (Dynamic Few-Shot)
 MAX_SUSPICIOUS_HISTORY = 1000     # Kho quyết định file nghi hủy / hủy thủ công
 
 TOP_K_LABEL_EXAMPLES = 6          # Số ví dụ đưa vào prompt Gán nhãn mỗi lần gọi
@@ -78,8 +78,10 @@ def _default_distilled_rules() -> dict:
     return {
         "enabled": True,
         "label_rules": [],
+        "extract_rules": [],
         "abstract_rules": [],
         "style_rules": {s: [] for s in STYLES},
+        "judge_calibration_notes": [],
         "summary": "",
         "model_used": "",
         "source_approved_count": 0,
@@ -248,11 +250,13 @@ def _ensure_memory_schema(data: dict | None) -> dict:
     if isinstance(dr, dict):
         base_dr["enabled"] = bool(dr.get("enabled", True))
         base_dr["label_rules"] = _normalize_str_list(dr.get("label_rules"), limit=15)
+        base_dr["extract_rules"] = _normalize_str_list(dr.get("extract_rules"), limit=10)
         base_dr["abstract_rules"] = _normalize_str_list(dr.get("abstract_rules"), limit=12)
         sr = dr.get("style_rules") if isinstance(dr.get("style_rules"), dict) else {}
         base_dr["style_rules"] = {
             s: _normalize_str_list(sr.get(s), limit=5) for s in STYLES
         }
+        base_dr["judge_calibration_notes"] = _normalize_str_list(dr.get("judge_calibration_notes"), limit=8)
         base_dr["summary"] = nfc(str(dr.get("summary") or "")).strip()
         base_dr["model_used"] = str(dr.get("model_used") or "").strip()
         base_dr["source_approved_count"] = int(dr.get("source_approved_count") or 0)
@@ -316,15 +320,27 @@ def load_memory(work_dir: Path) -> dict:
         return copy.deepcopy(_load_memory_cached_unlocked(work_dir))
 
 def _prune_approved_history(history: list[dict], max_items: int = MAX_APPROVED_HISTORY) -> list[dict]:
-    """Giữ tối đa `max_items`, ưu tiên bảo toàn các ca có sửa nhãn hoặc chỉnh sửa biên soạn."""
+    """Giữ tối đa `max_items`, ưu tiên bảo toàn tuyệt đối mẫu Đạt xác thực (`verified_pass`) và ca sửa nhãn/biên soạn."""
     if len(history) <= max_items:
         return history
-    important = [h for h in history if h.get("label_corrected") or h.get("abstract_edited")]
-    regular = [h for h in history if not (h.get("label_corrected") or h.get("abstract_edited"))]
-    if len(important) >= max_items:
-        return important[:max_items]
-    keep_reg = max_items - len(important)
-    kept_set = {id(x) for x in important} | {id(x) for x in regular[:keep_reg]}
+    tier1 = [
+        h for h in history
+        if h.get("eval_status") == "verified_pass" and not h.get("eval_failed")
+    ]
+    tier1_ids = {id(x) for x in tier1}
+    tier2 = [
+        h for h in history
+        if id(h) not in tier1_ids and (h.get("label_corrected") or h.get("abstract_edited"))
+    ]
+    tier2_ids = {id(x) for x in tier2}
+    tier3 = [h for h in history if id(h) not in tier1_ids and id(h) not in tier2_ids]
+    kept: list[dict] = []
+    for bucket in (tier1, tier2, tier3):
+        rem = max_items - len(kept)
+        if rem <= 0:
+            break
+        kept.extend(bucket[:rem])
+    kept_set = {id(x) for x in kept}
     return [h for h in history if id(h) in kept_set][:max_items]
 
 def update_distilled_rules(
@@ -332,8 +348,10 @@ def update_distilled_rules(
     *,
     enabled: bool | None = None,
     label_rules: list[str] | None = None,
+    extract_rules: list[str] | None = None,
     abstract_rules: list[str] | None = None,
     style_rules: dict[str, list[str]] | None = None,
+    judge_calibration_notes: list[str] | None = None,
     summary: str | None = None,
     model_used: str | None = None,
     source_approved_count: int | None = None,
@@ -347,6 +365,8 @@ def update_distilled_rules(
             dr["enabled"] = bool(enabled)
         if label_rules is not None:
             dr["label_rules"] = _normalize_str_list(label_rules, limit=15)
+        if extract_rules is not None:
+            dr["extract_rules"] = _normalize_str_list(extract_rules, limit=10)
         if abstract_rules is not None:
             dr["abstract_rules"] = _normalize_str_list(abstract_rules, limit=12)
         if style_rules is not None and isinstance(style_rules, dict):
@@ -354,6 +374,8 @@ def update_distilled_rules(
             for s in STYLES:
                 if s in style_rules:
                     cur_sr[s] = _normalize_str_list(style_rules[s], limit=5)
+        if judge_calibration_notes is not None:
+            dr["judge_calibration_notes"] = _normalize_str_list(judge_calibration_notes, limit=8)
         if summary is not None:
             dr["summary"] = nfc(str(summary)).strip()
         if model_used is not None:
@@ -373,10 +395,16 @@ def get_memory_summary(work_dir: Path) -> dict:
 
     hist = mem.get("approved_history") or []
     by_style = {s: 0 for s in STYLES}
+    verified_pass_cnt = 0
+    verified_fail_cnt = 0
     for h in hist:
         st_name = h.get("human_approved")
         if st_name in by_style:
             by_style[st_name] += 1
+        if h.get("eval_failed") or h.get("eval_status") == "verified_fail":
+            verified_fail_cnt += 1
+        elif h.get("eval_status") == "verified_pass":
+            verified_pass_cnt += 1
 
     susp_hist = mem.get("suspicious_history") or []
     inv_cnt = sum(1 for x in susp_hist if x.get("decision") == "invalid")
@@ -384,8 +412,10 @@ def get_memory_summary(work_dir: Path) -> dict:
     dr = mem.get("distilled_rules") or _default_distilled_rules()
     total_rules = (
         len(dr.get("label_rules") or [])
+        + len(dr.get("extract_rules") or [])
         + len(dr.get("abstract_rules") or [])
         + sum(len(v or []) for v in (dr.get("style_rules") or {}).values())
+        + len(dr.get("judge_calibration_notes") or [])
     )
 
     rule_stats_list = sorted(
@@ -411,6 +441,8 @@ def get_memory_summary(work_dir: Path) -> dict:
         "updated_at": mem.get("updated_at"),
         "history_count": len(hist),
         "history_by_style": by_style,
+        "verified_pass_count": verified_pass_cnt,
+        "verified_fail_count": verified_fail_cnt,
         "corrections_count": len(mem.get("label_corrections") or []),
         "suspicious_total_count": len(susp_hist),
         "suspicious_invalid_count": inv_cnt,
@@ -435,12 +467,220 @@ def get_memory_compact_stats(work_dir: Path) -> dict:
             + sum(len(v or []) for v in (dr.get("style_rules") or {}).values())
         )
         susp_hist = mem.get("suspicious_history") or []
+        hist = mem.get("approved_history") or []
+        verified_pass_cnt = sum(
+            1 for h in hist
+            if isinstance(h, dict) and h.get("eval_status") == "verified_pass" and not h.get("eval_failed")
+        )
+        verified_fail_cnt = sum(
+            1 for h in hist
+            if isinstance(h, dict) and (h.get("eval_failed") or h.get("eval_status") == "verified_fail")
+        )
         return {
             "total_approved_learned": int(mem.get("total_approved_learned") or 0),
-            "history_count": len(mem.get("approved_history") or []),
+            "history_count": len(hist),
+            "verified_pass_count": verified_pass_cnt,
+            "verified_fail_count": verified_fail_cnt,
             "corrections_count": len(mem.get("label_corrections") or []),
             "suspicious_invalid_count": sum(1 for x in susp_hist if x.get("decision") == "invalid"),
             "suspicious_valid_count": sum(1 for x in susp_hist if x.get("decision") == "valid"),
             "distilled_rules_count": total_rules,
             "distilled_rules_enabled": bool(dr.get("enabled", True)),
+        }
+
+
+def sync_eval_failed_flags(
+    work_dir: Path,
+    *,
+    failed_stems: object = (),
+    passed_stems: object = (),
+) -> dict:
+    """Đồng bộ cờ `eval_failed` trong `approved_history` (work/learned_memory.json) theo kết quả chấm điểm.
+
+    - Gắn `eval_failed = True` cho các bài không đạt để lọc sạch khỏi Dynamic Few-Shot và Sổ tay quy tắc.
+    - Gỡ cờ `eval_failed` nếu bài đã đạt ở đợt chấm mới nhất.
+    """
+    fail_set = {
+        Path(str(s)).stem.strip()
+        for s in (failed_stems or ())
+        if str(s or "").strip()
+    }
+    pass_set = {
+        Path(str(s)).stem.strip()
+        for s in (passed_stems or ())
+        if str(s or "").strip()
+    } - fail_set
+
+    with _MEMORY_LOCK:
+        mem = copy.deepcopy(_load_memory_cached_unlocked(work_dir))
+        hist = mem.get("approved_history") or []
+        marked_failed = 0
+        cleared_passed = 0
+        changed = False
+        for item in hist:
+            if not isinstance(item, dict):
+                continue
+            stem = str(item.get("stem") or "").strip()
+            if not stem:
+                continue
+            if stem in fail_set:
+                if not item.get("eval_failed") or item.get("eval_status") != "verified_fail":
+                    item["eval_failed"] = True
+                    item["eval_status"] = "verified_fail"
+                    changed = True
+                marked_failed += 1
+            elif stem in pass_set:
+                if item.get("eval_failed"):
+                    item.pop("eval_failed", None)
+                    cleared_passed += 1
+                    changed = True
+                if item.get("eval_status") != "verified_pass":
+                    item["eval_status"] = "verified_pass"
+                    changed = True
+        if changed:
+            _save_memory_unlocked(work_dir, mem)
+        total_eval_failed = sum(1 for x in hist if isinstance(x, dict) and x.get("eval_failed"))
+        total_verified_pass = sum(
+            1 for x in hist
+            if isinstance(x, dict) and x.get("eval_status") == "verified_pass" and not x.get("eval_failed")
+        )
+        return {
+            "marked_failed": marked_failed,
+            "cleared_passed": cleared_passed,
+            "changed": changed,
+            "total_eval_failed": total_eval_failed,
+            "total_verified_pass": total_verified_pass,
+        }
+
+
+def sync_verified_eval_samples(work_dir: Path, records: list[dict]) -> dict:
+    """Hợp nhất các mẫu đã chấm thật (`verified_pass` / `verified_fail`) từ `eval_corpus` vào `learned_memory.json`.
+
+    - Cập nhật `eval_status`, `eval_failed`, `total_words`, `length_bucket`, `has_query`, `extract_words`, `abstract_words`.
+    - Nâng cấp `snippet`/`extract_sample`/`abstract_sample` sang bản sạch cắt theo ranh giới câu nếu bản mới đầy đủ hơn.
+    - Bảo toàn `ai_guessed`, `ai_confidence`, `label_corrected`, `abstract_edited`, `edits_note` đã học trước đó.
+    - Dọn sạch bài `verified_fail` khỏi `style_examples` cũ.
+    """
+    if not records:
+        return {
+            "inserted": 0,
+            "updated": 0,
+            "verified_pass_total": 0,
+            "verified_fail_total": 0,
+            "changed": False,
+        }
+
+    with _MEMORY_LOCK:
+        mem = copy.deepcopy(_load_memory_cached_unlocked(work_dir))
+        hist: list[dict] = mem.setdefault("approved_history", [])
+        by_stem: dict[str, dict] = {}
+        for item in hist:
+            if isinstance(item, dict):
+                st_name = str(item.get("stem") or "").strip()
+                if st_name and st_name not in by_stem:
+                    by_stem[st_name] = item
+
+        inserted = 0
+        updated = 0
+        fail_stems_seen: set[str] = set()
+        now_str = datetime.now().isoformat(timespec="seconds")
+
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            stem = str(rec.get("stem") or "").strip()
+            h_style = nfc(str(rec.get("human_approved") or "")).strip()
+            eval_status = str(rec.get("eval_status") or "").strip()
+            if not stem or h_style not in STYLES or eval_status not in ("verified_pass", "verified_fail"):
+                continue
+            is_fail = eval_status == "verified_fail" or bool(rec.get("eval_failed"))
+            if is_fail:
+                fail_stems_seen.add(stem)
+
+            existing = by_stem.get(stem)
+            if existing is not None:
+                existing["human_approved"] = h_style
+                existing["eval_status"] = "verified_fail" if is_fail else "verified_pass"
+                if is_fail:
+                    existing["eval_failed"] = True
+                else:
+                    existing.pop("eval_failed", None)
+                if rec.get("eval_report_id"):
+                    existing["eval_report_id"] = str(rec["eval_report_id"])
+                for k in ("n_docs", "total_words", "length_bucket", "extract_words", "abstract_words", "compress", "ratio_bt"):
+                    if rec.get(k) is not None and rec.get(k) != "":
+                        existing[k] = rec[k]
+                if "has_query" in rec:
+                    existing["has_query"] = bool(rec["has_query"])
+                if rec.get("features") and not existing.get("features"):
+                    existing["features"] = rec["features"]
+                # Nâng cấp text nếu bản mới sạch và đầy đủ hơn bản bị cắt cụt 700/900 ký tự trước đây
+                for tk in ("snippet", "extract_sample", "abstract_sample"):
+                    new_t = str(rec.get(tk) or "").strip()
+                    old_t = str(existing.get(tk) or "").strip()
+                    if new_t and (not old_t or len(new_t) > len(old_t)):
+                        existing[tk] = new_t
+                if rec.get("failed_metrics") is not None:
+                    existing["failed_metrics"] = list(rec["failed_metrics"])
+                updated += 1
+            else:
+                new_entry = {
+                    "stem": stem,
+                    "n_docs": int(rec.get("n_docs") or 1),
+                    "has_query": bool(rec.get("has_query", False)),
+                    "total_words": int(rec.get("total_words") or 0),
+                    "length_bucket": str(rec.get("length_bucket") or ""),
+                    "extract_words": int(rec.get("extract_words") or 0),
+                    "abstract_words": int(rec.get("abstract_words") or 0),
+                    "ai_guessed": h_style,
+                    "ai_confidence": "",
+                    "human_approved": h_style,
+                    "label_corrected": False,
+                    "eval_status": "verified_fail" if is_fail else "verified_pass",
+                    "eval_report_id": str(rec.get("eval_report_id") or ""),
+                    "snippet": str(rec.get("snippet") or ""),
+                    "features": rec.get("features") or {},
+                    "compress": float(rec.get("compress") or 0.3),
+                    "ratio_bt": float(rec.get("ratio_bt") or 0.6),
+                    "extract_sample": str(rec.get("extract_sample") or ""),
+                    "abstract_sample": str(rec.get("abstract_sample") or ""),
+                    "abstract_edited": False,
+                    "edits_note": "",
+                    "learned_at": str(rec.get("learned_at") or now_str),
+                }
+                if is_fail:
+                    new_entry["eval_failed"] = True
+                    new_entry["failed_metrics"] = list(rec.get("failed_metrics") or [])
+                hist.append(new_entry)
+                by_stem[stem] = new_entry
+                inserted += 1
+
+        # Dọn bucket style_examples cũ khỏi mọi stem đã trượt
+        se = mem.setdefault("style_examples", {s: [] for s in STYLES})
+        for s_name in STYLES:
+            bucket = [x for x in (se.get(s_name) or []) if str(x.get("stem") or "") not in fail_stems_seen]
+            se[s_name] = bucket[:MAX_STYLE_EXAMPLES_PER_STYLE]
+
+        mem["approved_history"] = _prune_approved_history(hist, MAX_APPROVED_HISTORY)
+        mem["total_approved_learned"] = max(
+            int(mem.get("total_approved_learned") or 0),
+            len(mem["approved_history"]),
+        )
+        _save_memory_unlocked(work_dir, mem)
+
+        vp_total = sum(
+            1 for x in mem["approved_history"]
+            if isinstance(x, dict) and x.get("eval_status") == "verified_pass" and not x.get("eval_failed")
+        )
+        vf_total = sum(
+            1 for x in mem["approved_history"]
+            if isinstance(x, dict) and (x.get("eval_failed") or x.get("eval_status") == "verified_fail")
+        )
+        return {
+            "inserted": inserted,
+            "updated": updated,
+            "verified_pass_total": vp_total,
+            "verified_fail_total": vf_total,
+            "history_total": len(mem["approved_history"]),
+            "changed": bool(inserted or updated),
         }

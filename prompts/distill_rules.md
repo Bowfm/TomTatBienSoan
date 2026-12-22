@@ -18,7 +18,22 @@
 {% endfor %}
 {% endif %}
 
-{% if existing_rules and (existing_rules.label_rules or existing_rules.abstract_rules) %}
+{% if failure_patterns_summary %}
+### 2b. TỔNG HỢP LỖI THỰC TẾ TỪ CÁC ĐỢT CHẤM ĐIỂM ĐÃ NHẬP
+{{ failure_patterns_summary }}
+{% endif %}
+
+{% if contrastive_pairs %}
+### 2c. CÁC CẶP ĐỐI CHIẾU `ĐẠT` vs `KHÔNG ĐẠT` (RÚT BÀI HỌC TRÁNH LỖI ROUGE-2 / G-EVAL / BARTSCORE)
+{% for p in contrastive_pairs %}
+- Cặp {% if p.same_stem %}cùng bài `{{ p.fail_stem }}` (Lần 1 Trượt -> Lần 2 Đạt){% else %}`{{ p.pass_stem }}` (Đạt) vs `{{ p.fail_stem }}` (Trượt `{{ p.failed_metrics }}`){% endif %} — Phong cách `{{ p.style }}` | {{ p.delta_summary }}
+  + Bản biên soạn ĐẠT: “{{ p.pass_abstract }}”
+  + Bản biên soạn TRƯỢT: “{{ p.fail_abstract }}”{% if p.bartscore_hint %}
+  + Gợi ý chuẩn từ hệ thống chấm (`bartscore_hint`): “{{ p.bartscore_hint }}”{% endif %}
+{% endfor %}
+{% endif %}
+
+{% if existing_rules and (existing_rules.label_rules or existing_rules.extract_rules or existing_rules.abstract_rules or existing_rules.judge_calibration_notes) %}
 ### 3. SỔ TAY QUY TẮC HIỆN CÓ (hãy giữ lại ý đúng, gộp bỏ ý trùng lặp và bổ sung quy tắc mới từ dữ liệu trên)
 {% if existing_rules.label_rules %}
 - Quy tắc nhãn cũ:
@@ -26,9 +41,21 @@
   * {{ r }}
 {% endfor %}
 {% endif %}
+{% if existing_rules.extract_rules %}
+- Quy tắc trích chọn cũ:
+{% for r in existing_rules.extract_rules %}
+  * {{ r }}
+{% endfor %}
+{% endif %}
 {% if existing_rules.abstract_rules %}
 - Quy tắc biên soạn cũ:
 {% for r in existing_rules.abstract_rules %}
+  * {{ r }}
+{% endfor %}
+{% endif %}
+{% if existing_rules.judge_calibration_notes %}
+- Ghi chú hiệu chỉnh giám khảo G-Eval cũ:
+{% for r in existing_rules.judge_calibration_notes %}
   * {{ r }}
 {% endfor %}
 {% endif %}
@@ -48,6 +75,11 @@ Dựa trên các ca thực tế mà người duyệt đã sửa nhãn và chốt
    - Không bịa quy tắc nếu dữ liệu chưa đủ căn cứ.
 2. **Quy tắc biên soạn chung (`abstract_rules`)** — tối đa **8** quy tắc:
    - Rút ra từ xu hướng người duyệt thường sửa (cách cô đọng câu chữ, cách gom nhóm chi tiết liệt kê, giữ thuật ngữ/số liệu gốc, cách giữ văn phong tự nhiên không khô cứng).
-   - Tuyệt đối KHÔNG viết quy tắc mâu thuẫn với chuẩn cứng của hệ thống (`B/T <= 70%`, không dùng Markdown, giữ nguyên dấu phẩy thập phân và số liệu gốc, không viết tắt tùy tiện, và bộ 3 quy tắc xử lý quan điểm nhạy cảm/gây tranh cãi: giữ nguyên không trung lập hóa quan điểm đấu tranh phù hợp chủ trương của Đảng; trình bày trung lập, thận trọng với cáo buộc chưa kiểm chứng/tin giả và quan điểm độc hại/gây tranh cãi/nhạy cảm hướng về các đối tượng khác không phải Việt Nam; chỉ trình bày phê phán, dẫn ngôi thứ ba + đặt ngoặc kép — không bịa thêm luận điểm ngoài bản gốc — đối với quan điểm độc hại, xuyên tạc của thế lực thù địch, phản động nhắm trực tiếp vào Đảng Cộng sản Việt Nam và Nhà nước Việt Nam).
-3. **Quy tắc bổ sung theo từng phong cách (`style_rules`)** — tối đa **3** quy tắc/phong cách (để mảng rỗng `[]` cho phong cách chưa đủ mẫu).
-4. **Tóm tắt (`summary`)** — 1–2 câu ngắn nêu các điểm cải thiện cốt lõi vừa rút ra.
+   - Tuyệt đối KHÔNG viết quy tắc mâu thuẫn với chuẩn cứng của hệ thống (`B/T <= 70%`, không dùng Markdown, giữ nguyên dấu phẩy thập phân và số liệu gốc, không viết tắt tùy tiện, và bộ 3 quy tắc xử lý quan điểm nhạy cảm/gây tranh cãi: giữ nguyên không trung lập hóa quan điểm đấu tranh phù hợp chủ trương của Đảng; trình bày trung lập, thận trọng với cáo buộc chưa kiểm chứng/tin giả và quan điểm độc hại/gây tranh cãi/nhạy cảm hướng về các đối tượng khác không phải Việt Nam; chỉ trình bày phê phán cô đọng 1–2 khung phê phán, dẫn ngôi thứ ba sát nguồn xuyên suốt + đặt ngoặc kép — không nhồi lặp dày ≥ 3 cụm phê phán ngoài gốc, không đặt từ phê phán ở tiêu đề, không bịa thêm luận điểm ngoài bản gốc — đối với quan điểm độc hại, xuyên tạc của thế lực thù địch, phản động nhắm trực tiếp vào Đảng Cộng sản Việt Nam và Nhà nước Việt Nam).
+3. **Quy tắc trích chọn tối ưu ROUGE-2 (`extract_rules`)** — tối đa **6** quy tắc (1 câu ngắn, cụ thể):
+   - Rút ra từ sự khác biệt giữa bài Đạt và bài Trượt `rouge` (giữ cô đọng số từ trên bài dài, dùng `excerpts` lọc ý chính, giữ câu mở đầu/luận điểm cốt lõi, tránh kéo lan man phần phụ).
+   - Không mâu thuẫn với khung cứng `10%–50%` và nguyên tắc nguyên văn 100%.
+4. **Quy tắc bổ sung theo từng phong cách (`style_rules`)** — tối đa **3** quy tắc/phong cách (để mảng rỗng `[]` cho phong cách chưa đủ mẫu).
+5. **Lưu ý hiệu chỉnh giám khảo G-Eval (`judge_calibration_notes`)** — tối đa **5** lưu ý ngắn:
+   - Nêu rõ những lỗi tinh vi mà hệ thống chấm G-Eval thực tế hay trừ điểm (ví dụ: câu biên soạn quá dài lê thê, tỷ lệ từ mới xa bản gốc, rải dày ngoặc kép/cụm phê phán ngoài gốc...) để giám khảo nội bộ soi sát chuẩn thật hơn.
+6. **Tóm tắt (`summary`)** — 1–2 câu ngắn nêu các điểm cải thiện cốt lõi vừa rút ra.

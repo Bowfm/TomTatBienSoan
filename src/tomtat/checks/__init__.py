@@ -40,6 +40,8 @@ from .scoring import (
     estimate_bartscore,
     estimate_geval_heuristic,
     estimate_rouge2,
+    extract_query_signals,
+    has_sane_ai_extract,
 )
 from .suspicious import (
     BANK_KEYWORDS,
@@ -78,6 +80,8 @@ __all__ = [
     "infer_excerpts_from_extract",
     # Scoring
     "estimate_rouge2",
+    "extract_query_signals",
+    "has_sane_ai_extract",
     "estimate_bartscore",
     "estimate_geval_heuristic",
     # Feedback & main run

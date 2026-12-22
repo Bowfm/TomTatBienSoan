@@ -7,6 +7,7 @@ __pycache__/
 .pytest_cache/
 work/
 output/
+archive/
 input/*.docx
 !input/.gitkeep
 !output/.gitkeep

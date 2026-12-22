@@ -199,9 +199,17 @@ class MockClient(BaseClient):
         abstract_rules = [
             "Giữ nguyên thuật ngữ và con số của bản gốc, gom nhóm các mục liệt kê dài để đảm bảo B/T <= 60% ngay lần đầu.",
         ]
+        extract_rules = [
+            "Giữ bản trích chọn bài dài cô đọng trong khung mục tiêu tối ưu ROUGE-2, dùng excerpts lọc đúng vế chính.",
+        ]
+        judge_notes = [
+            "Soi kỹ tỷ lệ từ mới ngoài bản gốc, câu biên soạn quá dài (>42 từ/câu) và độ bám sát từng vế câu truy vấn.",
+        ]
         return {
             "label_rules": label_rules,
+            "extract_rules": extract_rules,
             "abstract_rules": abstract_rules,
             "style_rules": {s: [] for s in STYLES},
+            "judge_calibration_notes": judge_notes,
             "summary": f"Giả lập (--mock): đã đúc kết {len(label_rules)} quy tắc nhãn và {len(abstract_rules)} quy tắc biên soạn.",
         }

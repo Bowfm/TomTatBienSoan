@@ -121,7 +121,8 @@ ABSTRACT_SCHEMA = {
                 "(nếu văn bản có quan điểm nhạy cảm/gây tranh cãi: nêu rõ thuộc nhóm trung lập thận trọng "
                 "cho cáo buộc chưa kiểm chứng hoặc đối tượng không phải Việt Nam, giữ nguyên lập trường đấu tranh "
                 "phù hợp chủ trương của Đảng, hay nhóm phản động/xuyên tạc nhắm trực tiếp vào Đảng Cộng sản Việt Nam "
-                "và Nhà nước Việt Nam — chỉ nhóm này mới dẫn ngôi thứ ba mang sắc thái phê phán, đặt ngoặc kép cụm từ "
+                "và Nhà nước Việt Nam — chỉ nhóm này mới định khung phê phán cô đọng 1–2 lần, dẫn ngôi thứ ba xuyên suốt "
+                "(không lặp dày ≥ 3 cụm phê phán ngoài gốc và không đặt ở tiêu đề), đặt ngoặc kép cụm từ "
                 "quy chụp và tự rà soát từng câu độc lập)."
             ),
         },
@@ -158,7 +159,8 @@ JUDGE_SCHEMA = {
                 "đổi dấu phẩy thập phân, đổi lập trường — gồm trung lập hóa quan điểm đấu tranh phù hợp chủ trương của Đảng; "
                 "áp nhầm giọng phê phán gay gắt thay vì trung lập, thận trọng cho cáo buộc chưa kiểm chứng/tin giả hoặc "
                 "quan điểm độc hại/nhạy cảm hướng về đối tượng khác không phải Việt Nam; hoặc trung lập hóa quá mức, "
-                "'tuột' chủ ngữ dẫn, thiếu ngoặc kép cụm từ quy chụp với nội dung phản động/xuyên tạc nhắm trực tiếp vào "
+                "'tuột' chủ ngữ dẫn, thiếu ngoặc kép cụm từ quy chụp — hoặc ngược lại lạm dụng lặp dày ≥ 3 cụm phê phán "
+                "ngoài bản gốc / đặt từ phê phán ở tiêu đề gây tụt G-Eval & BARTScore — với nội dung phản động/xuyên tạc nhắm trực tiếp vào "
                 "Đảng Cộng sản Việt Nam và Nhà nước Việt Nam — lẫn phát ngôn với sự kiện, "
                 "bỏ sót ý chính/query, tách thừa dòng trống sai số khối đa văn bản, lỗi mạch văn hoặc sai quy tắc phong cách). "
                 "Mỗi mục ghi rõ `[Tiêu chí] chỗ sai -> cách sửa ngắn gọn`; trả về [] nếu hoàn hảo."
@@ -187,6 +189,11 @@ DISTILL_RULES_SCHEMA = {
             "items": {"type": "string"},
             "description": "Tối đa 10 quy tắc ngắn gọn (1 câu/mục) phân biệt 5 phong cách chức năng rút ra từ các ca người duyệt đã sửa nhãn.",
         },
+        "extract_rules": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Tối đa 6 quy tắc ngắn gọn về cách trích chọn cô đọng tối ưu ROUGE-2 rút ra từ đối chiếu bài Đạt vs Trượt.",
+        },
         "abstract_rules": {
             "type": "array",
             "items": {"type": "string"},
@@ -199,6 +206,11 @@ DISTILL_RULES_SCHEMA = {
                 s: {"type": "array", "items": {"type": "string"}}
                 for s in STYLES
             },
+        },
+        "judge_calibration_notes": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Tối đa 5 lưu ý ngắn giúp giám khảo G-Eval nội bộ soi sát hơn các tiêu chí mà hệ thống chấm thật phạt nặng.",
         },
         "summary": {
             "type": "string",

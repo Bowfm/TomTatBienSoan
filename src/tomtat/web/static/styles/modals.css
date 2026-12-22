@@ -774,3 +774,281 @@
 .mem-banner-ok { background: #ecfdf5; border: 1px solid #6ee7b7; color: #065f46; }
 .mem-banner-info { background: #eff6ff; border: 1px solid #93c5fd; color: #1e40af; }
 .mem-banner-err { background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b; }
+
+/* Kho Batch theo ngày & Đối chiếu chấm điểm */
+.btn-link-archive {
+  background: none;
+  border: none;
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 4px;
+}
+.btn-link-archive:hover {
+  text-decoration: underline;
+}
+.arch-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid #e2e8f0;
+  padding-bottom: 8px;
+}
+.arch-tab-btn {
+  padding: 6px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.arch-tab-btn:hover {
+  background: #f1f5f9;
+}
+.arch-tab-btn.active {
+  background: #1d4ed8;
+  border-color: #1e40af;
+  color: #ffffff;
+}
+.arch-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.arch-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+.arch-form-grid-3 {
+  display: grid;
+  grid-template-columns: minmax(190px, 1fr) minmax(170px, 1fr) minmax(240px, 1.4fr);
+  gap: 10px;
+}
+@media (max-width: 780px) {
+  .arch-form-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}
+.arch-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.arch-quick-date-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.arch-mono-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+  color: #0f172a;
+}
+.arch-rename-row td {
+  background: #f8fafc;
+  padding: 10px 12px;
+}
+.arch-rename-box {
+  border: 1px solid #93c5fd;
+  background: #ffffff;
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+.arch-rename-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+}
+.arch-input,
+.arch-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 9px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-family: inherit;
+  background: #ffffff;
+}
+.arch-check-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12.5px;
+}
+.arch-code-pill {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  font-size: 11.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.arch-row-selected {
+  background: #eff6ff;
+}
+.arch-detail-panel {
+  border-color: #93c5fd;
+  background: #f8fbff;
+}
+.arch-restore-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+}
+.arch-batch-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.arch-batch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #ffffff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.arch-metric-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.arch-metric-pill {
+  background: #fef2f2;
+  color: #991b1b;
+  border: 1px solid #fecaca;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+.arch-breakdown-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(430px, 1fr));
+  gap: 10px;
+}
+.arch-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.arch-card-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #1e293b;
+  margin-bottom: 6px;
+}
+.arch-rate-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.arch-rate-ok { background: #dcfce7; color: #166534; }
+.arch-rate-warn { background: #fef3c7; color: #92400e; }
+.arch-rate-bad { background: #fee2e2; color: #991b1b; }
+.arch-fail-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #fee2e2;
+  color: #991b1b;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.arch-hist-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px dashed #e2e8f0;
+  font-size: 12px;
+}
+.arch-hist-row:last-child {
+  border-bottom: none;
+}
+
+/* Tối ưu Tỷ lệ Đạt (Eval-Driven Pass-Rate Optimizer) */
+.eval-gate-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.eval-backtest-box {
+  margin-top: 10px;
+  padding: 9px 11px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+.eval-backtest-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+  margin-top: 7px;
+}
+.eval-bt-item {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 5px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.eval-bt-item span {
+  font-size: 11px;
+  color: #64748b;
+}
+.eval-bt-item strong {
+  font-size: 13px;
+  color: #0f172a;
+}
+.eval-analysis-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 10px;
+}
+.eval-risk-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.eval-risk-high { background: #fee2e2; color: #b91c1c; border: 1px solid #f87171; }
+.eval-risk-med { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
+.eval-risk-low { background: #dcfce7; color: #166534; border: 1px solid #86efac; }

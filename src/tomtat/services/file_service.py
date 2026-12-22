@@ -30,6 +30,7 @@ from ..memory import (
     delete_suspicious_history_item,
     get_memory_compact_stats,
     get_memory_summary,
+    is_clean_style_sample,
     load_memory,
     record_approved_sample,
     record_suspicious_feedback,
@@ -202,7 +203,14 @@ class FileService:
         elif units is not None and sync_suspicious:
             sync_suspicious_state(st, units, work_dir=self.cfg.work_dir)
         if units and "total_words" in (units.get("budget") or {}):
-            new_budget = compute_budget(units["budget"]["total_words"], self.cfg)
+            new_budget = compute_budget(
+                units["budget"]["total_words"],
+                self.cfg,
+                style=(st.get("label") or {}).get("value") or None,
+                has_query=bool(units.get("query")),
+                n_docs=len(units.get("docs") or []),
+                work_dir=self.cfg.work_dir,
+            )
             if copy_units:
                 units["budget"] = new_budget
             else:
@@ -651,6 +659,8 @@ class FileService:
         ws = FileWorkspace(self.cfg.work_dir, docx_path)
         st = ws.load_state()
         units_data = ws.load_units() or step_inspect(ws, self.cfg, st)
+        if units_data and "total_words" in (units_data.get("budget") or {}):
+            units_data["budget"] = compute_budget(units_data["budget"]["total_words"], self.cfg)
 
         style = nfc(style).strip()
         extract = nfc(extract)
@@ -771,6 +781,8 @@ class FileService:
                 skipped += 1
                 continue
             units_data = ws.load_units() or step_inspect(ws, self.cfg, st)
+            if units_data and "total_words" in (units_data.get("budget") or {}):
+                units_data["budget"] = compute_budget(units_data["budget"]["total_words"], self.cfg)
             style = (st.get("label") or {}).get("value", "")
             extract = (st.get("extract") or {}).get("text", "")
             abstract = (st.get("abstract") or {}).get("text", "")
@@ -818,8 +830,16 @@ class FileService:
             "details": details,
         }
 
-    def delete_files(self, stems: list[str], mode: str = "selected") -> list[str]:
-        """Xóa file khỏi input, output, và work."""
+    def delete_files_with_archive(
+        self,
+        stems: list[str],
+        mode: str = "selected",
+        *,
+        auto_archive: bool = True,
+        batch_date: str | None = None,
+        tag: str = "",
+    ) -> dict:
+        """Xóa file khỏi input, output, và work; mặc định tự sao lưu các bài đã duyệt/có nháp vào `archive/` trước khi xóa."""
         files_map = self.resolve_files()
         if mode == "all":
             target_stems = list(files_map.keys())
@@ -834,6 +854,23 @@ class FileService:
         else:
             target_stems = [s for s in stems if s in files_map or (self.cfg.work_dir / s).exists()]
 
+        archived_stems: list[str] = []
+        archive_batch_id = ""
+        already_archived_count = 0
+        already_archived_batches: list[str] = []
+        if auto_archive and target_stems:
+            from .archive_service import ArchiveService
+
+            arch_res = ArchiveService(self.cfg).archive_before_delete(
+                target_stems,
+                batch_date=batch_date,
+                tag=tag,
+            )
+            archived_stems = list(arch_res.get("archived_stems") or [])
+            archive_batch_id = str(arch_res.get("batch_id") or "") if archived_stems else ""
+            already_archived_count = int(arch_res.get("already_archived_count") or 0)
+            already_archived_batches = list(arch_res.get("already_archived_batches") or [])
+
         deleted: list[str] = []
         for stem in target_stems:
             inp_file = self.cfg.input_dir / f"{stem}.docx"
@@ -847,7 +884,26 @@ class FileService:
                 shutil.rmtree(work_sub, ignore_errors=True)
             deleted.append(f"{stem}.docx")
 
-        return deleted
+        return {
+            "deleted": deleted,
+            "count": len(deleted),
+            "archived_count": len(archived_stems),
+            "archived_stems": archived_stems,
+            "archive_batch_id": archive_batch_id,
+            "already_archived_count": already_archived_count,
+            "already_archived_batches": already_archived_batches,
+        }
+
+    def delete_files(
+        self,
+        stems: list[str],
+        mode: str = "selected",
+        *,
+        auto_archive: bool = True,
+    ) -> list[str]:
+        """Xóa file khỏi input, output, và work (tự động sao lưu bài đã làm vào `archive/` khi `auto_archive=True`)."""
+        res = self.delete_files_with_archive(stems=stems, mode=mode, auto_archive=auto_archive)
+        return list(res["deleted"])
 
     def get_status_rows(self) -> list[dict]:
         """Thu thập danh sách trạng thái chi tiết của tất cả các file."""
@@ -860,6 +916,33 @@ class FileService:
     def get_memory_compact_stats(self) -> dict:
         """Lấy thống kê gọn của bộ nhớ tự học cho `/api/files`."""
         return get_memory_compact_stats(self.cfg.work_dir)
+
+    def get_eval_opt_compact_stats(self) -> dict:
+        """Lấy thống kê siêu gọn (RAM-cached) về hồ sơ tối ưu tỷ lệ đạt cho `/api/files`."""
+        from ..eval_opt.calibrator import load_calibration
+
+        cal = load_calibration(self.cfg.work_dir)
+        if not isinstance(cal, dict):
+            return {
+                "has_calibration": False,
+                "enabled": False,
+                "sample_count": 0,
+                "pass_count": 0,
+                "fail_count": 0,
+                "pass_rate": 0.0,
+                "active_models": [],
+            }
+        rms = cal.get("risk_models") or {}
+        active_models = [k for k, m in rms.items() if isinstance(m, dict) and m.get("active")]
+        return {
+            "has_calibration": True,
+            "enabled": bool(cal.get("enabled", False)),
+            "sample_count": int(cal.get("sample_count", 0) or 0),
+            "pass_count": int(cal.get("pass_count", 0) or 0),
+            "fail_count": int(cal.get("fail_count", 0) or 0),
+            "pass_rate": float(cal.get("pass_rate", 0.0) or 0.0),
+            "active_models": active_models,
+        }
 
     def get_memory_info(self) -> dict:
         """Lấy thông tin đầy đủ của bộ nhớ tự học cho modal quản lý."""
@@ -875,22 +958,36 @@ class FileService:
             self.cfg.work_dir,
             enabled=payload.get("enabled") if "enabled" in payload else None,
             label_rules=payload.get("label_rules") if "label_rules" in payload else None,
+            extract_rules=payload.get("extract_rules") if "extract_rules" in payload else None,
             abstract_rules=payload.get("abstract_rules") if "abstract_rules" in payload else None,
             style_rules=payload.get("style_rules") if "style_rules" in payload else None,
+            judge_calibration_notes=(
+                payload.get("judge_calibration_notes") if "judge_calibration_notes" in payload else None
+            ),
             summary=payload.get("summary") if "summary" in payload else None,
         )
         return {"ok": True, "summary": summary}
 
     def distill_rules_with_ai(self, client) -> dict:
-        """Chạy bước `distill_rules` (AI Studio: khóa cứng Flash-Lite; Proxy Web: theo `openai_compat`) để đúc kết Sổ tay quy tắc."""
+        """Chạy bước `distill_rules` (AI Studio: khóa cứng Flash-Lite; Proxy Web: theo `openai_compat`) để đúc kết Sổ tay quy tắc đối chiếu."""
+        from ..eval_opt.guidance import (
+            build_failure_patterns_summary,
+            select_contrastive_pairs_for_distill,
+        )
+
         mem = load_memory(self.cfg.work_dir)
         corrs = list(mem.get("label_corrections") or [])[:40]
-        hist = list(mem.get("approved_history") or [])
-        edited_first = [h for h in hist if h.get("abstract_edited") or h.get("edits_note")]
-        others = [h for h in hist if not (h.get("abstract_edited") or h.get("edits_note"))]
-        abs_samples = (edited_first[:15] + others[:10])[:20]
+        hist = [h for h in (mem.get("approved_history") or []) if is_clean_style_sample(h)]
+        vp_edited = [h for h in hist if h.get("eval_status") == "verified_pass" and (h.get("abstract_edited") or h.get("edits_note"))]
+        vp_other = [h for h in hist if h.get("eval_status") == "verified_pass" and not (h.get("abstract_edited") or h.get("edits_note"))]
+        unv_edited = [h for h in hist if h.get("eval_status") != "verified_pass" and (h.get("abstract_edited") or h.get("edits_note"))]
+        unv_other = [h for h in hist if h.get("eval_status") != "verified_pass" and not (h.get("abstract_edited") or h.get("edits_note"))]
+        abs_samples = (vp_edited[:10] + vp_other[:8] + unv_edited[:10] + unv_other[:6])[:20]
 
-        if not corrs and not abs_samples:
+        contrastive_pairs = select_contrastive_pairs_for_distill(self.cfg.work_dir, max_pairs=10)
+        failure_summary = build_failure_patterns_summary(self.cfg.work_dir)
+
+        if not corrs and not abs_samples and not contrastive_pairs:
             raise ValueError(
                 "Chưa có bài duyệt hoặc ca sửa nhãn nào trong kho lịch sử để đúc kết quy tắc. "
                 "Hãy duyệt bài hoặc bấm 'Quét nạp lịch sử từ work/' trước."
@@ -901,6 +998,8 @@ class FileService:
             "distill_rules.md",
             label_corrections=corrs,
             edited_abstracts=abs_samples,
+            contrastive_pairs=contrastive_pairs,
+            failure_patterns_summary=failure_summary,
             existing_rules=mem.get("distilled_rules") or {},
         )
         log_dir = self.cfg.work_dir / "_memory_logs"
@@ -911,15 +1010,25 @@ class FileService:
             DISTILL_RULES_SCHEMA,
             log_dir=log_dir,
             attempt=1,
-            context={"label_corrections": corrs, "edited_abstracts": abs_samples},
+            context={
+                "label_corrections": corrs,
+                "edited_abstracts": abs_samples,
+                "contrastive_pairs": contrastive_pairs,
+            },
         )
         out = res.data or {}
         summary = update_distilled_rules(
             self.cfg.work_dir,
             enabled=True,
             label_rules=out.get("label_rules") or [],
+            extract_rules=out.get("extract_rules") if isinstance(out.get("extract_rules"), list) else None,
             abstract_rules=out.get("abstract_rules") or [],
             style_rules=out.get("style_rules") if isinstance(out.get("style_rules"), dict) else None,
+            judge_calibration_notes=(
+                out.get("judge_calibration_notes")
+                if isinstance(out.get("judge_calibration_notes"), list)
+                else None
+            ),
             summary=out.get("summary") or "",
             model_used=res.model or "",
             source_approved_count=int(mem.get("total_approved_learned") or len(hist)),
@@ -929,6 +1038,7 @@ class FileService:
             "ok": True,
             "model_used": res.model or "",
             "duration_s": round(float(res.duration_s or 0.0), 2),
+            "contrastive_pairs_used": len(contrastive_pairs),
             "summary": summary,
         }
 
